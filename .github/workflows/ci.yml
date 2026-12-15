@@ -1601,7 +1601,8 @@ jobs:
       # Install dependencies even when the test is skipped; the graph report reads them.
       - name: Install Python SDK dependencies
         working-directory: sdk/python
-        run: python -m pip install --require-hashes --only-binary=:all: -r requirements-ci.txt
+        run: >-
+          python -m pip install --require-hashes --only-binary=:all: -r requirements-ci.txt
       - name: Test Python SDK (in-process + TCP + reach + WSS discovery)
         working-directory: sdk/python
         env:
