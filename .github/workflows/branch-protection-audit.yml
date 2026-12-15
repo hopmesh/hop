@@ -48,12 +48,22 @@ jobs:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     environment: release
+    permissions:
+      contents: read
+      # hop-mesh service account bindings restrict WIF to named workflows on main.
+      id-token: write
+    env:
+      STOOP_FULL: ${{ github.event_name == 'schedule' && '1' || '0' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: jwaldrip/stoop@3ee92eb59799621effc4717461ef85944ed4af78 # v0.17.0
+        with:
+          scope: branch-protection-audit
 
       # First: the in-repo pair (ci.yml <-> _REQUIRED_CHECKS) must already agree. If this fails, the
       # audit below would compare against a self-inconsistent expectation.
       - name: Required-check allowlist is in sync (in-repo)
+        shell: stoop sh {0}
         run: bash tools/check-required-checks.sh
 
       # Every secret name the workflows read has a declared scope, and every declared name is covered by
@@ -61,6 +71,7 @@ jobs:
       # agree, and that nothing was inventoried without an assertion. It does NOT observe the live
       # inventory, so it cannot tell you a secret was deleted; the presence jobs do that.
       - name: Workflow secret scopes are declared
+        shell: stoop sh {0}
         run: python3 tools/workflow-secrets-guard.py
 
       # Then: assert the LIVE branch protection on main requires exactly the ci.yml job names. This
@@ -69,6 +80,7 @@ jobs:
       #   provisioned false + token absent  -> declared-disarmed. Warns, exits 0.
       #   provisioned true  + token absent  -> FAIL (armed but unseeded).
       #   token present                     -> runs the live check.
+      # This reads live branch protection and must execute on each audit.
       - name: Assert main branch protection requires the CI checks
         env:
           BP_TOKEN: ${{ secrets.BRANCH_PROTECTION_TOKEN }}

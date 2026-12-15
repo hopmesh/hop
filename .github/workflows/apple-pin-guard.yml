@@ -52,10 +52,19 @@ jobs:
   pin:
     name: Published binary pin satisfies the Swift sources
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # hop-mesh service account bindings restrict WIF to named workflows on main.
+      id-token: write
+    env:
+      STOOP_FULL: ${{ github.event_name == 'schedule' && '1' || '0' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: jwaldrip/stoop@3ee92eb59799621effc4717461ef85944ed4af78 # v0.17.0
+        with:
+          scope: apple-pin
 
       # Keyed on the manifest: the pinned URL and checksum live there, so the cache is reused until
       # the pin itself changes, and a new pin always downloads. A guard nobody can afford to run gets
@@ -67,7 +76,9 @@ jobs:
           key: apple-pin-${{ hashFiles('sdk/apple/Package.swift') }}
 
       - name: Self-test the guard
+        shell: stoop sh {0}
         run: bash tools/apple-pin-guard.test.sh
 
+      # This fetches and populates the pinned xcframework cache used by the action post step.
       - name: Published pin satisfies the Swift sources
         run: python3 tools/apple-pin-guard.py
