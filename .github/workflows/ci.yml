@@ -646,8 +646,15 @@ jobs:
     needs: changes
     # The React Native job runs on Linux, so its iOS source changes route through this macOS job.
     if: needs.changes.outputs.full == 'true' || needs.changes.outputs.apple == 'true' || needs.changes.outputs.sdk_react_native == 'true'
+    permissions:
+      contents: read
+      # hop-mesh service account bindings restrict WIF to named workflows on main.
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: jwaldrip/stoop@3ee92eb59799621effc4717461ef85944ed4af78 # v0.17.0
+        with:
+          scope: apple
 
       # On GitHub-hosted macos-14 the default Xcode is 15.4, too old for xcodegen's project format, so
       # select the latest-stable.
@@ -767,6 +774,7 @@ jobs:
       # bearer runs the dedup-tiebreaker tests; HopDriver runs the Keychain identity/db-key store
       # (sec-priv-02). `swift test` also builds, so these subsume the build-only step for those packages.
       - name: Test the Hop SDK wrapper (HopContract + Hop + HopRuntime)
+        shell: stoop sh {0}
         run: bash sdk/apple/with-local-framework.sh swift test
 
       # apple-cov: all five bearer packages are tested headlessly (no device) and coverage-GATED at
@@ -779,15 +787,21 @@ jobs:
       # on-device hopmac/testkit workflow). Previously BLE, LAN, and Relay re-modeled logic in the test file
       # and sat at ~7-10% line coverage. `swift test` also builds, so these subsume the old build-only step.
       - name: Self-test Apple coverage gate
+        shell: stoop sh {0}
         run: bash tools/apple-cov-gate.test.sh
 
       - name: Test + coverage-gate the BLE bearer (>=80% of the CB-free cores)
+        shell: stoop sh {0}
         run: bash tools/apple-cov-gate.sh bearers/apple/HopBearerBle "BleBearer.swift + CentralCore.swift + PeripheralCore.swift" 80 'BleBearer\+Radio\.swift|BeaconWake\.swift'
 
       - name: Test + coverage-gate the LAN bearer (>=80% of LanBearer.swift)
+        # The LAN tests start their own loopback servers.
+        shell: stoop sh --allow-network {0}
         run: bash tools/apple-cov-gate.sh bearers/apple/HopBearerLan Sources/HopBearerLan/LanBearer.swift 80
 
       - name: Test + coverage-gate the Relay bearer (>=80% of RelayBearer.swift)
+        # The Relay tests start their own loopback servers.
+        shell: stoop sh --allow-network {0}
         run: bash tools/apple-cov-gate.sh bearers/apple/HopBearerRelay Sources/HopBearerRelay/RelayBearer.swift 80
 
       # The Multipeer bearer's MCSession/advertiser/browser glue is device-bound and cannot run in CI,
@@ -795,6 +809,7 @@ jobs:
       # What IS gated is the logic whose silent change breaks interop: the invite tiebreak, the
       # display-name parse, and the link table.
       - name: Test + coverage-gate the Multipeer bearer (>=80% of MultipeerBearer.swift)
+        shell: stoop sh {0}
         run: bash tools/apple-cov-gate.sh bearers/apple/HopBearerMultipeer Sources/HopBearerMultipeer/MultipeerBearer.swift 80 'MultipeerBearer\+Radio\.swift'
 
       # The Meshtastic bearer's CoreBluetooth GATT client (MeshtasticBearer+Radio.swift) is device-bound
@@ -803,6 +818,7 @@ jobs:
       # reassembly layer, the Hop link-frame grammar, and the MeshtasticBearer state machine (driven
       # against a fake radio). tools/meshtastic-parity.sh separately pins the wire contract vs Android.
       - name: Test + coverage-gate the Meshtastic bearer (>=80% of the radio-free cores)
+        shell: stoop sh {0}
         run: bash tools/apple-cov-gate.sh bearers/apple/HopBearerMeshtastic "Meshtastic cores" 80 'MeshtasticBearer\+Radio\.swift'
 
       # cov/apple-driver: the headless-node suite drives the driver's public API + snapshot-mapping +
@@ -846,6 +862,7 @@ jobs:
       # build-only step below + the on-device workflow (the same rationale as the driver's radio-layer
       # exclusion). `swift test` also builds, so this doubles as HopDemoKit's build gate.
       - name: Test + coverage-gate HopDemoKit (>=95% of DemoFormat.swift)
+        shell: stoop sh {0}
         run: bash tools/apple-cov-gate.sh apps/apple/HopDemoKit Sources/HopDemoKit/DemoFormat.swift 95
 
       # Build-only xcodebuild of the demo app: generate the project (XcodeGen), then build for the
