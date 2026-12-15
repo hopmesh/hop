@@ -998,8 +998,15 @@ jobs:
     runs-on: ubuntu-latest
     needs: changes
     if: needs.changes.outputs.full == 'true' || needs.changes.outputs.web == 'true'
+    permissions:
+      contents: read
+      # hop-mesh service account bindings restrict WIF to named workflows on main.
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: jwaldrip/stoop@3ee92eb59799621effc4717461ef85944ed4af78 # v0.17.0
+        with:
+          scope: web
 
       # web-04 / quality-net-05 / infra-12: the marketing site + the homepage sim had NO PR-time gate;
       # a broken Astro build, a dead internal link, or a sim-scenario regression only surfaced as a
@@ -1036,6 +1043,7 @@ jobs:
       # recipe rather than trust the hand-committed sim/pkg artifact. build-wasm.sh produces both the
       # committed sim/pkg (--target web) and core/hop-wasm/pkg-node/ (--target nodejs, gitignored) that
       # scenario-check requires. See sim/PKG-PROVENANCE.md for why sim/pkg is committed.
+      # The later scenario checks and site build need both generated packages.
       - name: Build sim wasm (node + web) from core/hop-wasm
         run: bash sim/build-wasm.sh
 
@@ -1044,16 +1052,20 @@ jobs:
       # compares the deterministic wasm-bindgen interface (JS glue + typings), not the optimized .wasm
       # bytes (which vary by toolchain).
       - name: Self-test sim pkg freshness guard
+        shell: stoop sh {0}
         run: bash sim/check-pkg-fresh.test.sh
       - name: Guard sim/pkg against drift from core
+        shell: stoop sh {0}
         run: bash sim/check-pkg-fresh.sh
 
       - name: Deterministic wire vectors through WASM
+        shell: stoop sh {0}
         run: node sim/wire-vector-check.mjs
 
       # simwasm-02: the sim's end-to-end validator (every homepage scenario actually completes: each
       # scripted send delivers AND its ACK returns within budget). Runs against the pkg-node just built.
       - name: Sim scenario-check (all scenarios complete)
+        shell: stoop sh {0}
         run: node sim/scenario-check.mjs
 
       # F-5: scenario-check's scripted scenarios never call publish_recv_beacon, send_traced,
@@ -1061,8 +1073,10 @@ jobs:
       # call site). This drives all four directly against the same real wasm build, asserting an
       # observable effect for each (see wasm_glue.rs's header comment + sim/wasm-glue-check.mjs).
       - name: Sim wasm-glue check (direct WasmNode API coverage)
+        shell: stoop sh {0}
         run: node sim/wasm-glue-check.mjs
       - name: Sim OPFS timeout check (PLAT-012)
+        shell: stoop sh {0}
         run: node --test sim/opfs-timeout-check.mjs
 
       # Astro 7 requires Node >=22.12 (dropped Node 20 support).
@@ -1077,16 +1091,20 @@ jobs:
         run: npm ci
 
       # The Astro build (prebuild syncs sim/ + learn/ into public/). A broken build fails here.
+      # The following internal-link check consumes the generated site.
       - name: Build the marketing site (astro build)
         working-directory: apps/web/site
         run: npm run build
 
       - name: Site consistency regression tests (CLAIM-012, BIZ-001..003, BIZ-005)
+        shell: stoop sh {0}
         run: node --test apps/web/site/test/site-consistency.test.mjs
       - name: Self-test internal link check
+        shell: stoop sh {0}
         run: node --test tools/check-web-links.test.mjs
       # web-04: dead-internal-link gate over the built site (renamed page, typo'd asset, moved target).
       - name: Internal link check (apps/web/site/dist)
+        shell: stoop sh {0}
         run: node tools/check-web-links.mjs apps/web/site/dist
 
   contract:
