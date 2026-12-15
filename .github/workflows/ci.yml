@@ -361,6 +361,7 @@ jobs:
       # is behind the `live` feature (reqwest). The pure builders/routing are tested in the default
       # run; this compiles the reqwest transport shim so a live-build break is caught in CI.
       - name: Test telemetryd (live feature)
+        shell: stoop sh {0}
         run: cargo test -p hop-telemetryd --features live
 
       # GT-04's billingd live-feature test + clippy steps used to run here via --manifest-path;
@@ -371,11 +372,13 @@ jobs:
       # worker) needs BOTH features together: live for the POST, firestore for the registry read.
       # Neither single-feature run above compiles that merge path.
       - name: Test telemetryd (live + firestore)
+        shell: stoop sh {0}
         run: cargo test -p hop-telemetryd --features live,firestore
 
       # At-rest encryption (F-25) is behind the `sqlcipher` feature (SQLite + SQLCipher, vendored
       # OpenSSL) which the default workspace run doesn't build. This exercises open_keyed end-to-end.
       - name: Test store (sqlcipher feature)
+        shell: stoop sh {0}
         run: cargo test -p hop-store-sqlite --no-default-features --features sqlcipher
 
       # quality-net-r2-01 / core-ffi-r2-03: the embedded/no_std-adjacent C-ABI build (core-ffi-03,
@@ -385,6 +388,7 @@ jobs:
       # minimal path lands silently. Compile it here on every push so the config can't rot. `--locked`
       # keeps it from silently resolving a different dep set than Cargo.lock pins.
       - name: Build minimal C-ABI (embedded feature, host smoke)
+        shell: stoop sh {0}
         run: cargo build -p hop --no-default-features --features minimal --locked
 
   deny:
