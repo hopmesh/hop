@@ -273,13 +273,17 @@ jobs:
       # committed notice does not, which is the only thing that keeps it true over time. Self-test the
       # generator first: --check is the gate, and a gate that cannot fail is worse than no gate.
       - name: Self-test the third-party notices generator
+        shell: stoop sh {0}
         run: bash tools/gen-third-party-notices.test.sh
       - name: Third-party notices are current
+        shell: stoop sh {0}
         run: python3 tools/gen-third-party-notices.py --root hop --check
 
       - name: Self-test wire version guard
+        shell: stoop sh {0}
         run: bash tools/wire-version-guard.test.sh
 
+      # The guard compares against live main, so the fetch must execute each run.
       - name: Fetch canonical main and enforce wire version bump
         env:
           WIRE_BASE_REF: ${{ github.event_name == 'push' && github.event.before || 'refs/remotes/origin/main' }}
@@ -291,6 +295,7 @@ jobs:
       # v13, because a hand-typed version in a step name has nothing keeping it honest. The step
       # regenerates from live code and byte-compares whatever bundle-v<N>.json is committed.
       - name: Check deterministic wire corpus (regenerate and byte-compare)
+        shell: stoop sh {0}
         run: cargo run -p hop-core --example wire-vectors --features wire-vectors
 
       - name: Install pinned fuzz toolchain and cargo-fuzz
@@ -309,6 +314,7 @@ jobs:
         env:
           FUZZ_RUNS: "256"
           FUZZ_SEED: "424242"
+        shell: stoop sh {0}
         run: bash tools/fuzz-smoke.sh
 
       # hop-relayd's cloud path (handoff/spool/want-beacon worker + F-18 cross-region test) is behind
