@@ -28,11 +28,15 @@ runs:
     - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
       with:
         node-version: 22.23.1
-    - name: Type-check and test
+    # Coverage also consumes these dependencies when type-checking is skipped.
+    - name: Install dependencies
       shell: bash
       working-directory: ${{ inputs.pkg-dir }}
+      run: npm ci
+    - name: Type-check and test
+      shell: stoop sh {0}
+      working-directory: ${{ inputs.pkg-dir }}
       run: |
-        npm ci
         npm run typecheck
         npm test
 
@@ -40,7 +44,7 @@ runs:
     # 63%, so about a third of the HopNode surface is still never called by a test; the floor exists so
     # that known gap cannot widen unnoticed. See scripts/coverage-floor.cjs.
     - name: Coverage floor
-      shell: bash
+      shell: stoop sh {0}
       working-directory: ${{ inputs.pkg-dir }}
       run: npm run coverage
 
@@ -49,7 +53,7 @@ runs:
     # the real defect and requires a rejection. rn-bridge-lockstep-guard.test.sh already existed and
     # nothing invoked it, which made it decoration; it runs here now.
     - name: Guard self-tests (must prove they can fail)
-      shell: bash
+      shell: stoop sh {0}
       run: |
         bash tools/rn-bridge-lockstep-guard.test.sh
         bash tools/rn-hermes-globals-guard.test.sh
@@ -58,7 +62,7 @@ runs:
     # hand. CLAUDE.md states the rule in prose; this enforces it, selectors included, because
     # @objc(foo:bar:) against RCT_EXTERN_METHOD(foo:baz:) compiles and only throws when JS calls it.
     - name: Bridge lockstep (contract, Swift, ObjC, Kotlin)
-      shell: bash
+      shell: stoop sh {0}
       run: python3 tools/rn-bridge-lockstep-guard.py
 
     # Neither the typecheck nor the test suite can see this class of defect. tsconfig declares
@@ -68,7 +72,7 @@ runs:
     # bytesToUtf8 shipped that way, inside the inbound accept path, where the throw turned every
     # received message into a silent redelivery loop.
     - name: No Hermes-absent runtime globals
-      shell: bash
+      shell: stoop sh {0}
       run: python3 tools/rn-hermes-globals-guard.py
 
     # RESOLUTION, not compilation. These four assertions are exactly the ones that would have caught
@@ -76,7 +80,7 @@ runs:
     # gradle daemon. Native COMPILATION still is not covered here, and saying so plainly is better than
     # implying it is: the Swift and Kotlin halves are built by a consuming app, and by the example app.
     - name: Native coordinates resolve
-      shell: bash
+      shell: stoop sh {0}
       working-directory: ${{ inputs.pkg-dir }}
       run: |
         set -euo pipefail

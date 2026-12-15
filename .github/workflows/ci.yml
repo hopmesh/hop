@@ -1977,8 +1977,15 @@ jobs:
     runs-on: ubuntu-latest
     needs: changes
     if: needs.changes.outputs.full == 'true' || needs.changes.outputs.sdk_react_native == 'true'
+    permissions:
+      contents: read
+      # hop-mesh service account bindings restrict WIF to named workflows on main.
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: jwaldrip/stoop@3ee92eb59799621effc4717461ef85944ed4af78 # v0.17.0
+        with:
+          scope: react-native-sdk
       # The cross-platform RN client SDK wraps sdk/apple + sdk/android through one native bridge. This
       # job verifies JavaScript and builds the Android module against local AARs. The macOS apple job
       # builds HopMesh.swift and HopMesh.m as a CocoaPods target against current Apple SDK sources and
@@ -1986,11 +1993,15 @@ jobs:
       - uses: ./sdk/react-native/.github/actions/ci
         with:
           pkg-dir: sdk/react-native
+      # The Android build later in this job also needs these dependencies.
+      - name: Install HopDemo dependencies
+        working-directory: apps/react-native/HopDemo
+        run: npm ci
       # INFRA-012: Build and test apps/react-native/HopDemo (typecheck + tests)
       - name: Build and test apps/react-native/HopDemo (typecheck + tests)
         working-directory: apps/react-native/HopDemo
+        shell: stoop sh {0}
         run: |
-          npm ci
           npx tsc --noEmit
           npm test
 
@@ -2010,6 +2021,7 @@ jobs:
       # metadata compatibility for HopMeshModule.kt.
       - name: Build React Native Android native consumer (compile Kotlin against AARs)
         working-directory: apps/react-native/HopDemo/android
+        shell: stoop sh {0}
         run: |
           ./gradlew :hop-mesh_react-native:compileDebugKotlin --no-daemon --stacktrace
 
@@ -2018,11 +2030,21 @@ jobs:
     runs-on: ubuntu-latest
     needs: changes
     if: needs.changes.outputs.full == 'true' || needs.changes.outputs.infra == 'true'
+    permissions:
+      contents: read
+      # hop-mesh service account bindings restrict WIF to named workflows on main.
+      id-token: write
+    defaults:
+      run:
+        shell: stoop sh {0}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
+      - uses: jwaldrip/stoop@3ee92eb59799621effc4717461ef85944ed4af78 # v0.17.0
+        with:
+          scope: infrastructure
 
       - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
         with:
