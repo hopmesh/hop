@@ -722,6 +722,7 @@ jobs:
       # SDK release. CHop is a local development pod here so the gate consumes this commit's
       # freshly built framework instead of requiring a release to exist before CI can compile.
       - name: Build React Native iOS native consumer (compile Swift and Objective-C against XCFramework)
+        shell: stoop sh {0}
         run: |
           set -euo pipefail
           # Native compilation needs the React Native headers and autolinking CLI. npm prepares the
@@ -840,6 +841,7 @@ jobs:
       # (testkit + real devices). Keychain.swift has its own dedicated tests and is not part of this surface.
       - name: Test HopDriver (headless node + Keychain) + aggregate & per-file coverage floors
         working-directory: drivers/apple/HopDriver
+        shell: stoop sh {0}
         run: |
           set -euo pipefail
           swift test --enable-code-coverage
@@ -874,6 +876,7 @@ jobs:
       # Build-only xcodebuild of the demo app: generate the project (XcodeGen), then build for the
       # simulator with signing disabled. This catches Swift/ABI breakage in the app half of the
       # product that a package-level swift build cannot (SwiftUI + Info.plist wiring).
+      # This step installs XcodeGen for both BLE Lab steps below.
       - name: Build HopDemo (no signing)
         working-directory: apps/apple/HopDemo
         run: |
@@ -901,6 +904,7 @@ jobs:
       # "orphaned" this app silently stopped building and stayed broken: the only working copy was an
       # old binary on one phone, unrecreatable from source. A fixture nothing compiles is a fixture
       # that quietly rots, so it is gated here. Reuses the xcodegen fetched by the step above.
+      # This generates the Xcode project consumed by the following simulator test.
       - name: Build HopBleLab (no signing)
         working-directory: apps/ble-lab/apple-ios
         run: |
@@ -919,6 +923,7 @@ jobs:
       # constructed it cannot be parked, and the one-hop-service to two-hop-services transition cannot
       # be staged. The strict true/false parse is the load-bearing part: a loose parse would read a typo
       # as off, park the fixture, and let a coexistence run "prove" a scenario it never set up.
+      # The selected external simulator needs a state probe; multi-word shell probes are blocked by stoop#427.
       - name: Test the BLE Lab dormant switch
         working-directory: apps/ble-lab/apple-ios
         run: |
