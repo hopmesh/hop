@@ -699,6 +699,9 @@ jobs:
       - name: Build the libhop + HopFFI xcframeworks
         env:
           HOP_SQLCIPHER: "0"
+          # The following steps consume the generated frameworks.
+          STOOP_FULL: "1"
+        shell: stoop sh {0}
         run: |
           bash sdk/apple/build-xcframework.sh
           bash tools/build-xcframework.sh
@@ -879,6 +882,9 @@ jobs:
       # This step installs XcodeGen for both BLE Lab steps below.
       - name: Build HopDemo (no signing)
         working-directory: apps/apple/HopDemo
+        env:
+          STOOP_FULL: "1"
+        shell: stoop sh {0}
         run: |
           archive="$RUNNER_TEMP/xcodegen-2.46.0.zip"
           curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location \
@@ -907,6 +913,9 @@ jobs:
       # This generates the Xcode project consumed by the following simulator test.
       - name: Build HopBleLab (no signing)
         working-directory: apps/ble-lab/apple-ios
+        env:
+          STOOP_FULL: "1"
+        shell: stoop sh {0}
         run: |
           export PATH="$RUNNER_TEMP/xcodegen-2.46.0/xcodegen/bin:$PATH"
           xcodegen generate
@@ -926,6 +935,9 @@ jobs:
       # The selected external simulator needs a state probe; multi-word shell probes are blocked by stoop#427.
       - name: Test the BLE Lab dormant switch
         working-directory: apps/ble-lab/apple-ios
+        env:
+          STOOP_FULL: "1"
+        shell: stoop sh {0}
         run: |
           export PATH="$RUNNER_TEMP/xcodegen-2.46.0/xcodegen/bin:$PATH"
           # Pick a simulator that actually EXISTS on this runner rather than naming one. The first
@@ -1056,6 +1068,9 @@ jobs:
       # scenario-check requires. See sim/PKG-PROVENANCE.md for why sim/pkg is committed.
       # The later scenario checks and site build need both generated packages.
       - name: Build sim wasm (node + web) from core/hop-wasm
+        env:
+          STOOP_FULL: "1"
+        shell: stoop sh {0}
         run: bash sim/build-wasm.sh
 
       # web-05 drift guard: fail if the committed sim/pkg no longer matches a fresh build, so the site
@@ -1105,6 +1120,9 @@ jobs:
       # The following internal-link check consumes the generated site.
       - name: Build the marketing site (astro build)
         working-directory: apps/web/site
+        env:
+          STOOP_FULL: "1"
+        shell: stoop sh {0}
         run: npm run build
 
       - name: Site consistency regression tests (CLAIM-012, BIZ-001..003, BIZ-005)
@@ -1190,7 +1208,9 @@ jobs:
       # smokes need hardware/macOS); it drives a real §39 send -> deliver + ACK from clang.
       - name: C-ABI smoke (smoke.c end-to-end)
         # This produces the native library consumed by the later ESP32 example.
-        shell: bash
+        env:
+          STOOP_FULL: "1"
+        shell: stoop sh {0}
         run: bash core/hop/examples/smoke.sh
 
       - name: Committed wire vectors through native C ABI
@@ -2025,6 +2045,10 @@ jobs:
       # without the multi-minute overhead of cargo-ndk cross-compilation across 4 Android ABIs.
       # Native runtime execution on device remains unproven here (covered by on-device workflows).
       - name: Build local Maven AAR dependencies (sh.hop:hop, bearer-ble, bearer-lan)
+        # The following Kotlin compilation consumes the generated local Maven artifacts.
+        env:
+          STOOP_FULL: "1"
+        shell: stoop sh {0}
         run: |
           bash sdk/android/build-aar-dev.sh --no-native --repository sdk/react-native/android/.hop-maven
       # CAND-DEPS-01 / CAND-DEPS-02: Compile the native Android consumer (:hop-mesh_react-native)
