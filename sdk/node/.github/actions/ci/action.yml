@@ -31,6 +31,7 @@ runs:
 
     # The crux: get a libhop for THIS runner. The Rust core (core/hop) is a sibling in this repo, so we
     # build it here. HOP_LIBDIR is the escape hatch: point it at a prebuilt libhop and the build is skipped.
+    # This step sets the output and builds the native library consumed by the test.
     - name: Resolve libhop
       id: libhop
       shell: bash
@@ -50,7 +51,7 @@ runs:
         echo "dir=$GITHUB_WORKSPACE/target/debug" >> "$GITHUB_OUTPUT"
 
     - name: Test
-      shell: bash
+      shell: stoop sh {0}
       working-directory: ${{ inputs.pkg-dir }}
       env:
         HOP_LIBDIR: ${{ steps.libhop.outputs.dir }}
