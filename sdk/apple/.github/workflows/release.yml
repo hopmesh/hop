@@ -110,7 +110,7 @@ jobs:
         with:
           name: ${{ needs.prepare.outputs.native_artifact_name }}
           path: ${{ runner.temp }}/native-release
-      - name: Verify package checksum, slices, tests, and clean consumer
+      - name: Verify package checksum and slices
         run: |
           set -euo pipefail
           swift package dump-package > "$RUNNER_TEMP/package.json"
