@@ -36,7 +36,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: jwaldrip/stoop@a1d92c30808106ded53e4ab19465766fa5f3d659 # v0.18.0
+      - uses: jwaldrip/stoop@v0 # moving major tag
         with:
           scope: billing-validation
       - name: Validate secondary deployment authority
