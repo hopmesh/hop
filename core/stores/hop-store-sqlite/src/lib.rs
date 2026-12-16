@@ -268,7 +268,7 @@ impl SqliteStore {
     pub fn is_busy(err: &rusqlite::Error) -> bool {
         match err {
             rusqlite::Error::SqliteFailure(ffi_err, _) => {
-                ffi_err.extended_code == rusqlite::ffi::SQLITE_BUSY
+                ffi_err.extended_code.get() == rusqlite::ffi::SQLITE_BUSY
                     || ffi_err.code == rusqlite::ErrorCode::DatabaseBusy
             }
             _ => false,

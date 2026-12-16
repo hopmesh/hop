@@ -8,8 +8,9 @@ GUARD="$ROOT/tools/identity-secret-guard.py"
 TMP_DIR="$(mktemp -d /tmp/identity-guard-test.XXXXXX)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-# 1. Test: Synthetic 32-byte high-entropy binary identity seed must be rejected
-python3 -c "import os; open('$TMP_DIR/synthetic_identity.bin', 'wb').write(os.urandom(32))"
+# 1. Test: Synthetic 32-byte high-entropy binary identity seed must be rejected.
+# Distinct bytes keep this case above the entropy threshold on every run.
+python3 -c "open('$TMP_DIR/synthetic_identity.bin', 'wb').write(bytes(range(0x80, 0xa0)))"
 
 set +e
 out="$(python3 "$GUARD" "$TMP_DIR/synthetic_identity.bin" 2>&1)"
