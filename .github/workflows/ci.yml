@@ -1528,7 +1528,7 @@ jobs:
 
   crystal-sdk:
     name: Crystal endpoint SDK (spec)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: changes
     if: needs.changes.outputs.full == 'true' || needs.changes.outputs.sdk_crystal == 'true'
     steps:
