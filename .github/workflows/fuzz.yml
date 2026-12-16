@@ -30,8 +30,17 @@ jobs:
     name: Deep deterministic fuzz iterations
     runs-on: ubuntu-24.04
     container: rust:1.97.0-bookworm@sha256:8fa55b2f3ddf97471ab6a767bfa3f37e6bad0986ba823e75fea57e2a2a5c3073
+    permissions:
+      contents: read
+      # hop-mesh service account bindings restrict WIF to named workflows on main.
+      id-token: write
+    env:
+      STOOP_FULL: ${{ github.event_name == 'schedule' && '1' || '0' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: jwaldrip/stoop@fa95fd8daf56ee4ce8a46ba8b9eb71eb43e8dfa3 # v0.17.1
+        with:
+          scope: deep-fuzz
       - name: Install pinned fuzz toolchain and cargo-fuzz
         run: |
           for attempt in 1 2 3; do
@@ -47,4 +56,5 @@ jobs:
       - name: Run every fuzz target by iteration count
         env:
           FUZZ_RUNS: ${{ inputs.runs || '100000' }}
+        shell: stoop sh {0}
         run: bash tools/fuzz-smoke.sh

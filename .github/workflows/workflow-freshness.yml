@@ -37,14 +37,23 @@ jobs:
       contents: read
       # Reading job conclusions for past runs is the whole check; the default token cannot do it.
       actions: read
+      # hop-mesh service account bindings restrict WIF to named workflows on main.
+      id-token: write
+    env:
+      STOOP_FULL: ${{ github.event_name == 'schedule' && '1' || '0' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: jwaldrip/stoop@fa95fd8daf56ee4ce8a46ba8b9eb71eb43e8dfa3 # v0.17.1
+        with:
+          scope: workflow-freshness
 
       - name: Self-test the freshness guard
+        shell: stoop sh {0}
         run: bash tools/workflow-freshness-guard.test.sh
 
+      # Live workflow state must be read on every audit.
       - name: Every deploy-critical job has really run
         env:
           GITHUB_TOKEN: ${{ github.token }}

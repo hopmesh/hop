@@ -31,6 +31,7 @@ runs:
 
     # The crux: get a libhop for THIS runner. The Rust core (core/hop) is a sibling in this repo, so we
     # build it here. HOP_LIBDIR is the escape hatch: point it at a prebuilt libhop and the build is skipped.
+    # Output selection runs every time; GitHub step outputs cannot be skipped.
     - name: Resolve libhop
       id: libhop
       shell: bash
@@ -45,12 +46,23 @@ runs:
           echo "core/hop/Cargo.toml not found; set HOP_LIBDIR to a prebuilt libhop" >&2
           exit 1
         fi
-        rustup toolchain install 1.97.0 --profile minimal
-        cargo build -p hop --locked
+        echo "build=true" >> "$GITHUB_OUTPUT"
         echo "dir=$GITHUB_WORKSPACE/target/debug" >> "$GITHUB_OUTPUT"
 
-    - name: Test
+    # Install the toolchain before the build check, even when the latter is reused.
+    - name: Install Rust toolchain
+      if: steps.libhop.outputs.build == 'true'
       shell: bash
+      run: rustup toolchain install 1.97.0 --profile minimal
+
+    - name: Build libhop
+      if: steps.libhop.outputs.build == 'true'
+      # The test loads this shared library from target/debug.
+      shell: stoop sh --restore target/debug/libhop.so {0}
+      run: cargo build -p hop --locked
+
+    - name: Test
+      shell: stoop sh {0}
       working-directory: ${{ inputs.pkg-dir }}
       env:
         HOP_LIBDIR: ${{ steps.libhop.outputs.dir }}

@@ -13,21 +13,31 @@ jobs:
   build:
     runs-on: ubuntu-latest
     permissions:
+      # tools/executable-reference-guard.py forbids OIDC authority in release build jobs.
+      # The stoop cache is therefore recorded without an attestation.
       contents: read
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           fetch-depth: 0
           persist-credentials: false
+      - uses: jwaldrip/stoop@fa95fd8daf56ee4ce8a46ba8b9eb71eb43e8dfa3 # v0.17.1
+        with:
+          scope: crystal-release
       - uses: crystal-lang/install-crystal@d8ef131ecec0352ce0e39b81b0a6d95def58fe2f # v1.9.2
         with:
           crystal: 1.17.1
-      - name: Verify version and formatting
+      - name: Verify version
         run: |
           set -euo pipefail
           declared="v$(grep -m1 '^version:' shard.yml | sed 's/version:[[:space:]]*//')"
           test "$declared" = "$GITHUB_REF_NAME"
-          crystal tool format --check
+      - name: Check formatting
+        shell: stoop sh {0}
+        run: crystal tool format --check
+      # Release artifact creation must run on every release, even if formatting is unchanged.
+      - name: Create release artifact
+        run: |
           mkdir "$RUNNER_TEMP/release"
           python3 .github/release-artifact.py create --directory "$RUNNER_TEMP/release"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1

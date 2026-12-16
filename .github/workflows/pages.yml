@@ -35,6 +35,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      # hop-mesh service account bindings restrict WIF to named workflows on main.
+      id-token: write
     outputs:
       artifact_id: ${{ steps.pages.outputs.artifact_id }}
     defaults:
@@ -44,7 +46,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: jwaldrip/stoop@fa95fd8daf56ee4ce8a46ba8b9eb71eb43e8dfa3 # v0.17.1
+        with:
+          scope: pages
 
+      # Live source authorization must run for each deployment.
       - name: Authorize canonical main deployment source
         working-directory: .
         env:
@@ -82,6 +88,7 @@ jobs:
 
       - name: Guard Pages trigger paths against the complete build graph
         working-directory: .
+        shell: stoop sh {0}
         run: python3 tools/pages-path-guard.py
 
       - name: Install Rust and wasm32 target
@@ -107,6 +114,7 @@ jobs:
 
       - name: Guard sim package against source drift
         working-directory: .
+        shell: stoop sh {0}
         run: bash sim/check-pkg-fresh.sh
 
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
@@ -117,10 +125,12 @@ jobs:
 
       - name: Verify every sim scenario
         working-directory: .
+        shell: stoop sh {0}
         run: node sim/scenario-check.mjs
 
       - name: Verify direct WasmNode API glue
         working-directory: .
+        shell: stoop sh {0}
         run: node sim/wasm-glue-check.mjs
 
       - name: Install site dependencies
@@ -131,6 +141,7 @@ jobs:
 
       - name: Check internal links
         working-directory: .
+        shell: stoop sh {0}
         run: node tools/check-web-links.mjs apps/web/site/dist
 
       - name: Bind every deployed byte to this source and workflow run

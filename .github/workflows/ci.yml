@@ -211,10 +211,17 @@ jobs:
     runs-on: ubuntu-latest
     needs: changes
     if: needs.changes.outputs.full == 'true' || needs.changes.outputs.rust == 'true'
+    permissions:
+      contents: read
+      # hop-mesh service account bindings restrict WIF to named workflows on main.
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+      - uses: jwaldrip/stoop@fa95fd8daf56ee4ce8a46ba8b9eb71eb43e8dfa3 # v0.17.1
+        with:
+          scope: rust
 
       # CI-DISK: this job runs 14+ cargo invocations across DISTINCT feature sets (workspace,
       # firestore x3, reqwest, sqlcipher with VENDORED OpenSSL, the minimal embedded build, a
@@ -249,12 +256,15 @@ jobs:
       # quality-net-14: hard gate. A repo-wide `cargo fmt --all` pass has landed, so formatting drift
       # now fails the build instead of accumulating silently. Run `cargo fmt --all` before pushing.
       - name: Format check
+        shell: stoop sh {0}
         run: cargo fmt --all --check
 
       - name: Clippy (warnings are errors)
+        shell: stoop sh {0}
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Test
+        shell: stoop sh {0}
         run: cargo test --workspace
 
       # Attribution is a DISTRIBUTION obligation, not a nicety: MIT and Apache-2.0, which between them
@@ -263,13 +273,17 @@ jobs:
       # committed notice does not, which is the only thing that keeps it true over time. Self-test the
       # generator first: --check is the gate, and a gate that cannot fail is worse than no gate.
       - name: Self-test the third-party notices generator
+        shell: stoop sh {0}
         run: bash tools/gen-third-party-notices.test.sh
       - name: Third-party notices are current
+        shell: stoop sh {0}
         run: python3 tools/gen-third-party-notices.py --root hop --check
 
       - name: Self-test wire version guard
+        shell: stoop sh {0}
         run: bash tools/wire-version-guard.test.sh
 
+      # The guard compares against live main, so the fetch must execute each run.
       - name: Fetch canonical main and enforce wire version bump
         env:
           WIRE_BASE_REF: ${{ github.event_name == 'push' && github.event.before || 'refs/remotes/origin/main' }}
@@ -281,6 +295,7 @@ jobs:
       # v13, because a hand-typed version in a step name has nothing keeping it honest. The step
       # regenerates from live code and byte-compares whatever bundle-v<N>.json is committed.
       - name: Check deterministic wire corpus (regenerate and byte-compare)
+        shell: stoop sh {0}
         run: cargo run -p hop-core --example wire-vectors --features wire-vectors
 
       - name: Install pinned fuzz toolchain and cargo-fuzz
@@ -299,11 +314,13 @@ jobs:
         env:
           FUZZ_RUNS: "256"
           FUZZ_SEED: "424242"
+        shell: stoop sh {0}
         run: bash tools/fuzz-smoke.sh
 
       # hop-relayd's cloud path (handoff/spool/want-beacon worker + F-18 cross-region test) is behind
       # the optional `firestore` feature, which the default workspace test run doesn't enable.
       - name: Test relayd (firestore feature)
+        shell: stoop sh {0}
         run: cargo test -p hop-relayd --features firestore
 
       # GT-01: hop-gateway's BIN sets required-features = ["reqwest"], and 15 lib regions are
@@ -314,8 +331,10 @@ jobs:
       # type-checked. Security tests that do not compile are worse than no tests: they read as
       # coverage.
       - name: Clippy gateway (reqwest feature)
+        shell: stoop sh {0}
         run: cargo clippy -p hop-gateway --features reqwest --all-targets -- -D warnings
       - name: Test gateway (reqwest feature)
+        shell: stoop sh {0}
         run: cargo test -p hop-gateway --features reqwest
 
       # GT-02: `open_store_persistent`'s at-rest-encryption arm selection (core/hop/src/lib.rs) is
@@ -323,13 +342,16 @@ jobs:
       # against hop-store-sqlite, a DIFFERENT crate. So the crate mobile actually links had its
       # keyed-open migration and fail-closed branches neither run nor compiled.
       - name: Test C ABI (sqlcipher feature)
+        shell: stoop sh {0}
         run: cargo test -p hop --no-default-features --features sqlcipher --locked
       - name: Clippy C ABI (sqlcipher feature)
+        shell: stoop sh {0}
         run: cargo clippy -p hop --no-default-features --features sqlcipher --all-targets --locked -- -D warnings
 
       # hop-telemetryd's durable telemetry_usage ledger (what the §37 reconciler bills from) is behind
       # the same optional `firestore` feature, so the default workspace run never compiles that path.
       - name: Test telemetryd (firestore feature)
+        shell: stoop sh {0}
         run: cargo test -p hop-telemetryd --features firestore
 
       # The accountd firestore feature test used to run here via --manifest-path; the crate moved
@@ -345,6 +367,7 @@ jobs:
       # is behind the `live` feature (reqwest). The pure builders/routing are tested in the default
       # run; this compiles the reqwest transport shim so a live-build break is caught in CI.
       - name: Test telemetryd (live feature)
+        shell: stoop sh {0}
         run: cargo test -p hop-telemetryd --features live
 
       # GT-04's billingd live-feature test + clippy steps used to run here via --manifest-path;
@@ -355,11 +378,13 @@ jobs:
       # worker) needs BOTH features together: live for the POST, firestore for the registry read.
       # Neither single-feature run above compiles that merge path.
       - name: Test telemetryd (live + firestore)
+        shell: stoop sh {0}
         run: cargo test -p hop-telemetryd --features live,firestore
 
       # At-rest encryption (F-25) is behind the `sqlcipher` feature (SQLite + SQLCipher, vendored
       # OpenSSL) which the default workspace run doesn't build. This exercises open_keyed end-to-end.
       - name: Test store (sqlcipher feature)
+        shell: stoop sh {0}
         run: cargo test -p hop-store-sqlite --no-default-features --features sqlcipher
 
       # quality-net-r2-01 / core-ffi-r2-03: the embedded/no_std-adjacent C-ABI build (core-ffi-03,
@@ -369,6 +394,7 @@ jobs:
       # minimal path lands silently. Compile it here on every push so the config can't rot. `--locked`
       # keeps it from silently resolving a different dep set than Cargo.lock pins.
       - name: Build minimal C-ABI (embedded feature, host smoke)
+        shell: stoop sh {0}
         run: cargo build -p hop --no-default-features --features minimal --locked
 
   deny:
@@ -376,8 +402,15 @@ jobs:
     runs-on: ubuntu-latest
     needs: changes
     if: needs.changes.outputs.full == 'true' || needs.changes.outputs.rust == 'true'
+    permissions:
+      contents: read
+      # hop-mesh service account bindings restrict WIF to named workflows on main.
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: jwaldrip/stoop@fa95fd8daf56ee4ce8a46ba8b9eb71eb43e8dfa3 # v0.17.1
+        with:
+          scope: deny
       - name: Cache cargo-deny
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -387,6 +420,7 @@ jobs:
         run: |
           command -v cargo-deny >/dev/null 2>&1 || cargo install cargo-deny --locked --version "$CARGO_DENY_VERSION"
       - name: Cargo supply-chain check (advisories · bans · licenses · sources)
+        shell: stoop sh {0}
         run: cargo deny check
 
   kotlin-sdk:
@@ -394,8 +428,15 @@ jobs:
     runs-on: ubuntu-latest
     needs: changes
     if: needs.changes.outputs.full == 'true' || needs.changes.outputs.kotlin == 'true'
+    permissions:
+      contents: read
+      # hop-mesh service account bindings restrict WIF to named workflows on main.
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: jwaldrip/stoop@fa95fd8daf56ee4ce8a46ba8b9eb71eb43e8dfa3 # v0.17.1
+        with:
+          scope: kotlin-sdk
       - uses: actions/setup-java@dd06d9cba3e5552c54d9f8ea23572deb30010f7c # v6.0.0
         with:
           distribution: temurin
@@ -430,6 +471,8 @@ jobs:
           key: cargo-kotlin-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: cargo-kotlin-${{ runner.os }}-
       - name: Build libhop (host cdylib for the JNA integration tests)
+        # The next step loads this shared library through JNA.
+        shell: stoop sh --restore target/debug/libhop.so {0}
         run: cargo build -p hop --locked
       # F-34 + cov/kotlin: the radio-free transport-multiplexer tests AND the native HopNode/HopRuntime
       # integration tests, then the JaCoCo 80%-line floor (jacocoTestCoverageVerification) that locks
@@ -438,6 +481,7 @@ jobs:
         working-directory: sdk/android
         env:
           HOP_LIBDIR: ${{ github.workspace }}/target/debug
+        shell: stoop sh {0}
         run: gradle test jacocoTestReport jacocoTestCoverageVerification --no-daemon
 
   compose-sdk:
@@ -445,8 +489,15 @@ jobs:
     runs-on: ubuntu-latest
     needs: changes
     if: needs.changes.outputs.full == 'true' || needs.changes.outputs.compose == 'true'
+    permissions:
+      contents: read
+      # hop-mesh service account bindings restrict WIF to named workflows on main.
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: jwaldrip/stoop@fa95fd8daf56ee4ce8a46ba8b9eb71eb43e8dfa3 # v0.17.1
+        with:
+          scope: compose-sdk
       - uses: actions/setup-java@dd06d9cba3e5552c54d9f8ea23572deb30010f7c # v6.0.0
         with:
           distribution: temurin
@@ -465,6 +516,7 @@ jobs:
       # there is no unpublished sh.hop:hop dependency and no native build here.
       - name: Test Compose SDK (desktop JVM target)
         working-directory: sdk/compose
+        shell: stoop sh {0}
         run: gradle desktopTest --no-daemon --stacktrace
 
   android:
@@ -472,8 +524,15 @@ jobs:
     runs-on: ubuntu-latest
     needs: changes
     if: needs.changes.outputs.full == 'true' || needs.changes.outputs.android == 'true'
+    permissions:
+      contents: read
+      # hop-mesh service account bindings restrict WIF to named workflows on main.
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: jwaldrip/stoop@fa95fd8daf56ee4ce8a46ba8b9eb71eb43e8dfa3 # v0.17.1
+        with:
+          scope: android
       - uses: actions/setup-java@dd06d9cba3e5552c54d9f8ea23572deb30010f7c # v6.0.0
         with:
           distribution: temurin
@@ -545,6 +604,7 @@ jobs:
         working-directory: bearers/android
         env:
           HOP_LIBDIR: ${{ github.workspace }}/target/debug
+        shell: stoop sh {0}
         run: >-
           ./gradlew :bearer-ble:testDebugUnitTest test
           :bearer-lan:jacocoLanReport :bearer-lan:jacocoLanCoverageVerification
@@ -569,11 +629,13 @@ jobs:
       # against the generated bindings and the tests run without the native cdylib.
       - name: Test HopDemo app (+ non-UI 80% line-coverage gate)
         working-directory: apps/android/HopDemo
+        shell: stoop sh {0}
         run: ./gradlew :app:testDebugUnitTest :app:jacocoDemoReport :app:jacocoDemoCoverageVerification --no-daemon --stacktrace
 
       # INFRA-012: Build and test apps/ble-lab/android
       - name: Build and test apps/ble-lab/android
         working-directory: apps/ble-lab/android
+        shell: stoop sh {0}
         run: ./gradlew assembleDebug testDebugUnitTest --no-daemon --stacktrace
 
   apple:
@@ -590,8 +652,15 @@ jobs:
     needs: changes
     # The React Native job runs on Linux, so its iOS source changes route through this macOS job.
     if: needs.changes.outputs.full == 'true' || needs.changes.outputs.apple == 'true' || needs.changes.outputs.sdk_react_native == 'true'
+    permissions:
+      contents: read
+      # hop-mesh service account bindings restrict WIF to named workflows on main.
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: jwaldrip/stoop@fa95fd8daf56ee4ce8a46ba8b9eb71eb43e8dfa3 # v0.17.1
+        with:
+          scope: apple
 
       # The macOS 15 ARM image has the iOS 18.5 simulator runtime for Xcode 16.4.
       - name: Select Xcode 16.4
@@ -629,6 +698,9 @@ jobs:
       - name: Build the libhop + HopFFI xcframeworks
         env:
           HOP_SQLCIPHER: "0"
+          # The following steps consume the generated frameworks.
+          STOOP_FULL: "1"
+        shell: stoop sh {0}
         run: |
           bash sdk/apple/build-xcframework.sh
           bash tools/build-xcframework.sh
@@ -652,6 +724,7 @@ jobs:
       # SDK release. CHop is a local development pod here so the gate consumes this commit's
       # freshly built framework instead of requiring a release to exist before CI can compile.
       - name: Build React Native iOS native consumer (compile Swift and Objective-C against XCFramework)
+        shell: stoop sh {0}
         run: |
           set -euo pipefail
           # Native compilation needs the React Native headers and autolinking CLI. npm prepares the
@@ -710,6 +783,7 @@ jobs:
       # bearer runs the dedup-tiebreaker tests; HopDriver runs the Keychain identity/db-key store
       # (sec-priv-02). `swift test` also builds, so these subsume the build-only step for those packages.
       - name: Test the Hop SDK wrapper (HopContract + Hop + HopRuntime)
+        shell: stoop sh {0}
         run: bash sdk/apple/with-local-framework.sh swift test
 
       # apple-cov: all five bearer packages are tested headlessly (no device) and coverage-GATED at
@@ -722,15 +796,21 @@ jobs:
       # on-device hopmac/testkit workflow). Previously BLE, LAN, and Relay re-modeled logic in the test file
       # and sat at ~7-10% line coverage. `swift test` also builds, so these subsume the old build-only step.
       - name: Self-test Apple coverage gate
+        shell: stoop sh {0}
         run: bash tools/apple-cov-gate.test.sh
 
       - name: Test + coverage-gate the BLE bearer (>=80% of the CB-free cores)
+        shell: stoop sh {0}
         run: bash tools/apple-cov-gate.sh bearers/apple/HopBearerBle "BleBearer.swift + CentralCore.swift + PeripheralCore.swift" 80 'BleBearer\+Radio\.swift|BeaconWake\.swift'
 
       - name: Test + coverage-gate the LAN bearer (>=80% of LanBearer.swift)
+        # The LAN tests start their own loopback servers.
+        shell: stoop sh --allow-network {0}
         run: bash tools/apple-cov-gate.sh bearers/apple/HopBearerLan Sources/HopBearerLan/LanBearer.swift 80
 
       - name: Test + coverage-gate the Relay bearer (>=80% of RelayBearer.swift)
+        # The Relay tests start their own loopback servers.
+        shell: stoop sh --allow-network {0}
         run: bash tools/apple-cov-gate.sh bearers/apple/HopBearerRelay Sources/HopBearerRelay/RelayBearer.swift 80
 
       # The Multipeer bearer's MCSession/advertiser/browser glue is device-bound and cannot run in CI,
@@ -738,6 +818,7 @@ jobs:
       # What IS gated is the logic whose silent change breaks interop: the invite tiebreak, the
       # display-name parse, and the link table.
       - name: Test + coverage-gate the Multipeer bearer (>=80% of MultipeerBearer.swift)
+        shell: stoop sh {0}
         run: bash tools/apple-cov-gate.sh bearers/apple/HopBearerMultipeer Sources/HopBearerMultipeer/MultipeerBearer.swift 80 'MultipeerBearer\+Radio\.swift'
 
       # The Meshtastic bearer's CoreBluetooth GATT client (MeshtasticBearer+Radio.swift) is device-bound
@@ -746,6 +827,7 @@ jobs:
       # reassembly layer, the Hop link-frame grammar, and the MeshtasticBearer state machine (driven
       # against a fake radio). tools/meshtastic-parity.sh separately pins the wire contract vs Android.
       - name: Test + coverage-gate the Meshtastic bearer (>=80% of the radio-free cores)
+        shell: stoop sh {0}
         run: bash tools/apple-cov-gate.sh bearers/apple/HopBearerMeshtastic "Meshtastic cores" 80 'MeshtasticBearer\+Radio\.swift'
 
       # cov/apple-driver: the headless-node suite drives the driver's public API + snapshot-mapping +
@@ -761,6 +843,7 @@ jobs:
       # (testkit + real devices). Keychain.swift has its own dedicated tests and is not part of this surface.
       - name: Test HopDriver (headless node + Keychain) + aggregate & per-file coverage floors
         working-directory: drivers/apple/HopDriver
+        shell: stoop sh {0}
         run: |
           set -euo pipefail
           swift test --enable-code-coverage
@@ -789,13 +872,18 @@ jobs:
       # build-only step below + the on-device workflow (the same rationale as the driver's radio-layer
       # exclusion). `swift test` also builds, so this doubles as HopDemoKit's build gate.
       - name: Test + coverage-gate HopDemoKit (>=95% of DemoFormat.swift)
+        shell: stoop sh {0}
         run: bash tools/apple-cov-gate.sh apps/apple/HopDemoKit Sources/HopDemoKit/DemoFormat.swift 95
 
       # Build-only xcodebuild of the demo app: generate the project (XcodeGen), then build for the
       # simulator with signing disabled. This catches Swift/ABI breakage in the app half of the
       # product that a package-level swift build cannot (SwiftUI + Info.plist wiring).
+      # This step installs XcodeGen for both BLE Lab steps below.
       - name: Build HopDemo (no signing)
         working-directory: apps/apple/HopDemo
+        env:
+          STOOP_FULL: "1"
+        shell: stoop sh {0}
         run: |
           archive="$RUNNER_TEMP/xcodegen-2.46.0.zip"
           curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location \
@@ -821,8 +909,12 @@ jobs:
       # "orphaned" this app silently stopped building and stayed broken: the only working copy was an
       # old binary on one phone, unrecreatable from source. A fixture nothing compiles is a fixture
       # that quietly rots, so it is gated here. Reuses the xcodegen fetched by the step above.
+      # This generates the Xcode project consumed by the following simulator test.
       - name: Build HopBleLab (no signing)
         working-directory: apps/ble-lab/apple-ios
+        env:
+          STOOP_FULL: "1"
+        shell: stoop sh {0}
         run: |
           export PATH="$RUNNER_TEMP/xcodegen-2.46.0/xcodegen/bin:$PATH"
           xcodegen generate
@@ -839,8 +931,12 @@ jobs:
       # constructed it cannot be parked, and the one-hop-service to two-hop-services transition cannot
       # be staged. The strict true/false parse is the load-bearing part: a loose parse would read a typo
       # as off, park the fixture, and let a coexistence run "prove" a scenario it never set up.
+      # The selected external simulator needs a state probe; multi-word shell probes are blocked by stoop#427.
       - name: Test the BLE Lab dormant switch
         working-directory: apps/ble-lab/apple-ios
+        env:
+          STOOP_FULL: "1"
+        shell: stoop sh {0}
         run: |
           export PATH="$RUNNER_TEMP/xcodegen-2.46.0/xcodegen/bin:$PATH"
           # Pick a simulator that actually EXISTS on this runner rather than naming one. The first
@@ -870,8 +966,15 @@ jobs:
     # Full-only now: the dedicated `wasm` path filter only matched the mockups tree, which moved to
     # hopmesh/internal, and core/** (which covers core/hop-wasm) already forces `full`.
     if: needs.changes.outputs.full == 'true'
+    permissions:
+      contents: read
+      # hop-mesh service account bindings restrict WIF to named workflows on main.
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: jwaldrip/stoop@fa95fd8daf56ee4ce8a46ba8b9eb71eb43e8dfa3 # v0.17.1
+        with:
+          scope: wasm
 
       - name: Install Rust + wasm32 target
         run: |
@@ -900,6 +1003,7 @@ jobs:
       # in the rust job. Build it for the real browser target so a wasm32-only break (getrandom
       # backend, JsStore bridge) is caught pre-merge.
       - name: Build hop-wasm for wasm32
+        shell: stoop sh {0}
         run: cargo build -p hop-wasm --target wasm32-unknown-unknown
 
       # The DOM-free swarm sim invariant harness used to run here out of the mockups tree, which
@@ -916,8 +1020,15 @@ jobs:
     runs-on: ubuntu-latest
     needs: changes
     if: needs.changes.outputs.full == 'true' || needs.changes.outputs.web == 'true'
+    permissions:
+      contents: read
+      # hop-mesh service account bindings restrict WIF to named workflows on main.
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: jwaldrip/stoop@fa95fd8daf56ee4ce8a46ba8b9eb71eb43e8dfa3 # v0.17.1
+        with:
+          scope: web
 
       # web-04 / quality-net-05 / infra-12: the marketing site + the homepage sim had NO PR-time gate;
       # a broken Astro build, a dead internal link, or a sim-scenario regression only surfaced as a
@@ -954,7 +1065,11 @@ jobs:
       # recipe rather than trust the hand-committed sim/pkg artifact. build-wasm.sh produces both the
       # committed sim/pkg (--target web) and core/hop-wasm/pkg-node/ (--target nodejs, gitignored) that
       # scenario-check requires. See sim/PKG-PROVENANCE.md for why sim/pkg is committed.
+      # The later scenario checks and site build need both generated packages.
       - name: Build sim wasm (node + web) from core/hop-wasm
+        env:
+          STOOP_FULL: "1"
+        shell: stoop sh {0}
         run: bash sim/build-wasm.sh
 
       # web-05 drift guard: fail if the committed sim/pkg no longer matches a fresh build, so the site
@@ -962,16 +1077,20 @@ jobs:
       # compares the deterministic wasm-bindgen interface (JS glue + typings), not the optimized .wasm
       # bytes (which vary by toolchain).
       - name: Self-test sim pkg freshness guard
+        shell: stoop sh {0}
         run: bash sim/check-pkg-fresh.test.sh
       - name: Guard sim/pkg against drift from core
+        shell: stoop sh {0}
         run: bash sim/check-pkg-fresh.sh
 
       - name: Deterministic wire vectors through WASM
+        shell: stoop sh {0}
         run: node sim/wire-vector-check.mjs
 
       # simwasm-02: the sim's end-to-end validator (every homepage scenario actually completes: each
       # scripted send delivers AND its ACK returns within budget). Runs against the pkg-node just built.
       - name: Sim scenario-check (all scenarios complete)
+        shell: stoop sh {0}
         run: node sim/scenario-check.mjs
 
       # F-5: scenario-check's scripted scenarios never call publish_recv_beacon, send_traced,
@@ -979,8 +1098,10 @@ jobs:
       # call site). This drives all four directly against the same real wasm build, asserting an
       # observable effect for each (see wasm_glue.rs's header comment + sim/wasm-glue-check.mjs).
       - name: Sim wasm-glue check (direct WasmNode API coverage)
+        shell: stoop sh {0}
         run: node sim/wasm-glue-check.mjs
       - name: Sim OPFS timeout check (PLAT-012)
+        shell: stoop sh {0}
         run: node --test sim/opfs-timeout-check.mjs
 
       # Astro 7 requires Node >=22.12 (dropped Node 20 support).
@@ -995,16 +1116,23 @@ jobs:
         run: npm ci
 
       # The Astro build (prebuild syncs sim/ + learn/ into public/). A broken build fails here.
+      # The following internal-link check consumes the generated site.
       - name: Build the marketing site (astro build)
         working-directory: apps/web/site
+        env:
+          STOOP_FULL: "1"
+        shell: stoop sh {0}
         run: npm run build
 
       - name: Site consistency regression tests (CLAIM-012, BIZ-001..003, BIZ-005)
+        shell: stoop sh {0}
         run: node --test apps/web/site/test/site-consistency.test.mjs
       - name: Self-test internal link check
+        shell: stoop sh {0}
         run: node --test tools/check-web-links.test.mjs
       # web-04: dead-internal-link gate over the built site (renamed page, typo'd asset, moved target).
       - name: Internal link check (apps/web/site/dist)
+        shell: stoop sh {0}
         run: node tools/check-web-links.mjs apps/web/site/dist
 
   contract:
@@ -1012,10 +1140,22 @@ jobs:
     runs-on: ubuntu-latest
     needs: changes
     if: needs.changes.outputs.full == 'true' || needs.changes.outputs.contract == 'true'
+    permissions:
+      contents: read
+      # hop-mesh service account bindings restrict WIF to named workflows on main.
+      id-token: write
+    defaults:
+      run:
+        shell: stoop sh {0}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: jwaldrip/stoop@fa95fd8daf56ee4ce8a46ba8b9eb71eb43e8dfa3 # v0.17.1
+        with:
+          scope: contract
 
+      # Install the toolchain for subsequent checks, regardless of cached results.
       - name: Install Rust + cbindgen (pinned)
+        shell: bash
         run: |
           for attempt in 1 2 3; do
             if rustup toolchain install 1.97.0 --profile minimal; then
@@ -1066,6 +1206,10 @@ jobs:
       # only end-to-end exercise of hop.h from a non-Rust consumer in CI (the ESP32 + Swift/Kotlin
       # smokes need hardware/macOS); it drives a real §39 send -> deliver + ACK from clang.
       - name: C-ABI smoke (smoke.c end-to-end)
+        # This produces the native library consumed by the later ESP32 example.
+        env:
+          STOOP_FULL: "1"
+        shell: stoop sh {0}
         run: bash core/hop/examples/smoke.sh
 
       - name: Committed wire vectors through native C ABI
@@ -1093,20 +1237,30 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      # hop-mesh service account bindings restrict WIF to named workflows on main.
+      id-token: write
+    defaults:
+      run:
+        shell: stoop sh {0}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
+      - uses: jwaldrip/stoop@fa95fd8daf56ee4ce8a46ba8b9eb71eb43e8dfa3 # v0.17.1
+        with:
+          scope: automation
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: 22.23.1
           cache: npm
           cache-dependency-path: tools/native-attestation/package-lock.json
+      # Install dependencies for the signer test before any checks can skip.
+      - name: Install native provenance signer dependencies
+        shell: bash
+        run: npm ci --ignore-scripts --omit=dev --prefix tools/native-attestation
       - name: Test the local native provenance signer
-        run: |
-          npm ci --ignore-scripts --omit=dev --prefix tools/native-attestation
-          npm test --prefix tools/native-attestation
+        run: npm test --prefix tools/native-attestation
       - name: Self-test sensitive agent output policy
         run: node --test tools/agent-output-guard.test.mjs
       - name: Enforce sensitive agent output policy
@@ -1303,10 +1457,20 @@ jobs:
     runs-on: ubuntu-latest
     needs: changes
     if: needs.changes.outputs.full == 'true' || needs.changes.outputs.docs == 'true'
+    permissions:
+      contents: read
+      # hop-mesh service account bindings restrict WIF to named workflows on main.
+      id-token: write
+    defaults:
+      run:
+        shell: stoop sh {0}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+      - uses: jwaldrip/stoop@fa95fd8daf56ee4ce8a46ba8b9eb71eb43e8dfa3 # v0.17.1
+        with:
+          scope: docs-tokens
       - name: Self-test mirror release provenance
         run: bash tools/release-provenance.test.sh
       - name: Self-test clean package exports and signed native artifacts
@@ -1376,8 +1540,15 @@ jobs:
     runs-on: ubuntu-latest
     needs: changes
     if: needs.changes.outputs.full == 'true' || needs.changes.outputs.sdk_node == 'true'
+    permissions:
+      contents: read
+      # hop-mesh service account bindings restrict WIF to named workflows on main.
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: jwaldrip/stoop@fa95fd8daf56ee4ce8a46ba8b9eb71eb43e8dfa3 # v0.17.1
+        with:
+          scope: node-sdk
       # The sdk/node CI, kept as a composite action. Its standalone mirror was retired in 2026-08, so
       # there is no second consumer and no prebuilt to download: the action always builds libhop from
       # the in-tree Rust core, with HOP_LIBDIR as the only escape hatch. See sdk/node/.github/.
@@ -1390,8 +1561,15 @@ jobs:
     runs-on: ubuntu-latest
     needs: changes
     if: needs.changes.outputs.full == 'true' || needs.changes.outputs.sdk_python == 'true'
+    permissions:
+      contents: read
+      # hop-mesh service account bindings restrict WIF to named workflows on main.
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: jwaldrip/stoop@fa95fd8daf56ee4ce8a46ba8b9eb71eb43e8dfa3 # v0.17.1
+        with:
+          scope: python-sdk
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.12.13"
@@ -1416,13 +1594,20 @@ jobs:
           key: cargo-python-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: cargo-python-${{ runner.os }}-
       - name: Build libhop
+        # The SDK test loads this shared library from target/debug.
+        shell: stoop sh --restore target/debug/libhop.so {0}
         run: cargo build -p hop --locked
+      # Install dependencies even when the test is skipped; the graph report reads them.
+      - name: Install Python SDK dependencies
+        working-directory: sdk/python
+        run: >-
+          python -m pip install --require-hashes --only-binary=:all: -r requirements-ci.txt
       - name: Test Python SDK (in-process + TCP + reach + WSS discovery)
         working-directory: sdk/python
         env:
           HOP_LIBDIR: ${{ github.workspace }}/target/debug
+        shell: stoop sh {0}
         run: |
-          python -m pip install --require-hashes --only-binary=:all: -r requirements-ci.txt
           python -m unittest discover -s tests
           python examples/discovery.py
       # INFRA-013: Report resolved dependency graph
@@ -1435,8 +1620,15 @@ jobs:
     runs-on: ubuntu-latest
     needs: changes
     if: needs.changes.outputs.full == 'true' || needs.changes.outputs.sdk_go == 'true'
+    permissions:
+      contents: read
+      # hop-mesh service account bindings restrict WIF to named workflows on main.
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: jwaldrip/stoop@fa95fd8daf56ee4ce8a46ba8b9eb71eb43e8dfa3 # v0.17.1
+        with:
+          scope: go-sdk
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: "1.22.12"
@@ -1461,12 +1653,15 @@ jobs:
           key: cargo-go-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: cargo-go-${{ runner.os }}-
       - name: Build libhop
+        # The SDK test loads this shared library from target/debug.
+        shell: stoop sh --restore target/debug/libhop.so {0}
         run: cargo build -p hop --locked
       - name: Test Go SDK (gofmt + vet + race)
         working-directory: sdk/go
         env:
           HOP_LIBDIR: ${{ github.workspace }}/target/debug
           LD_LIBRARY_PATH: ${{ github.workspace }}/target/debug
+        shell: stoop sh {0}
         run: |
           test -z "$(gofmt -l . | grep -v _test || true)"
           go vet ./...
@@ -1483,8 +1678,15 @@ jobs:
     runs-on: ubuntu-latest
     needs: changes
     if: needs.changes.outputs.full == 'true' || needs.changes.outputs.sdk_ruby == 'true'
+    permissions:
+      contents: read
+      # hop-mesh service account bindings restrict WIF to named workflows on main.
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: jwaldrip/stoop@fa95fd8daf56ee4ce8a46ba8b9eb71eb43e8dfa3 # v0.17.1
+        with:
+          scope: ruby-sdk
       - uses: ruby/setup-ruby@95ef2b042f9d7a56d8268cba8559e2842e2ad01b # v1.321.0
         with:
           ruby-version: "3.3.12"
@@ -1509,11 +1711,14 @@ jobs:
           key: cargo-ruby-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: cargo-ruby-${{ runner.os }}-
       - name: Build libhop
+        # The SDK test loads this shared library from target/debug.
+        shell: stoop sh --restore target/debug/libhop.so {0}
         run: cargo build -p hop --locked
       - name: Test Ruby SDK (in-process + reach + WSS discovery)
         working-directory: sdk/ruby
         env:
           HOP_LIBDIR: ${{ github.workspace }}/target/debug
+        shell: stoop sh {0}
         run: ruby -Ilib test/test_hop.rb
       # INFRA-013: Report resolved dependency graph. The gem has no runtime dependencies beyond
       # Ruby's stdlib (fiddle binds libhop directly), so the report is the gemspec's own declared
@@ -1530,8 +1735,15 @@ jobs:
     runs-on: ubuntu-24.04
     needs: changes
     if: needs.changes.outputs.full == 'true' || needs.changes.outputs.sdk_crystal == 'true'
+    permissions:
+      contents: read
+      # hop-mesh service account bindings restrict WIF to named workflows on main.
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: jwaldrip/stoop@fa95fd8daf56ee4ce8a46ba8b9eb71eb43e8dfa3 # v0.17.1
+        with:
+          scope: crystal-sdk
       - name: Refresh package indexes
         run: sudo apt-get update
       - name: Install Crystal
@@ -1559,11 +1771,14 @@ jobs:
           key: cargo-crystal-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: cargo-crystal-${{ runner.os }}-
       - name: Build libhop
+        # The SDK test loads this shared library from target/debug.
+        shell: stoop sh --restore target/debug/libhop.so {0}
         run: cargo build -p hop --locked
       - name: Format check + spec (in-process + reach + WSS discovery)
         working-directory: sdk/crystal
         env:
           LD_LIBRARY_PATH: ${{ github.workspace }}/target/debug
+        shell: stoop sh {0}
         run: |
           crystal tool format --check
           crystal spec
@@ -1573,8 +1788,15 @@ jobs:
     runs-on: ubuntu-latest
     needs: changes
     if: needs.changes.outputs.full == 'true' || needs.changes.outputs.sdk_elixir == 'true'
+    permissions:
+      contents: read
+      # hop-mesh service account bindings restrict WIF to named workflows on main.
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: jwaldrip/stoop@fa95fd8daf56ee4ce8a46ba8b9eb71eb43e8dfa3 # v0.17.1
+        with:
+          scope: elixir-sdk
       - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
         with:
           otp-version: "27.3.4.3"
@@ -1616,6 +1838,7 @@ jobs:
           restore-keys: cargo-elixir-${{ runner.os }}-
       - name: mix format check + test (compiles the Rustler NIF)
         working-directory: sdk/elixir
+        shell: stoop sh {0}
         run: |
           mix local.hex 2.2.1 --force
           mix deps.get
@@ -1633,8 +1856,15 @@ jobs:
     runs-on: ubuntu-latest
     needs: changes
     if: needs.changes.outputs.full == 'true' || needs.changes.outputs.sdk_flutter == 'true'
+    permissions:
+      contents: read
+      # hop-mesh service account bindings restrict WIF to named workflows on main.
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: jwaldrip/stoop@fa95fd8daf56ee4ce8a46ba8b9eb71eb43e8dfa3 # v0.17.1
+        with:
+          scope: flutter-sdk
       # Install the Dart SDK by download + checksum (same self-contained pattern as
       # the XcodeGen step), so the job pins the toolchain by hash rather than an
       # unpinnable third-party action tag.
@@ -1671,12 +1901,15 @@ jobs:
           key: cargo-flutter-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: cargo-flutter-${{ runner.os }}-
       - name: Build libhop
+        # The SDK test loads this shared library from target/debug.
+        shell: stoop sh --restore target/debug/libhop.so {0}
         run: cargo build -p hop --locked
       - name: Analyze + format + test (in-process + TCP + reach + WSS discovery)
         working-directory: sdk/flutter
         env:
           HOP_LIBDIR: ${{ github.workspace }}/target/debug
           LD_LIBRARY_PATH: ${{ github.workspace }}/target/debug
+        shell: stoop sh {0}
         run: |
           dart pub get
           dart pub deps
@@ -1690,8 +1923,15 @@ jobs:
     runs-on: ubuntu-latest
     needs: changes
     if: needs.changes.outputs.full == 'true' || needs.changes.outputs.sdk_python == 'true' || needs.changes.outputs.sdk_go == 'true'
+    permissions:
+      contents: read
+      # hop-mesh service account bindings restrict WIF to named workflows on main.
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: jwaldrip/stoop@fa95fd8daf56ee4ce8a46ba8b9eb71eb43e8dfa3 # v0.17.1
+        with:
+          scope: lowest-supported-bounds
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.12.13"
@@ -1719,6 +1959,8 @@ jobs:
           key: cargo-lowest-bounds-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: cargo-lowest-bounds-${{ runner.os }}-
       - name: Build libhop
+        # The SDK test loads this shared library from target/debug.
+        shell: stoop sh --restore target/debug/libhop.so {0}
         run: cargo build -p hop --locked
       # Go: go.mod minimally requires gorilla/websocket v1.5.3 (its lowest bound); tidy with -compat pins the minimum version set
       - name: Test Go SDK lowest supported bounds (go mod tidy -compat + go test)
@@ -1726,6 +1968,7 @@ jobs:
         env:
           HOP_LIBDIR: ${{ github.workspace }}/target/debug
           LD_LIBRARY_PATH: ${{ github.workspace }}/target/debug
+        shell: stoop sh {0}
         run: |
           go mod tidy -compat=1.21
           go test ./...
@@ -1750,6 +1993,7 @@ jobs:
         working-directory: sdk/python
         env:
           HOP_LIBDIR: ${{ github.workspace }}/target/debug
+        shell: stoop sh {0}
         run: |
           uv pip install --system --resolution lowest-direct ".[dev]"
           python -c 'import cryptography, cffi; print("cryptography", cryptography.__version__, "cffi", cffi.__version__)'
@@ -1766,8 +2010,15 @@ jobs:
     runs-on: ubuntu-latest
     needs: changes
     if: needs.changes.outputs.full == 'true' || needs.changes.outputs.sdk_react_native == 'true'
+    permissions:
+      contents: read
+      # hop-mesh service account bindings restrict WIF to named workflows on main.
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: jwaldrip/stoop@fa95fd8daf56ee4ce8a46ba8b9eb71eb43e8dfa3 # v0.17.1
+        with:
+          scope: react-native-sdk
       # The cross-platform RN client SDK wraps sdk/apple + sdk/android through one native bridge. This
       # job verifies JavaScript and builds the Android module against local AARs. The macOS apple job
       # builds HopMesh.swift and HopMesh.m as a CocoaPods target against current Apple SDK sources and
@@ -1775,11 +2026,15 @@ jobs:
       - uses: ./sdk/react-native/.github/actions/ci
         with:
           pkg-dir: sdk/react-native
+      # The Android build later in this job also needs these dependencies.
+      - name: Install HopDemo dependencies
+        working-directory: apps/react-native/HopDemo
+        run: npm ci
       # INFRA-012: Build and test apps/react-native/HopDemo (typecheck + tests)
       - name: Build and test apps/react-native/HopDemo (typecheck + tests)
         working-directory: apps/react-native/HopDemo
+        shell: stoop sh {0}
         run: |
-          npm ci
           npx tsc --noEmit
           npm test
 
@@ -1792,6 +2047,10 @@ jobs:
       # without the multi-minute overhead of cargo-ndk cross-compilation across 4 Android ABIs.
       # Native runtime execution on device remains unproven here (covered by on-device workflows).
       - name: Build local Maven AAR dependencies (sh.hop:hop, bearer-ble, bearer-lan)
+        # The following Kotlin compilation consumes the generated local Maven artifacts.
+        env:
+          STOOP_FULL: "1"
+        shell: stoop sh {0}
         run: |
           bash sdk/android/build-aar-dev.sh --no-native --repository sdk/react-native/android/.hop-maven
       # CAND-DEPS-01 / CAND-DEPS-02: Compile the native Android consumer (:hop-mesh_react-native)
@@ -1799,6 +2058,7 @@ jobs:
       # metadata compatibility for HopMeshModule.kt.
       - name: Build React Native Android native consumer (compile Kotlin against AARs)
         working-directory: apps/react-native/HopDemo/android
+        shell: stoop sh {0}
         run: |
           ./gradlew :hop-mesh_react-native:compileDebugKotlin --no-daemon --stacktrace
 
@@ -1807,11 +2067,21 @@ jobs:
     runs-on: ubuntu-latest
     needs: changes
     if: needs.changes.outputs.full == 'true' || needs.changes.outputs.infra == 'true'
+    permissions:
+      contents: read
+      # hop-mesh service account bindings restrict WIF to named workflows on main.
+      id-token: write
+    defaults:
+      run:
+        shell: stoop sh {0}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
+      - uses: jwaldrip/stoop@fa95fd8daf56ee4ce8a46ba8b9eb71eb43e8dfa3 # v0.17.1
+        with:
+          scope: infrastructure
 
       - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
         with:

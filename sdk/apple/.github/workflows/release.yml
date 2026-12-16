@@ -91,6 +91,8 @@ jobs:
     needs: prepare
     runs-on: macos-14
     permissions:
+      # tools/executable-reference-guard.py forbids OIDC authority in release build jobs.
+      # The stoop cache is therefore recorded without an attestation.
       contents: read
     outputs:
       release_artifact_name: ${{ steps.release-artifact.outputs.name }}
@@ -101,11 +103,14 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
+      - uses: jwaldrip/stoop@fa95fd8daf56ee4ce8a46ba8b9eb71eb43e8dfa3 # v0.17.1
+        with:
+          scope: apple-release
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: ${{ needs.prepare.outputs.native_artifact_name }}
           path: ${{ runner.temp }}/native-release
-      - name: Verify package checksum, slices, tests, and clean consumer
+      - name: Verify package checksum and slices
         run: |
           set -euo pipefail
           swift package dump-package > "$RUNNER_TEMP/package.json"
@@ -119,7 +124,12 @@ jobs:
             --manifest Frameworks/libhop.xcframework/architecture-manifest.json
           cp Package.swift "$RUNNER_TEMP/Package.published.swift"
           cp Package.local.swift Package.swift
-          swift test
+      - name: Test local package
+        shell: stoop sh {0}
+        run: swift test
+      - name: Prepare clean consumer
+        run: |
+          set -euo pipefail
           cmp Package.local.swift Package.swift
           cp "$RUNNER_TEMP/Package.published.swift" Package.swift
           consumer="$RUNNER_TEMP/apple-consumer"
@@ -137,7 +147,13 @@ jobs:
           printf 'import Hop\nprint("Hop consumer compiled")\n' > "$consumer/Sources/CleanConsumer/main.swift"
           cp Package.local.swift Package.swift
           swift package --package-path "$consumer" resolve
-          swift build --package-path "$consumer"
+      - name: Build clean consumer
+        shell: stoop sh {0}
+        run: swift build --package-path "$RUNNER_TEMP/apple-consumer"
+      # The release bundle must be created on every run for the upload step.
+      - name: Assemble release artifact
+        run: |
+          set -euo pipefail
           cp "$RUNNER_TEMP/Package.published.swift" Package.swift
           release="$RUNNER_TEMP/release"
           mkdir "$release"
