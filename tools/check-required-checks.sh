@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Validate the branch-protection required-check contract.
+# CI control: exercise the unchanged workflow against current hosted runners.
 #
 # GitHub is the only change-management gate. Branch protection on `main` requires the single aggregate
 # `CI gate` context (checked live by tools/check-branch-protection.sh). This guard keeps that aggregate
