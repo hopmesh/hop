@@ -91,9 +91,9 @@ jobs:
     needs: prepare
     runs-on: macos-14
     permissions:
+      # tools/executable-reference-guard.py forbids OIDC authority in release build jobs.
+      # The stoop cache is therefore recorded without an attestation.
       contents: read
-      # The mirrored SDK has no cloud identity trust in the checked hop-mesh pool.
-      id-token: write
     outputs:
       release_artifact_name: ${{ steps.release-artifact.outputs.name }}
       release_artifact_attempt: ${{ steps.release-artifact.outputs.run_attempt }}

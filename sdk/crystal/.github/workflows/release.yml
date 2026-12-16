@@ -13,8 +13,9 @@ jobs:
   build:
     runs-on: ubuntu-latest
     permissions:
+      # tools/executable-reference-guard.py forbids OIDC authority in release build jobs.
+      # The stoop cache is therefore recorded without an attestation.
       contents: read
-      id-token: write
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
