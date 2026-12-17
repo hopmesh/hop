@@ -21,11 +21,18 @@ git-cliff. Do not edit by hand.
 - gate release diagnostics and component-redact URLs (PLAT-008) (7401411)
 - repoint the build identity and published metadata at hopmesh/hop (b2e6203)
 
+### CI
+- preserve release build permission boundary (76e94d6)
+- pin stoop v0.17.1 (8f8d646)
+- name Apple release validation accurately (16f3802)
+- wrap additional Rust and SDK checks (bde90a7)
+
 ### Chore
 - bump version to 0.0.3 across workspace and SDKs (ABI-008) (e01ecbb)
 - drop the root license, license per-component (FSL-1.1-ALv2) (#146) (570c680)
 
 ### Documentation
+- regenerate from conventional commits (c2df742)
 - regenerate from conventional commits (1678044)
 - regenerate from conventional commits (22aa130)
 - regenerate from conventional commits (82ae13e)
