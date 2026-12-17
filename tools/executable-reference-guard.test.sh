@@ -19,6 +19,8 @@ jobs:
     container: example/tool:1.2.3@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
     steps:
       - uses: actions/checkout@1111111111111111111111111111111111111111 # v4.3.1
+      - uses: jwaldrip/stoop@v0 # moving major tag
+      - uses: jwaldrip/stoop/report@v0 # moving major tag
       - run: python -m pip install --require-hashes -r requirements.txt
       - run: uv pip install --system --resolution lowest-direct ".[dev]"
       - run: npm install -g npm@11.5.1
@@ -101,6 +103,8 @@ expect_bad() {
   fi
 }
 
+expect_bad stoop-wrong-tag $'jobs:\n  x:\n    steps:\n      - uses: jwaldrip/stoop@v1 # unapproved'
+expect_bad unrelated-v0 $'jobs:\n  x:\n    steps:\n      - uses: other/stoop@v0 # unapproved'
 expect_bad action-ref 'jobs: {x: {steps: [{uses: actions/checkout@v4}]}}'
 expect_bad action-comment 'jobs: {x: {steps: [{uses: actions/checkout@1111111111111111111111111111111111111111}]}}'
 expect_bad mutable-secondary-action $'jobs:\n  x:\n    steps:\n      - uses: esp-rs/xtensa-toolchain@1111111111111111111111111111111111111111 # v1.5'

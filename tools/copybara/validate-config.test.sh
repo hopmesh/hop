@@ -16,7 +16,7 @@ trap 'rm -rf "$TMP"' EXIT
 pass=0; fail=0
 
 # 1. The committed config loads.
-if bash "$GUARD" "$HERE/copy.bara.sky" >/dev/null 2>&1; then pass=$((pass + 1)); else fail=$((fail + 1)); echo "FAIL: committed copy.bara.sky was rejected" >&2; fi
+if bash "$GUARD" "$HERE/copy.bara.sky" >/dev/null; then pass=$((pass + 1)); else fail=$((fail + 1)); echo "FAIL: committed copy.bara.sky was rejected" >&2; fi
 
 # 2. A same-path move must be rejected (this is the shape that shipped in ABI-011).
 python3 - "$HERE/copy.bara.sky" "$TMP/noop-move.sky" <<'EOF'

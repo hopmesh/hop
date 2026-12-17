@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reject mutable executable dependencies in repository automation."""
+"""Reject mutable executable dependencies, except the approved Stoop v0 tag."""
 
 import argparse
 import json
@@ -122,6 +122,8 @@ def scan_uses(path, text, errors, counts):
             )
         if re.fullmatch(rf"[^@\s]+@{SHA}", reference) and comment:
             counts["pinned"] += 1
+        elif reference in ("jwaldrip/stoop@v0", "jwaldrip/stoop/report@v0") and comment:
+            counts["stoop_v0"] += 1
         else:
             errors.append(
                 f"{path}:{line_number}: external action must use a 40-character SHA and trailing version comment"
@@ -467,7 +469,7 @@ def scan_terraform(path, text, errors, images):
 def check(root):
     errors = []
     images = []
-    counts = {"external": 0, "pinned": 0}
+    counts = {"external": 0, "pinned": 0, "stoop_v0": 0}
     paths = repository_files(root)
     locked_platformio = scan_platformio_lock(root, paths, errors)
     for path in paths:
@@ -507,6 +509,7 @@ def main():
     report = {
         "external_uses": counts["external"],
         "pinned_uses": counts["pinned"],
+        "stoop_v0_uses": counts["stoop_v0"],
         "images": [image for _, _, image in images],
         "errors": errors,
     }
@@ -515,7 +518,7 @@ def main():
     else:
         for error in errors:
             print(f"ERROR: {error}")
-        print(f"external uses: {counts['external']}; pinned to full SHA: {counts['pinned']}")
+        print(f"external uses: {counts['external']}; pinned to full SHA: {counts['pinned']}; Stoop v0: {counts['stoop_v0']}")
         for path, line, image in images:
             print(f"image: {image} ({path}:{line})")
     if errors:
