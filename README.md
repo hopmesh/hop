@@ -19,7 +19,7 @@
   <img src="https://img.shields.io/badge/license-Apache--2.0-3ddc84" alt="license">
   <img src="https://img.shields.io/badge/services-FSL--1.1--ALv2-6ea8fe" alt="services FSL-1.1-ALv2">
   <img src="https://img.shields.io/badge/rust-1.97.0-dea584" alt="rust 1.97.0">
-  <a href="https://stoop.build/docs/privacy.html#totals"><img src="https://metrics.stoop.build/b/hhg5wadl3szswzotv6o3f4nreo.svg" alt="Net CI time saved in this repository over the last 30 days"></a>
+  <a href="https://reports.stoop.build/hopmesh/hop"><img src="https://metrics.stoop.build/b/hhg5wadl3szswzotv6o3f4nreo.svg" alt="Net CI time saved in this repository over the last 30 days"></a>
 </p>
 
 ---
