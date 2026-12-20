@@ -5,6 +5,14 @@ git-cliff. Do not edit by hand.
 ## Unreleased
 
 ### Bug Fixes
+- use installed iOS simulator runtime (c0378e4)
+- refresh dependency artifacts and stabilize guard test (8500ff0)
+- retain pinned Xcode version (ae5bf3d)
+- refresh package indexes and update Apple runner (3779dfb)
+- run Crystal on a supported Ubuntu image (398b760)
+- compare sqlite extended error codes (190b30e)
+- update bundled SQLCipher SQLite (7586b66)
+- update dependencies with security advisories (48c90e0)
 - bump rustls, rustls-webpki, webpki-roots, ctutils past RUSTSEC advisories (358bd34)
 - trust Cloud Run's link-local proxy range for example.hopme.sh (ef0e554)
 - stop the decode benchmark test panicking on runner noise (3451980)
@@ -280,6 +288,11 @@ git-cliff. Do not edit by hand.
 - keep old managed cert so the proxy cert-map swap applies cleanly (4d55d11)
 
 ### Build
+- regenerate WASM after dependency updates (1f47f62)
+- bump com.android.library in /sdk/compose (0e9ec07)
+- bump the node-sdk-dependencies group (67d3a1c)
+- bump the node-sdk-dependencies group (845c446)
+- bump the node-sdk-dependencies group across 1 directory with 2 updates (7dc6848)
 - bump org.jetbrains.kotlin.android in /bearers/android (2f623bd)
 - bump cffi from 2.1.0 to 2.1.1 in /sdk/python (e452015)
 - bump setuptools from 84.2.0 to 84.2.1 in /sdk/python (1cdec18)
@@ -314,6 +327,32 @@ git-cliff. Do not edit by hand.
 - bump @react-native/eslint-config (a8d3abc)
 
 ### CI
+- surface Copybara validation errors (dba8c4b)
+- float Stoop on v0 (ffc7075)
+- report Stoop job counts (a44acce)
+- retry Android dependency resolution (f095c19)
+- preserve release build permission boundary (76e94d6)
+- fix Python dependency step syntax (5006387)
+- pin stoop v0.17.1 (8f8d646)
+- name Apple release validation accurately (16f3802)
+- keep generated prerequisites running under stoop (b100212)
+- wrap workflow freshness self-test (67255b1)
+- restore Node native build output (3e0b0b5)
+- wrap more Apple checks (3deb003)
+- wrap fuzz and Rust guard checks (e9913f2)
+- wrap billing and drift validation (bf0f4b5)
+- wrap deployment authority validation (838b492)
+- wrap standalone workflow checks (6acccea)
+- wrap infrastructure and React Native checks (0d30ecf)
+- wrap endpoint SDK checks (e7118e5)
+- wrap web and simulator checks (7ad9d45)
+- wrap repository guard checks (18daac5)
+- run Apple checks through stoop (610e219)
+- wrap Android and Kotlin checks (0de0d9e)
+- wrap supply chain and platform checks (7dfc7a2)
+- wrap additional Rust and SDK checks (bde90a7)
+- run Rust checks through stoop (9ae7cdd)
+- run Crystal formatting through stoop (d12982c)
 - run the two integration hazard guards in the automation job (130b4de)
 - provision Gradle 9.7.1 for the compose job, AGP 9.4.0 needs 9.6+ (038b52f)
 - sdk/node CI as a canonical composite action (shared monorepo <-> standalone repo) (#149) (48399b2)
@@ -382,6 +421,8 @@ git-cliff. Do not edit by hand.
 - Kotlin 2.4/AGP 9.2.1/Compose BOM 2026.06/okhttp 5.4 toolchain migration (#90) (4d2e3c4)
 
 ### Documentation
+- show Stoop CI savings badge (127d0d3)
+- regenerate from conventional commits (c2df742)
 - regenerate from conventional commits (1678044)
 - regenerate THIRD-PARTY-NOTICES for ctutils 0.4.4 (261cedb)
 - regenerate from conventional commits (22aa130)
