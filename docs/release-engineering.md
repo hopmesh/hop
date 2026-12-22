@@ -123,6 +123,20 @@ workflow run because the tag event can arrive before the draft GitHub release be
 final consumer check waits for that public release and verifies its signed assets. Native workflow
 artifacts are retained for 90 days, which bounds recovery when a journal has not yet sealed its bundle.
 
+Never merge a version bump while the previous version has a mirror tag without a canonical tag and
+verified registries. An interrupted cut before its first mirror tag can leave a private canonical
+release and uploaded assets behind; automatic discovery does not resume it after a later version
+reaches main. To remove that unused record, first confirm its tag has not appeared on any mirror,
+then identify its release ID and delete that exact release:
+
+```bash
+gh api --paginate 'repos/hopmesh/hop/releases?per_page=100' --jq '.[] | select(.draft == true and .tag_name == "vX.Y.Z") | {id, tag_name}'
+gh api --method DELETE "repos/hopmesh/hop/releases/$RELEASE_ID"
+```
+
+Substitute the actual version in the lookup and set `RELEASE_ID` to the ID it returns. Do not use
+this deletion to recover a version whose mirror tag already exists.
+
 The mirror-side release and `sync-back.yml` workflows are retired. Contributions from mirrors
 use the canonical sync workflow's import dispatch path. Mirror branch protection must still
 permit the component sync App's fast-forward exports.

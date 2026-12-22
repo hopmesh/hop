@@ -21,7 +21,8 @@ def load(name, path):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
-pub = load("publish", "tools/release/publish.py")
+publish_path = Path(os.environ.get("PUBLISH_SOURCE", str(root / "tools/release/publish.py")))
+pub = load("publish", publish_path)
 helper = load("provenance", "tools/release-provenance.py")
 sha, newer = "a" * 40, "b" * 40
 version, bot = "0.0.4", "hop-component-sync[bot]"
@@ -99,8 +100,10 @@ if a[:2] == ["release", "upload"]:
     tag, filename = a[2], Path(a[3]); repo = a[a.index("--repo") + 1]
     release = s["releases"][repo][tag]
     data = filename.read_bytes(); asset_id = s["next_id"]; s["next_id"] += 1
-    if repo == "hopmesh/hop" and s["fail_upload_once"]:
+    if (repo == "hopmesh/hop" and s["fail_upload_once"]) or (repo == "hopmesh/hop-sdk-apple" and s.get("fail_apple_upload")) or (repo == "hopmesh/hop-sdk-go" and s.get("fail_go_upload")):
         s["fail_upload_once"] = False
+        s["fail_apple_upload"] = False
+        s["fail_go_upload"] = False
         release["assets"].append({{"id":asset_id,"name":filename.name,"state":"starter","digest":None}})
         save(); print("injected upload failure", file=sys.stderr); sys.exit(1)
     release["assets"].append({{"id":asset_id,"name":filename.name,"state":"uploaded","digest":"sha256:"+hashlib.sha256(data).hexdigest()}})
@@ -113,7 +116,7 @@ repo, resource = repo_from(urlsplit(path).path)
 if method == "GET":
     if repo == "hopmesh/hop" and resource == "/git/ref/heads/main": emit({{"object":{{"sha":s["main"]}}}})
     elif repo == "hopmesh/hop" and resource.startswith("/actions/workflows/native-artifacts.yml/runs"):
-        source = s["source"]; emit({{"workflow_runs":[{{"id":12,"run_attempt":s["native_current_attempt"],"head_sha":source,"head_branch":"main","event":"push","path":".github/workflows/native-artifacts.yml","display_title":"Native artifacts for "+source,"status":"in_progress" if s["native_pending"] else "completed","conclusion":None if s["native_pending"] else "success"}}]}})
+        source = s["source"]; emit({{"workflow_runs":[{{"id":12,"run_attempt":s["native_current_attempt"],"head_sha":source,"head_branch":"main","event":"push","path":".github/workflows/native-artifacts.yml","display_title":"Native artifacts for "+source,"status":"in_progress" if s["native_pending"] else "completed","conclusion":None if s["native_pending"] else ("failure" if s.get("native_failed") else "success")}}]}})
     elif repo == "hopmesh/hop" and resource == "/actions/runs/12/attempts/1":
         emit({{"id":12,"run_attempt":1,"head_sha":s["source"],"head_branch":"main","event":"push","path":".github/workflows/native-artifacts.yml","display_title":"Native artifacts for "+s["source"],"status":"completed","conclusion":"success"}})
     elif repo == "hopmesh/hop" and resource == "/actions/runs/12/artifacts":
@@ -125,6 +128,12 @@ if method == "GET":
         emit({{"total_count":0,"branch_policies":[]}} if s["missing_registry_policy"] else {{"total_count":1,"branch_policies":[{{"name":"v*","type":"tag"}}]}})
     elif resource.startswith("/git/ref/tags/"):
         tag = resource.rsplit("/",1)[-1]; value = s["refs"].get(repo,{{}}).get(tag)
+        if repo == "hopmesh/hop-sdk-apple" and s.get("inject_apple_ref_at"):
+            s["apple_ref_reads"] = s.get("apple_ref_reads", 0) + 1
+            if s["apple_ref_reads"] == s["inject_apple_ref_at"]:
+                value = s["commits"]["hop-sdk-apple"]
+                s["refs"].setdefault(repo, {{}})[tag] = value
+            save()
         if not value: missing()
         emit({{"object":{{"type":"commit","sha":value}}}})
     elif resource == "/releases": emit(list(s["releases"].get(repo,{{}}).values()))
@@ -135,7 +144,7 @@ if method == "GET":
         name=repo.split("/")[-1]; emit([{{"sha":s["commits"][name],"commit":{{"tree":{{"sha":s["trees"][name]}}}}}}])
     elif resource.startswith("/git/commits/"):
         name=repo.split("/")[-1]; commit=resource.rsplit("/",1)[-1]
-        if commit == s["apple_commit"]: emit({{"tree":{{"sha":s["apple_tree"]}},"parents":[{{"sha":s["commits"][name]}}]}})
+        if commit == s["apple_commit"] or commit in s.get("apple_old_commits", []): emit({{"tree":{{"sha":s["apple_tree"]}},"parents":[{{"sha":s["commits"][name]}}]}})
         else: emit({{"tree":{{"sha":s["trees"][name]}},"parents":[]}})
     elif resource.startswith("/compare/"):
         value=resource.split("/",2)[2].split("...",1)[0]; emit({{"status":"ahead","merge_base_commit":{{"sha":value}}}})
@@ -205,6 +214,10 @@ if a[0].endswith("native-artifacts.py"):
         source=a[a.index("--source-sha")+1]
         (out/"native-artifacts.json").write_text(json.dumps({{"source_sha":source,"tag":"v0.0.4"}}))
 elif a[0].endswith("apple-pin-guard.py"): pass
+elif a[0] == "-c":
+    import json
+    print(json.loads(Path(os.environ["GH_STATE"]).read_text())["current_version"])
+elif a[0].endswith("publish.py"): os.execv("{sys.executable}", ["{sys.executable}", *a])
 else: raise RuntimeError(a)
 ''')
     fake_python.chmod(0o755)
@@ -218,7 +231,7 @@ else: raise RuntimeError(a)
     decision_env.pop("GH_TOKEN", None)
     decision_env.pop("RELEASE_BOT", None)
     decision_env["GITHUB_OUTPUT"] = str(decision_output)
-    old_decision = subprocess.run([sys.executable, str(root / "tools/release/publish.py"), "--decide",
+    old_decision = subprocess.run([sys.executable, str(publish_path), "--decide",
                                    "--version", "0.0.3"], cwd=root, env=decision_env, capture_output=True)
     assert old_decision.returncode == 0 and "eligible=false" in decision_output.read_text()
     assert not log.exists(), "old-version decision made any GitHub request"
@@ -226,15 +239,104 @@ else: raise RuntimeError(a)
     pending["native_pending"] = True
     state_path.write_text(json.dumps(pending))
     decision_output.write_text("")
-    pending_decision = subprocess.run([sys.executable, str(root / "tools/release/publish.py"), "--decide",
+    pending_decision = subprocess.run([sys.executable, str(publish_path), "--decide",
                                        "--version", version], cwd=root, env=decision_env, capture_output=True)
     assert pending_decision.returncode == 0 and "eligible=false" in decision_output.read_text()
     requests = [json.loads(line) for line in log.read_text().splitlines()]
-    assert all("hop-sdk-" not in " ".join(call) and "--method" not in call for call in requests), requests
+    assert all("--method" not in call for call in requests), requests
     state_path.write_text(json.dumps(state))
-    command = [sys.executable, str(root / "tools/release/publish.py"), "--version", version]
+    command = [sys.executable, str(publish_path), "--version", version]
     def run(**extra):
         return subprocess.run(command, cwd=root, env={**env, **extra}, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    case = os.environ.get("RECOVERY_CASE")
+    if case == "apple-retry":
+        initial = dict(state, fail_apple_upload=True)
+        state_path.write_text(json.dumps(initial))
+        first = run()
+        assert first.returncode != 0 and "injected upload failure" in first.stderr, first.stderr
+        partial = json.loads(state_path.read_text())
+        assert partial["releases"]["hopmesh/hop-sdk-apple"]["v0.0.4"]["draft"]
+        assert "v0.0.4" not in partial["refs"].get("hopmesh/hop-sdk-apple", {})
+        partial["apple_old_commits"] = [partial["apple_commit"]]
+        partial["apple_commit"] = "c" * 40
+        state_path.write_text(json.dumps(partial))
+        before = len(log.read_text().splitlines())
+        retry = run()
+        assert retry.returncode == 0, "CR1 retry did not converge on the recorded Apple target"
+        settled = json.loads(state_path.read_text())
+        assert settled["refs"]["hopmesh/hop-sdk-apple"]["v0.0.4"] == "d" * 40
+        retry_calls = [json.loads(line) for line in log.read_text().splitlines()[before:]]
+        assert not any("--method" in call and "POST" in call and
+                       "/repos/hopmesh/hop-sdk-apple/git/commits" in call for call in retry_calls)
+        print("CR1 Apple retry passed")
+        sys.exit(0)
+    if case == "older-current-unready":
+        for status in (os.environ.get("RECOVERY_STATUS", "pending"),):
+            initial = dict(state, main=newer, source=newer, current_version="0.0.5",
+                           native_pending=status == "pending", native_failed=status == "failed",
+                           refs={"hopmesh/hop-sdk-apple": {"v0.0.4": "d" * 40}})
+            state_path.write_text(json.dumps(initial))
+            decision_output.write_text("")
+            result = subprocess.run([sys.executable, str(publish_path), "--decide",
+                                     "--version", "0.0.5"], cwd=root, env=decision_env, capture_output=True, text=True)
+            assert result.returncode == 0 and "versions=0.0.4\n" in decision_output.read_text(), f"CR3 {status}: {result.stdout} {result.stderr}"
+        print("CR3 older recovery with unready current run passed")
+        sys.exit(0)
+    if case == "queued-refresh":
+        workflow = (root / ".github/workflows/release-tags.yml").read_text()
+        marker = "      - name: Refresh release eligibility after acquiring concurrency"
+        assert marker in workflow, "CR5 queued refresh step missing"
+        step = workflow.split(marker, 1)[1].split("      - name:", 1)[0]
+        script = step.split("        run: |\n", 1)[1]
+        script = "\n".join(line[10:] for line in script.splitlines() if line.startswith("          "))
+        assert workflow.index(marker) < workflow.index("      - name: Mint canonical and mirror release token")
+        for name in ("Resolve component repositories", "Require every component mirror",
+                     "Mint canonical and mirror release token", "Verify and publish signed release"):
+            block = workflow.split("      - name: " + name, 1)[1].split("      - name:", 1)[0]
+            assert "if: ${{ steps.refresh.outputs.eligible == 'true' }}" in block, name
+        assert "VERSIONS: ${{ steps.refresh.outputs.versions }}" in workflow
+        initial = dict(state, main=newer, source=newer, current_version="0.0.5",
+                       refs={"hopmesh/hop-sdk-apple": {"v0.0.4": "d" * 40}})
+        state_path.write_text(json.dumps(initial))
+        decision_output.write_text("")
+        result = subprocess.run(["bash", "-c", script], cwd=root, env=decision_env, capture_output=True, text=True)
+        assert result.returncode == 0 and "versions=0.0.4 0.0.5" in decision_output.read_text(), f"CR5 refreshed decision: {result.stdout} {result.stderr}"
+        initial["current_version"] = "0.0.3"
+        state_path.write_text(json.dumps(initial))
+        decision_output.write_text("")
+        before = log.read_text()
+        result = subprocess.run(["bash", "-c", script], cwd=root, env=decision_env, capture_output=True, text=True)
+        assert result.returncode == 0 and "eligible=false" in decision_output.read_text()
+        assert log.read_text() == before, "below-floor refresh made a GitHub request"
+        print("CR5 queued decision refresh passed")
+        sys.exit(0)
+    if case == "older-private-interruption":
+        state_path.write_text(json.dumps(dict(state, fail_go_upload=True)))
+        first = run()
+        assert first.returncode != 0 and "injected upload failure" in first.stderr, first.stderr
+        partial = json.loads(state_path.read_text())
+        assert "v0.0.4" in partial["refs"]["hopmesh/hop-sdk-apple"]
+        assert partial["releases"]["hopmesh/hop-sdk-go"]["v0.0.4"]["draft"]
+        partial.update(main=newer, source=newer, current_version="0.0.5", native_pending=True)
+        state_path.write_text(json.dumps(partial))
+        decision_output.write_text("")
+        result = subprocess.run([sys.executable, str(publish_path), "--decide",
+                                 "--version", "0.0.5"], cwd=root, env=decision_env, capture_output=True, text=True)
+        assert result.returncode == 0 and "versions=0.0.4\n" in decision_output.read_text(), f"CR3 interrupted private upload discovery: {result.stdout} {result.stderr}"
+        resumed = run()
+        assert resumed.returncode == 0, resumed.stderr
+        settled = json.loads(state_path.read_text())
+        assert settled["releases"]["hopmesh/hop"]["v0.0.4"]["draft"] is False
+        print("CR3 discovered interrupted private upload resumed")
+        sys.exit(0)
+    if case == "apple-ref-race":
+        initial = dict(state, inject_apple_ref_at=4)
+        state_path.write_text(json.dumps(initial))
+        result = run()
+        settled = json.loads(state_path.read_text())
+        assert result.returncode != 0 and "v0.0.4" not in settled["refs"].get("hopmesh/hop", {}), f"CR6 unvalidated Apple ref accepted: {result.stdout} {result.stderr}"
+        print("CR6 Apple ref race rejected")
+        sys.exit(0)
     for key in ("FAIL_CI", "FAIL_PROVENANCE"):
         before = json.loads(state_path.read_text())
         result = run(**{key: "1"})
@@ -264,7 +366,7 @@ else: raise RuntimeError(a)
         actual = s["refs"]["hopmesh/" + name]["v" + version]
         assert actual == (s["apple_commit"] if name == "hop-sdk-apple" else expected), name
     decision_output.write_text("")
-    retry_decision = subprocess.run([sys.executable, str(root / "tools/release/publish.py"), "--decide",
+    retry_decision = subprocess.run([sys.executable, str(publish_path), "--decide",
                                      "--version", version], cwd=root, env=decision_env, capture_output=True)
     assert retry_decision.returncode == 0 and "eligible=true" in decision_output.read_text(), (
         retry_decision.stdout, retry_decision.stderr
@@ -315,7 +417,7 @@ else: raise RuntimeError(a)
     partial["current_version"] = "0.0.5"
     state_path.write_text(json.dumps(partial))
     decision_output.write_text("")
-    discovery = subprocess.run([sys.executable, str(root / "tools/release/publish.py"), "--decide",
+    discovery = subprocess.run([sys.executable, str(publish_path), "--decide",
                                 "--version", "0.0.5"], cwd=root, env=decision_env,
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     assert discovery.returncode == 0, (discovery.stdout, discovery.stderr)
@@ -344,3 +446,10 @@ else: raise RuntimeError(a)
     assert settled["releases"]["hopmesh/hop"]["v" + version]["draft"] is False
     print("release orchestration tests passed: bad CI, bad provenance, exact Go assets, mirror and canonical retry")
 PY
+
+if [[ -z "${RECOVERY_CASE:-}" ]]; then
+  for case in apple-retry older-current-unready apple-ref-race queued-refresh older-private-interruption; do
+    RECOVERY_CASE="$case" bash "$0"
+  done
+  RECOVERY_CASE=older-current-unready RECOVERY_STATUS=failed bash "$0"
+fi

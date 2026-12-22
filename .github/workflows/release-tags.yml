@@ -48,12 +48,21 @@ jobs:
           ref: main
           fetch-depth: 0
           persist-credentials: false
+      - name: Refresh release eligibility after acquiring concurrency
+        id: refresh
+        env:
+          SOURCE_TOKEN: ${{ github.token }}
+        run: |
+          version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+          python3 tools/release/publish.py --decide --version "$version"
       - name: Resolve component repositories
+        if: ${{ steps.refresh.outputs.eligible == 'true' }}
         id: plan
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: python3 tools/release/plan.py
       - name: Require every component mirror
+        if: ${{ steps.refresh.outputs.eligible == 'true' }}
         env:
           MISSING: ${{ steps.plan.outputs.missing }}
         run: |
@@ -62,6 +71,7 @@ jobs:
             exit 1
           fi
       - name: Mint canonical and mirror release token
+        if: ${{ steps.refresh.outputs.eligible == 'true' }}
         id: token
         uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
         with:
@@ -72,10 +82,11 @@ jobs:
           permission-contents: write
           permission-workflows: write
       - name: Verify and publish signed release
+        if: ${{ steps.refresh.outputs.eligible == 'true' }}
         env:
           GH_TOKEN: ${{ steps.token.outputs.token }}
           SOURCE_TOKEN: ${{ github.token }}
-          VERSIONS: ${{ needs.decide.outputs.versions }}
+          VERSIONS: ${{ steps.refresh.outputs.versions }}
           RELEASE_BOT: ${{ steps.token.outputs.app-slug }}[bot]
         run: |
           set -euf
