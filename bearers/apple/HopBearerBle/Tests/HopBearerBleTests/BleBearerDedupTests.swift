@@ -4,10 +4,9 @@
 // and a fake `LinkSink`, so the production dedup, the apple-12 wasSurfaced linkUp/linkDown pairing, and
 // send routing all run under test with no CBL2CAPChannel. The dedup keep-rule runs over the real `gt`.
 
+import XCTest
 import Foundation
 import HopContract
-import XCTest
-
 @testable import HopBearerBle
 
 /// A CoreBluetooth-free stand-in for `Link`, so the bearer's dedup/routing/STATUS run without a radio.
@@ -24,9 +23,7 @@ private final class FakeLink: DedupLink {
     private(set) var closedWhy: String?
 
     init(_ linkId: LinkId, peer: Data?, isDialer: Bool) {
-        self.linkId = linkId
-        self.peerId = peer
-        self.isDialer = isDialer
+        self.linkId = linkId; self.peerId = peer; self.isDialer = isDialer
     }
     func sendData(_ bytes: Data) { sent.append(bytes) }
     func close(_ why: String) { closedWhy = why }
@@ -134,12 +131,10 @@ final class BleBearerDedupTests: XCTestCase {
         let loser = FakeLink(2, peer: peer, isDialer: false)
         b.onUp(existing)
         b.onUp(loser)
-        XCTAssertEqual(
-            sink.ups.map { $0.0 }, [1], "only the survivor (existing dialer) is announced")
+        XCTAssertEqual(sink.ups.map { $0.0 }, [1], "only the survivor (existing dialer) is announced")
         XCTAssertFalse(loser.wasSurfaced)
         XCTAssertEqual(loser.closedWhy, "dedup", "the loser is closed with the dedup reason")
-        XCTAssertTrue(
-            b.debugLink(forPeer: peer) === existing, "the existing dialer stays the survivor")
+        XCTAssertTrue(b.debugLink(forPeer: peer) === existing, "the existing dialer stays the survivor")
         // The loser was registered (wasUp) but never surfaced -> its close emits NO linkDown.
         b.onClose(loser)
         XCTAssertEqual(sink.downs, [], "a deduped loser must not emit a linkDown")
@@ -156,8 +151,7 @@ final class BleBearerDedupTests: XCTestCase {
         let winner = FakeLink(2, peer: peer, isDialer: true)
         b.onUp(existing)
         b.onUp(winner)
-        XCTAssertEqual(
-            sink.ups.map { $0.0 }, [1, 2], "both legs surfaced (existing earlier, winner now)")
+        XCTAssertEqual(sink.ups.map { $0.0 }, [1, 2], "both legs surfaced (existing earlier, winner now)")
         XCTAssertTrue(winner.wasSurfaced)
         XCTAssertEqual(existing.closedWhy, "dedup")
         XCTAssertTrue(b.debugLink(forPeer: peer) === winner)
@@ -231,8 +225,7 @@ final class BleBearerDedupTests: XCTestCase {
         let (b, _) = makeBearer(myId: nodeId(0x02))
         let l1 = FakeLink(1, peer: nodeId(0x01), isDialer: true)
         let l2 = FakeLink(2, peer: nodeId(0x03), isDialer: false)
-        b.onUp(l1)
-        b.onUp(l2)
+        b.onUp(l1); b.onUp(l2)
         b.closeAllLinks()
         RunLoop.current.run(until: Date().addingTimeInterval(0.05))
         XCTAssertEqual(l1.closedWhy, "power-off")
@@ -256,8 +249,7 @@ final class BleBearerDedupTests: XCTestCase {
 
         b.stop()
         RunLoop.current.run(until: Date().addingTimeInterval(0.05))   // closeAllLinks hops to bleRunLoop
-        XCTAssertEqual(
-            preHello.closedWhy, "power-off", "stop() must close a link that never HELLO-ed")
+        XCTAssertEqual(preHello.closedWhy, "power-off", "stop() must close a link that never HELLO-ed")
 
         // If its HELLO lands anyway (the callback was already in flight), it is refused, not surfaced.
         b.onUp(preHello)
@@ -296,16 +288,14 @@ final class BleBearerDedupTests: XCTestCase {
         let (b, _) = makeBearer(myId: nodeId(0x02))
         let established = FakeLink(1, peer: nodeId(0x01), isDialer: true)
         let preHello = FakeLink(2, peer: nodeId(0x03), isDialer: false)
-        b.adopt(established)
-        b.onUp(established)
+        b.adopt(established); b.onUp(established)
         b.adopt(preHello)                        // never HELLO-ed
         XCTAssertEqual(b.debugTrackedLinkCount, 2)
 
         b.closeAllLinks()                        // the BT-power-off path
         RunLoop.current.run(until: Date().addingTimeInterval(0.05))
         XCTAssertEqual(established.closedWhy, "power-off")
-        XCTAssertEqual(
-            preHello.closedWhy, "power-off", "power-off must reach a half-open channel too")
+        XCTAssertEqual(preHello.closedWhy, "power-off", "power-off must reach a half-open channel too")
     }
 
     func testOnCloseForgetsATrackedLink() {
@@ -314,8 +304,7 @@ final class BleBearerDedupTests: XCTestCase {
         b.adopt(link)
         XCTAssertEqual(b.debugTrackedLinkCount, 1)
         b.onClose(link)
-        XCTAssertEqual(
-            b.debugTrackedLinkCount, 0, "a closed link must not be retained by the tracker")
+        XCTAssertEqual(b.debugTrackedLinkCount, 0, "a closed link must not be retained by the tracker")
     }
 
     // PLAT-002 (the testable half): the link tracker is touched from the I/O thread (adopt/onUp/onClose
@@ -338,10 +327,7 @@ final class BleBearerDedupTests: XCTestCase {
             links.append(FakeLink(id, peer: peer, isDialer: dialer))
         }
         DispatchQueue.global().async {
-            for l in links {
-                b.adopt(l)
-                b.onClose(l)
-            }
+            for l in links { b.adopt(l); b.onClose(l) }
             done.fulfill()
         }
         DispatchQueue.global().async {
@@ -397,9 +383,7 @@ final class BleBearerDedupTests: XCTestCase {
 
     func testMintIsMonotonic() {
         let (b, _) = makeBearer(myId: nodeId(0x02))
-        let a = b.mint()
-        let c = b.mint()
-        let d = b.mint()
+        let a = b.mint(); let c = b.mint(); let d = b.mint()
         XCTAssertEqual([a, c, d], [1, 2, 3])
     }
 

@@ -43,12 +43,7 @@ final class PeripheralCore {
     private var advCounter = 0
     private var advBeaconNow = false
 
-    init(
-        myId: Data, suppressAdvertising: Bool,
-        noAdvEnv: @escaping () -> Bool = {
-            ProcessInfo.processInfo.environment["HOPLAB_NO_ADV"] != nil
-        }
-    ) {
+    init(myId: Data, suppressAdvertising: Bool, noAdvEnv: @escaping () -> Bool = { ProcessInfo.processInfo.environment["HOPLAB_NO_ADV"] != nil }) {
         self.myId = myId
         self.suppressAdvertising = suppressAdvertising
         self.noAdvEnv = noAdvEnv
@@ -59,10 +54,7 @@ final class PeripheralCore {
     /// poweredOff -> power-off + mark unpublished (SPEC R11); poweredOn -> add the GATT service and publish
     /// the L2CAP channel; other states -> nothing.
     func stateChanged(isPoweredOn: Bool, isPoweredOff: Bool) -> [PeripheralEffect] {
-        if isPoweredOff {
-            published = false
-            return [.powerOff]
-        }
+        if isPoweredOff { published = false; return [.powerOff] }
         guard isPoweredOn else { return [] }
         return [.addServiceAndPublish]
     }

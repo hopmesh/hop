@@ -6,9 +6,8 @@
 // ~10%. Those were replaced by LanIntegrationTests.swift, which drives the REAL onUp/onClose/dedup over a
 // live loopback socket. What remains here are only the genuinely pure function tests.
 
-import Foundation
 import XCTest
-
+import Foundation
 @testable import HopBearerLan
 
 final class LanBearerLogicTests: XCTestCase {
@@ -28,8 +27,7 @@ final class LanBearerLogicTests: XCTestCase {
     // MARK: dedup tiebreaker (apple-12), the "greater id dials, keeps its dialer" keep-rule.
 
     func testKeepDialedGreaterIdKeepsDialerLesserKeepsAcceptor() {
-        let big = bytes([0x02])
-        let small = bytes([0x01])
+        let big = bytes([0x02]); let small = bytes([0x01])
         // The greater id keeps its dialed leg; the lesser keeps its acceptor.
         XCTAssertTrue(lanKeepDialed(myId: big, peer: small))
         XCTAssertFalse(lanKeepDialed(myId: small, peer: big))
@@ -45,8 +43,7 @@ final class LanBearerLogicTests: XCTestCase {
     func testBothSidesAgreeOnExactlyOneSurvivor() {
         // For a distinct pair the two devices make OPPOSITE keepDialed decisions, so they agree on a
         // single physical connection: one keeps its dialer, the other keeps that channel as its acceptor.
-        let a = bytes([0x10, 0x20, 0x30])
-        let b = bytes([0x10, 0x20, 0x31])
+        let a = bytes([0x10, 0x20, 0x30]); let b = bytes([0x10, 0x20, 0x31])
         XCTAssertNotEqual(lanKeepDialed(myId: a, peer: b), lanKeepDialed(myId: b, peer: a))
     }
 
@@ -55,21 +52,15 @@ final class LanBearerLogicTests: XCTestCase {
     func testSurvivorPickWhenIAmGreaterKeepsMyDialer() {
         // I am greater -> I keep my DIALED leg. So a new dialer leg wins over an existing acceptor;
         // a new acceptor leg loses to an existing dialer.
-        let me = bytes([0x02])
-        let peer = bytes([0x01])
-        XCTAssertTrue(
-            lanNewLegSurvives(myId: me, peer: peer, existingIsDialer: false, newIsDialer: true))
-        XCTAssertFalse(
-            lanNewLegSurvives(myId: me, peer: peer, existingIsDialer: true, newIsDialer: false))
+        let me = bytes([0x02]); let peer = bytes([0x01])
+        XCTAssertTrue(lanNewLegSurvives(myId: me, peer: peer, existingIsDialer: false, newIsDialer: true))
+        XCTAssertFalse(lanNewLegSurvives(myId: me, peer: peer, existingIsDialer: true, newIsDialer: false))
     }
 
     func testSurvivorPickWhenIAmLesserKeepsMyAcceptor() {
         // I am lesser -> I keep my ACCEPTOR leg. New acceptor wins over existing dialer; new dialer loses.
-        let me = bytes([0x01])
-        let peer = bytes([0x02])
-        XCTAssertTrue(
-            lanNewLegSurvives(myId: me, peer: peer, existingIsDialer: true, newIsDialer: false))
-        XCTAssertFalse(
-            lanNewLegSurvives(myId: me, peer: peer, existingIsDialer: false, newIsDialer: true))
+        let me = bytes([0x01]); let peer = bytes([0x02])
+        XCTAssertTrue(lanNewLegSurvives(myId: me, peer: peer, existingIsDialer: true, newIsDialer: false))
+        XCTAssertFalse(lanNewLegSurvives(myId: me, peer: peer, existingIsDialer: false, newIsDialer: true))
     }
 }

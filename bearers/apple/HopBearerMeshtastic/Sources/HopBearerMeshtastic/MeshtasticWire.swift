@@ -135,8 +135,7 @@ struct ProtoReader {
         var result: UInt64 = 0
         var shift: UInt64 = 0
         while i < buf.count {
-            let byte = buf[i]
-            i += 1
+            let byte = buf[i]; i += 1
             if shift > 63 { return nil }                       // overlong varint, refuse
             result |= UInt64(byte & 0x7f) << shift
             if byte & 0x80 == 0 { return result }
@@ -166,10 +165,7 @@ struct ProtoReader {
     mutating func skip(_ wire: Int) -> Bool {
         switch wire {
         case 0: return readVarint() != nil
-        case 1:
-            guard i + 8 <= buf.count else { return false }
-            i += 8
-            return true
+        case 1: guard i + 8 <= buf.count else { return false }; i += 8; return true
         case 2: return readBytes() != nil
         case 5: return readFixed32() != nil
         default: return false
@@ -206,10 +202,8 @@ enum MeshtasticProto {
 
     /// Encode a `ToRadio{ packet }` that ships one Hop fragment. `to` is the destination node num
     /// (MESH_BROADCAST_ADDR for HELLO/PING). `id` is a fresh packet id; `hopLimit` bounds mesh relaying.
-    static func encodeToRadioPacket(
-        from: UInt32, to: UInt32, id: UInt32, hopLimit: UInt32,
-        fragment: [UInt8]
-    ) -> [UInt8] {
+    static func encodeToRadioPacket(from: UInt32, to: UInt32, id: UInt32, hopLimit: UInt32,
+                                    fragment: [UInt8]) -> [UInt8] {
         var pkt = ProtoWriter()
         pkt.fixed32Field(1, from)                     // from
         pkt.fixed32Field(2, to)                       // to
@@ -257,12 +251,8 @@ enum MeshtasticProto {
         var decoded: [UInt8]?
         while let (field, wire) = r.readTag() {
             switch (field, wire) {
-            case (1, 5):
-                guard let v = r.readFixed32() else { return nil }
-                from = v  // from
-            case (4, 2):
-                guard let v = r.readBytes() else { return nil }
-                decoded = v  // decoded (Data)
+            case (1, 5): guard let v = r.readFixed32() else { return nil }; from = v      // from
+            case (4, 2): guard let v = r.readBytes() else { return nil }; decoded = v     // decoded (Data)
             default: guard r.skip(wire) else { return nil }
             }
         }
@@ -277,12 +267,8 @@ enum MeshtasticProto {
         var payload: [UInt8]?
         while let (field, wire) = r.readTag() {
             switch (field, wire) {
-            case (1, 0):
-                guard let v = r.readVarint() else { return nil }
-                portnum = UInt32(truncatingIfNeeded: v)
-            case (2, 2):
-                guard let v = r.readBytes() else { return nil }
-                payload = v
+            case (1, 0): guard let v = r.readVarint() else { return nil }; portnum = UInt32(truncatingIfNeeded: v)
+            case (2, 2): guard let v = r.readBytes() else { return nil }; payload = v
             default: guard r.skip(wire) else { return nil }
             }
         }
@@ -294,9 +280,7 @@ enum MeshtasticProto {
     static func decodeMyNodeNum(_ bytes: [UInt8]) -> UInt32? {
         var r = ProtoReader(bytes)
         while let (field, wire) = r.readTag() {
-            if field == 1, wire == 0 {
-                return r.readVarint().map { UInt32(truncatingIfNeeded: $0) }
-            }
+            if field == 1, wire == 0 { return r.readVarint().map { UInt32(truncatingIfNeeded: $0) } }
             guard r.skip(wire) else { return nil }
         }
         return nil
@@ -436,10 +420,8 @@ final class MeshReassembler {
         let newBytes = p.byteCount
 
         // Enforce global bounds: drop oldest partial across all peers if needed.
-        while (totalPartials + (isNew ? 1 : 0) > MESH_MAX_GLOBAL_PARTIALS
-            || totalBytes - oldBytes + newBytes > MESH_MAX_GLOBAL_PARTIAL_BYTES)
-            && totalPartials > 0
-        {
+        while (totalPartials + (isNew ? 1 : 0) > MESH_MAX_GLOBAL_PARTIALS ||
+               totalBytes - oldBytes + newBytes > MESH_MAX_GLOBAL_PARTIAL_BYTES) && totalPartials > 0 {
             evictOldestGlobal()
             byId = partials[peer] ?? [:]
         }
@@ -458,10 +440,7 @@ final class MeshReassembler {
             }
         }
 
-        guard p.chunks.count == p.count else {
-            partials[peer] = byId
-            return nil
-        }
+        guard p.chunks.count == p.count else { partials[peer] = byId; return nil }
 
         // Complete: concatenate in index order and drop the partial.
         var body = [UInt8]()

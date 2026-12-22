@@ -67,14 +67,12 @@ final class CentralCore {
     // original delta-based schedule until now. Both sides are pinned by ble-backoff-vectors.json.
     private(set) var failCount = [String: Int]()
 
-    init(
-        myId: Data,
+    init(myId: Data,
          now: @escaping () -> Double = { nowS() },
          jitter: @escaping () -> Double = { Double.random(in: 0...1) },
          appInBackground: @escaping () -> Bool = { bleAppInBackground },
          haveLinkTo: @escaping (Data) -> Bool,
-        haveLinkToPrefix: @escaping (Data) -> Bool
-    ) {
+         haveLinkToPrefix: @escaping (Data) -> Bool) {
         self.myId = myId
         self.now = now
         self.jitter = jitter
@@ -108,8 +106,7 @@ final class CentralCore {
         if let pre = advPrefix, haveLinkToPrefix(pre) { return [] }          // SPEC R4: already linked
         guard !retained.contains(id) else { return [] }                     // already dialing
         let tiebreak = advPrefix.map { gt(myId.prefix(6), $0) } ?? true
-        let dialNow = shouldDialNow(
-            appInBackground: appInBackground(),
+        let dialNow = shouldDialNow(appInBackground: appInBackground(),
                                     haveKnownPrefix: advPrefix != nil,
                                     tiebreakSaysDial: tiebreak)
         if dialNow {
@@ -126,11 +123,8 @@ final class CentralCore {
     func waitTimeoutFired(_ id: UUID, advPrefix: Data?) -> [CentralEffect] {
         pendingWaits.remove(id)
         let peerDialedUs = advPrefix.map { haveLinkToPrefix($0) } ?? false
-        guard
-            waitTimeoutDials(
-                peerAlreadyDialedUs: peerDialedUs,
-                weAreAlreadyDialing: retained.contains(id))
-        else { return [] }
+        guard waitTimeoutDials(peerAlreadyDialedUs: peerDialedUs,
+                               weAreAlreadyDialing: retained.contains(id)) else { return [] }
         return dial(id, advPrefix)
     }
 

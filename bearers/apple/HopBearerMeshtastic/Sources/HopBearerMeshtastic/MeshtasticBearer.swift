@@ -51,12 +51,8 @@ final class MeshLink {
     var txSeq: UInt64 = 0
 
     init(linkId: LinkId, nodeNum: UInt32, peerId: Data, isGreater: Bool, nowMs: UInt64) {
-        self.linkId = linkId
-        self.nodeNum = nodeNum
-        self.peerId = peerId
-        self.isGreater = isGreater
-        self.lastRxMs = nowMs
-        self.lastPingMs = nowMs
+        self.linkId = linkId; self.nodeNum = nodeNum; self.peerId = peerId
+        self.isGreater = isGreater; self.lastRxMs = nowMs; self.lastPingMs = nowMs
     }
 
     var role: HopRole { isGreater ? .dialer : .acceptor }
@@ -107,15 +103,9 @@ public final class MeshtasticBearer: Bearer {
             self.stopped = false
             // Hop every radio callback onto meshQueue so the state machine stays single-threaded no matter
             // which thread the radio delivers on (CoreBluetooth uses its own dispatch queue).
-            self.radio.onConnect = { [weak self] in
-                self?.meshQueue.async { self?.onRadioConnected() }
-            }
-            self.radio.onDisconnect = { [weak self] in
-                self?.meshQueue.async { self?.onRadioDisconnected() }
-            }
-            self.radio.onFromRadio = { [weak self] bytes in
-                self?.meshQueue.async { self?.onFromRadio(bytes) }
-            }
+            self.radio.onConnect = { [weak self] in self?.meshQueue.async { self?.onRadioConnected() } }
+            self.radio.onDisconnect = { [weak self] in self?.meshQueue.async { self?.onRadioDisconnected() } }
+            self.radio.onFromRadio = { [weak self] bytes in self?.meshQueue.async { self?.onFromRadio(bytes) } }
             self.startMaintenance()
             self.radio.start()
         }
@@ -125,8 +115,7 @@ public final class MeshtasticBearer: Bearer {
         meshQueue.async { [weak self] in
             guard let self else { return }
             self.stopped = true
-            self.maintenanceTimer?.cancel()
-            self.maintenanceTimer = nil
+            self.maintenanceTimer?.cancel(); self.maintenanceTimer = nil
             for link in Array(self.linksByNode.values) { self.teardown(link, why: "stop") }
             self.reassembler.clear()
             self.radio.stop()
@@ -167,9 +156,7 @@ public final class MeshtasticBearer: Bearer {
             myNodeNum = num
         case .hopData(let from, let payload):
             guard from != 0, from != myNodeNum else { return }   // ignore our own echoes
-            guard let body = reassembler.accept(peer: from, fragment: payload, nowS: nowS()) else {
-                return
-            }
+            guard let body = reassembler.accept(peer: from, fragment: payload, nowS: nowS()) else { return }
             handleFrame(from: from, body: body)
         }
     }
@@ -209,8 +196,7 @@ public final class MeshtasticBearer: Bearer {
             return
         }
         let isGreater = meshKeepGreaterLeg(myId: myId, peer: peerId)
-        let link = MeshLink(
-            linkId: mint(), nodeNum: node, peerId: peerId, isGreater: isGreater, nowMs: nowMs())
+        let link = MeshLink(linkId: mint(), nodeNum: node, peerId: peerId, isGreater: isGreater, nowMs: nowMs())
         link.up = true
         linksByNode[node] = link
         linksByLinkId[link.linkId] = link
@@ -228,16 +214,14 @@ public final class MeshtasticBearer: Bearer {
     /// `from` is left 0 until the radio reports our node num (the radio fills it in that case), so a HELLO
     /// broadcast can go out before config completes.
     private func shipFrame(_ frame: [UInt8], to dest: UInt32) {
-        let msgId = nextMsgId
-        nextMsgId = nextMsgId &+ 1
+        let msgId = nextMsgId; nextMsgId = nextMsgId &+ 1
         guard let frags = meshFragment(frame, msgId: msgId) else {
             log("WARN", "mesh frame too large to fragment (\(frame.count) bytes)")
             return
         }
         let from = myNodeNum ?? 0
         for frag in frags {
-            let id = nextPktId
-            nextPktId = nextPktId &+ 1
+            let id = nextPktId; nextPktId = nextPktId &+ 1
             let radioFrame = MeshtasticProto.encodeToRadioPacket(
                 from: from, to: dest, id: id, hopLimit: 3, fragment: frag)
             radio.send(toRadio: radioFrame)
@@ -266,10 +250,7 @@ public final class MeshtasticBearer: Bearer {
         // Rebroadcast our HELLO beacon so newly-arrived mesh peers discover us.
         if Double(now - lastBeaconMs) / 1000 >= MESH_PING_S { broadcastHello() }
         for link in Array(linksByNode.values) {
-            if Double(now - link.lastRxMs) / 1000 > MESH_DEAD_S {
-                teardown(link, why: "liveness DEAD")
-                continue
-            }
+            if Double(now - link.lastRxMs) / 1000 > MESH_DEAD_S { teardown(link, why: "liveness DEAD"); continue }
             if Double(now - link.lastPingMs) / 1000 >= MESH_PING_S {
                 link.lastPingMs = now
                 link.txSeq &+= 1
@@ -288,11 +269,7 @@ public final class MeshtasticBearer: Bearer {
         if link.surfaced { sink?.linkDown(link.linkId) }
     }
 
-    private func mint() -> LinkId {
-        let id = nextLinkId
-        nextLinkId += 1
-        return id
-    }
+    private func mint() -> LinkId { let id = nextLinkId; nextLinkId += 1; return id }
 }
 
 #if DEBUG
@@ -304,9 +281,7 @@ extension MeshtasticBearer {
     func testRunMaintenance(atMs: UInt64) { meshQueue.sync { self.runMaintenance(atMs) } }
 
     /// The peer node num of the link the manager assigned `linkId`, or nil.
-        func testNodeNum(for linkId: LinkId) -> UInt32? {
-            meshQueue.sync { self.linksByLinkId[linkId]?.nodeNum }
-        }
+    func testNodeNum(for linkId: LinkId) -> UInt32? { meshQueue.sync { self.linksByLinkId[linkId]?.nodeNum } }
 
     var testLinkCount: Int { meshQueue.sync { self.linksByNode.count } }
     var testMyNodeNum: UInt32? { meshQueue.sync { self.myNodeNum } }
