@@ -19,6 +19,9 @@
 #     generated message never contains banned dashes, but any introduced merge
 #     commit in the PR or the synthetic merge commit itself is checked.
 #
+#   merge_group:
+#     .merge_group.base_sha..HEAD; an invalid or unavailable base fails closed.
+#
 #   push:
 #     ${BEFORE_SHA}..HEAD unless before is the 40-zero SHA or unreachable,
 #     in which case scan HEAD only.
@@ -66,6 +69,27 @@ except Exception:
     else
       echo "HEAD"
     fi
+    ;;
+
+  merge_group)
+    base_sha=""
+    if [ -n "$EVENT_ARG" ]; then
+      base_sha="$EVENT_ARG"
+    elif [ -n "${GITHUB_EVENT_PATH:-}" ] && [ -f "$GITHUB_EVENT_PATH" ]; then
+      base_sha="$(python3 -c "import json, sys
+try:
+    with open(sys.argv[1], 'r', encoding='utf-8') as f:
+        data = json.load(f)
+    print(data.get('merge_group', {}).get('base_sha', '') or '')
+except Exception:
+    pass" "$GITHUB_EVENT_PATH" 2>/dev/null || true)"
+    fi
+
+    if [[ ! "$base_sha" =~ ^[0-9a-fA-F]{40}$ ]] || [ "$base_sha" = "$ZERO_SHA" ] || ! is_reachable_commit "$base_sha"; then
+      echo "::error:: merge_group base SHA is missing, invalid, or unavailable" >&2
+      exit 2
+    fi
+    echo "${base_sha}..HEAD"
     ;;
 
   push)

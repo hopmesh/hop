@@ -242,8 +242,34 @@ printf '{"before": "%s"}\n' "$ZERO_SHA" > "$EVENT_JSON"
 assert_range_eq "push-zero-from-event-json" "HEAD" \
   env GITHUB_EVENT_NAME=push GITHUB_EVENT_PATH="$EVENT_JSON" bash "$RANGE_SCRIPT"
 
+printf '{"merge_group": {"base_sha": "%s"}}\n' "$real_sha" > "$EVENT_JSON"
+assert_range_eq "merge-group-from-event-json" "$real_sha..HEAD" \
+  env GITHUB_EVENT_NAME=merge_group GITHUB_EVENT_PATH="$EVENT_JSON" bash "$RANGE_SCRIPT"
+
+for invalid_base in "" "$ZERO_SHA" "$UNREACHABLE_SHA" "${real_sha:0:12}"; do
+  printf '{"merge_group": {"base_sha": "%s"}}\n' "$invalid_base" > "$EVENT_JSON"
+  if (cd "$REPO_RANGE" && GITHUB_EVENT_NAME=merge_group GITHUB_EVENT_PATH="$EVENT_JSON" bash "$GUARD" --github-event >/dev/null 2>&1); then
+    fail=$((fail + 1))
+    echo "FAIL: merge group accepted invalid or unavailable base"
+  else
+    pass=$((pass + 1))
+    echo "ok: merge group rejects invalid or unavailable base"
+  fi
+done
+printf '{"merge_group": {"base_sha": "%s"}}\n' "$real_sha" > "$EVENT_JSON"
+
+git -C "$REPO_RANGE" commit --allow-empty -q -m "feat: bad${EMDASH}message"
+git -C "$REPO_RANGE" commit --allow-empty -q -m "feat: clean merge group head"
+if (cd "$REPO_RANGE" && GITHUB_EVENT_NAME=merge_group GITHUB_EVENT_PATH="$EVENT_JSON" bash "$GUARD" --github-event >/dev/null 2>&1); then
+  fail=$((fail + 1))
+  echo "FAIL: merge group missed an introduced banned commit behind its clean head"
+else
+  pass=$((pass + 1))
+  echo "ok: merge group rejects an introduced banned commit behind its clean head"
+fi
+
 # 6i. commit-message-guard.sh --github-event integration with fallback
-if (cd "$REPO_RANGE" && GITHUB_EVENT_NAME=push GITHUB_BEFORE_SHA="$ZERO_SHA" bash "$GUARD" --github-event >/dev/null 2>&1); then
+if (cd "$REPO_CLEAN" && GITHUB_EVENT_NAME=push GITHUB_BEFORE_SHA="$ZERO_SHA" bash "$GUARD" --github-event >/dev/null 2>&1); then
   pass=$((pass + 1))
 else
   fail=$((fail + 1))

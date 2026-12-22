@@ -18,6 +18,7 @@
 // CI actually runs, rather than silently doing nothing there.
 
 const { spawnSync } = require("node:child_process");
+const fs = require("node:fs");
 const path = require("node:path");
 
 const FLOORS = { line: 87.0, branch: 93.0, function: 63.0 };
@@ -25,7 +26,8 @@ const FLOORS = { line: 87.0, branch: 93.0, function: 63.0 };
 const pkg = path.resolve(__dirname, "..");
 const result = spawnSync(
   process.execPath,
-  ["--test", "--experimental-test-coverage", "test/base64.test.cjs", "test/node.test.cjs"],
+  ["--test", "--experimental-test-coverage", ...fs.readdirSync(path.join(pkg, "test"))
+    .filter((file) => file.endsWith(".test.cjs")).sort().map((file) => path.join("test", file))],
   { cwd: pkg, encoding: "utf8" }
 );
 

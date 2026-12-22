@@ -71,6 +71,52 @@ def parse_needs(block):
 
 blocks = job_blocks(ci_lines)
 errors = []
+def merge_group_enabled(lines):
+    # Recognize GitHub's block and flow event forms, rejecting unknown constructs.
+    on = [(i, m.group(1).strip()) for i, line in enumerate(lines)
+          if (m := re.match(r"""^['"]?on['"]?:\s*([^#]*)(?:#.*)?$""", line))]
+    if len(on) != 1:
+        return False
+    start, value = on[0]
+    if value:
+        if value.startswith("[") and value.endswith("]"):
+            return "merge_group" in [item.strip().strip("'\"") for item in value[1:-1].split(",")]
+        return value.strip("'\"") == "merge_group"
+    block = []
+    for line in lines[start + 1:]:
+        if line and not line[0].isspace() and not line.startswith("#"):
+            break
+        block.append(line)
+    entries = [(i, m.group(1).strip()) for i, line in enumerate(block)
+               if (m := re.match(r"""^  ['"]?merge_group['"]?:\s*([^#]*)(?:#.*)?$""", line))]
+    if len(entries) != 1:
+        return False
+    index, config = entries[0]
+    if config:
+        return config == "{}" or bool(re.fullmatch(
+            r"""\{\s*types:\s*\[\s*['"]?checks_requested['"]?\s*\]\s*\}""", config))
+    nested = []
+    for line in block[index + 1:]:
+        if re.match(r"^  \S", line):
+            break
+        nested.append(line)
+    types = [(i, m.group(1).strip()) for i, line in enumerate(nested)
+             if (m := re.match(r"""^    ['"]?types['"]?:\s*([^#]*)(?:#.*)?$""", line))]
+    if not types:
+        return not any(line.strip() and not line.lstrip().startswith("#") for line in nested)
+    if len(types) != 1:
+        return False
+    index, value = types[0]
+    if value.startswith("[") and value.endswith("]"):
+        return "checks_requested" in [item.strip().strip("'\"") for item in value[1:-1].split(",")]
+    if value:
+        return False
+    return any(re.match(r"""^      -\s*['"]?checks_requested['"]?\s*(?:#.*)?$""", line)
+               for line in nested[index + 1:])
+
+
+if not merge_group_enabled(ci_lines):
+    errors.append("ci.yml must trigger on merge_group checks_requested")
 if not blocks:
     errors.append(f"could not parse any jobs from {ci_path}")
 
