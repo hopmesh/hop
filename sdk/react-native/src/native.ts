@@ -7,7 +7,7 @@
 // depends only on the pure logic in node.ts, can be unit-tested under plain Node without the RN
 // runtime. The classic-bridge surface here also runs on the New Architecture via the interop layer.
 
-import { HopRelayPool } from "./types";
+import type { HopBearer, HopLoraRadio, HopRelayPool } from "./types";
 
 export interface NativeStatus {
   relayed: number;
@@ -43,11 +43,7 @@ export interface NativeHpsTopicInfo {
 /** The scalar-only form a complete native bearer snapshot takes across the RN bridge. */
 export interface NativeBearerSnapshot {
   revision: number;
-  states: {
-    ble: string;
-    lan: string;
-    relay: string;
-  };
+  states: Record<HopBearer, string>;
 }
 
 export interface HopNativeModule {
@@ -99,6 +95,8 @@ export interface HopNativeModule {
   // a complete snapshot.
   bearerSnapshot(handle: number): Promise<NativeBearerSnapshot>;
   setBearerEnabled(handle: number, bearer: string, enabled: boolean): Promise<NativeBearerSnapshot>;
+  loraRadios(handle: number, scanMs: number): Promise<HopLoraRadio[]>;
+  setLoraRadio(handle: number, id: string | null): Promise<NativeBearerSnapshot>;
 
   // ---- section 19 relay pool ----
   relayAdd(handle: number, url: string, configured: boolean): Promise<boolean>;

@@ -6,11 +6,15 @@ let package = Package(
     platforms: [.macOS(.v13)],
     dependencies: [
         .package(path: "../../drivers/apple/HopDriver"),
+        .package(path: "../../bearers/apple/HopBearerMeshtastic"),
     ],
     targets: [
         .executableTarget(
             name: "RnMacPeer",
-            dependencies: [.product(name: "HopDriver", package: "HopDriver")]
-        ),
+            dependencies: [
+                .product(name: "HopDriver", package: "HopDriver"),
+                .product(name: "HopBearerMeshtastic", package: "HopBearerMeshtastic"),
+            ]
+        )
     ]
 )

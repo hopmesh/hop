@@ -1115,7 +1115,7 @@ jobs:
 
       - name: Site consistency regression tests (CLAIM-012, BIZ-001..003, BIZ-005)
         shell: stoop sh {0}
-        run: node --test apps/web/site/test/site-consistency.test.mjs
+        run: node --test apps/web/site/test/site-consistency.test.mjs apps/web/site/test/relay-status.test.mjs
       - name: Self-test internal link check
         shell: stoop sh {0}
         run: node --test tools/check-web-links.test.mjs

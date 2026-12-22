@@ -76,9 +76,10 @@ node sdk/react-native/scripts/stage-native.mjs --platform android
 A signed release bundle can be staged with
 `node sdk/react-native/scripts/stage-native.mjs --bundle /path/to/native-bundle`.
 
-Then install and build:
+Then install and build from `apps/react-native/HopDemo`:
 
 ```sh
+(cd ../../../sdk/react-native && npm ci)
 npm ci
 (cd android && ./gradlew :app:assembleDebug)
 ```

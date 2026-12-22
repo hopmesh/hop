@@ -14,6 +14,7 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
 native_ts="$pkg/src/native.ts"
+types_ts="$pkg/src/types.ts"
 swift="$pkg/ios/HopMesh.swift"
 objc="$pkg/ios/HopMesh.m"
 kotlin="$pkg/android/src/main/java/sh/hopme/reactnative/HopMeshModule.kt"
@@ -22,6 +23,7 @@ sandbox() {
   work="$tmp/case-$1"
   mkdir -p "$work/$pkg/src" "$work/$pkg/ios" "$work/$pkg/android/src/main/java/sh/hopme/reactnative"
   cp "$root/$native_ts" "$work/$native_ts"
+  cp "$root/$types_ts" "$work/$types_ts"
   cp "$root/$swift"     "$work/$swift"
   cp "$root/$objc"      "$work/$objc"
   cp "$root/$kotlin"    "$work/$kotlin"
@@ -63,7 +65,7 @@ python3 - "$work/$objc" <<'PY'
 import re, sys
 p = sys.argv[1]
 t = open(p).read()
-t = re.sub(r"RCT_EXTERN_METHOD\(\s*setName:.*?\)\s*\n", "", t, count=1, flags=re.S)
+t = re.sub(r"RCT_EXTERN_METHOD\(\s*setName\s*:.*?rejecter\s*:\s*\(\s*RCTPromiseRejectBlock\s*\)\s*reject\s*\)", "", t, count=1, flags=re.S)
 open(p, "w").write(t)
 PY
 run_case drop-objc fail "missing from ios/HopMesh.m" "$work"
@@ -129,5 +131,80 @@ run_case emitter-off-android fail "missing from the Android module" "$work"
 work="$(sandbox missing-file)"
 rm "$work/$objc"
 run_case missing-file fail "missing bridge file" "$work"
+
+work="$(sandbox missing-lora)"
+python3 - "$work/$kotlin" <<'PY'
+import sys
+p = sys.argv[1]
+t = open(p).read()
+old = 'listOf("ble", "lan", "relay", "lora")'
+assert old in t
+open(p, "w").write(t.replace(old, 'listOf("ble", "lan", "relay")', 1))
+PY
+run_case missing-lora fail "HOP_BEARERS mismatch" "$work"
+echo "rn bridge lockstep missing-lora fixture rejected"
+
+work="$(sandbox inline-comment)"
+python3 - "$work/$objc" <<'PY'
+import sys
+p = sys.argv[1]
+t = open(p).read()
+old = 'RCT_EXTERN_METHOD(loraRadios:'
+assert old in t
+open(p, "w").write(t.replace(old, 'RCT_EXTERN_METHOD(/* ) */ loraRadios:', 1))
+PY
+run_case inline-comment pass "" "$work"
+echo "rn bridge lockstep inline-comment fixture passed"
+
+work="$(sandbox commented-lora)"
+python3 - "$work/$kotlin" <<'PY'
+import sys
+p = sys.argv[1]
+t = open(p).read()
+old = 'listOf("ble", "lan", "relay", "lora")'
+assert old in t
+open(p, "w").write(t.replace(old, 'listOf("ble", "lan", "relay" /*, "lora" */)', 1))
+PY
+run_case commented-lora fail "HOP_BEARERS mismatch" "$work"
+echo "rn bridge lockstep commented-lora fixture rejected"
+
+work="$(sandbox commented-constructor)"
+python3 - "$work/$swift" <<'PY'
+import sys
+p = sys.argv[1]
+t = open(p).read()
+old = 'self.lora = MeshtasticBearer(myId: transportId)'
+assert old in t
+open(p, "w").write(t.replace(old, '// ' + old, 1))
+PY
+run_case commented-constructor fail "MeshtasticBearer is not constructed" "$work"
+echo "rn bridge lockstep commented-constructor fixture rejected"
+
+# The selector agrees and one argument type does not. This is the shape the LoRa scan shipped in
+# before review: HopMesh.m said NSInteger for a Swift Double.
+work="$(sandbox argument-type)"
+python3 - "$work/$objc" <<'PY'
+import sys
+p = sys.argv[1]
+t = open(p).read()
+old = 'scanMs:(double)scanMs'
+assert t.count(old) == 1
+open(p, "w").write(t.replace(old, 'scanMs:(NSInteger)scanMs', 1))
+PY
+run_case argument-type fail "loraRadios: argument 2 is (NSInteger) in ios/HopMesh.m but Double in ios/HopMesh.swift" "$work"
+echo "rn bridge lockstep argument-type fixture rejected"
+
+# A type the table does not know is reported, not waved through.
+work="$(sandbox unknown-argument-type)"
+python3 - "$work/$objc" <<'PY'
+import sys
+p = sys.argv[1]
+t = open(p).read()
+old = 'scanMs:(double)scanMs'
+assert t.count(old) == 1
+open(p, "w").write(t.replace(old, 'scanMs:(float)scanMs', 1))
+PY
+run_case unknown-argument-type fail "loraRadios: argument 2 is (float) in ios/HopMesh.m but Double in ios/HopMesh.swift" "$work"
+echo "rn bridge lockstep unknown-argument-type fixture rejected"
 
 echo "rn bridge lockstep guard tests passed"

@@ -8,6 +8,7 @@ const {AppRegistry, Text, View} = require(pathPrefix + 'react-native');
 const {
   Hop,
   bytesToUtf8,
+  HOP_BEARERS,
 } = require(pathPrefix + '@hop-mesh/react-native');
 
 const APP_SECRET = new Uint8Array(32).fill(0x48);
@@ -23,12 +24,13 @@ function log(message) {
 }
 
 async function startProof() {
+  let node;
   try {
     const bearer = global.__RN_PROOF_BEARER__;
-    if (bearer !== 'ble' && bearer !== 'lan') {
+    if (!['ble', 'lan', 'lora'].includes(bearer)) {
       throw new Error(`invalid injected bearer ${String(bearer)}`);
     }
-    const node = await Hop.open({dbPath: DB_PATH, appSecret: APP_SECRET});
+    node = await Hop.open({dbPath: DB_PATH, appSecret: APP_SECRET});
     if (node == null) {
       throw new Error(`could not open ${DB_PATH}`);
     }
@@ -39,8 +41,19 @@ async function startProof() {
       displayLine = `received ${body}`;
     });
     await node.setName(`RN Pixel ${bearer.toUpperCase()} proof`);
-    await node.setBearerEnabled('ble', bearer === 'ble');
-    await node.setBearerEnabled('lan', bearer === 'lan');
+    for (const name of HOP_BEARERS) {
+      await node.setBearerEnabled(name, name === bearer && name !== 'lora');
+    }
+    if (bearer === 'lora') {
+      const radios = await node.loraRadios(8000);
+      const bonded = radios.filter(radio => radio.bonded);
+      if (bonded.length !== 1) {
+        log(`lora-radios ${JSON.stringify(radios)}`);
+        await node.close();
+        return;
+      }
+      await node.setLoraRadio(bonded[0].id);
+    }
     await node.publishPrekey();
     await node.start(100);
     const address = await node.address();
@@ -53,13 +66,16 @@ async function startProof() {
         const current = await node.bearerSnapshot();
         const elapsedMs = Math.floor(performance.now() - started);
         log(`snapshot bearer=${bearer} elapsedMs=${elapsedMs} states=${JSON.stringify(current.states)}`);
-        if (elapsedMs < 120000) setTimeout(reportSnapshot, 2000);
+        if (elapsedMs < (bearer === 'lora' ? 660000 : 120000)) setTimeout(reportSnapshot, 2000);
       } catch (error) {
         log(`snapshot-error bearer=${bearer} error=${String(error)}`);
       }
     };
     setTimeout(reportSnapshot, 2000);
   } catch (error) {
+    if (node != null) {
+      try { await node.close(); } catch (closeError) { log(`close-error error=${String(closeError)}`); }
+    }
     displayLine = `fatal ${String(error)}`;
     log(`fatal error=${String(error)}`);
   }
