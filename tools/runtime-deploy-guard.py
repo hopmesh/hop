@@ -253,6 +253,7 @@ def check(root: Path) -> list[str]:
     if names.index(ORDER) != names.index(APPLY) - 1:
         errors.append("runtime order check must immediately precede apply")
     for required in (
+        'set -euo pipefail',
         'git fetch --no-tags --quiet origin refs/heads/main',
         'git", "merge-base", "--is-ancestor"',
         'git", "cat-file", "-e"',

@@ -78,10 +78,13 @@ expect("price version lookup uses gcloud", "gcloud secrets versions list hop-bil
 
 expect("canonical ancestry required", 'git merge-base --is-ancestor "$DEPLOY_SHA" FETCH_HEAD', 'true')
 expect("canonical fetch required", 'git fetch --no-tags --quiet origin refs/heads/main', 'true', first=True)
+expect("live reader must occur once", "      - name: Read live runtime commits\n", "      - name: Read live runtime commits\n        run: true\n      - name: Read live runtime commits\n")
+expect("order check must occur once", "      - name: Refuse an out-of-order apply\n", "      - name: Refuse an out-of-order apply\n        run: true\n      - name: Refuse an out-of-order apply\n")
 expect("live reader requires apply condition", "      - name: Read live runtime commits\n        if: env.DEPLOY_OPERATION == 'apply'\n", "      - name: Read live runtime commits\n")
 expect("live reader cannot tolerate failure", "      - name: Read live runtime commits\n", "      - name: Read live runtime commits\n        continue-on-error: true\n")
 expect("order check cannot tolerate failure", "      - name: Refuse an out-of-order apply\n", "      - name: Refuse an out-of-order apply\n        continue-on-error: true\n")
 expect("order check must use public checkout", "      - name: Refuse an out-of-order apply\n        if: env.DEPLOY_OPERATION == 'apply'\n        working-directory: public\n", "      - name: Refuse an out-of-order apply\n        if: env.DEPLOY_OPERATION == 'apply'\n        working-directory: .\n")
+expect("order check requires strict shell", "      - name: Refuse an out-of-order apply\n        if: env.DEPLOY_OPERATION == 'apply'\n        working-directory: public\n        run: |\n          set -euo pipefail", "      - name: Refuse an out-of-order apply\n        if: env.DEPLOY_OPERATION == 'apply'\n        working-directory: public\n        run: |\n          true")
 expect("live reader requires authentication", "      - name: Read live runtime commits\n        if: env.DEPLOY_OPERATION == 'apply'\n        env:\n          ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}\n", "      - name: Read live runtime commits\n        if: env.DEPLOY_OPERATION == 'apply'\n")
 expect("live reader requires urllib request", "urllib.request.Request(", "make_request(", first=True)
 expect("live reader spans all regions", "locations/-/services", "locations/us-central1/services", first=True)
