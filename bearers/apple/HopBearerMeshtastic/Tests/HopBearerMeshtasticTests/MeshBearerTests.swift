@@ -68,6 +68,7 @@ final class MeshBearerTests: XCTestCase {
 
     func testLearnsMyNodeNum() {
         let (bearer, radio, _) = makeBearer()
+        radio.fireConnect()
         radio.deliverMyNodeNum(99)
         XCTAssertEqual(bearer.testMyNodeNum, 99)
     }

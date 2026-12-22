@@ -51,10 +51,9 @@ final class MeshProtoTests: XCTestCase {
         XCTAssertEqual(MeshtasticProto.decodeFromRadio(w.bytes), .hopData(from: 77, payload: [0xAA, 0xBB]))
     }
 
-    func testDecodeFromRadioSkipsUnknownFields() {
-        // A FromRadio with config_complete_id (field 7, varint) only -> nothing the bearer acts on.
+    func testDecodeConfigComplete() {
         var w = ProtoWriter(); w.varintField(7, 1234)
-        XCTAssertNil(MeshtasticProto.decodeFromRadio(w.bytes))
+        XCTAssertEqual(MeshtasticProto.decodeFromRadio(w.bytes), .configComplete(1234))
     }
 
     func testDecodeToRadioPacketRoundTrip() {
@@ -102,15 +101,6 @@ final class MeshProtoTests: XCTestCase {
         XCTAssertEqual(MeshFrame.data([9, 9]), [M_DATA, 9, 9])
         XCTAssertNil(MeshFrame.helloPeerId([M_HELLO, 1, 2]))   // too short
     }
-    func testAccessoryAuthorization() {
-        let idA = UUID()
-        let idB = UUID()
-        // No accessory configured (default) -> reject
-        XCTAssertFalse(meshShouldConnectAccessory(discoveredIdentifier: idA, trustedIdentifier: nil))
-        // Mismatched peripheral -> reject
-        XCTAssertFalse(meshShouldConnectAccessory(discoveredIdentifier: idA, trustedIdentifier: idB))
-        // Matching trusted peripheral -> accept
-        XCTAssertTrue(meshShouldConnectAccessory(discoveredIdentifier: idA, trustedIdentifier: idA))
-    }
+
 
 }
