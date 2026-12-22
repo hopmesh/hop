@@ -92,6 +92,24 @@ expect "$TMP/android_dep_drift" fail "android_sdk_dep_names_a_version_the_sdk_do
 lay_down_android "$TMP/android_dep_absent" "0.2.4" "" "0.2.0"
 expect "$TMP/android_dep_absent" fail "android_sdk_dep_missing_entirely"
 
+# Exact mode catches patch drift while retaining normal mode's patch flexibility.
+lay_down "$TMP/exact_ok" "0.2.0" "0.2.0" "0.2.0" "0.2.0"
+if bash "$TMP/exact_ok/tools/version-align-guard.sh" --exact >/dev/null 2>&1; then
+  pass=$((pass + 1)); echo "ok   [exact_match]: guard passed"
+else
+  fail=$((fail + 1)); echo "FAIL [exact_match]: guard rejected aligned versions"
+fi
+if bash "$TMP/ok/tools/version-align-guard.sh" --exact >/dev/null 2>&1; then
+  fail=$((fail + 1)); echo "FAIL [exact_patch_drift]: guard accepted patch drift"
+else
+  pass=$((pass + 1)); echo "ok   [exact_patch_drift]: guard rejected patch drift"
+fi
+if bash "$TMP/exact_ok/tools/version-align-guard.sh" --unknown >/dev/null 2>&1; then
+  fail=$((fail + 1)); echo "FAIL [invalid_mode]: guard accepted an unknown option"
+else
+  pass=$((pass + 1)); echo "ok   [invalid_mode]: guard rejected an unknown option"
+fi
+
 echo
 if [ "$fail" -eq 0 ]; then
   echo "version-align-guard.test: all $pass cases passed"

@@ -10,6 +10,16 @@
 # versioned by their release TAG; the per-repo release workflow checks that tag against this same anchor
 # at publish time, so there is nothing to read here for them.
 set -uo pipefail
+exact=false
+case "${1:-}" in
+  "") ;;
+  --exact) exact=true ;;
+  *) echo "usage: $0 [--exact]" >&2; exit 2 ;;
+esac
+if [ "$#" -gt 1 ]; then
+  echo "usage: $0 [--exact]" >&2
+  exit 2
+fi
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT" || exit 1
 
@@ -33,7 +43,10 @@ check() {  # LABEL VERSION
   local label="$1" v="$2"
   [ -z "$v" ] && return 0   # no in-tree version -> tag-versioned, checked by the release workflow
   local mm="${v%.*}"
-  if [ "$mm" != "$anchor_mm" ]; then
+  if $exact && [ "$v" != "$anchor" ]; then
+    echo "version-align-guard: DRIFT $label is $v (anchor is $anchor)" >&2
+    fail=1
+  elif [ "$mm" != "$anchor_mm" ]; then
     echo "version-align-guard: DRIFT $label is $v (major.minor $mm, anchor is $anchor_mm) - a major/minor bump must move every package together" >&2
     fail=1
   fi
@@ -88,7 +101,11 @@ if [ -n "$sdk_android" ] && [ -z "$bearer_sdk_dep" ]; then
 fi
 
 if [ "$fail" -ne 0 ]; then
-  echo "version-align-guard: FAIL (a package's major.minor drifted from the anchor $anchor_mm)" >&2
+  echo "version-align-guard: FAIL (a declared version drifted from the anchor $anchor)" >&2
   exit 1
 fi
-echo "version-align-guard: OK (every declared SDK version tracks the anchor major.minor $anchor_mm; patch may differ)"
+if $exact; then
+  echo "version-align-guard: OK (every declared version matches $anchor)"
+else
+  echo "version-align-guard: OK (every declared SDK version tracks the anchor major.minor $anchor_mm; patch may differ)"
+fi
