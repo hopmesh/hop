@@ -15,10 +15,13 @@ private final class LoopbackBearer: Bearer {
     weak var partner: LoopbackBearer?
     private let isDialer: Bool
     private let myPeerId: Data
+    let preauthDeadlineMs: UInt64
     private let linkId: LinkId = 1
     private(set) var closed = 0
     private(set) var authenticatedCount = 0
-    init(isDialer: Bool, peerId: Data) { self.isDialer = isDialer; self.myPeerId = peerId }
+    init(isDialer: Bool, peerId: Data, preauthDeadlineMs: UInt64 = 10_000) {
+        self.isDialer = isDialer; self.myPeerId = peerId; self.preauthDeadlineMs = preauthDeadlineMs
+    }
     func start() { sink?.linkUp(linkId, role: isDialer ? .dialer : .acceptor, peerId: partner?.myPeerId ?? Data()) }
     func stop() { sink?.linkDown(linkId) }
     func send(_ bytes: Data, on link: LinkId) { partner?.deliver(bytes) }
@@ -126,6 +129,7 @@ final class HopRuntimeTests: XCTestCase {
         let a = LoopbackBearer(isDialer: true, peerId: Data())
         let b = LoopbackBearer(isDialer: false, peerId: Data())
         let pending = LoopbackBearer(isDialer: true, peerId: Data())
+        let slow = LoopbackBearer(isDialer: true, peerId: Data(), preauthDeadlineMs: 20_000)
         a.partner = b
         b.partner = a
         let rtA = HopRuntime(node: nodeA)
@@ -152,17 +156,21 @@ final class HopRuntimeTests: XCTestCase {
         XCTAssertEqual(a.authenticatedCount, 1)
         XCTAssertEqual(b.authenticatedCount, 1)
 
-        rtA.register(pending)
-        pending.start()
+        rtA.register(pending); rtA.register(slow)
+        pending.start(); slow.start()
         XCTAssertFalse(nodeA.isLinkUp(1_000_001))
         now = UInt64(Date().timeIntervalSince1970 * 1000) + 10_001
         rtA.tick(nowMs: now)
         rtB.tick(nowMs: now)
         XCTAssertEqual(a.closed, 0)
         XCTAssertEqual(pending.closed, 1)
+        XCTAssertEqual(slow.closed, 0)
         XCTAssertEqual(rtA.bearers.securedTransports(), ["LOOP": 1])
         XCTAssertNil(rtA.bearers.transportName(of: 1_000_001))
 
+        now += 10_000
+        rtA.tick(nowMs: now)
+        XCTAssertEqual(slow.closed, 1)
         nodeA.linkDown(1_000_000)
         rtA.tick(nowMs: now + 1)
         XCTAssertEqual(a.closed, 1)

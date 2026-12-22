@@ -15,7 +15,7 @@ import kotlin.test.assertTrue
 class HopRuntimeIntegrationTest {
 
     /** A trivial in-memory bearer: links up with a fixed partner; send hands bytes straight to it. */
-    private class LoopbackBearer(private val dialer: Boolean) : Bearer {
+    private class LoopbackBearer(private val dialer: Boolean, override val preauthDeadlineMs: Long = 10_000) : Bearer {
         override var sink: LinkSink? = null
         override val transportName = "LOOP"
         var partner: LoopbackBearer? = null
@@ -34,6 +34,7 @@ class HopRuntimeIntegrationTest {
         val a = LoopbackBearer(true)
         val b = LoopbackBearer(false)
         val pending = LoopbackBearer(true)
+        val slow = LoopbackBearer(true, 20_000)
         a.partner = b; b.partner = a
         val rtA = HopRuntime(HopNode.ephemeral())
         val rtB = HopRuntime(HopNode.ephemeral())
@@ -51,16 +52,20 @@ class HopRuntimeIntegrationTest {
             assertEquals(1, a.authenticated)
             assertEquals(1, b.authenticated)
 
-            rtA.register(pending)
-            pending.start()
+            rtA.register(pending); rtA.register(slow)
+            pending.start(); slow.start()
             assertFalse(rtA.node.isLinkUp(1_000_001))
             now = System.currentTimeMillis() + 10_001
             rtA.tick(now); rtB.tick(now)
             assertEquals(0, a.closed)
             assertEquals(1, pending.closed)
+            assertEquals(0, slow.closed)
             assertEquals(mapOf("LOOP" to 1), rtA.bearers.securedTransports())
             assertEquals(null, rtA.bearers.transportNameOf(1_000_001))
 
+            now += 10_000
+            rtA.tick(now)
+            assertEquals(1, slow.closed)
             rtA.node.linkDown(1_000_000)
             rtA.tick(now + 1)
             assertEquals(1, a.closed)
