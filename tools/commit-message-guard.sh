@@ -60,7 +60,7 @@ ENCODED_DASH_REGEX='&mdash;|&ndash;|&#0*(821[0123]|8722);?|&#x0*(201[2345]|2212)
 RANGE=""
 if [ "${1:-}" = "--github-event" ]; then
   if [ -f "$HERE/commit-message-guard-range.sh" ]; then
-    RANGE="$(bash "$HERE/commit-message-guard-range.sh")"
+    RANGE="$(bash "$HERE/commit-message-guard-range.sh")" || exit $?
   else
     echo "::error::commit-message-guard: missing $HERE/commit-message-guard-range.sh" >&2
     exit 2

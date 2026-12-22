@@ -14,6 +14,7 @@ on:
   workflow_run:
     workflows: [CI]
     types: [completed]
+    branches: [main]
   workflow_dispatch:
     inputs:
       operation:
@@ -29,10 +30,6 @@ on:
 permissions:
   contents: read
   id-token: write
-
-concurrency:
-  group: hop-runtime-deploy
-  cancel-in-progress: false
 
 jobs:
   validate:
@@ -81,6 +78,9 @@ jobs:
   deploy:
     name: Deploy runtime from canonical hop main
     needs: validate
+    concurrency:
+      group: hop-runtime-deploy
+      cancel-in-progress: false
     if: >-
       (github.event_name == 'workflow_run' &&
        github.event.workflow_run.conclusion == 'success' &&

@@ -328,6 +328,46 @@ if ! grep -q "gh pr merge --disable-auto" "$workflow"; then
   exit 1
 fi
 
+# Exercise the workflow's refusal against queued and unqueued PRs, including a dequeue failure.
+python3 - "$workflow" <<'PY'
+import os, pathlib, re, subprocess, sys, tempfile
+
+text = pathlib.Path(sys.argv[1]).read_text()
+match = re.search(r"(?m)^      - name: Disable auto-merge on hold[^\n]*\n(?:[^\n]*\n)*?        run: \|\n((?:          [^\n]*\n|[ \t]*\n)+)", text)
+if not match:
+    raise SystemExit("refusal step missing")
+script = "\n".join(line[10:] for line in match.group(1).splitlines())
+with tempfile.TemporaryDirectory() as directory:
+    root = pathlib.Path(directory)
+    gh = root / "gh"
+    gh.write_text("""#!/usr/bin/env bash
+set -eu
+printf '%s\\n' "$*" >> "$CALLS"
+case "$*" in
+  *'query($id:'*) printf '%s\\n' "$QUEUED" ;;
+  *dequeuePullRequest*) [ "$FAIL_DEQUEUE" != 1 ] ;;
+esac
+""")
+    gh.chmod(0o755)
+    for queued, failure in (("true", "0"), ("false", "0"), ("true", "1")):
+        calls = root / f"calls-{queued}-{failure}"
+        env = dict(os.environ, PATH=str(root) + os.pathsep + os.environ["PATH"],
+                   CALLS=str(calls), QUEUED=queued, FAIL_DEQUEUE=failure,
+                   PR_ID="PR_test", PR_URL="https://example.invalid/pull/1")
+        result = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True)
+        commands = calls.read_text()
+        if queued == "true" and "dequeuePullRequest" not in commands:
+            raise SystemExit("queued PR was not dequeued")
+        if queued == "false" and "dequeuePullRequest" in commands:
+            raise SystemExit("unqueued PR was dequeued")
+        if failure == "1":
+            if result.returncode == 0 or "--disable-auto" in commands:
+                raise SystemExit("dequeue failure did not stop the step")
+        elif result.returncode != 0 or "--disable-auto" not in commands:
+            raise SystemExit(f"refusal did not disable auto-merge: {result.stderr!r} {commands!r}")
+print("ok: refusal dequeues queued PRs and fails closed on dequeue failure")
+PY
+
 # 33. _fetch_pr_data fail-closed on gh CLI error (PROC-012)
 test_case_env "fetch_pr_data_cli_error" \
   "fix: clean title" \
