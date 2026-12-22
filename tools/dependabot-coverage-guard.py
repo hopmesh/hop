@@ -88,6 +88,11 @@ MANUAL_UPDATE_ALLOWLIST = {
         "Internal SwiftPM device-proof peer referencing local path dependencies only; "
         "external packages are governed by sdk/apple/Package.swift and it ships nowhere"
     ),
+    "sdk/go/acceptance": (
+        "Acceptance harness whose only requirement is the Go SDK under test at a placeholder "
+        "version; sdk/go/acceptance/run.sh rewrites it on every run to the in-tree SDK or to "
+        "the release tag being accepted, so an updater has nothing to bump"
+    ),
 }
 
 MANIFEST_FILENAMES = {
