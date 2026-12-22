@@ -218,7 +218,7 @@ For each leg, save the timestamps and all of these records:
 
 - `RNPROOF ready bearer=<bearer> ...` shows the selected bearer enabled and the others disabled.
 - `RNPROOF snapshot bearer=<bearer> elapsedMs=<milliseconds> states=...` shows the selected bearer
-  as `active` at elapsed 10000 ms or later. Snapshots run every two seconds for about 40 seconds from
+  as `active` at elapsed 10000 ms or later. Snapshots run every two seconds for about 120 seconds from
   receiver readiness.
 - `RNMAC hold bearer=<bearer> elapsed=<seconds> active=...` shows a nonzero count for `BT` or `LAN`
   throughout the 15-second interval, including a final line with `elapsed=15` or greater. A zero count

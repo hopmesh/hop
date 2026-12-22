@@ -53,7 +53,7 @@ async function startProof() {
         const current = await node.bearerSnapshot();
         const elapsedMs = Math.floor(performance.now() - started);
         log(`snapshot bearer=${bearer} elapsedMs=${elapsedMs} states=${JSON.stringify(current.states)}`);
-        if (elapsedMs < 40000) setTimeout(reportSnapshot, 2000);
+        if (elapsedMs < 120000) setTimeout(reportSnapshot, 2000);
       } catch (error) {
         log(`snapshot-error bearer=${bearer} error=${String(error)}`);
       }
