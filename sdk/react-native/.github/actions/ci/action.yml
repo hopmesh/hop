@@ -81,7 +81,7 @@ runs:
       run: |
         set -euo pipefail
         gradle_file="android/build.gradle"
-        if grep -nE 'sh\.hopme[.:]' "$gradle_file"; then
+        if grep -nE 'sh\.hopme(\.bearers)?:' "$gradle_file"; then
           echo "::error::Hop native dependencies must be staged sources, not Maven coordinates"
           exit 1
         fi
