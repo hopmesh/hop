@@ -120,7 +120,7 @@ expect("runtime readback requires planned services", 'missing = sorted((required
 expect("probe waits for the relay identity", 'raise SystemExit(0 if values == ["hop-relayd"] else 1)', 'raise SystemExit(0)')
 expect("probe identity wait cannot be skipped", 'if [ "$status" = 200 ] && python3 - "$identity"', 'if true || python3 - "$identity"')
 expect("probe cannot tolerate failure", "      - name: Probe public runtime entry points\n", "      - name: Probe public runtime entry points\n        continue-on-error: true\n")
-expect("probe waits out a listener swap", '[ "$attempt" -lt 60 ] || { echo "::error::$url did not answer"; exit 1; }', "break")
+expect("probe waits out a listener swap", '[ "$attempt" -lt 60 ] || { echo "::error::$entry did not answer"; exit 1; }', "break")
 expect("runtime readback pagination required", 'page = data.get("nextPageToken")', 'page = None', last=True)
 expect("switch exemptions reject replacement", 'actions == ("delete",) and address in deletes', 'address in deletes')
 expect("switch must match the plan", 'not (planned is (target == "true") or planned == target)', 'False')
