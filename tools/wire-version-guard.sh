@@ -187,6 +187,14 @@ fi
 STAMP_CHANGED=false
 [ "$BASE_STAMP" = "$HEAD_STAMP" ] || STAMP_CHANGED=true
 
+# Regeneration must test the requested head, not a different checkout or a dirty worktree.
+if [ "$RETIRED_COUNT" -gt 0 ] || { [ "$BASE_VERSION" = "$HEAD_VERSION" ] && [ "$SOURCE_CHANGED" = true ]; }; then
+  [ "$(git rev-parse HEAD)" = "$HEAD_COMMIT" ] ||
+    fail "cannot regenerate corpus: checked-out HEAD differs from requested head"
+  [ -z "$(git status --porcelain)" ] ||
+    fail "cannot regenerate corpus from a dirty worktree"
+fi
+
 # A retirement is only ever a wire-NEUTRAL refactor: the watched code moved to another file. If
 # any wire byte actually moved, the regenerated corpus differs (CI rebuilds it from live code and
 # byte-compares), so demanding an unchanged corpus makes "I moved it" checkable rather than

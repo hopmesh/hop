@@ -256,7 +256,9 @@ commit_fixture "$repo" narrowed
 base="$(git -C "$repo" rev-parse HEAD)"
 printf 'wire-emit-v8-reordered-variants\n' > "$repo/core/hop-core/src/wire_emit.rs"
 commit_fixture "$repo" wire-emit-drift
+CORPUS_VERIFY=false
 expect_fail "declared wire_emit.rs drift without bump is still caught" "$repo" "$base"
+CORPUS_VERIFY=true
 
 repo="$(base_v8_fixture narrowed-bundle-drift)"
 printf 'wire-emit-v8\n' > "$repo/core/hop-core/src/wire_emit.rs"
@@ -267,7 +269,9 @@ write_version "$repo" 8
 printf 'pub const BUNDLE_VERSION: u8 = 8;\nstruct Inner { b: u8, a: u8 }\n' \
   > "$repo/core/hop-core/src/bundle.rs"
 commit_fixture "$repo" bundle-field-reorder
+CORPUS_VERIFY=false
 expect_fail "field reorder in declared bundle.rs is still caught" "$repo" "$base"
+CORPUS_VERIFY=true
 
 # The retirement escape hatch cannot be used to smuggle a wire change through.
 repo="$(base_v8_fixture retire-without-record)"
@@ -350,7 +354,9 @@ commit_fixture "$repo" widen
 base="$(git -C "$repo" rev-parse HEAD)"
 printf 'another-wire-drift\n' > "$repo/core/hop-core/src/wire_extra.rs"
 commit_fixture "$repo" drift
+CORPUS_VERIFY=false
 expect_fail "a newly declared path is watched from then on" "$repo" "$base"
+CORPUS_VERIFY=true
 
 # --- a SECOND narrowing, on top of one already in the manifest ------------------------------
 # The access.rs -> wire_stamp.rs split made the manifest carry two retirement records at once, and

@@ -968,6 +968,10 @@ fn compute_vaccine_id(token: &[u8; 32]) -> BundleId {
 }
 
 #[cfg(test)]
+#[path = "wire_overlap_tests.rs"]
+mod wire_overlap_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use proptest::prelude::*;
