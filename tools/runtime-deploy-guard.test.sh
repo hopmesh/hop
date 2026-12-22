@@ -166,6 +166,11 @@ for field in ("previous_address", "deposed"):
     custom_plan_case(f"{field} delete rejected", make_plan("true", [], [change]), "true", False)
 imported = {"address": on_deletes[0], "change": {"actions": ["create"], "importing": {"id": "other"}}}
 custom_plan_case("import into exempt address rejected", make_plan("true", [], [imported]), "true", False)
+custom_plan_case("import into opposite switch address rejected", make_plan("false", [], [imported]), "false", False)
+region_import = {"address": 'google_cloud_run_v2_service.relay["us-central1"]',
+                 "type": "google_cloud_run_v2_service", "name": "relay", "index": "us-central1",
+                 "change": {"actions": ["create"], "importing": {"id": "other"}}}
+custom_plan_case("import into new regional switch address rejected", make_plan("true", [], [region_import]), "true", False)
 plan = make_plan("true", [], [])
 plan["variables"]["relays_enabled"]["value"] = False
 custom_plan_case("plan switch mismatch rejected", plan, "true", False)

@@ -390,7 +390,7 @@ jobs:
           import json, os, sys
           data = json.load(open(sys.argv[1], encoding="utf-8"))
           allowed = {(), ("no-op",), ("read",), ("create",), ("update",)}
-          prior = data.get("prior_state", {}).get("values", {}).get("root_module", {}).get("resources", [])
+          prior = (data.get("prior_state") or {}).get("values", {}).get("root_module", {}).get("resources", [])
           addresses = {resource.get("address") for resource in prior}
           target = os.environ["RELAYS_ENABLED"]
           if target not in ("true", "false") or data.get("variables", {}).get("relays_enabled", {}).get("value") is not (target == "true"):
@@ -434,6 +434,28 @@ jobs:
                   ):
                       deletes.add(f"{name}[{key}]")
           changes = data.get("resource_changes", [])
+          protected = deletes | {
+              "google_compute_url_map.off[0]", "google_compute_target_https_proxy.off[0]",
+              "google_compute_global_forwarding_rule.off_https[0]",
+              "google_compute_global_forwarding_rule.off_https_v6[0]",
+              *(f"{name}[0]" for name in (
+                  "google_compute_backend_service.relay", "google_compute_url_map.relay",
+                  "google_compute_target_https_proxy.relay", "google_compute_global_forwarding_rule.https",
+                  "google_compute_global_forwarding_rule.https_v6", "google_logging_project_sink.relay",
+                  "google_logging_project_exclusion.relay_from_default", "google_logging_metric.relay_failed",
+                  "google_logging_metric.relay_restart",
+              )),
+          }
+          region_types = {
+              ("google_cloud_run_v2_service", "relay"),
+              ("google_compute_region_network_endpoint_group", "relay"),
+              ("google_compute_backend_service", "relay_region"),
+          }
+          for item in changes:
+              kind = (item.get("type"), item.get("name"))
+              index = item.get("index")
+              if kind in region_types and isinstance(index, str):
+                  protected.add(f'{kind[0]}.{kind[1]}[{json.dumps(index, ensure_ascii=False)}]')
           alert_addresses = {
               "google_monitoring_notification_channel.email[0]",
               "google_monitoring_alert_policy.relay_failed[0]",
@@ -460,7 +482,7 @@ jobs:
               address = change.get("address")
               detail = change.get("change", {})
               actions = tuple(detail.get("actions", []))
-              if address in deletes and ("importing" in detail or "importing" in change):
+              if address in protected and ("importing" in detail or "importing" in change):
                   bad.append((address, actions))
               elif actions not in allowed and not (
                   actions == ("delete",) and address in deletes
