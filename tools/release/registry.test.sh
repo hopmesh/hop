@@ -61,6 +61,18 @@ except reg.RegistryError:
 else:
     raise AssertionError("failed lookup treated as an absent version")
 
+# A partially published crates release resumes with only missing crates, in dependency order.
+old_exists, old_context, old_pending = reg.exists, reg.check_context, reg.publish_pending
+picked = []
+reg.exists = lambda registry, value, crate=None: crate == "hop-mesh-core"
+reg.check_context = lambda value: None
+reg.publish_pending = lambda registry, value, directory, pending: picked.extend(pending)
+try:
+    reg.publish("crates", version, "/unused")
+finally:
+    reg.exists, reg.check_context, reg.publish_pending = old_exists, old_context, old_pending
+assert picked == ["hop-mesh-store-sqlite", "hop-mesh-store-firestore"], picked
+
 # The crates exchange sends its OIDC assertion on stdin, never in argv.
 original_run = reg.subprocess.run
 original_oidc = reg.oidc

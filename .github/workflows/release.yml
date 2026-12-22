@@ -464,4 +464,4 @@ jobs:
         run: |
           set -euo pipefail
           cargo build -p hop-relayd --locked
-          bash sdk/go/acceptance/run.sh --version "v$VERSION" --relay-bin "$PWD/target/debug/hop-relayd" --bundle "$RUNNER_TEMP/native-bundle" --source-sha "$SOURCE_SHA"
+          bash sdk/go/acceptance/run.sh --version "v$VERSION" --relay-bin "$PWD/target/debug/hop-relayd"

@@ -58,6 +58,9 @@ repo-integrity-guard.sh    fails if a critical file (LICENSE, load-bearing docs,
                            FSL used to sit on core/, which taxed every SDK (they all bind libhop, so a
                            legal review hit FSL anyway) while leaving hop-relayd permissive. Its
                            self-test pins the revert as a failing case.
+executable-reference-guard.py checks pinned executable inputs and release publication authority,
+                           including each registry builder, verified artifact, and CI authorization.
+                           Self-test: executable-reference-guard.test.sh.
 workflow-if-guard.py       fails if any workflow `if:` kept a literal newline inside its `${{ }}`. A
                            folded scalar whose continuation lines are indented FURTHER than the first
                            preserves them literally instead of folding to spaces, so the expression
@@ -102,7 +105,12 @@ release/                    plan.py resolves every configured component version.
                             coordinated release literals and lockfiles; --dry-run reports changes without
                             writing them. publish.py verifies canonical CI and the signed native bundle,
                             matches mirror trees, and publishes the mirrors before the canonical tag.
-                            Self-tests: release/release.test.sh and release/set-version.test.sh.
+                            authorize-registry.py binds a protected version tag to main and a native run.
+                            registry.py checks version existence and publishes verified registry artifacts
+                            using workload identity; verify-registries.sh installs published packages.
+                            Self-tests: release/release.test.sh, release/set-version.test.sh,
+                            release/authorize-registry.test.sh, release/registry.test.sh,
+                            release/registry-workflow.test.sh, and release/verify-registries.test.sh.
 release/check-mirror-secrets.py is the legacy mirror release audit; mirror-side release workflows
                             are retired and it is not used by the canonical release rail.
                             Self-test: release/check-mirror-secrets.test.sh.

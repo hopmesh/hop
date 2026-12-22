@@ -3,7 +3,7 @@
 set -euo pipefail
 version="${1:-}"
 [ -n "$version" ] || { echo 'usage: verify-registries.sh VERSION [--dry-run]' >&2; exit 2; }
-case "$version" in *[!0-9.]*|'') echo 'invalid version' >&2; exit 2 ;; esac
+[[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || { echo 'invalid version' >&2; exit 2; }
 if [ "${2:-}" = --dry-run ] && [ "$#" -eq 2 ]; then
   echo "would install npm, PyPI, RubyGems, Hex, pub.dev and crates.io packages at $version"
   exit 0

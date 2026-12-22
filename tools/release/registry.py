@@ -171,6 +171,7 @@ def publish_pending(registry, version, directory, pending):
         request("https://hex.pm/api/packages/hop_endpoint/releases?replace=false", data=archive.read_bytes(),
                 headers={"Authorization": "Bearer " + token, "Content-Type": "application/octet-stream"})
     elif registry == "pubdev":
+        invoke(["dart", "pub", "get"], env, cwd=directory)
         env["PUB_TOKEN"] = oidc("https://pub.dev")
         print(f"::add-mask::{env['PUB_TOKEN']}", flush=True)
         invoke(["dart", "pub", "token", "add", "https://pub.dev", "--env-var", "PUB_TOKEN"], env)

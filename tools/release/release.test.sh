@@ -38,6 +38,49 @@ with tempfile.TemporaryDirectory() as temp:
             if saved[key] is not None:
                 os.environ[key] = saved[key]
     assert output.read_text() == "unchanged", "dry-run wrote GITHUB_OUTPUT"
+with tempfile.TemporaryDirectory() as temp:
+    bundle = Path(temp)
+    for name in publish.GO_RELEASE_ASSETS:
+        (bundle / name).write_bytes(b"fixture")
+    assert [path.name for path in publish.go_release_assets(bundle)] == list(publish.GO_RELEASE_ASSETS)
+    (bundle / publish.GO_RELEASE_ASSETS[0]).unlink()
+    try:
+        publish.go_release_assets(bundle)
+    except publish.ReleaseError:
+        pass
+    else:
+        raise AssertionError("missing Go release asset was accepted")
+
+# An in-progress newest native run must not fall back to an older successful source.
+saved_git, saved_github, saved_version = publish.git, publish.github, publish.source_version
+newest, older = "a" * 40, "b" * 40
+publish.git = lambda *args: newest if args[0] == "rev-parse" else newest + "\n" + older
+def native_run(sha, run_id, status, conclusion):
+    return {"id": run_id, "head_sha": sha, "head_branch": "main", "event": "push",
+            "path": ".github/workflows/native-artifacts.yml", "display_title": f"Native artifacts for {sha}",
+            "status": status, "conclusion": conclusion}
+runs = [native_run(newest, 2, "in_progress", None), native_run(older, 1, "completed", "success")]
+publish.github = lambda path, token: ({"object": {"sha": newest}} if "git/ref/" in path else {"workflow_runs": runs})
+publish.source_version = lambda sha: "0.0.4"
+try:
+    assert publish.choose_source("0.0.4", None, None) is None
+    runs[0] = native_run(newest, 2, "completed", "success")
+    assert publish.choose_source("0.0.4", None, None)["head_sha"] == newest
+finally:
+    publish.git, publish.github, publish.source_version = saved_git, saved_github, saved_version
+
+# Old versions stop before any lookup or write, while dry-run remains available for historical audit.
+saved_event, saved_choice = publish.require_release_event, publish.choose_source
+publish.require_release_event = lambda: None
+publish.choose_source = lambda *args: (_ for _ in ()).throw(AssertionError("old version reached lookup"))
+saved_argv = sys.argv
+sys.argv = ["publish.py", "--version", "0.0.3"]
+try:
+    publish.main()
+finally:
+    sys.argv = saved_argv
+    publish.require_release_event, publish.choose_source = saved_event, saved_choice
+
 assert publish.tree_id({}) == "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 with tempfile.TemporaryDirectory() as temp:
     subprocess.run(["git", "init", "-q", temp], check=True)
@@ -120,6 +163,8 @@ echo '{}'
         return {"head_sha": "a" * 40}
     def bundle_stub(info, version, directory, token):
         publish.github("/repos/hopmesh/hop")
+        for name in publish.GO_RELEASE_ASSETS:
+            (directory / name).write_bytes(b"fixture")
         return directory
     def export_stub(source, token):
         publish.github("/repos/hopmesh/hop-sdk-go")
@@ -177,3 +222,7 @@ with tempfile.TemporaryDirectory() as temp:
         event["workflow_run"][key] = original
 print("release tests passed")
 PY
+bash "$root/tools/release/authorize-registry.test.sh"
+bash "$root/tools/release/registry.test.sh"
+bash "$root/tools/release/registry-workflow.test.sh"
+bash "$root/tools/release/verify-registries.test.sh"

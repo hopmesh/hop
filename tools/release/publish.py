@@ -15,6 +15,17 @@ ROOT = Path(__file__).resolve().parents[2]
 REPOSITORY = "hopmesh/hop"
 SHA = re.compile(r"^[0-9a-f]{40}$")
 VERSION = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
+# Older versions were published before the canonical release rail existed.
+FIRST_RAIL_VERSION = (0, 0, 4)
+GO_RELEASE_ASSETS = (
+    "native-artifacts.json",
+    "native-artifacts.json.sig",
+    "native-artifacts.provenance.sigstore.json",
+    "libhop-x86_64-unknown-linux-gnu.tar.gz",
+    "libhop-aarch64-unknown-linux-gnu.tar.gz",
+    "libhop-x86_64-apple-darwin.tar.gz",
+    "libhop-aarch64-apple-darwin.tar.gz",
+)
 WRITES_ALLOWED = False
 
 
@@ -77,7 +88,6 @@ def choose_source(version, source, token):
         for item in runs:
             sha = item.get("head_sha", "")
             if (sha in positions and (source is None or source == sha)
-                and item.get("status") == "completed" and item.get("conclusion") == "success"
                 and item.get("event") == "push" and item.get("head_branch") == "main"
                 and item.get("path") == ".github/workflows/native-artifacts.yml"
                 and item.get("display_title") == f"Native artifacts for {sha}"):
@@ -85,11 +95,17 @@ def choose_source(version, source, token):
         if len(runs) < 100:
             break
         page += 1
-    candidates.sort(key=lambda item: positions[item["head_sha"]])
+    candidates.sort(key=lambda item: (positions[item["head_sha"]], -item["id"]))
     for candidate in candidates:
-        if source_version(candidate["head_sha"]) == version:
-            return candidate
-    raise ReleaseError("no successful canonical native artifact run declares the requested version")
+        if source_version(candidate["head_sha"]) != version:
+            continue
+        if candidate.get("status") != "completed":
+            print(f"native artifacts for {candidate['head_sha']} are still in progress; waiting for completion")
+            return None
+        if candidate.get("conclusion") != "success":
+            raise ReleaseError(f"newest canonical native artifact run concluded {candidate.get('conclusion')}")
+        return candidate
+    raise ReleaseError("no canonical native artifact run declares the requested version")
 
 
 def object_id(kind, data):
@@ -172,6 +188,14 @@ def prepare_bundle(run_info, version, directory, token):
         "--run-attempt", attempt, env=env)
     print(f"signed native bundle verified: {sha} run {run_id}/{attempt}")
     return bundle
+
+
+def go_release_assets(bundle):
+    assets = [bundle / name for name in GO_RELEASE_ASSETS]
+    for asset in assets:
+        if not asset.is_file() or asset.is_symlink():
+            raise ReleaseError(f"Go release asset is missing or unsafe: {asset.name}")
+    return assets
 
 
 def exports(source, token):
@@ -336,6 +360,9 @@ def main():
     app_token = os.environ.get("GH_TOKEN")
     if not args.dry_run:
         require_release_event()
+        if tuple(map(int, args.version.split("."))) < FIRST_RAIL_VERSION:
+            print(f"v{args.version} predates the canonical release rail; skipping")
+            return
         if args.source:
             raise ReleaseError("--source is permitted only for a dry run")
         if not app_token or not token:
@@ -344,9 +371,13 @@ def main():
             print(f"{REPOSITORY}: v{args.version} already exists")
             return
     chosen = choose_source(args.version, args.source, token)
+    if chosen is None:
+        return
     with tempfile.TemporaryDirectory(prefix="hop-release-", dir=os.environ.get("RUNNER_TEMP")) as temp:
         directory = Path(temp)
         bundle = prepare_bundle(chosen, args.version, directory, token)
+        go_assets = go_release_assets(bundle)
+        print("hop-sdk-go release assets: " + ", ".join(asset.name for asset in go_assets))
         source = prepare_source(chosen["head_sha"], directory)
         mirrors = exports(source, token)
         if not args.dry_run:
@@ -356,7 +387,7 @@ def main():
             WRITES_ALLOWED = True
             tag = "v" + args.version
             for component, commit in mirrors.items():
-                assets = []
+                assets = go_assets if component == "hop-sdk-go" else []
                 if component == "hop-sdk-apple":
                     text = apple_package(source, bundle, args.version)
                     ref = lookup(f"/repos/hopmesh/{component}/git/ref/tags/{tag}", app_token)

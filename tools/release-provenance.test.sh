@@ -185,10 +185,20 @@ actual_workflows = {
     root / name for name in tracked
     if name and "node_modules" not in Path(name).parts
 }
-assert actual_workflows == set(expected_workflows), (
-    "release workflow is outside the component map: "
-    f"{sorted(str(p.relative_to(root)) for p in actual_workflows ^ set(expected_workflows))}"
-)
+def check_workflow_scope(actual):
+    allowed = set(expected_workflows) | {root / ".github/workflows/release.yml"}
+    assert actual == allowed, (
+        "release workflow is outside the component map or canonical rail: "
+        f"{sorted(str(p.relative_to(root)) for p in actual ^ allowed)}"
+    )
+
+check_workflow_scope(actual_workflows)
+try:
+    check_workflow_scope(actual_workflows | {root / "sdk/unknown/.github/workflows/release.yml"})
+except AssertionError:
+    pass
+else:
+    raise AssertionError("unknown release workflow was accepted")
 
 token_action = (
     "actions/create-github-app-token@"

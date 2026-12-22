@@ -194,4 +194,43 @@ if python3 "$guard" --root "$tmp/gradle-no-hash" >/dev/null 2>&1; then
   exit 1
 fi
 
+python3 - "$root" <<'PY'
+import importlib.util
+import sys
+from pathlib import Path
+root = Path(sys.argv[1])
+spec = importlib.util.spec_from_file_location("guard", root / "tools/executable-reference-guard.py")
+guard = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(guard)
+workflow = (root / ".github/workflows/release.yml").read_text()
+errors = []
+guard.scan_release_authority(Path(".github/workflows/release.yml"), workflow, errors)
+assert not errors, errors
+for label, before, after in (
+    ("CI authorization", "tools/native-artifacts.py authorize-ci --source-sha", "missing-authorizer"),
+    ("tag authorization", "tools/release/authorize-registry.py", "missing-tag-authorizer"),
+    ("registry environment", "environment: registry", "environment: release"),
+    ("build dependency", "needs: [authorize-ci, build-npm]", "needs: [authorize-ci]"),
+    ("artifact verification", "tools/release-artifact.py verify", "tools/release-artifact.py missing"),
+    ("extra publication path", "python3 tools/release/registry.py npm ", "npm publish something && python3 tools/release/registry.py npm "),
+):
+    changed = workflow.replace(before, after, 1)
+    assert changed != workflow
+    errors = []
+    guard.scan_release_authority(Path(".github/workflows/release.yml"), changed, errors)
+    assert errors, f"registry guard accepted missing {label}"
+source = (root / "tools/release/verify-registries.sh").read_text()
+errors = []
+guard.scan_installs(Path("tools/release/verify-registries.sh"), source, errors)
+assert not errors, errors
+for path, changed in (
+    (Path("tools/other.sh"), source),
+    (Path("tools/release/verify-registries.sh"), source.replace('[[ "$version" =~', '[[ "$other" =~', 1)),
+    (Path("tools/release/verify-registries.sh"), source + '\nnpm install arbitrary@latest\n'),
+):
+    errors = []
+    guard.scan_installs(path, changed, errors)
+    assert errors, "dynamic installation exception accepted an unsafe input"
+PY
+
 echo "executable reference guard tests passed"
