@@ -51,10 +51,9 @@ final class MeshProtoTests: XCTestCase {
         XCTAssertEqual(MeshtasticProto.decodeFromRadio(w.bytes), .hopData(from: 77, payload: [0xAA, 0xBB]))
     }
 
-    func testDecodeFromRadioSkipsUnknownFields() {
-        // A FromRadio with config_complete_id (field 7, varint) only -> nothing the bearer acts on.
+    func testDecodeConfigComplete() {
         var w = ProtoWriter(); w.varintField(7, 1234)
-        XCTAssertNil(MeshtasticProto.decodeFromRadio(w.bytes))
+        XCTAssertEqual(MeshtasticProto.decodeFromRadio(w.bytes), .configComplete(1234))
     }
 
     func testDecodeToRadioPacketRoundTrip() {

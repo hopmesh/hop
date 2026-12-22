@@ -31,6 +31,19 @@ protocol MeshtasticRadio: AnyObject {
     func start()
     func stop()
     func send(toRadio bytes: [UInt8])
+    func setRadio(_ id: String?)
+    func scan(timeoutMs: Int, completion: @escaping ([MeshtasticRadioInfo]) -> Void)
+}
+
+extension MeshtasticRadio {
+    func setRadio(_ id: String?) {}
+    func scan(timeoutMs: Int, completion: @escaping ([MeshtasticRadioInfo]) -> Void) { completion([]) }
+}
+
+public struct MeshtasticRadioInfo {
+    public let id: String
+    public let name: String?
+    public let bonded: Bool
 }
 
 /// One logical link to a remote Meshtastic node. There is at most one per (peer node num), created when
@@ -39,6 +52,7 @@ final class MeshLink {
     let linkId: LinkId
     let nodeNum: UInt32
     var peerId: Data
+    let session: UInt8
     /// True iff MY nodeId is the greater one (the Noise initiator, mirroring "greater dials" elsewhere).
     let isGreater: Bool
     var up = false
@@ -47,8 +61,8 @@ final class MeshLink {
     var lastPingMs: UInt64
     var txSeq: UInt64 = 0
 
-    init(linkId: LinkId, nodeNum: UInt32, peerId: Data, isGreater: Bool, nowMs: UInt64) {
-        self.linkId = linkId; self.nodeNum = nodeNum; self.peerId = peerId
+    init(linkId: LinkId, nodeNum: UInt32, peerId: Data, session: UInt8, isGreater: Bool, nowMs: UInt64) {
+        self.linkId = linkId; self.nodeNum = nodeNum; self.peerId = peerId; self.session = session
         self.isGreater = isGreater; self.lastRxMs = nowMs; self.lastPingMs = nowMs
     }
 
@@ -70,8 +84,9 @@ public final class MeshtasticBearer: Bearer {
     private var linksByLinkId = [LinkId: MeshLink]()
     private let reassembler = MeshReassembler()
     private var nextLinkId: LinkId = 1
-    private var nextMsgId: UInt16 = 1
-    private var nextPktId: UInt32 = 1
+    private var nextMsgId = UInt16.random(in: UInt16.min...UInt16.max)
+    private var nextPktId = UInt32.random(in: UInt32.min...UInt32.max)
+    private var sessionId: UInt8 = 1
     private var stopped = false
     private var maintenanceTimer: DispatchSourceTimer?
     private var lastBeaconMs: UInt64 = 0
@@ -98,6 +113,7 @@ public final class MeshtasticBearer: Bearer {
         meshQueue.async { [weak self] in
             guard let self else { return }
             self.stopped = false
+            self.sessionId = UInt8.random(in: 1...255)
             // Hop every radio callback onto meshQueue so the state machine stays single-threaded no matter
             // which thread the radio delivers on (CoreBluetooth uses its own dispatch queue).
             self.radio.onConnect = { [weak self] in self?.meshQueue.async { self?.onRadioConnected() } }
@@ -123,6 +139,28 @@ public final class MeshtasticBearer: Bearer {
         meshQueue.async { [weak self] in
             guard let self, let l = self.linksByLinkId[link] else { return }
             self.shipFrame(MeshFrame.data([UInt8](bytes)), to: l.nodeNum)
+        }
+    }
+
+    public static func missingHostKey(_ info: [String: Any]) -> String? {
+        guard let value = info["NSBluetoothAlwaysUsageDescription"] as? String,
+              !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return "NSBluetoothAlwaysUsageDescription"
+        }
+        return nil
+    }
+
+    public func setRadio(_ id: String?) { radio.setRadio(id) }
+
+    public func scan(timeoutMs: Int, completion: @escaping ([MeshtasticRadioInfo]) -> Void) {
+        radio.scan(timeoutMs: timeoutMs, completion: completion)
+    }
+
+    public func close(_ link: LinkId) {
+        meshQueue.async { [weak self] in
+            guard let self, let peer = self.linksByLinkId[link] else { return }
+            self.shipFrame(MeshFrame.hello(myId: self.myId, isGreater: peer.isGreater, session: MESH_HELLO_SESSION_DROP), to: peer.nodeNum)
+            self.teardown(peer, why: "closed")
         }
     }
 
@@ -155,6 +193,8 @@ public final class MeshtasticBearer: Bearer {
             guard from != 0, from != myNodeNum else { return }   // ignore our own echoes
             guard let body = reassembler.accept(peer: from, fragment: payload, nowS: nowS()) else { return }
             handleFrame(from: from, body: body)
+        case .configComplete, .queueStatus:
+            break
         }
     }
 
@@ -165,8 +205,8 @@ public final class MeshtasticBearer: Bearer {
         if let l = linksByNode[node] { l.lastRxMs = nowMs() }
         switch type {
         case M_HELLO:
-            guard let peerId = MeshFrame.helloPeerId(body) else { return }
-            onHello(node: node, peerId: peerId)
+            guard body.count > MESH_HELLO_SESSION_OFFSET, let peerId = MeshFrame.helloPeerId(body) else { return }
+            onHello(node: node, peerId: peerId, session: body[MESH_HELLO_SESSION_OFFSET])
         case M_PING:
             // Echo the PING body prefix as a PONG, unicast back to the sender.
             let echo = Array(body[1..<min(17, body.count)])
@@ -181,19 +221,26 @@ public final class MeshtasticBearer: Bearer {
         }
     }
 
-    private func onHello(node: UInt32, peerId: Data) {
-        if peerId == myId { return }   // our own HELLO reflected by the mesh
+    private func onHello(node: UInt32, peerId: Data, session: UInt8) {
+        if peerId == myId { return }
         if let existing = linksByNode[node] {
-            existing.peerId = peerId
-            existing.lastRxMs = nowMs()
-            return
+            if session == MESH_HELLO_SESSION_DROP {
+                if existing.peerId == peerId { teardown(existing, why: "peer closed") }
+                return
+            }
+            if existing.peerId == peerId && existing.session == session {
+                existing.lastRxMs = nowMs()
+                return
+            }
+            teardown(existing, why: "peer restarted")
         }
+        guard session != MESH_HELLO_SESSION_DROP else { return }
         guard linksByNode.count < MESH_MAX_LINKS else {
             log("WARN", "mesh link cap reached (\(MESH_MAX_LINKS)), ignoring new node \(node)")
             return
         }
         let isGreater = meshKeepGreaterLeg(myId: myId, peer: peerId)
-        let link = MeshLink(linkId: mint(), nodeNum: node, peerId: peerId, isGreater: isGreater, nowMs: nowMs())
+        let link = MeshLink(linkId: mint(), nodeNum: node, peerId: peerId, session: session, isGreater: isGreater, nowMs: nowMs())
         link.up = true
         linksByNode[node] = link
         linksByLinkId[link.linkId] = link
@@ -201,7 +248,7 @@ public final class MeshtasticBearer: Bearer {
         log("STATE", "mesh hello-recv peer=\(link.peerShort) node=\(node) greater=\(isGreater)")
         // Answer with a unicast HELLO so the peer learns us even if it missed our broadcast beacon. The
         // role byte carries OUR greater-ness (informational: the peer computes its own from the ids too).
-        shipFrame(MeshFrame.hello(myId: myId, isGreater: isGreater), to: node)
+        shipFrame(MeshFrame.hello(myId: myId, isGreater: isGreater, session: sessionId), to: node)
         sink?.linkUp(link.linkId, role: link.role, peerId: peerId)
     }
 
@@ -226,7 +273,7 @@ public final class MeshtasticBearer: Bearer {
     }
 
     private func broadcastHello() {
-        shipFrame(MeshFrame.hello(myId: myId, isGreater: false), to: MESH_BROADCAST_ADDR)
+        shipFrame(MeshFrame.hello(myId: myId, isGreater: false, session: sessionId), to: MESH_BROADCAST_ADDR)
         lastBeaconMs = nowMs()
     }
 

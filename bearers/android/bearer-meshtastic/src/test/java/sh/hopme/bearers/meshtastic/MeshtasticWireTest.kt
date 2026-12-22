@@ -56,9 +56,9 @@ class MeshtasticWireTest {
         )
     }
 
-    @Test fun decodeFromRadioSkipsUnknownFields() {
-        val w = ProtoWriter().varintField(7, 1234L)   // config_complete_id
-        assertNull(MeshtasticProto.decodeFromRadio(w.toBytes()))
+    @Test fun decodeConfigComplete() {
+        val w = ProtoWriter().varintField(7, 1234L)
+        assertEquals(MeshInbound.ConfigComplete(1234L), MeshtasticProto.decodeFromRadio(w.toBytes()))
     }
 
     @Test fun decodeToRadioPacketRoundTrip() {

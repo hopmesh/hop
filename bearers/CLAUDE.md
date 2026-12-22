@@ -122,7 +122,8 @@ range (a first-party port would collide with real Meshtastic apps on the shared 
 the fragment-count vectors from `max_chunk` so a chunk-size change that silently reshapes every packet
 reddens CI. This table existed BEFORE the two implementations could diverge, which is the whole point:
 the BLE table was written after a divergence bug shipped, and this one is the cheaper version of that
-lesson applied up front.
+lesson applied up front. The same vectors pin the HELLO session byte and drop value, the LoRa
+pre-authentication deadline, and unicast-only packet acknowledgements.
 
 ## Bearer pre-authentication deadline (Contract 4, PLAT-005)
 

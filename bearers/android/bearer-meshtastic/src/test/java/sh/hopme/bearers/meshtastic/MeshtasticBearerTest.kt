@@ -179,6 +179,16 @@ class MeshtasticBearerTest {
         assertEquals(1, bearer.linkCountForTest())
     }
 
+    @Test fun restartedPeerGetsNewLinkId() {
+        val (bearer, radio, sink) = makeBearer()
+        bringLinkUp(bearer, radio)
+        val old = sink.ups.single().link
+        deliverFrame(bearer, radio, MeshFrame.hello(peerId, false, 2))
+        assertEquals(listOf(old), sink.downs)
+        assertEquals(2, sink.ups.size)
+        assertTrue(old != sink.ups.last().link)
+    }
+
     @Test fun inboundDataSurfacesBytes() {
         val (bearer, radio, sink) = makeBearer()
         bringLinkUp(bearer, radio)
