@@ -1,7 +1,10 @@
 // Runtime: ties a HopNode (libhop) to the BearerManager. Lives in Hop (needs the node); the
 // bearer contract it drives lives in HopContract.
 import Foundation
-import HopContract
+
+#if canImport(HopContract)
+    import HopContract
+#endif
 
 /// Ties a HopNode (the C ABI) to a BearerManager: every bearer link drives the node's seam, and
 /// `pump()` drains the node's outbound packets back to the owning bearer. A host creates a node, adds
