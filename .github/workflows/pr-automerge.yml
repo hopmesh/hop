@@ -1,3 +1,6 @@
+# GitHub blocks pull_request_target by default for public repositories. This workflow requires the
+# repository Actions policy scoped to this workflow that permits that event. Removing it prevents
+# the workflow from starting.
 # Enable auto-merge on a maintainer's or Dependabot's non-draft PR as it opens (or leaves draft), so
 # those PRs merge themselves ONCE the required CI gate passes. Branch protection still gates
 # everything: a red or stale branch never merges. With strict: true now enforced on main (INFRA-011),
@@ -76,8 +79,18 @@ jobs:
 
       - name: Disable auto-merge on hold, review intent, or failed safety check (INFRA-018)
         if: steps.review-intent.outputs.arm_automerge != 'true'
-        run: gh pr merge --disable-auto "$PR_URL" || true
+        run: |
+          set -euo pipefail
+          queued="$(gh api graphql -f query='query($id: ID!) { node(id: $id) { ... on PullRequest { id mergeQueueEntry { id } } } }' -f id="$PR_ID" \
+            --jq 'if .data.node.id == null then error("PR not found") else .data.node.mergeQueueEntry != null end')"
+          if [ "$queued" = true ]; then
+            gh api graphql -f query='mutation($id: ID!) { dequeuePullRequest(input: {pullRequestId: $id}) { clientMutationId } }' -f id="$PR_ID" >/dev/null
+          elif [ "$queued" != false ]; then
+            echo "::error:: unable to determine merge queue state"; exit 1
+          fi
+          gh pr merge --disable-auto "$PR_URL" || true
         env:
+          PR_ID: ${{ github.event.pull_request.node_id }}
           PR_URL: ${{ github.event.pull_request.html_url }}
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
 

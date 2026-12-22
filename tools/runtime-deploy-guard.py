@@ -64,6 +64,11 @@ def check(root: Path) -> list[str]:
         errors.append("runtime workflow triggers must be pull_request, workflow_run, and workflow_dispatch only")
     if "pull_request_target" in triggers:
         errors.append("runtime workflow may not use pull_request_target")
+    workflow_run = triggers.get("workflow_run", {})
+    if not isinstance(workflow_run, dict) or workflow_run.get("branches") != ["main"]:
+        errors.append("runtime workflow_run must filter to main")
+    if "concurrency" in doc:
+        errors.append("runtime concurrency must not encompass validation-only runs")
     permissions = doc.get("permissions", {})
     if permissions != {"contents": "read", "id-token": "write"}:
         errors.append(f"runtime workflow permissions drifted: {permissions}")
@@ -73,6 +78,8 @@ def check(root: Path) -> list[str]:
         return errors
     validate = jobs["validate"]
     deploy = jobs["deploy"]
+    if deploy.get("concurrency") != {"group": "hop-runtime-deploy", "cancel-in-progress": "false"}:
+        errors.append("runtime deploy job must serialize in the hop-runtime-deploy group")
     if validate.get("runs-on") != "ubuntu-latest" or deploy.get("runs-on") != "ubuntu-latest":
         errors.append("runtime jobs must use GitHub-hosted ubuntu-latest")
     if deploy.get("environment") != "component-sync":
