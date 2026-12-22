@@ -83,8 +83,11 @@ myTransport.onData((link, bytes) => node.bytesReceived(link, bytes));
 await node.linkDown(linkId);                  // the peer went away
 ```
 
-The native bridge also registers BLE and LAN when the host meets their requirements. Meshtastic sources
-are included in the package but are not registered by this bridge.
+The native bridge registers BLE and LAN when the host meets their requirements. LoRa starts disabled.
+Use `await node.loraRadios(8000)` to discover Meshtastic radios, then
+`await node.setLoraRadio(radio.id)` to select one and enable LoRa. Pass `null` to disable LoRa and
+forget the selection. Android requires a bonded radio and Bluetooth permissions; iOS requires the
+Bluetooth usage description and uses CoreBluetooth peripheral identifiers.
 
 ### hops:// request/response
 

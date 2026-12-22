@@ -10,8 +10,8 @@ const appRequire = createRequire(path.join(appRoot, 'metro.config.js'));
 const {getDefaultConfig, mergeConfig} = appRequire('@react-native/metro-config');
 
 const bearer = process.env.RN_PROOF_BEARER;
-if (bearer !== 'ble' && bearer !== 'lan') {
-  throw new Error('RN_PROOF_BEARER must be ble or lan');
+if (!['ble', 'lan', 'lora'].includes(bearer)) {
+  throw new Error('RN_PROOF_BEARER must be ble, lan or lora');
 }
 const entry = `/testkit/rn-device-proof-${bearer}-entry.bundle`;
 

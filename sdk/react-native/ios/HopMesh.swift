@@ -10,8 +10,12 @@
 // transports take precedence and route directly, while non-native links fall through to JavaScript
 // outgoing packet events.
 
+import CoreBluetooth
 import Foundation
 import React
+
+private let HOP_BEARERS = ["ble", "lan", "relay", "lora"]
+private let BEARER_TAGS = ["ble": "BT", "lan": "LAN", "lora": "LoRa"]
 
 @objc(HopMesh)
 final class HopMesh: RCTEventEmitter {
@@ -43,12 +47,21 @@ final class HopMesh: RCTEventEmitter {
     let handle: Int
     let node: HopNode
     let runtime: HopRuntime
+    let lora: MeshtasticBearer
+    var loraRadio: String?
     var timer: DispatchSourceTimer?
     var inFlight = Set<String>()
 
     private let stateLock = NSLock()
+    private let scanLock = NSLock()
+    private var closed = false
+    private var pendingScan:
+      (id: UUID, resolve: RCTPromiseResolveBlock, reject: RCTPromiseRejectBlock)?
     private var revision = 0
-    private var lastStates = ["ble": "enabled", "lan": "enabled", "relay": "disabled"]
+    private var lastStates = Dictionary(
+      uniqueKeysWithValues: HOP_BEARERS.map {
+        ($0, $0 == "ble" || $0 == "lan" ? "enabled" : "disabled")
+      })
     private var forwardingSink: ForwardingSink?
 
     init(handle: Int, node: HopNode, onBearerTransition: @escaping () -> Void) {
@@ -59,6 +72,9 @@ final class HopMesh: RCTEventEmitter {
       // The transport id is process-local and intentionally unrelated to the node address. BLE and LAN
       // receive the same 16 bytes so their peer tiebreaker and duplicate-link behavior agree.
       let transportId = randomNodeId()
+      self.lora = MeshtasticBearer(myId: transportId)
+      runtime.bearers.setEnabled("LoRa", false)
+      runtime.register(lora)
       let info = Bundle.main.infoDictionary ?? [:]
       if BleBearer.missingHostKey(info) == nil {
         runtime.register(BleBearer(myId: transportId))
@@ -74,13 +90,14 @@ final class HopMesh: RCTEventEmitter {
     func snapshot() -> (body: [String: Any], changed: Bool) {
       let enabled = runtime.bearers.bearerStates()
       let active = runtime.bearers.securedTransports()
-      let states = [
-        "ble": nativeState(tag: "BT", enabled: enabled, active: active),
-        "lan": nativeState(tag: "LAN", enabled: enabled, active: active),
-        // Relay has a separate native-bearer probe. This cross-platform bridge intentionally owns BLE
-        // and LAN only, so it never advertises a relay capability it does not register.
-        "relay": "disabled",
-      ]
+      let states = Dictionary(
+        uniqueKeysWithValues: HOP_BEARERS.map { name in
+          (
+            name,
+            BEARER_TAGS[name].map { nativeState(tag: $0, enabled: enabled, active: active) }
+              ?? "disabled"
+          )
+        })
 
       stateLock.lock(); defer { stateLock.unlock() }
       let changed = states != lastStates
@@ -89,6 +106,42 @@ final class HopMesh: RCTEventEmitter {
         lastStates = states
       }
       return (["revision": revision, "states": states], changed)
+    }
+
+    func beginScan(
+      resolve: @escaping RCTPromiseResolveBlock, reject: @escaping RCTPromiseRejectBlock
+    ) -> UUID? {
+      scanLock.lock()
+      defer { scanLock.unlock() }
+      if closed {
+        reject("hop_error", "node closed", nil)
+        return nil
+      }
+      if pendingScan != nil {
+        reject("hop_error", "scan already active", nil)
+        return nil
+      }
+      let id = UUID()
+      pendingScan = (id, resolve, reject)
+      return id
+    }
+
+    func finishScan(_ id: UUID, radios: [MeshtasticRadioInfo]) {
+      scanLock.lock()
+      let resolve = pendingScan?.id == id ? pendingScan?.resolve : nil
+      if resolve != nil { pendingScan = nil }
+      scanLock.unlock()
+      resolve?(
+        radios.map { ["id": $0.id, "name": $0.name as Any? ?? NSNull(), "bonded": $0.bonded] })
+    }
+
+    func closeScan() {
+      scanLock.lock()
+      closed = true
+      let reject = pendingScan?.reject
+      pendingScan = nil
+      scanLock.unlock()
+      reject?("hop_error", "node closed", nil)
     }
 
     private func nativeState(tag: String, enabled: [String: Bool], active: [String: Int]) -> String {
@@ -236,6 +289,7 @@ final class HopMesh: RCTEventEmitter {
       return
     }
 
+    entry.closeScan()
     entry.timer?.cancel()
     entry.timer = nil
 
@@ -244,6 +298,23 @@ final class HopMesh: RCTEventEmitter {
       entry.runtime.stop()
       resolve(nil)
     }
+  }
+
+  override func invalidate() {
+    lock.lock()
+    let entries = Array(nodes.values)
+    nodes.removeAll()
+    lock.unlock()
+    for entry in entries {
+      entry.closeScan()
+      entry.timer?.cancel()
+      entry.timer = nil
+      pumpQueue.async {
+        entry.inFlight.removeAll()
+        entry.runtime.stop()
+      }
+    }
+    super.invalidate()
   }
 
   // MARK: identity + config
@@ -435,17 +506,25 @@ final class HopMesh: RCTEventEmitter {
   @objc(setBearerEnabled:bearer:enabled:resolver:rejecter:)
   func setBearerEnabled(_ handle: Int, bearer: String, enabled: Bool, resolver resolve: @escaping RCTPromiseResolveBlock, rejecter reject: @escaping RCTPromiseRejectBlock) {
     guard let entry = entry(for: handle) else { return reject("hop_error", "unknown node handle", nil) }
+    guard HOP_BEARERS.contains(bearer) else {
+      return reject("hop_error", "unrecognized bearer: \(bearer)", nil)
+    }
     switch bearer {
     case "ble":
       if enabled, let key = BleBearer.missingHostKey(Bundle.main.infoDictionary ?? [:]) {
         return reject("hop_bearer_unavailable", "ble needs \(key) in Info.plist", nil)
       }
-      entry.runtime.bearers.setEnabled("BT", enabled)
     case "lan":
       if enabled, let key = LanBearer.missingHostKey(Bundle.main.infoDictionary ?? [:]) {
         return reject("hop_bearer_unavailable", "lan needs \(key) in Info.plist", nil)
       }
-      entry.runtime.bearers.setEnabled("LAN", enabled)
+    case "lora":
+      if enabled && entry.loraRadio == nil {
+        return reject("hop_bearer_unavailable", "lora needs a radio; call setLoraRadio first", nil)
+      }
+      if enabled, let key = MeshtasticBearer.missingHostKey(Bundle.main.infoDictionary ?? [:]) {
+        return reject("hop_bearer_unavailable", "lora needs \(key) in Info.plist", nil)
+      }
     case "relay":
       if enabled {
         return reject("hop_bearer_unavailable", "relay is intentionally outside the cross-platform native bridge; probe it through its native bearer package", nil)
@@ -453,6 +532,58 @@ final class HopMesh: RCTEventEmitter {
     default:
       return reject("hop_error", "unrecognized bearer: \(bearer)", nil)
     }
+    if let tag = BEARER_TAGS[bearer] {
+      entry.runtime.bearers.setEnabled(tag, enabled)
+    }
+    resolve(emitBearerSnapshot(entry).body)
+  }
+
+  @objc(loraRadios:scanMs:resolver:rejecter:)
+  func loraRadios(
+    _ handle: Int, scanMs: Double, resolver resolve: @escaping RCTPromiseResolveBlock,
+    rejecter reject: @escaping RCTPromiseRejectBlock
+  ) {
+    guard let entry = entry(for: handle) else {
+      return reject("hop_error", "unknown node handle", nil)
+    }
+    guard scanMs.isFinite, scanMs.rounded() == scanMs, (1...60000).contains(scanMs) else {
+      return reject("hop_error", "scanMs must be an integer from 1 to 60000", nil)
+    }
+    if let key = MeshtasticBearer.missingHostKey(Bundle.main.infoDictionary ?? [:]) {
+      return reject("hop_bearer_unavailable", "lora needs \(key) in Info.plist", nil)
+    }
+    if CBManager.authorization == .denied || CBManager.authorization == .restricted {
+      return reject("hop_bearer_unavailable", "lora needs Bluetooth permission", nil)
+    }
+    guard let scanId = entry.beginScan(resolve: resolve, reject: reject) else { return }
+    entry.lora.scan(timeoutMs: Int(scanMs)) { radios in
+      entry.finishScan(scanId, radios: radios)
+    }
+  }
+
+  @objc(setLoraRadio:id:resolver:rejecter:)
+  func setLoraRadio(
+    _ handle: Int, id: String?, resolver resolve: @escaping RCTPromiseResolveBlock,
+    rejecter reject: @escaping RCTPromiseRejectBlock
+  ) {
+    guard let entry = entry(for: handle) else {
+      return reject("hop_error", "unknown node handle", nil)
+    }
+    if let id = id {
+      guard UUID(uuidString: id) != nil else {
+        return reject("hop_error", "invalid lora radio id", nil)
+      }
+      if CBManager.authorization == .denied || CBManager.authorization == .restricted {
+        return reject("hop_bearer_unavailable", "lora needs Bluetooth permission", nil)
+      }
+      if let key = MeshtasticBearer.missingHostKey(Bundle.main.infoDictionary ?? [:]) {
+        return reject("hop_bearer_unavailable", "lora needs \(key) in Info.plist", nil)
+      }
+    }
+    if id == nil { entry.runtime.bearers.setEnabled("LoRa", false) }
+    entry.lora.setRadio(id)
+    entry.loraRadio = id
+    if id != nil { entry.runtime.bearers.setEnabled("LoRa", true) }
     resolve(emitBearerSnapshot(entry).body)
   }
 

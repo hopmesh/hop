@@ -51,6 +51,7 @@ export ANDROID_SDK_ROOT="$ANDROID_HOME"
 export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$(sed -n 's/^[[:space:]]*ndkVersion[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' apps/react-native/HopDemo/android/build.gradle)"
 bash tools/build-aar.sh
 node sdk/react-native/scripts/stage-native.mjs --platform android
+(cd sdk/react-native && npm ci)
 cd apps/react-native/HopDemo
 npm ci
 export JAVA_HOME=/opt/homebrew/opt/openjdk@17
@@ -71,10 +72,13 @@ building the app.
 The published Apple v0.0.3 artifact is absent, so local hardware proof uses the source-built framework and the repository's local manifest wrapper:
 
 ```sh
-HOP_SQLCIPHER=0 sdk/apple/build-xcframework.sh
-HOP_SQLCIPHER=0 tools/build-xcframework.sh
+CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP=false HOP_SQLCIPHER=0 sdk/apple/build-xcframework.sh
+CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP=false HOP_SQLCIPHER=0 tools/build-xcframework.sh
 sdk/apple/with-local-framework.sh swift build --package-path ../../testkit/rn-mac-peer -c debug
+testkit/rn-mac-peer/.build/debug/RnMacPeer selftest
 ```
+
+The `CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP=false` prefix avoids a proc macro crate lookup failure with macOS 27.0.1 and Xcode 27.3. The `selftest` starts the core with no radio or relay and prints `RNMAC selftest core=ok address=...`.
 
 `tools/build-xcframework.sh` dirties tracked generated files under `drivers/apple/HopDriver/Frameworks/`, `drivers/apple/HopDriver/.build-staging/`, and `drivers/apple/HopDriver/Sources/HopFFIBindings/`. Restore those generated files after the peer is linked. The compiled `testkit/rn-mac-peer/.build/debug/RnMacPeer` binary contains the exact-snapshot core.
 ## Build and install the Apple consumer
@@ -202,6 +206,32 @@ For LAN, restart Metro with `RN_PROOF_BEARER=lan` and repeat the clean receiver 
 2026-09-09T06:39:31.284Z RNPROOF ready bearer=ble self=FDed... states={"ble":"enabled","lan":"disabled","relay":"disabled"}
 2026-09-09T06:45:12.714Z RNPROOF ready bearer=lan self=4fFc... states={"ble":"disabled","lan":"enabled","relay":"disabled"}
 ```
+
+## LoRa-only device run
+
+Pair one Meshtastic radio with the Android receiver and use a second radio for the Mac peer. Start
+Metro with `RN_PROOF_BEARER=lora` and follow the receiver launch above. The receiver scans for eight
+seconds and selects its radio only when exactly one discovered radio is bonded. Otherwise it prints
+`RNPROOF lora-radios [...]` and stops.
+
+On the Mac, run `testkit/rn-mac-peer/.build/debug/RnMacPeer lora-scan` to list peripheral identifiers.
+With the receiver address, a unique nonce and the Mac radio UUID, run:
+
+```sh
+testkit/rn-mac-peer/.build/debug/RnMacPeer lora <receiver-address> <nonce> <radio-uuid>
+```
+
+The peer gives LoRa 600 seconds and keeps the other bearers disabled. A pass requires all three
+records for the same nonce:
+
+```text
+RNMAC send bearer=lora ... result=queued
+RNPROOF receipt bearer=lora ... accepted=true
+RNMAC ack bearer=lora ... delivered=true
+```
+
+The receiver's `ready` and `snapshot` records must show BLE, LAN and relay disabled and LoRa enabled
+or active. The sender's `states` and `active` fields must show the other transports disabled.
 
 ## Link liveness bench
 

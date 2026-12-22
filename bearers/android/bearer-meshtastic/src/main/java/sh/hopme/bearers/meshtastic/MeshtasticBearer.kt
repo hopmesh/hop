@@ -25,9 +25,8 @@ import sh.hopme.toHex
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
 import java.security.SecureRandom
-import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
-import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 
 // MeshtasticBearer - the Hop transport that RELAYS through a connected Meshtastic radio, the Android mirror
@@ -119,7 +118,7 @@ class MeshtasticBearer internal constructor(
     override val transportName = "LoRa"
     override val preauthDeadlineMs: Long = MESH_PREAUTH_MS.toLong()
 
-    private var work: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor()
+    private var work = ScheduledThreadPoolExecutor(1)
     private val linksByNode = HashMap<Long, MeshLink>()
     private val linksByLinkId = HashMap<Long, MeshLink>()
     private val reassembler = MeshReassembler()
@@ -134,7 +133,11 @@ class MeshtasticBearer internal constructor(
     private var radioGeneration: Long? = null
 
     override fun start() {
-        if (work.isShutdown) work = Executors.newSingleThreadScheduledExecutor()
+        val old = work.takeIf { it.isShutdown }
+        if (old != null) {
+            work = ScheduledThreadPoolExecutor(1)
+            work.execute { old.awaitTermination(Long.MAX_VALUE, TimeUnit.NANOSECONDS) }
+        }
         submit {
             stopped = false
             radio.onConnect = { generation -> submit { onRadioConnected(generation) } }
@@ -346,6 +349,10 @@ class MeshtasticBearer internal constructor(
         done.await(2, TimeUnit.SECONDS)
     }
 
+    internal fun maintenanceSchedulesForTest(): Int {
+        awaitIdle()
+        return work.queue.count { it is java.util.concurrent.ScheduledFuture<*> && !it.isCancelled && !it.isDone }
+    }
     internal fun runMaintenanceForTest(nowMs: Long) { submit { runMaintenance(nowMs) }; awaitIdle() }
     internal fun linkCountForTest(): Int { awaitIdle(); return linksByNode.size }
     internal fun isAuthenticatedForTest(link: Long): Boolean { awaitIdle(); return linksByLinkId[link]?.authenticated == true }

@@ -147,6 +147,14 @@ RCT_EXTERN_METHOD(bytesReceived:(NSInteger)handle
                   bytes:(NSString *)bytesB64
                   resolver:(RCTPromiseResolveBlock)resolve
                   rejecter:(RCTPromiseRejectBlock)reject)
+RCT_EXTERN_METHOD(loraRadios:(NSInteger)handle
+                  scanMs:(double)scanMs
+                  resolver:(RCTPromiseResolveBlock)resolve
+                  rejecter:(RCTPromiseRejectBlock)reject)
+RCT_EXTERN_METHOD(setLoraRadio:(NSInteger)handle
+                  id:(NSString * _Nullable)radioId
+                  resolver:(RCTPromiseResolveBlock)resolve
+                  rejecter:(RCTPromiseRejectBlock)reject)
 
 
 RCT_EXTERN_METHOD(bearerSnapshot:(NSInteger)handle
