@@ -371,15 +371,18 @@ public final class BleBearer: Bearer {
     private var authenticatedLinks = Set<LinkId>()
 
     public func close(_ link: LinkId) {
-        mapLock.lock()
-        let l = allLinks[link]
-        mapLock.unlock()
-        l?.close("preauth-deadline")
+        bleRunLoop.perform { [weak self] in
+            guard let self else { return }
+            self.mapLock.lock()
+            let l = self.allLinks[link]
+            self.mapLock.unlock()
+            l?.close("core-down")
+        }
     }
 
     public func authenticated(_ link: LinkId) {
         mapLock.lock()
-        authenticatedLinks.insert(link)
+        if allLinks[link] != nil { authenticatedLinks.insert(link) }
         mapLock.unlock()
     }
 
