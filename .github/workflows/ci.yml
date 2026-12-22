@@ -222,6 +222,27 @@ jobs:
       contents: read
       # hop-mesh service account bindings restrict WIF to named workflows on main.
       id-token: write
+    env:
+      # CI-CACHE: Stoop's automatic output and log capture is off for this job. Stoop still wraps,
+      # compares and records every command; a skip prints its decision line without replaying the
+      # earlier log.
+      #
+      # Why: every wrapped step here is a cargo command or a guard script that stands alone. The
+      # only thing one step writes that another reads is cargo's target directory, and the "Cache
+      # cargo" step already restores and saves that. Captured per command it came to 1.0 to 1.6 GiB
+      # of bundles per run (0.4 GiB or more compressed), saved as separate Actions cache entries on
+      # every ref. Measured over nine runs of this job on 2026-12-22: eight skipped nothing and one
+      # skipped two commands, 2.9 seconds saved in total.
+      #
+      # What it cost: with the Apple job's bundles a run wrote about 1.1 GiB of cache, the
+      # repository sat above GitHub's 10 GiB cache limit (10.6 GiB), and no entry had gone unread
+      # for more than about 40 minutes. The cargo cache key had not changed since 2026-12-16, yet
+      # every cargo cache present had been created that evening and nine of the fourteen declared
+      # were gone. Six commands in this job ran again because "the log is not in the cache". A
+      # Gradle job that lost its dependency entry went to Maven Central for every artifact, got
+      # 429 and failed main (run 51166363740). Stoop's CI guide says Actions cache output
+      # restoration "is intended for lint-sized output".
+      STOOP_NO_OUTPUTS: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -680,6 +701,16 @@ jobs:
       contents: read
       # hop-mesh service account bindings restrict WIF to named workflows on main.
       id-token: write
+    env:
+      # CI-CACHE: Stoop's automatic output and log capture is off for this job, for the reason
+      # written on the rust job. Each run bundled 1.7 to 1.9 GiB of Xcode and SwiftPM build products
+      # (0.7 GiB compressed) across its 14 commands. Measured over fifteen runs on 2026-12-22:
+      # eleven skipped nothing and four skipped one command, 4.0 seconds saved in total.
+      #
+      # No step that can skip writes anything a later step reads. The xcframeworks the later steps
+      # link come from the first step, which is marked STOOP_FULL and runs every time, and every
+      # test step builds what it needs in its own package.
+      STOOP_NO_OUTPUTS: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: jwaldrip/stoop@v0 # moving major tag
