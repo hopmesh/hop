@@ -1,11 +1,14 @@
 {
   "name": "@hop-mesh/react-native",
   "version": "0.0.3",
-  "private": true,
+  "publishConfig": {
+    "access": "public"
+  },
   "description": "Run a Hop mesh node in a React Native app: one TypeScript API over the native iOS (sdk/apple) and Android (sdk/android) client SDKs.",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/hopmesh/hop.git"
+    "url": "git+https://github.com/hopmesh/hop.git",
+    "directory": "sdk/react-native"
   },
   "homepage": "https://github.com/hopmesh/hop/tree/main/sdk/react-native",
   "bugs": {
@@ -23,6 +26,7 @@
     "ios",
     "HopMesh.podspec",
     "react-native.config.js",
+    "vendor.json",
     "!android/build",
     "!android/.gradle",
     "*.md"
@@ -32,7 +36,8 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "npm run build && node --test test/*.test.cjs",
     "coverage": "npm run build && node scripts/coverage-floor.cjs",
-    "prepare": "npm run build"
+    "prepare": "npm run build",
+    "prepack": "node scripts/stage-native.mjs --check"
   },
   "keywords": [
     "hop",
@@ -45,7 +50,7 @@
   ],
   "peerDependencies": {
     "react": "*",
-    "react-native": "*"
+    "react-native": ">=0.77.3"
   },
   "devDependencies": {
     "@types/node": "^26.4.1",

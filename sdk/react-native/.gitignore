@@ -4,6 +4,10 @@ lib/
 android/build/
 android/.gradle/
 ios/build/
+ios/vendor/
+android/vendor/
+vendor.json
+THIRD-PARTY-NOTICES.md
 .DS_Store
 *.db
 *.db.key
