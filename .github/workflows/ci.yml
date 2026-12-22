@@ -550,6 +550,16 @@ jobs:
       # The Android SDK + the AGP/platform packages the bearer + driver modules compile against.
       - name: Set up Android SDK
         uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+      # Restore the Gradle user home (plugins, dependencies, wrapper distributions) so the three
+      # builds below stop fetching every artifact from Maven Central on every run. Central rate
+      # limits the shared runner addresses (HTTP 429), and a refused Kotlin plugin marker fails
+      # the build as "plugin was not found". Runs on main write the cache; every other run only
+      # reads it. Cleanup stays off because Stoop skips Gradle steps whose inputs are unchanged,
+      # and cleanup would evict the dependencies of every skipped build.
+      - name: Restore Gradle dependencies
+        uses: gradle/actions/setup-gradle@9c971963bec38e04b3d30dcc455b5382be2fdbfb # v6.3.0
+        with:
+          cache-cleanup: never
       - name: Install Rust toolchain
         run: |
           for attempt in 1 2 3; do
