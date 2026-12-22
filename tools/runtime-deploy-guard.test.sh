@@ -50,6 +50,8 @@ def expect(label, old=None, new=None, first=False, last=False):
 
 
 expect("clean runtime workflow")
+expect("workflow run must filter main", "    branches: [main]\n  workflow_dispatch:", "  workflow_dispatch:")
+expect("workflow level concurrency rejected", "jobs:\n  validate:", "concurrency:\n  group: hop-runtime-deploy\n  cancel-in-progress: false\njobs:\n  validate:")
 expect("wrong upstream repository rejected", "head_repository.full_name == 'hopmesh/hop'", "head_repository.full_name == 'hopmesh/legacy'")
 expect("canonical CI workflow path required", "github.event.workflow_run.path == '.github/workflows/ci.yml'", "github.event.workflow_run.path == '.github/workflows/fake-ci.yml'")
 expect("configuration cannot skip deploy job", "github.repository == 'hopmesh/hop'", "github.repository == 'hopmesh/hop' && vars.GCP_PROJECT_ID != ''")

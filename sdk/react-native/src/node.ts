@@ -8,6 +8,12 @@
 
 import { asBytes, fromBase64, toBase64 } from "./base64";
 import {
+  encodeHpsEnvelopes,
+  HpsBatcher,
+  subscribeHpsEnvelopes,
+} from "./envelope";
+import type { HpsBatchOptions, HpsEnvelope, HpsEnvelopeEvent, HpsEnvelopeOptions } from "./envelope";
+import {
   HopEvent,
   HopNativeModule,
   NativeBearerSnapshot,
@@ -480,6 +486,17 @@ export class HopNode {
     return id == null ? null : fromBase64(id);
   }
 
+  /** Publish one or more typed application records in one HPS publication. */
+  async hpsPublishEnvelope(path: string, envelope: HpsEnvelope | readonly HpsEnvelope[]): Promise<Uint8Array | null> {
+    return this.hpsPublish(path, encodeHpsEnvelopes(envelope));
+  }
+
+  /** Queue typed records for bounded batch publication. */
+  hpsBatcher(path: string, opts: HpsBatchOptions = {}): HpsBatcher {
+    this.assertOpen();
+    return new HpsBatcher(this, path, opts);
+  }
+
   /**
    * Durably accept one hps:// publication (by its id) so it stops repeating on the next poll.
    *
@@ -668,6 +685,27 @@ export class HopNode {
    *  every poll until `acceptHpsMessage`. */
   onHpsMessage(cb: (message: HopHpsMessage) => void): Subscription {
     return this.subscribe$(HopEvent.HpsMessage, decodeHpsMessage, cb);
+  }
+
+  /** Process framed publications in order and accept only after all records succeed. */
+  onHpsEnvelope(
+    opts: HpsEnvelopeOptions,
+    handler: (event: HpsEnvelopeEvent) => void | Promise<void>,
+    onError?: (error: unknown, message: HopHpsMessage) => void,
+  ): Subscription {
+    this.assertOpen();
+    const inner = subscribeHpsEnvelopes(this, opts, handler, onError);
+    let active = true;
+    const sub: Subscription = {
+      remove: () => {
+        if (!active) return;
+        active = false;
+        inner.remove();
+        this.subscriptions.delete(sub);
+      },
+    };
+    this.subscriptions.add(sub);
+    return sub;
   }
 
   /** Subscribe to inbound hps:// invites. Take-and-clear, not accept-to-remove: the native queue drops

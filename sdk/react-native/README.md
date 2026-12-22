@@ -135,7 +135,7 @@ The native bearer artifacts impose three requirements on the host app. Check all
 ## Quick start
 
 ```ts
-import { Hop } from "@hop-mesh/react-native";
+import { Hop, bytesToUtf8 } from "@hop-mesh/react-native";
 
 // A fresh, in-memory identity. Use Hop.open({ dbPath }) for a persistent on-device store,
 // or Hop.open({ dbPath, key }) to encrypt that store at rest with a keystore key.
@@ -145,7 +145,7 @@ await node.setName("Ada");
 // Receive: start the pump, then subscribe. Inbox items repeat until you accept them.
 await node.start();
 node.onMessage(async (msg) => {
-  console.log(`from ${msg.from}: ${new TextDecoder().decode(msg.body)}`);
+  console.log(`from ${msg.from}: ${bytesToUtf8(msg.body)}`);
   await node.acceptInbox(msg.id);
 });
 
@@ -187,7 +187,7 @@ node.onServiceRequest(async (req) => {
 
 const requestId = await node.sendServiceRequest({ to: svc, service: "echo", method: "GET", args: "ping" });
 node.onServiceResponse(async (res) => {
-  if (res.status === 200) console.log(new TextDecoder().decode(res.body));
+  if (res.status === 200) console.log(bytesToUtf8(res.body));
   await node.acceptServiceResponse(res.forRequestId);
 });
 ```
@@ -214,10 +214,25 @@ await node.hpsSubscribe(hostAddress, "town/square");
 await node.hpsPublish("town/square", "hello channel");
 
 // Receive. Publications repeat on every poll until you accept them, exactly like the inbox.
-node.onHpsMessage(async (msg) => {
-  console.log(`${msg.path} <- ${msg.sender}: ${new TextDecoder().decode(msg.body)}`);
+const rawHps = node.onHpsMessage(async (msg) => {
+  console.log(`${msg.path} <- ${msg.sender}: ${bytesToUtf8(msg.body)}`);
   await node.acceptHpsMessage(msg.id);
 });
+
+// Alternatively, use typed records. Remove the raw consumer so it cannot accept frames first.
+rawHps.remove();
+node.onHpsEnvelope({ path: "town/square" }, async (event) => {
+  await saveRecord(event.type, event.value);
+}, (error) => console.error(error));
+await node.hpsPublishEnvelope("town/square", { type: "reaction", value: { emoji: "like" } });
+
+// Batching is bounded. A false return means the caller must retry after flushing.
+const batch = node.hpsBatcher("town/square", { maxCount: 20, maxDelayMs: 100, maxQueued: 100 });
+const reaction = { type: "reaction", value: { emoji: "like" } };
+if (!batch.push(reaction)) {
+  await batch.flush();
+  if (!batch.push(reaction)) throw new Error("batch is still full");
+}
 
 // Invites are take-and-clear, not accept-to-remove: persist what this hands you or it is gone.
 node.onHpsInvite((inv) => saveInvite(inv));

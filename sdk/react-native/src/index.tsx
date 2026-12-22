@@ -56,6 +56,8 @@ export const HopAddress = {
 };
 
 export { HopNode } from "./node";
+export { HpsBatcher, encodeHpsEnvelopes, decodeHpsEnvelopes, HPS_DEFAULT_BATCH_BYTES, HPS_MAX_BATCH_BYTES } from "./envelope";
+export type { HpsEnvelope, HpsEnvelopeEvent, HpsEnvelopeOptions, HpsBatchOptions } from "./envelope";
 export type { Emitter, Subscription } from "./node";
 export {
   toBase64,
