@@ -757,8 +757,17 @@ jobs:
         if: steps.apply.outputs.applied == 'true'
         run: |
           set -euo pipefail
-          curl -fsS --retry 5 --retry-all-errors --retry-max-time 90 --connect-timeout 10 --max-time 30 https://example.hopme.sh/.well-known/hop >/dev/null
-          curl -fsS --retry 5 --retry-all-errors --retry-max-time 90 --connect-timeout 10 --max-time 30 https://dashboard.hopme.sh/ >/dev/null
+          # Turning relays on or off replaces the listener on the shared addresses. Until the new
+          # one serves, both hosts fail the TLS handshake and then answer 404. On 2026-12-22 that
+          # lasted about two and a half minutes after the apply, and five retries in 31 seconds
+          # failed a good deploy. Wait for each entry point: 60 tries, 10 seconds apart.
+          for url in https://example.hopme.sh/.well-known/hop https://dashboard.hopme.sh/; do
+            for ((attempt = 1; attempt <= 60; attempt++)); do
+              if curl -fsS --connect-timeout 10 --max-time 10 "$url" >/dev/null; then break; fi
+              [ "$attempt" -lt 60 ] || { echo "::error::$url did not answer"; exit 1; }
+              sleep 10
+            done
+          done
           if [ "$RELAYS_ENABLED" = true ]; then
             # While the relay backend is not live, the load balancer sends the relay host to
             # hop-example, which also answers /healthz with 200 and completes a WebSocket upgrade.

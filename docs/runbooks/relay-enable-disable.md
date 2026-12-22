@@ -46,7 +46,9 @@ the sink and exclusion are removed on disable.
    gh run view <run-id> --repo hopmesh/hop --log | grep -m1 'RELAYS_ENABLED: '
    ```
    Monitor that runtime deployment through its saved plan, apply, revision readback, and public
-   probes. With relays on, the deploy waits up to ten minutes for
+   probes. The probe step first waits up to ten minutes each for `example.hopme.sh` and
+   `dashboard.hopme.sh` to answer, because the listener swap described below takes them off the
+   air. With relays on, it then waits up to ten minutes for
    `https://relay.hopme.sh/healthz` to answer 200 with the header `X-Hop-Service: hop-relayd`,
    then verifies the relay WebSocket upgrade and its accept header. The header is what tells the
    relay apart: while the relay backend is not live, the load balancer sends that host to
@@ -86,7 +88,11 @@ message from an earlier run. Both copies dial `wss://relay.hopme.sh/` unless `--
 another relay, so a `TIMEOUT` while the fleet is off is the expected result.
 
 The off-state and relay-state HTTPS forwarding rules share the same addresses. During the swap,
-`example.hopme.sh` and `dashboard.hopme.sh` may have a service gap. A failure reporting that
+`example.hopme.sh`, `dashboard.hopme.sh`, and `relay.hopme.sh` have a service gap. On 2026-12-22
+it lasted about five and a half minutes: the old forwarding rules were destroyed at 19:35:11 UTC,
+the new ones were created at 19:38:25 UTC, the hosts then failed the TLS handshake and answered
+404, and all three answered 200 by 19:40:59 UTC. Plan the switch for a time when that gap is
+acceptable. A failure reporting that
 an address is already in use can leave a partial apply. Re-run the failed job; the plan guard
 permits only exact obsolete listener and relay-resource deletions for the selected switch value,
 never a replacement. Relay enablement also keeps `hop-example` and `hop-accountd` warm.

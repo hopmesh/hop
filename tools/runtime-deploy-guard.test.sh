@@ -120,6 +120,7 @@ expect("runtime readback requires planned services", 'missing = sorted((required
 expect("probe waits for the relay identity", 'raise SystemExit(0 if values == ["hop-relayd"] else 1)', 'raise SystemExit(0)')
 expect("probe identity wait cannot be skipped", 'if [ "$status" = 200 ] && python3 - "$identity"', 'if true || python3 - "$identity"')
 expect("probe cannot tolerate failure", "      - name: Probe public runtime entry points\n", "      - name: Probe public runtime entry points\n        continue-on-error: true\n")
+expect("probe waits out a listener swap", '[ "$attempt" -lt 60 ] || { echo "::error::$url did not answer"; exit 1; }', "break")
 expect("runtime readback pagination required", 'page = data.get("nextPageToken")', 'page = None', last=True)
 expect("switch exemptions reject replacement", 'actions == ("delete",) and address in deletes', 'address in deletes')
 expect("switch must match the plan", 'not (planned is (target == "true") or planned == target)', 'False')
@@ -631,7 +632,8 @@ passed += 1
 print("ok   [only canonical relay switch values pass preflight]")
 
 probe = guard.named(guard.steps(workflow["jobs"]["deploy"]), guard.PROBE)["run"]
-assert probe.count("--retry-max-time 90") == 2
+assert "--retry" not in probe, "the probe waits in its own bounded loops, not in curl's retry"
+assert probe.count("attempt <= 60") == 2, "one bounded wait for the entry points, one for the relay"
 probe_parsers = re.findall(r"(?ms)<<'PY'\n(.*?)\n\s*PY", probe)
 assert len(probe_parsers) == 2, "the probe reads the relay identity, then the upgrade"
 with tempfile.TemporaryDirectory() as directory:
@@ -645,7 +647,9 @@ print("ok   [websocket accept header checked and retries bounded]")
 
 # Run the whole probe step against a fake curl. While the relay backend is not live, the load
 # balancer sends the relay host to another service that answers /healthz with 200 and completes a
-# WebSocket upgrade, so the step may pass only after the relay named itself.
+# WebSocket upgrade, so the step may pass only after the relay named itself. A listener swap leaves
+# the fixed entry points failing the TLS handshake (curl exit 35) and then answering 404 (exit 22
+# under -f) for minutes, so the step must keep trying each of them and give up after 60 tries.
 fake_curl = r'''#!/bin/bash
 url="${@: -1}"
 dump=""
@@ -677,6 +681,16 @@ case "$url" in
     esac ;;
   https://relay.hopme.sh/)
     printf 'HTTP/1.1 101 Switching Protocols\r\nSec-WebSocket-Accept: %s\r\n\r\n' "$ACCEPT" > "$dump"; printf 101 ;;
+  https://example.hopme.sh/.well-known/hop|https://dashboard.hopme.sh/)
+    seen="$(awk -v url="$url" '$0 == url { n++ } END { print n + 0 }' "$CALLS_LOG")"
+    case "$url" in
+      https://example.hopme.sh/*) failures="${EXAMPLE_FAILURES:-0}" ;;
+      *) failures="${DASHBOARD_FAILURES:-0}" ;;
+    esac
+    # The first half of the failures are handshake errors, the rest are 404 under -f.
+    if [ "$seen" -le $((failures / 2)) ]; then exit 35; fi
+    if [ "$seen" -le "$failures" ]; then exit 22; fi
+    exit 0 ;;
   *) exit 0 ;;
 esac
 '''
@@ -716,6 +730,31 @@ with tempfile.TemporaryDirectory(prefix="runtime-probe-") as directory:
             raise AssertionError(f"probe {mode}: unexpected relay calls: {calls[2:]}")
         if upgrade_calls and health_calls and calls.index("https://relay.hopme.sh/") < len(calls) - upgrade_calls:
             raise AssertionError(f"probe {mode}: the upgrade ran before the relay named itself")
+        passed += 1
+        print(f"ok   [probe {mode}]")
+    EXAMPLE = "https://example.hopme.sh/.well-known/hop"
+    DASHBOARD = "https://dashboard.hopme.sh/"
+    for mode, example_failures, dashboard_failures, accepted, message, example_calls, dashboard_calls in (
+        ("entry points answer after a listener swap", 16, 3, True, "", 17, 4),
+        ("entry points answer on the last try", 59, 59, True, "", 60, 60),
+        ("example never answers", 60, 0, False, f"::error::{EXAMPLE} did not answer", 60, 0),
+        ("dashboard never answers", 0, 60, False, f"::error::{DASHBOARD} did not answer", 1, 60),
+    ):
+        calls_log.write_text("")
+        count_file.unlink(missing_ok=True)
+        env = dict(os.environ, PATH=f"{directory}:{os.environ['PATH']}", RUNNER_TEMP=str(directory),
+                   RELAYS_ENABLED="false", SCENARIO="other", ACCEPT=GOOD_ACCEPT,
+                   CALLS_LOG=str(calls_log), COUNT_FILE=str(count_file),
+                   EXAMPLE_FAILURES=str(example_failures), DASHBOARD_FAILURES=str(dashboard_failures))
+        result = subprocess.run(["bash", "-c", probe], env=env, capture_output=True, text=True)
+        output = result.stdout + result.stderr
+        calls = calls_log.read_text().split()
+        if (result.returncode == 0) != accepted or message not in output:
+            raise AssertionError(f"probe {mode}: exit {result.returncode}: {output}")
+        if calls.count(EXAMPLE) != example_calls or calls.count(DASHBOARD) != dashboard_calls:
+            raise AssertionError(f"probe {mode}: unexpected entry point calls: example {calls.count(EXAMPLE)}, dashboard {calls.count(DASHBOARD)}")
+        if DASHBOARD in calls and calls.index(DASHBOARD) < calls.count(EXAMPLE):
+            raise AssertionError(f"probe {mode}: the dashboard was probed before the example endpoint answered")
         passed += 1
         print(f"ok   [probe {mode}]")
 

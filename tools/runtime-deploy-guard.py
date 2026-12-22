@@ -41,7 +41,7 @@ RUN_PINS = {
     LIVE: "4ede5cccce44ab09a0e3f793a9c1dff98a9763fbc12b52e9d62d4256f80cf611",
     ORDER: "2a4b24cc9cce83ce1158cd4e86f4f7c0c023c455eb398ac393134dab78607187",
     READBACK: "4db4fe1b1bacfb1640304f828527eabc8b10948b6d06e1395f97f1c09614d70f",
-    PROBE: "7d55f6559f6dda642e2870b9a231df319791c55a703460caad99be07d59dd52e",
+    PROBE: "d5448baed930c798f92ce2d8725c33f279d12734ec6911803ab30706bbab562d",
 }
 
 
@@ -279,7 +279,9 @@ def check(root: Path) -> list[str]:
     # The proof step is pinned like the order steps: required strings can be satisfied by a comment
     # or by a script that reads one location, and only the whole body says what runs.
     # The public probe is pinned too. Its relay half must wait for the relay's own identity header:
-    # while the relay backend is not live, another service answers at the relay's address.
+    # while the relay backend is not live, another service answers at the relay's address. Its
+    # first half must wait for each fixed entry point: a listener swap leaves the shared addresses
+    # without a listener for minutes after the apply.
     try:
         probe = named(deploy_steps, PROBE)
     except ValueError as error:
