@@ -70,28 +70,11 @@ state tracking so it can run continuously.
    explicitly verify `github.ref == 'refs/heads/main'` before any secret or deployment step, so manual
    dispatches on arbitrary non-main refs cannot access environment authority.
 
-3. **Create the source-verifier GitHub App.** Install this separate read-only App on
-   `hopmesh/hop` with Actions read, Attestations read, Checks read, and Contents read. Store its credentials as
-   `HOP_SOURCE_APP_ID` and `HOP_SOURCE_APP_PRIVATE_KEY` in each publishing mirror's `release`
-   environment. Release jobs use it to prove that the mirror tag exactly matches a successful canonical
-   `main` commit before any registry or GitHub publish step runs.
+3. **Protect release authority.** The canonical `component-sync` environment supplies the sync App.
+   The canonical native workflow signs its bundle in the `release` environment. The release rail
+   verifies that bundle and its provenance before creating the mirror releases and the canonical tag.
 
-4. **Protect releases.** In every mirror that carries `.github/workflows/release.yml`, create an
-   environment named `release`, add a required reviewer, and configure each registry trusted publisher
-   with environment `release`. The canonical monorepo `release` environment needs
-    `NATIVE_ARTIFACT_SIGNING_KEY`, whose public half is committed as
-    `tools/native-artifacts-public.pem`. Native wrapper releases download the successful canonical
-    native workflow by immutable run and artifact ID, verify that signature and every archive digest,
-    then verify the attached GitHub OIDC SLSA provenance bundle before publishing. The canonical
-    workflow mirrors the same provenance to GitHub's attestation API when the repository plan supports
-    hosted storage; the attached Sigstore bundle is always authoritative.
-
-   The libhop-only Release App that used to supply `HOP_RELEASE_APP_ID` and `HOP_RELEASE_APP_PRIVATE_KEY`
-   retired along with its repo, and so did every registry credential the old fleet needed (`MAVEN_*`,
-   `PLATFORMIO_AUTH_TOKEN`, `HEX_API_KEY`). Every registered mirror
-   publishes by pushing a git tag, so none of them needs a registry secret at all.
-
-5. **Seed each mirror** with its full history (one-off, per component). ITERATIVE mode needs a baseline,
+4. **Seed each mirror** with its full history (one-off, per component). ITERATIVE mode needs a baseline,
    so the FIRST export passes `init_history=true`:
 
    ```sh
@@ -114,17 +97,11 @@ So a public contributor discusses on the mirror; the change is imported as a mon
 merged here, and the export publishes the result back to the mirror. The mirror PR is the public
 record; the monorepo PR is the merge of record.
 
-### Sync-back (mirror PR -> monorepo PR)
+### Importing a mirror PR
 
-Every component subtree ships a `.github/workflows/sync-back.yml` (carried out to each mirror by the
-export). It fires on a mirror **pull request** and asks the monorepo to import it (Copybara
-`CHANGE_REQUEST`), which opens the matching monorepo PR. Each file carries a literal allowlisted
-component name; edit it in the monorepo, never in a mirror.
-
-No loop guard is needed: the export cascades out as a **push**, and a push does not fire pull-request
-events, so the sync-back never sees the export's own commits. It runs under `pull_request_target` and
-only dispatches, never checking out PR code. It mints a token scoped only to `hopmesh/hop` with
-Actions write from the sync App credentials; fork code never executes in the privileged job.
+The mirror-side `sync-back.yml` workflows are retired. Use the canonical `Sync component` workflow's
+import dispatch with the allowlisted component and mirror PR number. It opens the corresponding
+change in the canonical repository; review and merge happen there.
 
 ### Confidentiality (what the export publishes)
 
@@ -137,7 +114,7 @@ reviewed monorepo merge still flows out with no extra approval when it is not he
 To import a mirror PR by hand instead:
 
 ```sh
-gh workflow run "Sync component" -f component=hop-sdk-go -f direction=import
+gh workflow run "Sync component" -f component=hop-sdk-go -f direction=import -f pr_number=123
 ```
 
 ## Running Copybara locally

@@ -8,7 +8,7 @@ were disabled on 2026-09-04), which is why the first hop export was dispatched w
 
 As of the 2026-08 mirror retirement, three components mirrored; twenty were retired and their repos
 deleted from the `hopmesh` org. One of the twenty, `hop-bearers-apple`, has been WIRED for return
-(`components.json`, `copy.bara.sky`, and the subtree's `release.yml` and `sync-back.yml` all name it)
+(the component and Copybara configuration named it in the earlier mirror setup)
 but its repository has NOT been created: `hopmesh/hop-bearers-apple` returns 404 and has never
 existed, so nothing has ever been exported to it and no consumer can resolve it. Recreating it is a
 human action per `tools/copybara/bootstrap-mirrors.sh`, followed by one seeded `init_history` export.

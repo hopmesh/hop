@@ -1,21 +1,5 @@
 #!/usr/bin/env python3
-"""Resolve the release version of every mirrored component that publishes.
-
-A component releases when its PUBLIC mirror gets a `vX.Y.Z` tag: that tag is what fires the mirror's
-own `.github/workflows/release.yml`, which publishes to npm / PyPI / RubyGems / crates / Hex / SwiftPM
-via OIDC trusted publishing. Nothing in the monorepo created those tags, so no mirror had ever been
-tagged or released.
-
-The tag must equal the component's OWN declared version, because every mirror release workflow asserts
-exactly that (`test "${GITHUB_REF_NAME#v}" = <manifest version>`) and fails the release otherwise. So
-the version is read from each component's real manifest here, per ecosystem, rather than assuming one
-version across the fleet. tools/version-align-guard.sh already keeps those manifests within
-major/minor of the Rust workspace anchor while allowing patch drift, and this respects that drift.
-
-Components whose ecosystem carries no in-repo version (SwiftPM and Go are tag-driven; the Android and
-embedded SDKs publish artifacts rather than a versioned manifest) fall back to the workspace anchor,
-which is the version their release workflows treat as authoritative.
-"""
+"""Resolve the declared release version of every configured mirror."""
 
 import json
 import os

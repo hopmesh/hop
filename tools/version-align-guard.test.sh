@@ -94,6 +94,8 @@ expect "$TMP/android_dep_absent" fail "android_sdk_dep_missing_entirely"
 
 # Exact mode catches patch drift while retaining normal mode's patch flexibility.
 lay_down "$TMP/exact_ok" "0.2.0" "0.2.0" "0.2.0" "0.2.0"
+mkdir -p "$TMP/exact_ok/sdk/react-native"
+printf '{"version":"0.2.0"}\n' > "$TMP/exact_ok/sdk/react-native/package.json"
 if bash "$TMP/exact_ok/tools/version-align-guard.sh" --exact >/dev/null 2>&1; then
   pass=$((pass + 1)); echo "ok   [exact_match]: guard passed"
 else
@@ -103,6 +105,12 @@ if bash "$TMP/ok/tools/version-align-guard.sh" --exact >/dev/null 2>&1; then
   fail=$((fail + 1)); echo "FAIL [exact_patch_drift]: guard accepted patch drift"
 else
   pass=$((pass + 1)); echo "ok   [exact_patch_drift]: guard rejected patch drift"
+fi
+printf '{"version":"0.2.1"}\n' > "$TMP/exact_ok/sdk/react-native/package.json"
+if bash "$TMP/exact_ok/tools/version-align-guard.sh" --exact >/dev/null 2>&1; then
+  fail=$((fail + 1)); echo "FAIL [react_native_patch_drift]: guard accepted patch drift"
+else
+  pass=$((pass + 1)); echo "ok   [react_native_patch_drift]: guard rejected patch drift"
 fi
 if bash "$TMP/exact_ok/tools/version-align-guard.sh" --unknown >/dev/null 2>&1; then
   fail=$((fail + 1)); echo "FAIL [invalid_mode]: guard accepted an unknown option"

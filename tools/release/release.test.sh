@@ -1,313 +1,163 @@
 #!/usr/bin/env bash
-# Self-test for the release planner + mirror tagger. Tagging a mirror PUBLISHES that component to a
-# public registry and cannot be undone, so the decision policy is pinned here: the tagger must refuse
-# to tag anything it has not positively confirmed.
 set -euo pipefail
-
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 python3 - "$root" <<'PY'
 import importlib.util
-import re
 import json
+import os
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 root = Path(sys.argv[1])
-
-
-def load(name, relative):
-    spec = importlib.util.spec_from_file_location(name, root / relative)
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, root / path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
 
-
-plan_mod = load("release_plan", "tools/release/plan.py")
-tag_mod = load("tag_mirrors", "tools/release/tag-mirrors.py")
-
-# --- the plan resolves every publishing component against the real tree -------------------------
-entries = plan_mod.plan(root)
+plan = load("plan", "tools/release/plan.py")
+publish = load("publish", "tools/release/publish.py")
 components = json.loads((root / "tools/copybara/components.json").read_text())
-expected = sorted(
-    name
-    for name, entry in components.items()
-    if (root / entry["prefix"] / ".github/workflows/release.yml").is_file()
-)
-assert [e["component"] for e in entries] == expected, "plan drifted from the releasable components"
-assert entries, "no releasable components"
-for entry in entries:
-    assert plan_mod.SEMVER.match(entry["version"]), f"{entry['component']}: bad version"
-    assert entry["component"] in components, f"{entry['component']}: not a mirrored component"
+assert [entry["component"] for entry in plan.plan(root)] == sorted(components)
+with tempfile.TemporaryDirectory() as temp:
+    output = Path(temp) / "output"
+    output.write_text("unchanged")
+    prior_argv = sys.argv
+    saved = {key: os.environ.pop(key, None) for key in ("GITHUB_OUTPUT", "GITHUB_TOKEN", "GITHUB_WORKSPACE")}
+    os.environ["GITHUB_OUTPUT"] = str(output)
+    os.environ["GITHUB_WORKSPACE"] = str(root)
+    sys.argv = ["plan.py", "--dry-run"]
+    try:
+        plan.main()
+    finally:
+        sys.argv = prior_argv
+        for key in saved:
+            os.environ.pop(key, None)
+            if saved[key] is not None:
+                os.environ[key] = saved[key]
+    assert output.read_text() == "unchanged", "dry-run wrote GITHUB_OUTPUT"
+assert publish.tree_id({}) == "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+with tempfile.TemporaryDirectory() as temp:
+    subprocess.run(["git", "init", "-q", temp], check=True)
+    def git(*args, input=None):
+        return subprocess.run(["git", "-C", temp, *args], input=input, stdout=subprocess.PIPE, check=True).stdout.strip().decode()
+    blob = git("hash-object", "-w", "--stdin", input=b"content\n")
+    child = git("mktree", input=f"100644 blob {blob}\tchild\n".encode())
+    expected = git("mktree", input=f"040000 tree {child}\tdir\n100644 blob {blob}\tz\n".encode())
+    assert publish.tree_id({"dir/child": ("100644", b"content\n"), "z": ("100644", b"content\n")}) == expected
 
-# A component the mirror list does not carry must never appear, and a non-semver version must fail.
-assert plan_mod.SEMVER.match("0.0.1")
-assert not plan_mod.SEMVER.match("v0.0.1")
-assert not plan_mod.SEMVER.match("0.1")
-assert not plan_mod.SEMVER.match("1.0.0-rc1")
+# A wrong ref is never replaced and an existing published tag cannot omit its asset.
+publish.lookup = lambda path, token: {"object": {"type": "commit", "sha": "a" * 40}}
+publish.lookup_release = lambda *args: None
+publish.mutate = lambda *args: (_ for _ in ()).throw(AssertionError("unexpected write"))
+try:
+    publish.publish_release("hopmesh/hop-sdk-go", "v0.0.4", "b" * 40, [], "token")
+except publish.ReleaseError:
+    pass
+else:
+    raise AssertionError("replaced an existing tag")
 
-# --- manifest parsing, per ecosystem ------------------------------------------------------------
-cases = [
-    ("package.json", '{"name":"x","version":"1.2.3"}', "1.2.3"),
-    # library.json is PlatformIO (hop-embedded). plan.py resolves a version from it, so this parser
-    # must agree: when it did not, the first untagged library.json version (sdk/embedded 0.0.3) made
-    # the mirror read return None, which raises and aborts tagging for EVERY component.
-    ("library.json", '{"name":"Hop","version":"1.2.3"}', "1.2.3"),
-    ("build.gradle.kts", 'group = "sh.hop"\nversion = "1.2.3"\n', "1.2.3"),
-    ("pyproject.toml", '[project]\nname = "x"\nversion = "1.2.3"\n', "1.2.3"),
-    ("Cargo.toml", '[package]\nname = "x"\nversion = "1.2.3"\n', "1.2.3"),
-    ("shard.yml", "name: x\nversion: 1.2.3\n", "1.2.3"),
-    ("mix.exs", 'defp project do\n[version: "1.2.3"]\nend\n', "1.2.3"),
-    ("pubspec.yaml", "name: x\nversion: 1.2.3\n", "1.2.3"),
-    ("hop-endpoint.gemspec", 'Gem::Specification.new do |s|\n  s.version = "1.2.3"\nend\n', "1.2.3"),
-    ("version.rb", 'module Hop\n  VERSION = "1.2.3"\nend\n', "1.2.3"),
-]
-for filename, text, want in cases:
-    got = tag_mod.version_from_text(filename, text)
-    assert got == want, f"{filename}: parsed {got!r}, wanted {want!r}"
-
-# STRUCTURAL: every manifest plan.py can name as a `source` must be parseable by the tagger. The two
-# resolvers are a matched pair (plan picks the version, the tagger re-reads it off the mirror to
-# confirm the export landed), and a manifest known to only one of them is not a cosmetic mismatch: an
-# unparseable source raises and aborts the WHOLE tagging run, so ONE unknown manifest blocks EVERY
-# component's release. That is how library.json (hop-embedded) and build.gradle.kts (hop-sdk-android)
-# both sat unhandled here, latent until each got a version the mirror had not tagged yet. Enumerated
-# from plan.py's own source strings so a newly supported ecosystem cannot be added to one side alone.
-plan_source_text = (root / "tools/release/plan.py").read_text(encoding="utf-8")
-plan_sources = set(re.findall(r'return version, "([^"]+)"', plan_source_text))
-assert plan_sources, "no plan.py manifest sources found; this structural check stopped testing anything"
-# A fixture per ecosystem, all declaring the SAME version, so a parser that returns something other
-# than 1.2.3 (or nothing) is a failure. Gemspecs are matched by suffix, so plan.py names them
-# dynamically ("*.gemspec"); the table above already covers that parser by its real filename.
-fixtures = {filename: text for filename, text, _ in cases}
-unfixtured = sorted(s for s in plan_sources if s not in fixtures and not s.endswith(".gemspec"))
-assert not unfixtured, f"no parser fixture for plan.py sources {unfixtured}; add one to `cases` above"
-missing = sorted(
-    source
-    for source in plan_sources
-    if not source.endswith(".gemspec")
-    and tag_mod.version_from_text(source, fixtures[source]) != "1.2.3"
-)
-assert not missing, (
-    f"plan.py resolves versions from {missing} but tag-mirrors.version_from_text cannot; "
-    "an unparseable source aborts tagging for every component"
-)
-
-# An inherited Cargo version with NO workspace root in the same file is genuinely unverifiable.
-assert tag_mod.version_from_text("Cargo.toml", '[package]\nversion.workspace = true\n') is None
-
-# But that is NOT the manifest the mirror receives, and asserting it against an inline literal is how
-# this parser came to permanently defer every Rust mirror. The real export injects copy.bara.sky's
-# [workspace.package] preamble ahead of [package], so the inherited version IS resolvable there. The
-# fixture below is the ACTUAL export transformation, not a hypothetical manifest: a preamble change
-# that breaks version resolution reddens here.
-smoke = load("package_export_smoke", "tools/package-export-smoke.py")
-by_component = {entry["component"]: entry for entry in entries}
-rust_export_versions = {}
-for component in sorted(smoke.RUST_MIRRORS):
-    if component not in by_component:
-        continue
-    manifest = smoke.expected_export_tree(root, component)["Cargo.toml"][1].decode("utf-8")
-    got = tag_mod.version_from_text("Cargo.toml", manifest)
-    planned = by_component[component]["version"]
-    assert got is not None, f"{component}: the real exported Cargo.toml reads as unverifiable"
-    assert got == planned, f"{component}: exported manifest declares {got!r}, plan wants {planned!r}"
-    rust_export_versions[component] = got
-# No Rust crate mirror survives the 2026-08 retirement (COMPONENTS carries no Cargo-managed prefix:
-# sdk/go, sdk/crystal, sdk/apple, bearers/apple), so the loop above is empty BY CONSTRUCTION and this
-# used to hard-assert on hop-core. The
-# check is kept as a conditional rather than deleted: its point is that the injected
-# [workspace.package] preamble still resolves an inherited version in a REAL export, and if a Rust
-# crate is ever mirrored again that guard comes back on its own instead of staying silently off.
-if smoke.RUST_MIRRORS:
-    assert rust_export_versions, "Rust mirrors are registered but none resolved an exported version"
-
-# Every releasable component must be able to REACH a tagging decision once its mirror is synced. A
-# component that can never be tagged is a release path that silently does nothing forever, which is
-# exactly what the inherited-version parse did to the four crates.io mirrors.
-for entry in entries:
-    if entry["source"] == tag_mod.ANCHOR_SOURCE:
-        synced = None
-    elif entry["component"] in rust_export_versions:
-        synced = rust_export_versions[entry["component"]]
+publish.lookup = lambda path, token: {"object": {"type": "commit", "sha": "a" * 40}}
+publish.lookup_release = lambda *args: {"draft": False, "assets": [], "id": 1}
+with tempfile.TemporaryDirectory() as temp:
+    asset = Path(temp) / "artifact.zip"
+    asset.write_bytes(b"asset")
+    try:
+        publish.publish_release("hopmesh/hop-sdk-go", "v0.0.4", "a" * 40, [asset], "token")
+    except publish.ReleaseError:
+        pass
     else:
-        synced = entry["version"]
-    tagged, reason = tag_mod.decide(entry, False, synced)
-    assert tagged, f"{entry['component']}: a synced mirror still cannot be tagged ({reason})"
+        raise AssertionError("accepted a published release missing its asset")
 
-# --- the tag/skip policy ------------------------------------------------------------------------
-manifest = {"component": "hop-sdk-crystal", "version": "1.2.3", "source": "shard.yml"}
-anchor = {"component": "hop-sdk-go", "version": "1.2.3", "source": tag_mod.ANCHOR_SOURCE}
+# A new release creates the draft before its tag and only publishes after that tag exists.
+calls = []
+def fake_lookup(path, token):
+    return None
+def fake_mutate(path, method, body, token):
+    calls.append((path, method, body))
+    return {"id": 42, "draft": True, "assets": []}
+publish.lookup = fake_lookup
+publish.lookup_release = lambda *args: None
+publish.mutate = fake_mutate
+publish.publish_release("hopmesh/hop-sdk-go", "v0.0.4", "a" * 40, [], "token")
+assert [entry[1] for entry in calls] == ["POST", "POST", "PATCH"]
+assert calls[0][2]["draft"] is True
+assert calls[1][2] == {"ref": "refs/tags/v0.0.4", "sha": "a" * 40}
+assert calls[2][2] == {"draft": False}
 
+# Exercise the actual dry-run branch with a gh stub that rejects any attempted write.
+with tempfile.TemporaryDirectory() as temp:
+    tempdir = Path(temp)
+    stub = tempdir / "gh"
+    stub.write_text("""#!/usr/bin/env bash
+printf '%s\\n' "$*" >> "$GH_TEST_CALLS"
+write=false
+case "${1:-} ${2:-}" in
+  "api "*|"api ") ;;
+  *) write=true ;;
+esac
+previous=""
+for arg in "$@"; do
+  case "$previous" in -X|--method) [ "$arg" = GET ] || write=true ;; esac
+  case "$arg" in
+    -f|-F|--input|-f*|-F*|--input=*) write=true ;;
+    -XGET|--method=GET) ;;
+    -X?*|--method=*) write=true ;;
+  esac
+  previous="$arg"
+done
+if "$write"; then echo "$*" >> "$GH_TEST_WRITES"; exit 1; fi
+echo '{}'
+""")
+    stub.chmod(0o755)
+    os.environ["PATH"] = str(tempdir) + os.pathsep + os.environ["PATH"]
+    os.environ["GH_TEST_CALLS"] = str(tempdir / "calls")
+    os.environ["GH_TEST_WRITES"] = str(tempdir / "writes")
+    def source_stub(*args):
+        publish.github("/repos/hopmesh/hop")
+        return {"head_sha": "a" * 40}
+    def bundle_stub(info, version, directory, token):
+        publish.github("/repos/hopmesh/hop")
+        return directory
+    def export_stub(source, token):
+        publish.github("/repos/hopmesh/hop-sdk-go")
+        return {"hop-sdk-go": "b" * 40}
+    publish.choose_source = source_stub
+    publish.prepare_bundle = bundle_stub
+    publish.prepare_source = lambda sha, directory: directory
+    publish.exports = export_stub
+    old_argv = sys.argv
+    sys.argv = ["publish.py", "--dry-run", "--version", "0.0.4"]
+    try:
+        publish.main()
+    finally:
+        sys.argv = old_argv
+    assert (tempdir / "calls").read_text().count("api ") == 3
+    assert not (tempdir / "writes").exists(), "dry-run attempted a GitHub write"
 
-def should(entry, tag_exists, mirror_version, has_tags=True, allow_first=False):
-    return tag_mod.decide(entry, tag_exists, mirror_version, has_tags, allow_first)[0]
-
-
-# Never retag: an existing tag wins over everything, including a matching manifest.
-assert not should(manifest, True, "1.2.3"), "retagged an already-tagged version"
-assert not should(anchor, True, None), "retagged an already-tagged anchor component"
-# Only tag once the mirror actually carries the version.
-assert should(manifest, False, "1.2.3"), "refused to tag a mirror already at the version"
-assert not should(manifest, False, "1.2.2"), "tagged a mirror still on the old version"
-assert not should(manifest, False, None), "tagged a mirror whose manifest could not be read"
-# Anchor-versioned components have nothing to compare and no assertion downstream.
-assert should(anchor, False, None), "refused to tag an anchor-versioned component"
-
-# A mirror with NO tags at all is a component's FIRST release, not a routine bump, and every untagged
-# component qualifies at once. That must never happen automatically; it needs a deliberate dispatch.
-assert not should(manifest, False, "1.2.3", has_tags=False), "auto-created a mirror's first ever tag"
-assert not should(anchor, False, None, has_tags=False), "auto-created an anchor mirror's first tag"
-assert should(manifest, False, "1.2.3", has_tags=False, allow_first=True), "opt-in first tag refused"
-assert should(anchor, False, None, has_tags=False, allow_first=True), "opt-in first tag refused"
-# The opt-in must not weaken any other rule.
-assert not should(manifest, True, "1.2.3", has_tags=False, allow_first=True), "opt-in retagged"
-assert not should(manifest, False, "1.2.2", has_tags=False, allow_first=True), "opt-in tagged a stale mirror"
-# The tagger reads the opt-in from an env var and treats anything but "yes" as off, so a default
-# dispatch (first_tag=no) or a missing value cannot backfill.
-tagger_src = (root / "tools/release/tag-mirrors.py").read_text()
-assert 'os.environ.get("ALLOW_FIRST_TAG", "").strip().lower() == "yes"' in tagger_src, (
-    "the first-tag opt-in is not read strictly from ALLOW_FIRST_TAG"
-)
-
-# --- the source must be RELEASABLE before a tag is created ----------------------------------------
-# Tagging starts a publish, and the mirror's release job refuses a source commit whose CI gate or
-# native-artifacts run is not green. The export finishes in seconds and those take ~20 minutes, so
-# tagging on export completion produced tags that could not publish, and since tags are never moved
-# each one stranded that version. These pin the readiness check so that race cannot come back.
-_calls = {}
-
-
-def _fake_source(responses):
-    def _request(path, token, method="GET", payload=None):
-        _calls[path] = _calls.get(path, 0) + 1
-        assert not path.startswith("/repos/hopmesh/monorepo/"), f"queried archived repo: {path}"
-        assert path.startswith("/repos/hopmesh/hop/"), f"did not query canonical hopmesh/hop repo: {path}"
-        for fragment, value in responses.items():
-            if fragment in path:
-                return value
-        return None, 404
-    return _request
-
-
-def _checks(status, conclusion):
-    return ({"check_runs": [{"name": "CI gate", "status": status,
-                             "conclusion": conclusion, "started_at": "2026-01-01T00:00:00Z"}]}, 200)
-
-
-def _native(runs):
-    return ({"workflow_runs": [dict(r, head_sha="a" * 40) for r in runs]}, 200)
-
-
-_original_request = tag_mod.request
-try:
-    green = {"check-runs": _checks("completed", "success"),
-             "native-artifacts.yml/runs": _native([{"status": "completed", "conclusion": "success"}])}
-    tag_mod.request = _fake_source(green)
-    ok, why = tag_mod.source_is_releasable("a" * 40, "t")
-    assert ok, f"a fully green source was refused: {why}"
-
-    # CI gate still running, or failed, is not releasable.
-    for state, conclusion in (("in_progress", None), ("completed", "failure")):
-        tag_mod.request = _fake_source({**green, "check-runs": _checks(state, conclusion)})
-        ok, why = tag_mod.source_is_releasable("a" * 40, "t")
-        assert not ok, f"released from a source whose CI gate was {state}/{conclusion}"
-
-    # Native artifacts unfinished, failed, or absent is not releasable. This is the exact state that
-    # produced "canonical native artifact run is not successful" on every component.
-    for runs, label in (
-        ([{"status": "in_progress", "conclusion": None}], "still building"),
-        ([{"status": "completed", "conclusion": "failure"}], "failed"),
-        ([], "never started"),
-    ):
-        tag_mod.request = _fake_source({**green, "native-artifacts.yml/runs": _native(runs)})
-        ok, why = tag_mod.source_is_releasable("a" * 40, "t")
-        assert not ok, f"released from a source whose native artifacts were {label}"
-
-    # An unreadable canonical repo must fail CLOSED, never be treated as ready.
-    tag_mod.request = lambda *a, **k: (None, 403)
-    ok, why = tag_mod.source_is_releasable("a" * 40, "t")
-    assert not ok, "treated an unreadable canonical repo as releasable"
-finally:
-    tag_mod.request = _original_request
-
-# The GitOrigin-RevId trailer is how a mirror commit names its source; ambiguity must not resolve.
-assert tag_mod.GIT_ORIGIN_REV.findall("x\n\nGitOrigin-RevId: " + "b" * 40 + "\n") == ["b" * 40]
-assert tag_mod.GIT_ORIGIN_REV.findall("no trailer here") == []
-
-# --- one missing mirror must not block every other component ---------------------------------------
-# create-github-app-token mints ONE installation token for the whole repository list, so a single name
-# that does not resolve fails the request with 422 "at least one repository that does not exist or is
-# not accessible" and NOTHING gets tagged. That is exactly what happened when sdk/flutter gained a
-# release.yml before its mirror was created: seventeen components, all unreleasable, because one
-# mirror was missing. (That fleet was retired in 2026-08; the names below are three of the live
-# mirrors, a fixed sample against a stubbed mirror_exists, not the registry itself.)
-# So the plan asks first and drops what cannot be tagged.
-_probe = {"hop-sdk-go": True, "hop-sdk-crystal": False, "hop-sdk-apple": None}
-_original_exists = plan_mod.mirror_exists
-try:
-    plan_mod.mirror_exists = lambda component, token: _probe.get(component, True)
-    sample = [
-        {"component": "hop-sdk-go", "prefix": "sdk/go", "version": "1.2.3", "source": "go.mod"},
-        {"component": "hop-sdk-crystal", "prefix": "sdk/crystal", "version": "1.2.3", "source": "shard.yml"},
-        {"component": "hop-sdk-apple", "prefix": "sdk/apple", "version": "1.2.3", "source": "Package.swift"},
-    ]
-    present, missing = plan_mod.partition_by_mirror(sample, "t")
-    present_names = [e["component"] for e in present]
-    missing_names = [e["component"] for e in missing]
-    assert missing_names == ["hop-sdk-crystal"], f"wrong component dropped: {missing_names}"
-    assert "hop-sdk-go" in present_names, "a component with a real mirror was dropped"
-    # An UNKNOWN answer (403, rate limit, network) must stay in the request. Dropping it would
-    # silently skip a releasable component, which is worse than failing the token step.
-    assert "hop-sdk-apple" in present_names, "an unverifiable mirror was dropped instead of kept"
-finally:
-    plan_mod.mirror_exists = _original_exists
-
-# Dropping a component keeps the OTHERS releasable, but it is not an acceptable resting state: that
-# component can never publish. The tagger must therefore fail after tagging what it can, never exit 0.
-tagger_src = (root / "tools/release/tag-mirrors.py").read_text()
-assert 'os.environ.get("MISSING")' in tagger_src, "the tagger does not read the missing-mirror list"
-assert tagger_src.index('os.environ.get("MISSING")') > tagger_src.index("release tags created"), (
-    "the missing-mirror check runs BEFORE tagging, so one missing mirror still blocks the rest"
-)
-
-# --- the workflow's authority shape -------------------------------------------------------------
-# This workflow mints a write token on PUBLIC repositories and creates tags that publish packages, so
-# pin the boundary the same way the sync guard pins its own: it may write contents on exactly the
-# planned mirrors and nothing more, and it must not act on a failed export.
-workflow = (root / ".github/workflows/release-tags.yml").read_text()
-for required in (
-    "      name: component-sync",                       # protected environment
-    "repositories: ${{ steps.plan.outputs.repos }}",    # scoped to the planned mirrors only
-    "owner: hopmesh",
-    "permission-contents: write",
-    "python3 tools/release/plan.py",                    # the fixed planner decides the scope
-    "github.event.workflow_run.conclusion == 'success'",  # never tag after a failed export
-    # The readiness check needs a token that can read the CANONICAL repo; the mirror App token cannot.
-    "SOURCE_TOKEN: ${{ github.token }}",
-    # The plan step needs a token to ask whether each mirror exists, and the tagger needs the answer.
-    "MISSING: ${{ steps.plan.outputs.missing }}",
-    # And Native artifacts completing must re-trigger the tagger, or a deferred component waits forever.
-    '"Native artifacts"',
-):
-    assert required in workflow, f"release-tags authority drifted, missing: {required}"
-for forbidden in (
-    "permission-workflows: write",   # tagging never rewrites mirror workflows
-    "permission-administration",
-):
-    assert forbidden not in workflow, f"release-tags authority widened: {forbidden}"
-
-# The one piece of dispatch data the tagger sees is the first-tag opt-in, and it must arrive as an
-# env VALUE compared against a literal in Python, never interpolated into a run: script.
-assert "ALLOW_FIRST_TAG: ${{" in workflow, "the first-tag opt-in is not passed as an env value"
-run_blocks = re.findall(r"^\s*run: \|?(.*?)(?=^\s{6}- |\Z)", workflow, re.S | re.M)
-for block in run_blocks:
-    assert "inputs." not in block, "dispatch input is interpolated into a run: script"
-
-# The CI job must actually run this self-test, or the policy above is unenforced.
-ci = (root / ".github/workflows/ci.yml").read_text()
-assert "bash tools/release/release.test.sh" in ci, "CI does not run the release self-test"
-# A new tools/ subdirectory has to be registered in the `full` filter or its own change skips CI.
-assert "'tools/release/**'" in ci, "tools/release is not in the full-matrix paths filter"
-
-print("release plan + mirror tagger tests passed")
+# The mutating path only runs for a successful canonical main push completion.
+with tempfile.TemporaryDirectory() as temp:
+    event_file = Path(temp) / "event.json"
+    event = {"action": "completed", "repository": {"full_name": "hopmesh/hop"},
+             "workflow_run": {"name": "Native artifacts", "conclusion": "success", "event": "push",
+                              "head_branch": "main", "head_repository": {"full_name": "hopmesh/hop"}}}
+    event_file.write_text(json.dumps(event))
+    values = {"GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": "hopmesh/hop", "GITHUB_REF": "refs/heads/main",
+              "GITHUB_EVENT_NAME": "workflow_run", "GITHUB_EVENT_PATH": str(event_file)}
+    os.environ.update(values)
+    publish.require_release_event()
+    for key, bad in (("conclusion", "failure"), ("event", "workflow_dispatch"), ("head_branch", "feature")):
+        original = event["workflow_run"][key]
+        event["workflow_run"][key] = bad
+        event_file.write_text(json.dumps(event))
+        try:
+            publish.require_release_event()
+        except publish.ReleaseError:
+            pass
+        else:
+            raise AssertionError(f"accepted wrong {key}")
+        event["workflow_run"][key] = original
+print("release tests passed")
 PY

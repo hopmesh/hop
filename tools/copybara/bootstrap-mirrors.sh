@@ -19,8 +19,23 @@
 # once you SEED it (the last section), which you do after the Copybara configs for each component land.
 # See tools/copybara/README.md.
 set -euo pipefail
+dry_run=false
+case "${1:-}" in
+  "") ;;
+  --dry-run) dry_run=true ;;
+  *) echo "usage: $0 [--dry-run]" >&2; exit 2 ;;
+esac
+[ "$#" -le 1 ] || { echo "usage: $0 [--dry-run]" >&2; exit 2; }
 
 ORG="hopmesh"
+
+# All GitHub writes pass through this function. Preview must never invoke gh for a write.
+gh_write() {
+  if "$dry_run"; then
+    return 0
+  fi
+  command gh "$@"
+}
 
 # "repo|description" per public repo: three live mirrors plus hop-bearers-apple, which this script
 # creates and which does not exist until it is run. All four are Apache-2.0.
@@ -38,13 +53,16 @@ echo "== 1. create / publish the mirror repos =="
 printf '%s\n' "$MIRRORS" | while IFS='|' read -r repo desc; do
   [ -z "$repo" ] && continue
   full="$ORG/$repo"
+  if "$dry_run"; then
+    echo "  would create or update: $full"
+  fi
   if gh repo view "$full" >/dev/null 2>&1; then
-    echo "  exists: $full  (ensuring public + description)"
-    gh repo edit "$full" --visibility public --accept-visibility-change-consequences >/dev/null || true
-    gh repo edit "$full" --description "$desc" >/dev/null || true
+    if ! "$dry_run"; then echo "  exists: $full  (ensuring public + description)"; fi
+    gh_write repo edit "$full" --visibility public --accept-visibility-change-consequences >/dev/null || true
+    gh_write repo edit "$full" --description "$desc" >/dev/null || true
   else
-    echo "  creating (public): $full"
-    gh repo create "$full" --public --description "$desc" >/dev/null
+    if ! "$dry_run"; then echo "  creating (public): $full"; fi
+    gh_write repo create "$full" --public --description "$desc" >/dev/null
   fi
 done
 
@@ -52,16 +70,13 @@ echo
 echo "== 2. configure the GitHub Apps =="
 echo "  Sync App: install on $ORG/hop and every mirror; Actions read/write, Contents read/write, Pull requests read."
 echo "  Store HOP_SYNC_APP_ID and HOP_SYNC_APP_PRIVATE_KEY only in protected component-sync environments."
-echo "  Source App: install only on $ORG/hop; Actions, Attestations, Checks, and Contents read."
-echo "  Store HOP_SOURCE_APP_ID and HOP_SOURCE_APP_PRIVATE_KEY in each publishing mirror's release environment."
-echo "  The libhop-only Release App retired with its repo: no HOP_RELEASE_APP_* credential is needed."
+echo "  Canonical release workflows verify source and native artifacts with their workflow token."
 echo "  Do not create COPYBARA_TOKEN or HOP_SYNC_TOKEN PAT secrets."
 
 echo
 echo "== 3. protect authority environments =="
-echo "  Create component-sync on $ORG/hop and every mirror; restrict it to main, require a different reviewer, and prevent self-review."
-echo "  For every mirror with release.yml, create environment 'release' with a required reviewer."
-echo "  The live mirrors are tag-only, so no registry trusted publisher is needed."
+echo "  Create component-sync on $ORG/hop and restrict it to main."
+echo "  Mirror releases are created by the canonical release rail."
 
 echo
 echo "== 4. seed each mirror (one-time, per component) =="
@@ -77,15 +92,16 @@ printf '%s\n' "$MIRRORS" | while IFS='|' read -r repo _; do
   [ -z "$repo" ] && continue
   full="$ORG/$repo"
   echo "  $full:"
-  gh api -X PUT "repos/$full/vulnerability-alerts" >/dev/null 2>&1 && echo "    dependabot alerts: on" || echo "    dependabot alerts: skipped"
-  gh api -X PUT "repos/$full/automated-security-fixes" >/dev/null 2>&1 && echo "    dependabot security updates: on" || true
-  gh api -X PUT "repos/$full/private-vulnerability-reporting" >/dev/null 2>&1 && echo "    private vulnerability reporting: on" || echo "    private vulnerability reporting: skipped"
-  gh api -X PATCH "repos/$full" \
+  if "$dry_run"; then echo "    would configure security features"; fi
+  gh_write api -X PUT "repos/$full/vulnerability-alerts" >/dev/null 2>&1 && { "$dry_run" || echo "    dependabot alerts: on"; } || echo "    dependabot alerts: skipped"
+  gh_write api -X PUT "repos/$full/automated-security-fixes" >/dev/null 2>&1 && { "$dry_run" || echo "    dependabot security updates: on"; } || true
+  gh_write api -X PUT "repos/$full/private-vulnerability-reporting" >/dev/null 2>&1 && { "$dry_run" || echo "    private vulnerability reporting: on"; } || echo "    private vulnerability reporting: skipped"
+  gh_write api -X PATCH "repos/$full" \
     -f 'security_and_analysis[secret_scanning][status]=enabled' \
     -f 'security_and_analysis[secret_scanning_push_protection][status]=enabled' >/dev/null 2>&1 \
-    && echo "    secret scanning + push protection: on" || echo "    secret scanning: skipped"
-  gh api -X PATCH "repos/$full/code-scanning/default-setup" -f state=configured >/dev/null 2>&1 \
-    && echo "    codeql default setup: configured" || echo "    codeql: skipped (e.g. crystal/elixir have no CodeQL support)"
+    && { "$dry_run" || echo "    secret scanning + push protection: on"; } || echo "    secret scanning: skipped"
+  gh_write api -X PATCH "repos/$full/code-scanning/default-setup" -f state=configured >/dev/null 2>&1 \
+    && { "$dry_run" || echo "    codeql default setup: configured"; } || echo "    codeql: skipped (e.g. crystal/elixir have no CodeQL support)"
 done
 
 echo

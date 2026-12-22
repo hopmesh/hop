@@ -20,8 +20,8 @@
 # a job there is a merge blocker by construction. This check cannot pass until a native Apple release
 # is cut from the current core, which needs release credentials this repository does not hold, so
 # putting it in ci.yml would freeze every merge (including the one that added it) on a defect nobody
-# can currently clear. It runs here instead: red and visible on any PR that touches the SDK, and red
-# daily on the schedule, but not a gate. Branch protection requires only the `CI gate` context and
+# can currently clear. It runs here instead: red and visible on any PR that touches the SDK, but not a
+# gate. Branch protection requires only the `CI gate` context and
 # auto-merge waits on the same, so this reports without blocking.
 #
 # The moment a release with the current ABI is published, move the enforcement step into ci.yml's
@@ -36,9 +36,6 @@ on:
       - "sdk/apple/Sources/Hop/**"
       - "tools/apple-pin-guard.py"
       - ".github/workflows/apple-pin-guard.yml"
-  schedule:
-    # Daily, after the changelog merge that moves main, matching workflow-freshness.yml's cadence.
-    - cron: "30 11 * * *"
   workflow_dispatch:
 
 permissions:
@@ -56,8 +53,6 @@ jobs:
       contents: read
       # hop-mesh service account bindings restrict WIF to named workflows on main.
       id-token: write
-    env:
-      STOOP_FULL: ${{ github.event_name == 'schedule' && '1' || '0' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

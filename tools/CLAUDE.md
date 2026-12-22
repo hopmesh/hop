@@ -84,8 +84,8 @@ mailbox-prefix-doc-guard.sh fails when the DOCUMENTED mailbox routing-prefix wid
                            each bump deferred the comment edit to "the next real wire bump", the same
                            prose-named trigger PROC-001 indicted. Self-test:
                            mailbox-prefix-doc-guard.test.sh.
-version-align-guard.sh     fails if an SDK's declared version drifts in major/minor from the anchor (the
-                           Rust workspace version); patch may differ. Self-test: version-align-guard.test.sh.
+version-align-guard.sh     checks declared versions against the Rust workspace anchor. The default
+                           checks major/minor; --exact also checks patch. Self-test: version-align-guard.test.sh.
 codegen/check-contract-purity.sh asserts sdk/hop.h and all SDK language faces contain no transport-specific
                            symbols (BLE/Wi-Fi/socket identifiers). Discovers all SDK subtrees and checks
                            target existence and non-emptiness. Self-test: codegen/check-contract-purity.test.sh.
@@ -98,19 +98,13 @@ codegen/check-abi-version.sh asserts HOP_ABI_VERSION agreement across cabi.rs, h
 identity-secret-guard.py    scans tracked files for raw 32-byte high-entropy binary identity seeds and
                            private key markers. Self-test: identity-secret-guard.test.sh.
 native-attestation/         local GitHub OIDC SLSA bundle creation when hosted attestation storage is unavailable.
-release/                    plan.py resolves each publishing component's declared version from its own
-                            manifest (Cargo/package.json/pyproject/shard/mix/gemspec, else the workspace
-                            anchor); tag-mirrors.py creates `vX.Y.Z` on each PUBLIC mirror that lacks it,
-                            which is what fires that mirror's release.yml and publishes. Skips unless the
-                            mirror's main already declares the version (the mirror asserts tag ==
-                            manifest). Driven by release-tags.yml after a successful export.
-                            Self-test: release/release.test.sh (pins the tag/skip policy AND the token scope).
-release/check-mirror-secrets.py compares the secrets each mirror's release.yml
-                            REFERENCES against what is seeded at repo + environment + org scope.
-                            With --audit-protection, it also audits mirror main branch protection
-                            and release environment rules (INFRA-019), and verifies canonical
-                            hop-source App installation on hopmesh/hop (INFRA-023).
-                            Needs a secrets-read token; branch-protection-audit runs it when armed.
+release/                    plan.py resolves every configured component version. set-version.py updates
+                            coordinated release literals and lockfiles; --dry-run reports changes without
+                            writing them. publish.py verifies canonical CI and the signed native bundle,
+                            matches mirror trees, and publishes the mirrors before the canonical tag.
+                            Self-tests: release/release.test.sh and release/set-version.test.sh.
+release/check-mirror-secrets.py is the legacy mirror release audit; mirror-side release workflows
+                            are retired and it is not used by the canonical release rail.
                             Self-test: release/check-mirror-secrets.test.sh.
 agent-output-guard.mjs      blocks known environment dumps and clears recognized shell secrets.
 meshtastic-parity.sh        keeps the Meshtastic bearer wire contract identical on Apple and Android

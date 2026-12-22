@@ -6,9 +6,8 @@
 # advertising an older contract. This guard fails CI if any SDK's DECLARED version drifts in major or
 # minor from the anchor.
 #
-# Packages with no in-tree version (Swift/SPM, Android, anything consumed purely by git tag) are
-# versioned by their release TAG; the per-repo release workflow checks that tag against this same anchor
-# at publish time, so there is nothing to read here for them.
+# Packages with no in-tree version, such as SwiftPM and Go, are versioned by the release tag.
+# Use --exact to require all declared versions to match the complete workspace version.
 set -uo pipefail
 exact=false
 case "${1:-}" in
@@ -54,6 +53,7 @@ check() {  # LABEL VERSION
 }
 
 check "sdk/node (package.json)"     "$(ver_in sdk/node/package.json '"version"')"
+check "sdk/react-native (package.json)" "$(ver_in sdk/react-native/package.json '"version"')"
 check "sdk/python (pyproject.toml)" "$(ver_in sdk/python/pyproject.toml '^version *=')"
 check "sdk/ruby (gemspec)"          "$(ver_in sdk/ruby/hop-endpoint.gemspec 'spec\.version')"
 check "sdk/crystal (shard.yml)"     "$(ver_in sdk/crystal/shard.yml '^version:')"
@@ -80,6 +80,8 @@ check "copybara mirror preamble (copy.bara.sky)" "$(ver_in tools/copybara/copy.b
 # workspace version on the same protocol line as the package and Rust mirrors.
 check "copybara Elixir native workspace (elixir-native-Cargo.toml)" \
   "$(ver_in tools/copybara/elixir-native-Cargo.toml '^version = ')"
+check "sdk/elixir native package (Cargo.toml)" \
+  "$(ver_in sdk/elixir/native/hop_endpoint/Cargo.toml '^version = ')"
 
 check "bearers/android (build.gradle.kts)" "$(ver_in bearers/android/build.gradle.kts '^version *=')"
 
