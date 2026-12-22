@@ -896,7 +896,11 @@ with tempfile.TemporaryDirectory(prefix="hop-package-export-test-") as temporary
     shutil.copytree(root / "sdk/apple", apple_bad_url / "sdk/apple")
     shutil.copy2(root / "Cargo.toml", apple_bad_url / "Cargo.toml")
     pkg_swift = (apple_bad_url / "sdk/apple/Package.swift").read_text()
-    (apple_bad_url / "sdk/apple/Package.swift").write_text(pkg_swift.replace('releases/download/v0.0.3/', 'releases/download/v9.9.9/'))
+    # Built from the anchor, not from a literal: a literal stops matching at the next version, the
+    # fixture stays valid, and this case then fails for a reason that has nothing to do with the URL.
+    bad_pkg_swift = pkg_swift.replace(f'releases/download/v{_anchor_version}/', 'releases/download/v9.9.9/')
+    assert bad_pkg_swift != pkg_swift, "the wrong release url fixture left Package.swift unchanged"
+    (apple_bad_url / "sdk/apple/Package.swift").write_text(bad_pkg_swift)
     rejected(lambda: exports.validate_apple_surface(apple_bad_url), "apple Package.swift wrong release url")
 
     # These two fixtures mutate the built xcframework, so they can only run where it exists. On a

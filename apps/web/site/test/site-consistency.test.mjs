@@ -231,10 +231,13 @@ test('CLAIM-019: crates.io package names cited in website docs must match allowe
     /hop-core\s*=\s*"0\.1"/i,
     'quickstart.astro must not reference third-party crate hop-core = "0.1"'
   );
-  assert.match(
-    quickstart,
-    /hop-mesh-core\s*=\s*"0\.0\.3"/,
-    'quickstart.astro must reference hop-mesh-core = "0.0.3"'
+  // The version comes from the workspace, not from a literal here, so a release bump has one place
+  // to change (tools/release/set-version.py writes both files).
+  const workspaceVersion = /^version = "(\d+\.\d+\.\d+)"$/m.exec(readRepo('Cargo.toml'))?.[1];
+  assert.ok(workspaceVersion, 'root Cargo.toml must declare the workspace version');
+  assert.ok(
+    quickstart.includes(`hop-mesh-core = "${workspaceVersion}"`),
+    `quickstart.astro must reference hop-mesh-core = "${workspaceVersion}", the workspace version`
   );
 
   // Scan all pages under src/pages/docs for Cargo dependency blocks and crates.io links
