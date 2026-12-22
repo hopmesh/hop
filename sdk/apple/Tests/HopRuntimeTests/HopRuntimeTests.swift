@@ -30,6 +30,15 @@ private final class LoopbackBearer: Bearer {
     fileprivate func deliver(_ bytes: Data) { sink?.linkBytes(linkId, bytes) }
 }
 
+private final class RecordingSink: LinkSink {
+    let downstream: LinkSink
+    var downs: [LinkId] = []
+    init(_ downstream: LinkSink) { self.downstream = downstream }
+    func linkUp(_ link: LinkId, role: HopRole, peerId: Data) { downstream.linkUp(link, role: role, peerId: peerId) }
+    func linkBytes(_ link: LinkId, _ bytes: Data) { downstream.linkBytes(link, bytes) }
+    func linkDown(_ link: LinkId) { downs.append(link); downstream.linkDown(link) }
+}
+
 /// Two nodes on ONE app fabric, wired straight to each other at the node seam, which is all the
 /// hps:// paths need to run for real.
 ///
@@ -126,54 +135,47 @@ final class HopRuntimeTests: XCTestCase {
         guard let nodeA = HopNode.ephemeral(), let nodeB = HopNode.ephemeral() else {
             return XCTFail("ephemeral() returned nil")
         }
+        var now: UInt64 = 1_700_000_000_000
         let a = LoopbackBearer(isDialer: true, peerId: Data())
         let b = LoopbackBearer(isDialer: false, peerId: Data())
         let pending = LoopbackBearer(isDialer: true, peerId: Data())
         let slow = LoopbackBearer(isDialer: true, peerId: Data(), preauthDeadlineMs: 20_000)
-        a.partner = b
-        b.partner = a
-        let rtA = HopRuntime(node: nodeA)
-        let rtB = HopRuntime(node: nodeB)
-        defer {
-            rtA.stop()
-            rtB.stop()
-        }
-        var now = UInt64(Date().timeIntervalSince1970 * 1000)
-        rtA.tick(nowMs: now)
-        rtB.tick(nowMs: now)
-        rtA.register(a)
-        rtB.register(b)
-        rtA.start()
-        rtB.start()
-        for _ in 0..<30 {
-            rtA.pump()
-            rtB.pump()
-            rtA.tick(nowMs: now)
-            rtB.tick(nowMs: now)
-        }
+        a.partner = b; b.partner = a
+        let rtA = HopRuntime(node: nodeA, clockMs: { now })
+        let rtB = HopRuntime(node: nodeB, clockMs: { now })
+        guard let downstream = rtA.bearers.sink else { return XCTFail("missing runtime sink") }
+        let recorder = RecordingSink(downstream)
+        rtA.bearers.sink = recorder
+        defer { rtA.stop(); rtB.stop() }
+        rtA.tick(nowMs: now); rtB.tick(nowMs: now)
+        rtA.register(a); rtA.register(pending); rtA.register(slow); rtB.register(b)
+        rtA.start(); rtB.start()
+        for _ in 0..<30 { rtA.pump(); rtB.pump() }
         XCTAssertTrue(nodeA.isLinkUp(1_000_000))
         XCTAssertTrue(nodeB.isLinkUp(1_000_000))
+        XCTAssertFalse(nodeA.isLinkUp(1_000_001))
+        XCTAssertTrue(rtA.bearers.securedTransports().isEmpty)
+        XCTAssertEqual(a.authenticatedCount, 0)
+
+        now += 10_000
+        rtA.tick(nowMs: now); rtB.tick(nowMs: now)
+        XCTAssertEqual(a.closed, 0)
         XCTAssertEqual(a.authenticatedCount, 1)
         XCTAssertEqual(b.authenticatedCount, 1)
-
-        rtA.register(pending); rtA.register(slow)
-        pending.start(); slow.start()
-        XCTAssertFalse(nodeA.isLinkUp(1_000_001))
-        now = UInt64(Date().timeIntervalSince1970 * 1000) + 10_001
-        rtA.tick(nowMs: now)
-        rtB.tick(nowMs: now)
-        XCTAssertEqual(a.closed, 0)
         XCTAssertEqual(pending.closed, 1)
         XCTAssertEqual(slow.closed, 0)
+        XCTAssertEqual(recorder.downs, [1_000_001])
         XCTAssertEqual(rtA.bearers.securedTransports(), ["LOOP": 1])
         XCTAssertNil(rtA.bearers.transportName(of: 1_000_001))
 
-        now += 10_000
-        rtA.tick(nowMs: now)
+        now += 2_000
+        rtA.bearers.checkPreauthDeadlines(now, deadlineMs: 12_000)
         XCTAssertEqual(slow.closed, 1)
+        XCTAssertEqual(recorder.downs, [1_000_001, 1_000_002])
         nodeA.linkDown(1_000_000)
         rtA.tick(nowMs: now + 1)
         XCTAssertEqual(a.closed, 1)
+        XCTAssertEqual(recorder.downs, [1_000_001, 1_000_002, 1_000_000])
         XCTAssertFalse(nodeA.isLinkUp(1_000_000))
         XCTAssertTrue(rtA.bearers.securedTransports().isEmpty)
         XCTAssertNil(rtA.bearers.transportName(of: 1_000_000))

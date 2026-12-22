@@ -21,9 +21,10 @@ public final class HopRuntime {
     }
     private lazy var nodeSink = NodeSink(node)
 
-    public init(node: HopNode, baseLinkId: LinkId = 1_000_000) {
+    public init(node: HopNode, baseLinkId: LinkId = 1_000_000,
+                clockMs: @escaping () -> UInt64 = { UInt64(Date().timeIntervalSince1970 * 1000) }) {
         self.node = node
-        self.bearers = BearerManager(baseLinkId: baseLinkId)
+        self.bearers = BearerManager(baseLinkId: baseLinkId, clockMs: clockMs)
         self.bearers.sink = nodeSink
     }
 

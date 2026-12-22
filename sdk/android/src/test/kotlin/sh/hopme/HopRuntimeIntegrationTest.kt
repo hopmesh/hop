@@ -31,44 +31,51 @@ class HopRuntimeIntegrationTest {
     @Test
     fun runtimeReconcilesRealLinksBeforeTheirDeadlines() {
         assumeLibhop()
+        var now = 1_700_000_000_000L
         val a = LoopbackBearer(true)
         val b = LoopbackBearer(false)
         val pending = LoopbackBearer(true)
         val slow = LoopbackBearer(true, 20_000)
         a.partner = b; b.partner = a
-        val rtA = HopRuntime(HopNode.ephemeral())
-        val rtB = HopRuntime(HopNode.ephemeral())
+        val rtA = HopRuntime(HopNode.ephemeral(), clockMs = { now })
+        val rtB = HopRuntime(HopNode.ephemeral(), clockMs = { now })
+        val downstream = rtA.bearers.sink!!
+        val downs = ArrayList<Long>()
+        rtA.bearers.sink = object : LinkSink {
+            override fun linkUp(link: Long, role: HopRole, peerId: ByteArray) = downstream.linkUp(link, role, peerId)
+            override fun linkBytes(link: Long, bytes: ByteArray) = downstream.linkBytes(link, bytes)
+            override fun linkDown(link: Long) { downs.add(link); downstream.linkDown(link) }
+        }
         try {
-            var now = System.currentTimeMillis()
             rtA.tick(now); rtB.tick(now)
-            rtA.register(a); rtB.register(b)
+            rtA.register(a); rtA.register(pending); rtA.register(slow); rtB.register(b)
             rtA.start(); rtB.start()
-            repeat(30) {
-                rtA.pump(); rtB.pump()
-                rtA.tick(now); rtB.tick(now)
-            }
+            repeat(30) { rtA.pump(); rtB.pump() }
             assertTrue(rtA.node.isLinkUp(1_000_000))
             assertTrue(rtB.node.isLinkUp(1_000_000))
-            assertEquals(1, a.authenticated)
-            assertEquals(1, b.authenticated)
-
-            rtA.register(pending); rtA.register(slow)
-            pending.start(); slow.start()
             assertFalse(rtA.node.isLinkUp(1_000_001))
-            now = System.currentTimeMillis() + 10_001
+            assertTrue(rtA.bearers.securedTransports().isEmpty())
+            assertEquals(0, a.authenticated)
+
+            now += 10_000
             rtA.tick(now); rtB.tick(now)
             assertEquals(0, a.closed)
+            assertEquals(1, a.authenticated)
+            assertEquals(1, b.authenticated)
             assertEquals(1, pending.closed)
             assertEquals(0, slow.closed)
+            assertEquals(listOf(1_000_001L), downs)
             assertEquals(mapOf("LOOP" to 1), rtA.bearers.securedTransports())
             assertEquals(null, rtA.bearers.transportNameOf(1_000_001))
 
-            now += 10_000
-            rtA.tick(now)
+            now += 2_000
+            rtA.bearers.checkPreauthDeadlines(now, deadlineMs = 12_000)
             assertEquals(1, slow.closed)
+            assertEquals(listOf(1_000_001L, 1_000_002L), downs)
             rtA.node.linkDown(1_000_000)
             rtA.tick(now + 1)
             assertEquals(1, a.closed)
+            assertEquals(listOf(1_000_001L, 1_000_002L, 1_000_000L), downs)
             assertFalse(rtA.node.isLinkUp(1_000_000))
             assertTrue(rtA.bearers.securedTransports().isEmpty())
             assertEquals(null, rtA.bearers.transportNameOf(1_000_000))
@@ -76,6 +83,34 @@ class HopRuntimeIntegrationTest {
             rtA.stop(); rtB.stop()
             rtA.node.close(); rtB.node.close()
         }
+    }
+
+    @Test
+    fun deadlineSweepNotifiesEveryLinkWhenCloseThrows() {
+        val manager = BearerManager(clockMs = { 0L })
+        val downs = ArrayList<Long>()
+        var closes = 0
+        manager.sink = object : LinkSink {
+            override fun linkUp(link: Long, role: HopRole, peerId: ByteArray) {}
+            override fun linkBytes(link: Long, bytes: ByteArray) {}
+            override fun linkDown(link: Long) { downs.add(link) }
+        }
+        repeat(2) {
+            val bearer = object : Bearer {
+                override var sink: LinkSink? = null
+                override val transportName = "FAIL"
+                override fun start() { sink?.linkUp(1, HopRole.DIALER, ByteArray(0)) }
+                override fun stop() {}
+                override fun send(bytes: ByteArray, link: Long) {}
+                override fun close(link: Long) { closes++; error("close failed") }
+            }
+            manager.register(bearer)
+        }
+        manager.start()
+        manager.checkPreauthDeadlines(10_000)
+        assertEquals(2, closes)
+        assertEquals(setOf(1L, 2L), downs.toSet())
+        assertEquals(2, downs.size)
     }
 
     @Test

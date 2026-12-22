@@ -46,6 +46,8 @@ public final class BearerManager: Bearer {
     public let transportName = "Mesh"
 
     private let lock = NSLock()
+    private let reconcileLock = NSRecursiveLock()
+    private let clockMs: () -> UInt64
     private var bearers: [Bearer] = []
     private var lanes: [Lane] = []
     private var nextGlobal: LinkId = 1
@@ -73,7 +75,10 @@ public final class BearerManager: Bearer {
     private var stoppedBearers: Set<ObjectIdentifier> = []
     private var started = false
 
-    public init(baseLinkId: LinkId = 1) { self.nextGlobal = baseLinkId }
+    public init(baseLinkId: LinkId = 1, clockMs: @escaping () -> UInt64 = { UInt64(Date().timeIntervalSince1970 * 1000) }) {
+        self.nextGlobal = baseLinkId
+        self.clockMs = clockMs
+    }
 
     /// Register a bearer. If its `transportName` is currently DISABLED it registers dormant: `start()`
     /// skips it and `up()` refuses its links, until the tag is enabled. Registering into a disabled tag
@@ -227,6 +232,7 @@ public final class BearerManager: Bearer {
 
     fileprivate func up(_ bearer: Bearer, _ local: LinkId, _ role: HopRole, _ peerId: Data) {
         let oid = ObjectIdentifier(bearer)
+        let opened = clockMs()
         lock.lock()
         // PLAT-001: a bearer that is disabled or stopped may still surface a link it had in flight
         // when the toggle landed (a BLE channel that was open but had not yet completed HELLO). Drop
@@ -242,7 +248,7 @@ public final class BearerManager: Bearer {
         toGlobal[oid, default: [:]][local] = g
         fromGlobal[g] = (bearer, local)
         pendingLinks[g] = (bearer, local)
-        pendingOpenedMs[g] = UInt64(Date().timeIntervalSince1970 * 1000)
+        pendingOpenedMs[g] = opened
         lock.unlock()
         sink?.linkUp(g, role: role, peerId: peerId)
     }
@@ -253,7 +259,7 @@ public final class BearerManager: Bearer {
         sink?.linkBytes(g, data)
     }
 
-    /// Counts only links confirmed up by the core.
+    /// Counts links confirmed up as of the last reconciliation.
     public func securedTransports() -> [String: Int] {
         lock.lock()
         let routes = fromGlobal.compactMap { securedLinks.contains($0.key) ? $0.value : nil }
@@ -271,8 +277,9 @@ public final class BearerManager: Bearer {
         if let (bearer, local) = route { bearer.authenticated(local) }
     }
 
-    /// Evaluate the node outside the manager lock, then apply only still-current link states.
+    /// Serialize passes; secured state reflects the last reconciliation. The node runs outside the manager lock.
     public func reconcile(_ isUp: (LinkId) -> Bool) {
+        reconcileLock.lock(); defer { reconcileLock.unlock() }
         lock.lock()
         let links = Array(fromGlobal.keys)
         lock.unlock()
@@ -308,20 +315,27 @@ public final class BearerManager: Bearer {
     }
 
     public func checkPreauthDeadlines(_ nowMs: UInt64, deadlineMs: UInt64? = nil) {
-        var expired: [(LinkId, Bearer, LinkId)] = []
         lock.lock()
-        for (id, opened) in pendingOpenedMs {
-            guard let route = pendingLinks[id] else { continue }
-            if nowMs >= opened && nowMs - opened >= (deadlineMs ?? route.0.preauthDeadlineMs),
-                let (bearer, local) = removeLinkLocked(id)
-            {
-                expired.append((id, bearer, local))
-            }
+        let pending = pendingOpenedMs.compactMap { id, opened -> (LinkId, UInt64, Bearer)? in
+            guard let route = pendingLinks[id] else { return nil }
+            return (id, opened, route.0)
         }
         lock.unlock()
-        for (id, bearer, local) in expired {
-            bearer.close(local)
-            sink?.linkDown(id)
+        for (id, opened, bearer) in pending {
+            let limit = deadlineMs ?? bearer.preauthDeadlineMs
+            guard nowMs >= opened && nowMs - opened >= limit else { continue }
+            lock.lock()
+            let route: (Bearer, LinkId)?
+            if pendingOpenedMs[id] == opened && pendingLinks[id]?.0 === bearer {
+                route = removeLinkLocked(id)
+            } else {
+                route = nil
+            }
+            lock.unlock()
+            if let (owner, local) = route {
+                owner.close(local)
+                sink?.linkDown(id)
+            }
         }
     }
 
