@@ -23,6 +23,7 @@ for argument in "$@"; do
     "$repo") target=repo ;;
     "$pages") target=pages ;;
     https://api.github.com/repos/hopmesh/hop/rules/branches/main?*) target=rules ;;
+    https://api.github.com/repos/hopmesh/hop/rulesets/*) target=ruleset ;;
     https://api.github.com/repos/hopmesh/hop/environments/*) target=env ;;
   esac
 done
@@ -37,6 +38,7 @@ case "$target" in
   repo) printf '%s\n%s\n' "$repo_body" "${FAKE_REPO_CODE:-200}" ;;
   pages) printf '%s\n%s\n' "$pages_body" "${FAKE_PAGES_CODE:-200}" ;;
   rules) printf '%s\n%s\n' "${FAKE_RULES_BODY:-[]}" "${FAKE_RULES_CODE:-200}" ;;
+  ruleset) printf '%s\n%s\n' "${FAKE_RULESET_BODY:-{\"id\":123,\"enforcement\":\"active\",\"bypass_actors\":[]}}" "${FAKE_RULESET_CODE:-200}" ;;
   env) printf '%s\n%s\n' "$env_body" "${FAKE_ENV_CODE:-200}" ;;
   *) exit 97 ;;
 esac
@@ -51,7 +53,8 @@ run_case() {
       FAKE_REPO_BODY="${CASE_REPO_BODY:-}" FAKE_REPO_CODE="${CASE_REPO_CODE:-}" \
       FAKE_PAGES_BODY="${CASE_PAGES_BODY:-}" FAKE_PAGES_CODE="${CASE_PAGES_CODE:-}" \
       FAKE_ENV_BODY="${CASE_ENV_BODY:-}" FAKE_ENV_CODE="${CASE_ENV_CODE:-}" \
-      FAKE_RULES_BODY="${CASE_RULES_BODY:-}" FAKE_RULES_CODE="${CASE_RULES_CODE:-}" bash "$guard" 2>&1)"; then
+      FAKE_RULES_BODY="${CASE_RULES_BODY:-}" FAKE_RULES_CODE="${CASE_RULES_CODE:-}" \
+      FAKE_RULESET_BODY="${CASE_RULESET_BODY:-}" FAKE_RULESET_CODE="${CASE_RULESET_CODE:-}" bash "$guard" 2>&1)"; then
     actual=pass
   else
     actual=fail
@@ -70,7 +73,11 @@ run_case stale-extra fail '{"required_status_checks":{"strict":true,"checks":[{"
 run_case missing-gate fail '{"required_status_checks":{"strict":true,"checks":[{"context":"Other check"}]},"enforce_admins":{"enabled":true}}'
 queued='{"required_status_checks":{"strict":false,"checks":[{"context":"CI gate"}]},"enforce_admins":{"enabled":true},"required_pull_request_reviews":{"required_approving_review_count":0}}'
 run_case strict-false-no-queue fail "$queued"
-CASE_RULES_BODY='[{"type":"merge_queue"}]' run_case active-queue pass "$queued"
+valid_queue='[{"type":"merge_queue","ruleset_id":123,"parameters":{"grouping_strategy":"ALLGREEN","merge_method":"MERGE"}}]'
+CASE_RULES_BODY="$valid_queue" run_case active-queue pass "$queued"
+CASE_RULES_BODY="$valid_queue" CASE_RULESET_BODY='{"id":123,"enforcement":"active","bypass_actors":[{"actor_type":"RepositoryRole"}]}' run_case bypass-actor fail "$queued"
+CASE_RULES_BODY='[{"type":"merge_queue","ruleset_id":123,"parameters":{"grouping_strategy":"HEADGREEN","merge_method":"MERGE"}}]' run_case headgreen fail "$queued"
+CASE_RULES_BODY='[{"type":"merge_queue","ruleset_id":123,"parameters":{"grouping_strategy":"ALLGREEN","merge_method":"SQUASH"}}]' run_case squash fail "$queued"
 CASE_RULES_BODY='[{"type":"required_status_checks"}]' run_case unrelated-rule fail "$queued"
 CASE_RULES_CODE=500 run_case queue-api-error fail "$queued"
 CASE_RULES_BODY='{}' run_case invalid-rules-response fail "$queued"

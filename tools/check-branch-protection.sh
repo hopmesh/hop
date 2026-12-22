@@ -84,6 +84,7 @@ strict="$(printf '%s' "$body" | python3 -c 'import json,sys; v=(json.load(sys.st
 if [ "$strict" = "False" ]; then
   page=1
   queue_found=false
+  queue_ids=""
   while :; do
     rules_api="https://api.github.com/repos/${REPO}/rules/branches/main?per_page=100&page=${page}"
     rules_resp="$(curl -sSL -w '\n%{http_code}' \
@@ -100,16 +101,44 @@ import json, sys
 rules = json.load(sys.stdin)
 if not isinstance(rules, list) or any(not isinstance(rule, dict) for rule in rules):
     raise SystemExit("invalid active rules response")
-print(len(rules), any(rule.get("type") == "merge_queue" for rule in rules))
+queues = [rule for rule in rules if rule.get("type") == "merge_queue"]
+for queue in queues:
+    p = queue.get("parameters") or {}
+    if p.get("grouping_strategy") != "ALLGREEN" or p.get("merge_method") != "MERGE":
+        raise SystemExit("merge queue must use ALLGREEN and MERGE")
+    if type(queue.get("ruleset_id")) is not int or queue["ruleset_id"] <= 0:
+        raise SystemExit("merge queue must identify its ruleset")
+print(len(rules), ",".join(str(q["ruleset_id"]) for q in queues) or "-")
 ')"
-    read -r rule_count has_queue <<< "$rule_summary"
-    [ "$has_queue" = "True" ] && queue_found=true
+    read -r rule_count page_ids <<< "$rule_summary"
+    if [ "$page_ids" != "-" ]; then
+      queue_found=true
+      queue_ids="${queue_ids}${page_ids},"
+    fi
     [ "$rule_count" -lt 100 ] && break
     page=$((page + 1))
   done
   if [ "$queue_found" != true ]; then
     echo "::error:: strict is false and main has no active merge_queue rule"; exit 1
   fi
+  IFS=',' read -r -a ruleset_ids <<< "$queue_ids"
+  for ruleset_id in "${ruleset_ids[@]}"; do
+    [ -n "$ruleset_id" ] || continue
+    ruleset_api="https://api.github.com/repos/${REPO}/rulesets/${ruleset_id}"
+    ruleset_resp="$(curl -sSL -w '\n%{http_code}' \
+      -H "Authorization: Bearer $GH_TOKEN" \
+      -H "Accept: application/vnd.github+json" \
+      -H "X-GitHub-Api-Version: 2022-11-28" "$ruleset_api")"
+    ruleset_code="$(printf '%s' "$ruleset_resp" | tail -n1)"
+    ruleset_body="$(printf '%s' "$ruleset_resp" | sed '$d')"
+    [ "$ruleset_code" = "200" ] || { echo "::error:: HTTP $ruleset_code reading queue ruleset"; exit 1; }
+    printf '%s' "$ruleset_body" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+if d.get("id") != int(sys.argv[1]) or d.get("enforcement") != "active" or d.get("bypass_actors") != []:
+    raise SystemExit("queue ruleset must be active and explicitly forbid bypass actors")
+' "$ruleset_id"
+  done
 elif [ "$strict" != "True" ]; then
   echo "::error:: required_status_checks.strict must be a boolean"; exit 1
 fi

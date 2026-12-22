@@ -20,7 +20,7 @@
 #     commit in the PR or the synthetic merge commit itself is checked.
 #
 #   merge_group:
-#     .merge_group.base_sha..HEAD, with the same invalid-base fallback.
+#     .merge_group.base_sha..HEAD; an invalid or unavailable base fails closed.
 #
 #   push:
 #     ${BEFORE_SHA}..HEAD unless before is the 40-zero SHA or unreachable,
@@ -85,11 +85,11 @@ except Exception:
     pass" "$GITHUB_EVENT_PATH" 2>/dev/null || true)"
     fi
 
-    if [ -n "$base_sha" ] && [ "$base_sha" != "$ZERO_SHA" ] && is_reachable_commit "$base_sha"; then
-      echo "${base_sha}..HEAD"
-    else
-      echo "HEAD"
+    if [[ ! "$base_sha" =~ ^[0-9a-fA-F]{40}$ ]] || [ "$base_sha" = "$ZERO_SHA" ] || ! is_reachable_commit "$base_sha"; then
+      echo "::error:: merge_group base SHA is missing, invalid, or unavailable" >&2
+      exit 2
     fi
+    echo "${base_sha}..HEAD"
     ;;
 
   push)

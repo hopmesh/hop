@@ -79,6 +79,13 @@ jobs:
           set -euo pipefail
           git config user.name "hop-sync"
           git config user.email "sync@hopme.sh"
+          existing="$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --head "$BRANCH" \
+            --json number,author --jq '.[] | select(.author.login == "hop-component-sync[bot]") | .number')"
+          if [ -n "$existing" ]; then
+            [[ "$existing" =~ ^[0-9]+$ ]] || { echo "::error:: ambiguous existing PR"; exit 1; }
+            echo "number=$existing" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           if git diff --quiet -- '**/CHANGELOG.md' CHANGELOG.md; then
             echo "changelog: already current, nothing to commit"
             exit 0
@@ -110,30 +117,46 @@ jobs:
           KEEP_BRANCH: chore/changelog-${{ github.run_id }}
         run: |
           set -euo pipefail
-          candidates="$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/pulls?state=open&per_page=100" |
-            python3 -c '
-          import json, os, sys
+          refs="$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/git/matching-refs/heads/chore/changelog-?per_page=100")"
+          candidates="$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/pulls?state=all&per_page=100" |
+            REFS_JSON="$refs" python3 -c '
+          import json, os, re, sys, urllib.parse
           pages = json.load(sys.stdin)
           prs = [pr for page in pages for pr in page]
           repo = os.environ["GITHUB_REPOSITORY"]
+          refs = {ref["ref"] for page in json.loads(os.environ["REFS_JSON"]) for ref in page}
           keep_number = int(os.environ["KEEP_NUMBER"])
           keep_branch = os.environ["KEEP_BRANCH"]
+          seen = set()
           for pr in prs:
               head = pr["head"]
               branch = head["ref"]
               if (pr["user"]["login"] != "hop-component-sync[bot]"
-                      or not branch.startswith("chore/changelog-")
+                      or not re.fullmatch(r"chore/changelog-[0-9]+", branch)
                       or head["repo"] is None or head["repo"]["full_name"] != repo
-                      or pr["number"] == keep_number or branch == keep_branch):
+                      or pr["number"] == keep_number or branch == keep_branch
+                      or "refs/heads/" + branch not in refs):
                   continue
-              if any(other["number"] != pr["number"] and other["head"]["repo"]
-                     and other["head"]["repo"]["full_name"] == repo
+              if any(other["number"] != pr["number"] and other["state"] == "open"
+                     and other["head"]["repo"] and other["head"]["repo"]["full_name"] == repo
                      and other["head"]["ref"] == branch for other in prs):
                   continue
-              print(pr["number"], branch, sep="\t")
+              if branch in seen:
+                  continue
+              seen.add(branch)
+              print(pr["number"], pr["state"], urllib.parse.quote(branch, safe=""), sep="\t")
           ')"
-          while IFS=$'\t' read -r number branch; do
+          failed=0
+          while IFS=$'\t' read -r number state branch; do
             [ -n "$number" ] || continue
-            gh pr close "$number" --repo "$GITHUB_REPOSITORY"
-            gh api --method DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$branch"
+            if [ "$state" = open ] && ! gh pr close "$number" --repo "$GITHUB_REPOSITORY"; then
+              echo "::error:: Failed to close changelog PR $number"
+              failed=1
+              continue
+            fi
+            if ! gh api --method DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$branch"; then
+              echo "::error:: Failed to delete changelog branch for PR $number"
+              failed=1
+            fi
           done <<< "$candidates"
+          exit "$failed"

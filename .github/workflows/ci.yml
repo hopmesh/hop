@@ -56,6 +56,7 @@ jobs:
   # Cargo lock/manifest) OR to CI/tooling (ci.yml, tools/** except the copybara mirror machinery), and
   # `full` forces EVERY job to run. So a core or C-ABI change always runs the whole matrix; only changes
   # scoped to one product area (one SDK, docs, sim, a single platform, the copybara scripts) skip.
+  # Merge-group path filtering compares against the group parent and relies on ALLGREEN queue strategy.
   changes:
     name: Detect changed areas
     runs-on: ubuntu-latest
@@ -285,12 +286,19 @@ jobs:
         shell: stoop sh {0}
         run: bash tools/wire-version-guard.test.sh
 
-      # The guard compares against live main, so the fetch must execute each run.
+      # Use the event's base, not a moving main tip. Queue groups compare against their parent.
       - name: Fetch canonical main and enforce wire version bump
         env:
-          WIRE_BASE_REF: ${{ github.event_name == 'push' && github.event.before || 'refs/remotes/origin/main' }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_BEFORE: ${{ github.event.before }}
+          GROUP_BASE: ${{ github.event.merge_group.base_sha }}
         run: |
           git fetch --no-tags --prune --force origin "+refs/heads/main:refs/remotes/origin/main"
+          case "$EVENT_NAME" in
+            push) export WIRE_BASE_REF="$EVENT_BEFORE" ;;
+            merge_group) export WIRE_BASE_REF="$GROUP_BASE" ;;
+            *) export WIRE_BASE_REF="$(git merge-base refs/remotes/origin/main HEAD)" ;;
+          esac
           bash tools/wire-version-guard.sh
 
       # Deliberately NOT version-pinned in the label: it read "(v11)" while the committed corpus was
