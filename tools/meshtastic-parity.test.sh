@@ -25,6 +25,8 @@ json.dump({
     "hop_portnum": port, "max_chunk": chunk, "frag_header": 4, "max_frags": 255,
     "frames": {"hello": 1, "ping": 2, "pong": 3, "data": 16},
     "ping_ms": ping, "dead_ms": dead, "fragment_vectors": vecs,
+    "hello_session_offset": 18, "hello_session_drop": 0,
+    "preauth_ms": 120000, "want_ack_unicast": True,
 }, open(out, "w"), indent=2)
 PY
 }
@@ -37,6 +39,10 @@ let MESH_HOP_PORTNUM: UInt32 = ${port}
 let MESH_MAX_CHUNK = ${chunk}
 let MESH_FRAG_HEADER = 4
 let MESH_MAX_FRAGS = 255
+let MESH_HELLO_SESSION_OFFSET = 18
+let MESH_HELLO_SESSION_DROP: UInt8 = 0
+let MESH_PREAUTH_MS = 120_000
+if to != MESH_BROADCAST_ADDR { pkt.varintField(10, 1) }
 let M_HELLO: UInt8 = 0x01
 let M_PING: UInt8 = 0x02
 let M_PONG: UInt8 = 0x03
@@ -54,6 +60,10 @@ internal const val MESH_HOP_PORTNUM = ${port}
 internal const val MESH_MAX_CHUNK = ${chunk}
 internal const val MESH_FRAG_HEADER = 4
 internal const val MESH_MAX_FRAGS = 255
+internal const val MESH_HELLO_SESSION_OFFSET = 18
+internal const val MESH_HELLO_SESSION_DROP = 0
+internal const val MESH_PREAUTH_MS = 120_000
+.apply { if (to != MESH_BROADCAST_ADDR) varintField(10, 1) }
 internal const val M_HELLO = 0x01
 internal const val M_PING = 0x02
 internal const val M_PONG = 0x03
@@ -116,6 +126,15 @@ write_kotlin "$TMP/W.kt"
 write_vectors "$TMP/v.json" "100"; write_swift "$TMP/W.swift" "100"; write_kotlin "$TMP/W.kt" "100"
 expect_fail "hop_portnum moved out of the PRIVATE_APP range even though all three agree"
 write_vectors "$TMP/v.json"; write_swift "$TMP/W.swift"; write_kotlin "$TMP/W.kt"
+
+sed 's/MESH_HELLO_SESSION_OFFSET = 18/MESH_HELLO_SESSION_OFFSET = 17/' "$TMP/W.swift" > "$TMP/changed"
+mv "$TMP/changed" "$TMP/W.swift"
+expect_fail "hello session offset drifted"
+write_swift "$TMP/W.swift"
+sed 's/to != MESH_BROADCAST_ADDR/to == MESH_BROADCAST_ADDR/' "$TMP/W.kt" > "$TMP/changed"
+mv "$TMP/changed" "$TMP/W.kt"
+expect_fail "acknowledgement directed to broadcasts"
+write_kotlin "$TMP/W.kt"
 
 # --- the fragment table must follow from max_chunk ---------------------------
 python3 - "$TMP/v.json" <<'PY'

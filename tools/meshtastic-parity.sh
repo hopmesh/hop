@@ -56,6 +56,18 @@ kotlin = read(kotlin_path)
 
 # --- plain integer constants both platforms declare identically --------------------------------------
 int_consts = {
+    "hello_session_offset": (
+        r"^let MESH_HELLO_SESSION_OFFSET = ([0-9]+)",
+        r"^internal const val MESH_HELLO_SESSION_OFFSET = ([0-9]+)",
+    ),
+    "hello_session_drop": (
+        r"^let MESH_HELLO_SESSION_DROP: UInt8 = ([0-9]+)",
+        r"^internal const val MESH_HELLO_SESSION_DROP = ([0-9]+)",
+    ),
+    "preauth_ms": (
+        r"^let MESH_PREAUTH_MS = ([0-9_]+)",
+        r"^internal const val MESH_PREAUTH_MS = ([0-9_]+)",
+    ),
     "hop_portnum": (
         r"^let MESH_HOP_PORTNUM: UInt32 = ([0-9]+)",
         r"^internal const val MESH_HOP_PORTNUM = ([0-9]+)",
@@ -81,6 +93,15 @@ for key, (swp, kop) in int_consts.items():
         failures.append(f"{swift_path}: {key} is {sv}, canonical says {want} (see {vectors_path})")
     if kv is not None and kv != want:
         failures.append(f"{kotlin_path}: {key} is {kv}, canonical says {want} (see {vectors_path})")
+
+if spec["want_ack_unicast"] is not True:
+    failures.append("want_ack_unicast must be true")
+for text, path, pattern in (
+    (swift, swift_path, r"if\s+to\s*!=\s*MESH_BROADCAST_ADDR\s*\{\s*pkt\.varintField\(10,\s*1\)"),
+    (kotlin, kotlin_path, r"if\s*\(to\s*!=\s*MESH_BROADCAST_ADDR\)\s*varintField\(10,\s*1\)"),
+):
+    if not re.search(pattern, text):
+        failures.append(f"{path}: unicast-only want_ack encoding missing")
 
 # --- the Hop link-frame type tags (hex on both platforms) --------------------------------------------
 frame_consts = {

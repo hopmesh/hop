@@ -27,6 +27,10 @@
   },
   "ping_ms": 30000,
   "dead_ms": 180000,
+  "hello_session_offset": 18,
+  "hello_session_drop": 0,
+  "preauth_ms": 120000,
+  "want_ack_unicast": true,
   "fragment_vectors": [
     { "len": 0, "frags": 1 },
     { "len": 1, "frags": 1 },

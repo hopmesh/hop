@@ -32,6 +32,9 @@ internal const val MESH_MAX_CHUNK = 200
 internal const val MESH_FRAG_HEADER = 4
 
 /** A frame is split across at most 255 fragments (fragCount is one byte). */
+internal const val MESH_HELLO_SESSION_OFFSET = 18
+internal const val MESH_HELLO_SESSION_DROP = 0
+internal const val MESH_PREAUTH_MS = 120_000
 internal const val MESH_MAX_FRAGS = 255
 internal const val MESH_MAX_MESSAGE = MESH_MAX_FRAGS * MESH_MAX_CHUNK
 
@@ -120,8 +123,9 @@ internal class ProtoReader(private val buf: ByteArray) {
     }
 
     fun readBytes(): ByteArray? {
-        val len = readVarint()?.toInt() ?: return null
-        if (len < 0 || i + len > buf.size) return null
+        val rawLength = readVarint() ?: return null
+        if (rawLength < 0 || rawLength > (buf.size - i).toLong()) return null
+        val len = rawLength.toInt()
         val out = buf.copyOfRange(i, i + len)
         i += len
         return out
@@ -142,6 +146,8 @@ internal class ProtoReader(private val buf: ByteArray) {
 /** What the bearer acts on after decoding one FromRadio: our own node number, or a Hop-port data packet. */
 internal sealed class MeshInbound {
     data class MyNodeNum(val num: Long) : MeshInbound()
+     data class ConfigComplete(val nonce: Long) : MeshInbound()
+     data class QueueStatus(val free: Long) : MeshInbound()
     data class HopData(val from: Long, val payload: ByteArray) : MeshInbound() {
         override fun equals(other: Any?): Boolean =
             other is HopData && other.from == from && other.payload.contentEquals(payload)
@@ -167,6 +173,7 @@ internal object MeshtasticProto {
             .bytesField(4, encodeData(fragment))
             .fixed32Field(6, id)
             .varintField(9, hopLimit.toLong())
+            .apply { if (to != MESH_BROADCAST_ADDR) varintField(10, 1) }
             .toBytes()
         return ProtoWriter().bytesField(1, pkt).toBytes()
     }
@@ -185,6 +192,17 @@ internal object MeshtasticProto {
                 field == 3 && wire == 2 -> {
                     val sub = r.readBytes() ?: return null
                     decodeMyNodeNum(sub)?.let { return MeshInbound.MyNodeNum(it) }
+                }
+                field == 7 && wire == 0 -> return MeshInbound.ConfigComplete(r.readVarint() ?: return null)
+                field == 11 && wire == 2 -> {
+                    val status = ProtoReader(r.readBytes() ?: return null)
+                    var free = 0L
+                    while (!status.atEnd) {
+                        val (number, kind) = status.readTag() ?: return null
+                        if (number == 2 && kind == 0) free = status.readVarint() ?: return null
+                        else if (!status.skip(kind)) return null
+                    }
+                    return MeshInbound.QueueStatus(free)
                 }
                 else -> if (!r.skip(wire)) return null
             }
@@ -238,8 +256,8 @@ internal object MeshtasticProto {
 // ---- Hop link-frame grammar (identical tags to :bearer-lan) --------------------------------------------
 
 internal object MeshFrame {
-    fun hello(myId: ByteArray, isGreater: Boolean): ByteArray =
-        byteArrayOf(M_HELLO.toByte()) + myId + byteArrayOf((if (isGreater) 1 else 0).toByte(), 0)
+    fun hello(myId: ByteArray, isGreater: Boolean, session: Int = 1): ByteArray =
+        byteArrayOf(M_HELLO.toByte()) + myId + byteArrayOf((if (isGreater) 1 else 0).toByte(), session.toByte())
 
     fun ping(seq: Long, nowMs: Long): ByteArray =
         byteArrayOf(M_PING.toByte()) + u64(seq) + u64(nowMs)
@@ -428,21 +446,3 @@ internal class MeshReassembler {
 /** Keep the leg whose "I am the greater id" role matches, identical to the LAN/BLE bearers. */
 internal fun meshKeepGreaterLeg(amGreater: Boolean): Boolean = amGreater
 
-/**
- * Pure accessory authorization gate (PLAT-006): require an explicitly configured trusted peripheral
- * address or bonded status. Returns false when no accessory is configured or when an untrusted
- * peripheral is discovered.
- */
-internal fun shouldConnectAccessory(
-    deviceAddress: String,
-    trustedAddress: String?,
-    requireBonded: Boolean,
-    bondedAddresses: Set<String>?,
-): Boolean {
-    if (trustedAddress != null) {
-        return deviceAddress.equals(trustedAddress, ignoreCase = true)
-    }
-    if (!requireBonded) return false
-    val bonded = bondedAddresses ?: return false
-    return bonded.any { it.equals(deviceAddress, ignoreCase = true) }
-}

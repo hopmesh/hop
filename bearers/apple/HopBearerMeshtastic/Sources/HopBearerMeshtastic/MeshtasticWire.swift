@@ -58,6 +58,9 @@ let MESH_FRAG_HEADER = 4
 /// A frame body is split across at most 255 fragments (fragCount is one byte), which with MESH_MAX_CHUNK
 /// bounds a single reassembled frame at 255 * 200 = 51000 bytes. Larger link frames are refused outright
 /// (they would never survive a lossy LoRa mesh anyway).
+let MESH_HELLO_SESSION_OFFSET = 18
+let MESH_HELLO_SESSION_DROP: UInt8 = 0
+let MESH_PREAUTH_MS = 120_000
 let MESH_MAX_FRAGS = 255
 let MESH_MAX_MESSAGE = MESH_MAX_FRAGS * MESH_MAX_CHUNK
 
@@ -153,9 +156,10 @@ struct ProtoReader {
     }
 
     mutating func readBytes() -> [UInt8]? {
-        guard let len = readVarint(), i + Int(len) <= buf.count else { return nil }
-        let out = Array(buf[i..<i + Int(len)])
-        i += Int(len)
+        guard let rawLength = readVarint(), rawLength <= UInt64(buf.count - i) else { return nil }
+        let len = Int(rawLength)
+        let out = Array(buf[i..<i + len])
+        i += len
         return out
     }
 
@@ -180,6 +184,8 @@ struct ProtoReader {
 enum MeshInbound: Equatable {
     case myNodeNum(UInt32)
     case hopData(from: UInt32, payload: [UInt8])
+    case configComplete(UInt32)
+    case queueStatus(UInt32)
 }
 
 enum MeshtasticProto {
@@ -210,6 +216,7 @@ enum MeshtasticProto {
         pkt.bytesField(4, encodeData(payload: fragment)) // decoded (Data)
         pkt.fixed32Field(6, id)                       // id
         pkt.varintField(9, UInt64(hopLimit))          // hop_limit
+        if to != MESH_BROADCAST_ADDR { pkt.varintField(10, 1) }
         var radio = ProtoWriter()
         radio.bytesField(1, pkt.bytes)                // ToRadio.packet
         return radio.bytes
@@ -236,6 +243,21 @@ enum MeshtasticProto {
             case (3, 2):                              // my_info = MyNodeInfo
                 guard let sub = r.readBytes() else { return nil }
                 if let num = decodeMyNodeNum(sub) { return .myNodeNum(num) }
+            case (7, 0):
+                guard let value = r.readVarint(), let nonce = UInt32(exactly: value) else { return nil }
+                return .configComplete(nonce)
+            case (11, 2):
+                guard let bytes = r.readBytes() else { return nil }
+                var status = ProtoReader(bytes)
+                var free: UInt32 = 0
+                while !status.atEnd {
+                    guard let (number, kind) = status.readTag() else { return nil }
+                    if number == 2 && kind == 0 {
+                        guard let value = status.readVarint(), let decoded = UInt32(exactly: value) else { return nil }
+                        free = decoded
+                    } else if !status.skip(kind) { return nil }
+                }
+                return .queueStatus(free)
             default:
                 guard r.skip(wire) else { return nil }
             }
@@ -290,11 +312,11 @@ enum MeshtasticProto {
 // MARK: - Hop link-frame grammar (identical tags to the LAN bearer) -------------------------------------
 
 enum MeshFrame {
-    static func hello(myId: Data, isGreater: Bool) -> [UInt8] {
+    static func hello(myId: Data, isGreater: Bool, session: UInt8 = 1) -> [UInt8] {
         var b: [UInt8] = [M_HELLO]
         b.append(contentsOf: myId)
         b.append(isGreater ? 1 : 0)
-        b.append(0)
+        b.append(session)
         return b
     }
 

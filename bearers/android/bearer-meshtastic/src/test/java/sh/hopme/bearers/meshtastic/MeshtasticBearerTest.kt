@@ -5,10 +5,12 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import sh.hopme.HopRole
+import sh.hopme.BearerManager
 import sh.hopme.LinkSink
 
 // Drives the full MeshtasticBearer state machine against a fake radio: connect handshake, discovery via
@@ -25,25 +27,35 @@ class MeshtasticBearerTest {
     private val peerNode = 4242L
 
     private class FakeRadio : MeshtasticRadio {
-        override var onConnect: (() -> Unit)? = null
-        override var onDisconnect: (() -> Unit)? = null
-        override var onFromRadio: ((ByteArray) -> Unit)? = null
+        override var onConnect: ((Long) -> Unit)? = null
+        override var onDisconnect: ((Long) -> Unit)? = null
+        override var onFromRadio: ((Long, ByteArray) -> Unit)? = null
+        var generation = 0L
         val sent = ArrayList<ByteArray>()
+        val pending = ArrayList<Pair<Long, ByteArray>>()
+        var deferWrites = false
         var started = false
         var stopped = false
         override fun start() { started = true }
         override fun stop() { stopped = true }
-        override fun sendToRadio(bytes: ByteArray) { sent.add(bytes) }
+        override fun sendToRadio(bytes: ByteArray, generation: Long) {
+            if (deferWrites) pending.add(generation to bytes)
+            else if (generation == this.generation) sent.add(bytes)
+        }
+        fun flush() {
+            pending.filter { it.first == generation }.forEach { sent.add(it.second) }
+            pending.clear()
+        }
 
-        fun fireConnect() = onConnect?.invoke()
-        fun fireDisconnect() = onDisconnect?.invoke()
+        fun fireConnect() { generation++; onConnect?.invoke(generation) }
+        fun fireDisconnect() = onDisconnect?.invoke(generation)
         fun deliverMyNodeNum(num: Long) {
             val info = ProtoWriter().varintField(1, num)
-            onFromRadio?.invoke(ProtoWriter().bytesField(3, info.toBytes()).toBytes())
+            onFromRadio?.invoke(generation, ProtoWriter().bytesField(3, info.toBytes()).toBytes())
         }
         fun deliverHopPacket(from: Long, payload: ByteArray) {
             val pkt = ProtoWriter().fixed32Field(1, from).bytesField(4, MeshtasticProto.encodeData(payload))
-            onFromRadio?.invoke(ProtoWriter().bytesField(2, pkt.toBytes()).toBytes())
+            onFromRadio?.invoke(generation, ProtoWriter().bytesField(2, pkt.toBytes()).toBytes())
         }
         fun clearSent() = sent.clear()
     }
@@ -137,6 +149,48 @@ class MeshtasticBearerTest {
 
     // ---- tests ----------------------------------------------------------------------------------------
 
+    @Test fun authenticatedLinkReceivesCallbackAndSurvivesDeadline() {
+        val manager = BearerManager(clockMs = { 1_000L })
+        val radio = FakeRadio()
+        val bearer = MeshtasticBearer(myId, radio)
+        val sink = RecordingSink()
+        manager.sink = sink
+        manager.register(bearer)
+        manager.start(); bearer.awaitIdle()
+        radio.fireConnect(); bearer.awaitIdle()
+        deliverFrame(bearer, radio, MeshFrame.hello(peerId, false))
+        manager.reconcile { true }
+        assertTrue(bearer.isAuthenticatedForTest(1L))
+        manager.checkPreauthDeadlines(121_000)
+        assertTrue(sink.downs.isEmpty())
+        assertEquals(1, bearer.linkCountForTest())
+        manager.stop()
+    }
+
+    @Test fun pendingLinkUsesMeshtasticDeadline() {
+        val manager = BearerManager(clockMs = { 1_000L })
+        val radio = FakeRadio()
+        val bearer = MeshtasticBearer(myId, radio)
+        val sink = RecordingSink()
+        manager.sink = sink
+        manager.register(bearer)
+        manager.start()
+        bearer.awaitIdle()
+        radio.fireConnect()
+        bearer.awaitIdle()
+        deliverFrame(bearer, radio, MeshFrame.hello(peerId, false))
+        assertEquals(1, sink.ups.size)
+        manager.checkPreauthDeadlines(11_000)
+        manager.checkPreauthDeadlines(120_999)
+        assertTrue(sink.downs.isEmpty())
+        assertEquals(1, bearer.linkCountForTest())
+        manager.checkPreauthDeadlines(121_000)
+        bearer.awaitIdle()
+        assertEquals(listOf(sink.ups.single().link), sink.downs)
+        assertEquals(0, bearer.linkCountForTest())
+        manager.stop()
+    }
+
     @Test fun startStartsRadio() {
         val (_, radio, _) = makeBearer()
         assertTrue(radio.started)
@@ -154,6 +208,7 @@ class MeshtasticBearerTest {
 
     @Test fun learnsMyNodeNum() {
         val (bearer, radio, _) = makeBearer()
+        radio.fireConnect()
         radio.deliverMyNodeNum(99L)
         assertEquals(99L, bearer.myNodeNumForTest())
     }
@@ -179,6 +234,113 @@ class MeshtasticBearerTest {
         assertEquals(1, bearer.linkCountForTest())
     }
 
+    @Test fun reconnectCreatesFreshLinkAtBothPeers() {
+        val radioA = FakeRadio(); val radioB = FakeRadio()
+        val sinkA = RecordingSink(); val sinkB = RecordingSink()
+        val a = MeshtasticBearer(myId, radioA, MeshIdSource(session = { 7 }))
+        val b = MeshtasticBearer(peerId, radioB, MeshIdSource(session = { 9 }))
+        a.sink = sinkA; b.sink = sinkB
+        a.start(); b.start(); a.awaitIdle(); b.awaitIdle()
+        radioA.fireConnect(); radioB.fireConnect(); a.awaitIdle(); b.awaitIdle()
+        val first = radioA.sent.mapNotNull(::toRadioFragment)
+        radioB.clearSent()
+        first.forEach { radioB.deliverHopPacket(100, it.second) }; b.awaitIdle()
+        val reply = radioB.sent.mapNotNull(::toRadioFragment)
+        reply.forEach { radioA.deliverHopPacket(200, it.second) }; a.awaitIdle()
+        assertEquals(1, sinkA.ups.size)
+        assertEquals(1, sinkB.ups.size)
+        val oldRemote = sinkB.ups.single().link
+        radioA.clearSent()
+        radioA.fireDisconnect(); radioA.fireConnect(); a.awaitIdle()
+        radioA.sent.mapNotNull(::toRadioFragment).forEach { radioB.deliverHopPacket(100, it.second) }
+        b.awaitIdle()
+        assertEquals(listOf(oldRemote), sinkB.downs)
+        assertEquals(2, sinkB.ups.size)
+        assertTrue(oldRemote != sinkB.ups.last().link)
+        a.stop(); b.stop()
+    }
+
+    @Test fun reconnectFencesOldWritesAndChangesSession() {
+        val (bearer, radio, sink) = makeBearer()
+        bringLinkUp(bearer, radio)
+        val firstHello = allFrames(radio.sent).first { it.first == peerNode }.second
+        val oldSession = firstHello[MESH_HELLO_SESSION_OFFSET]
+        val oldLink = sink.ups.single().link
+        radio.clearSent()
+        radio.deferWrites = true
+        bearer.send(byteArrayOf(99), oldLink)
+        bearer.awaitIdle()
+        radio.fireDisconnect()
+        radio.fireConnect()
+        bearer.awaitIdle()
+        radio.flush()
+        val frames = allFrames(radio.sent)
+        assertTrue(frames.none { it.second[0].toInt() and 0xff == M_DATA })
+        val newHello = frames.first { it.second[0].toInt() and 0xff == M_HELLO }.second
+        assertTrue(oldSession != newHello[MESH_HELLO_SESSION_OFFSET])
+        assertEquals(listOf(oldLink), sink.downs)
+    }
+
+    @Test fun deterministicIdsReachOutboundFrames() {
+        val radio = FakeRadio()
+        val bearer = MeshtasticBearer(myId, radio, MeshIdSource(message = 0x1234, packet = 0x12345678, session = { 37 }))
+        bearer.start(); bearer.awaitIdle()
+        radio.fireConnect(); bearer.awaitIdle()
+        val frame = radio.sent.first { toRadioFragment(it) != null }
+        val outer = ProtoReader(frame); outer.readTag()
+        val packet = ProtoReader(outer.readBytes()!!)
+        var packetId: Long? = null
+        while (true) {
+            val (field, wire) = packet.readTag() ?: break
+            if (field == 6 && wire == 5) packetId = packet.readFixed32()
+            else assertTrue(packet.skip(wire))
+        }
+        val fragment = toRadioFragment(frame)!!.second
+        assertEquals(0x12345678L, packetId)
+        assertEquals(0x12, fragment[0].toInt() and 0xff)
+        assertEquals(0x34, fragment[1].toInt() and 0xff)
+        assertEquals(37, fragment[MESH_FRAG_HEADER + MESH_HELLO_SESSION_OFFSET].toInt() and 0xff)
+    }
+
+    @Test fun peerDropClosesWithoutReply() {
+        val (bearer, radio, sink) = makeBearer()
+        bringLinkUp(bearer, radio)
+        val old = sink.ups.single().link
+        radio.clearSent()
+        deliverFrame(bearer, radio, MeshFrame.hello(peerId, false, 0))
+        assertEquals(listOf(old), sink.downs)
+        assertTrue(radio.sent.isEmpty())
+        assertEquals(0, bearer.linkCountForTest())
+    }
+
+    @Test fun restartedPeerGetsNewLinkId() {
+        val (bearer, radio, sink) = makeBearer()
+        bringLinkUp(bearer, radio)
+        val old = sink.ups.single().link
+        deliverFrame(bearer, radio, MeshFrame.hello(peerId, false, 2))
+        assertEquals(listOf(old), sink.downs)
+        assertEquals(2, sink.ups.size)
+        assertTrue(old != sink.ups.last().link)
+    }
+
+    @Test fun changedIdentityAndLocalCloseSendCorrectHello() {
+        val (bearer, radio, sink) = makeBearer()
+        bringLinkUp(bearer, radio)
+        val old = sink.ups.single().link
+        radio.clearSent()
+        deliverFrame(bearer, radio, MeshFrame.hello(peerId, false))
+        assertTrue(radio.sent.isEmpty())
+        val changed = byteArrayOf(2) + ByteArray(15)
+        deliverFrame(bearer, radio, MeshFrame.hello(changed, false, 1))
+        assertEquals(listOf(old), sink.downs)
+        assertEquals(2, sink.ups.size)
+        assertEquals(1, allFrames(radio.sent).count { it.first == peerNode })
+        radio.clearSent()
+        bearer.close(sink.ups.last().link); bearer.awaitIdle()
+        val dropped = frameTo(peerNode, radio.sent)!!
+        assertEquals(0, dropped[MESH_HELLO_SESSION_OFFSET].toInt())
+    }
+
     @Test fun inboundDataSurfacesBytes() {
         val (bearer, radio, sink) = makeBearer()
         bringLinkUp(bearer, radio)
@@ -193,6 +355,45 @@ class MeshtasticBearerTest {
         connect(bearer, radio)
         deliverFrame(bearer, radio, MeshFrame.data(byteArrayOf(1, 2, 3)))
         assertTrue(sink.bytesEvents.isEmpty())
+    }
+
+    @Test fun fiveBearerFragmentsWriteInOrderThroughSession() {
+        val (bearer, radio, sink) = makeBearer()
+        bringLinkUp(bearer, radio)
+        radio.clearSent()
+        val payload = ByteArray(999) { it.toByte() }
+        bearer.send(payload, sink.ups.single().link)
+        bearer.awaitIdle()
+        val packets = radio.sent.toList()
+        assertEquals(5, packets.size)
+        val expected = meshFragment(MeshFrame.data(payload), 0)!!
+        val port = object : MeshRadioPort {
+            var busy: String? = null
+            val writes = mutableListOf<ByteArray>()
+            override fun write(bytes: ByteArray): Boolean {
+                check(busy == null); busy = "write"; writes.add(bytes); return true
+            }
+            override fun read(): Boolean { check(busy == null); busy = "read"; return true }
+            override fun schedule(delayMs: Long, action: () -> Unit) {}
+            override fun received(bytes: ByteArray) {}
+            override fun failed() { fail("session failed") }
+        }
+        val session = MeshRadioSession(port)
+        session.send(MeshtasticProto.encodeWantConfig(9), 9)
+        port.busy = null; session.written(true)
+        port.busy = null; session.readComplete(byteArrayOf(), true)
+        packets.forEach { session.send(it) }
+        for (i in packets.indices) {
+            assertEquals("write", port.busy)
+            assertArrayEquals(packets[i], port.writes[i + 1])
+            val fragment = toRadioFragment(port.writes[i + 1])!!.second
+            assertEquals(i, fragment[2].toInt() and 0xff)
+            assertEquals(5, fragment[3].toInt() and 0xff)
+            assertArrayEquals(expected[i].copyOfRange(2, expected[i].size), fragment.copyOfRange(2, fragment.size))
+            port.busy = null; session.written(true)
+            assertEquals("read", port.busy)
+            port.busy = null; session.readComplete(byteArrayOf(), true)
+        }
     }
 
     @Test fun sendFragmentsToPeer() {
@@ -278,30 +479,22 @@ class MeshtasticBearerTest {
         assertTrue("links must be capped at MESH_MAX_LINKS (32)", bearer.linkCountForTest() <= 32)
         assertTrue("sink ups must be capped at MESH_MAX_LINKS (32)", sink.ups.size <= 32)
     }
-    @Test fun accessoryAuthorizationRejectsUntrustedPeripherals() {
-        // Default "no accessory" policy: never connect
-        assertFalse(shouldConnectAccessory("11:22:33:44:55:66", trustedAddress = null, requireBonded = false, bondedAddresses = null))
-        assertFalse(shouldConnectAccessory("11:22:33:44:55:66", trustedAddress = null, requireBonded = false, bondedAddresses = setOf("11:22:33:44:55:66")))
-
-        // "Bonded only" policy with no bonded devices: never connect
-        assertFalse(shouldConnectAccessory("11:22:33:44:55:66", trustedAddress = null, requireBonded = true, bondedAddresses = emptySet()))
-        assertFalse(shouldConnectAccessory("11:22:33:44:55:66", trustedAddress = null, requireBonded = true, bondedAddresses = null))
-
-        // "Bonded only" policy with different bonded device: never connect to unbonded rogue peripheral
-        assertFalse(shouldConnectAccessory("11:22:33:44:55:66", trustedAddress = null, requireBonded = true, bondedAddresses = setOf("99:88:77:66:55:44")))
-
-        // Explicit trusted address: reject mismatching peripheral even if bonded
-        assertFalse(shouldConnectAccessory("11:22:33:44:55:66", trustedAddress = "AA:BB:CC:DD:EE:FF", requireBonded = true, bondedAddresses = setOf("11:22:33:44:55:66")))
-    }
-
-    @Test fun accessoryAuthorizationAcceptsConfiguredOrBonded() {
-        // "Bonded only" policy connects to bonded device
-        assertTrue(shouldConnectAccessory("11:22:33:44:55:66", trustedAddress = null, requireBonded = true, bondedAddresses = setOf("11:22:33:44:55:66")))
-        // Case-insensitive match on bonded device
-        assertTrue(shouldConnectAccessory("11:22:33:aa:bb:cc", trustedAddress = null, requireBonded = true, bondedAddresses = setOf("11:22:33:AA:BB:CC")))
-
-        // Explicit trusted address connects matching device
-        assertTrue(shouldConnectAccessory("AA:BB:CC:DD:EE:FF", trustedAddress = "aa:bb:cc:dd:ee:ff", requireBonded = false, bondedAddresses = null))
+    @Test fun discoveryUsesCurrentSelectionAndNeverConnectsInventory() {
+        val selection = MeshRadioSelection()
+        var connections = 0
+        fun discover(id: String, bonded: Boolean = true, inventory: Boolean = false) =
+            selection.discovered(id, bonded, true, inventory) { connections++ }
+        val old = "11:22:33:AA:BB:CC"
+        selection.set(old)
+        discover(old, inventory = true)
+        discover("99:88:77:66:55:44")
+        discover(old, bonded = false)
+        selection.set(null)
+        discover(old)
+        selection.set("99:88:77:66:55:44")
+        discover(old)
+        discover("99:88:77:66:55:44")
+        assertEquals(1, connections)
     }
 
 }

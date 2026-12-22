@@ -23,6 +23,8 @@ import sh.hopme.TAG
 import sh.hopme.nodeIdGreater
 import sh.hopme.toHex
 import java.util.UUID
+import java.util.concurrent.CompletableFuture
+import java.security.SecureRandom
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ScheduledExecutorService
@@ -48,13 +50,17 @@ import java.util.concurrent.TimeUnit
 
 /** The seam between the state machine and the physical Meshtastic device. Moves opaque protobuf frames. */
 internal interface MeshtasticRadio {
-    var onConnect: (() -> Unit)?
-    var onDisconnect: (() -> Unit)?
-    var onFromRadio: ((ByteArray) -> Unit)?
+    var onConnect: ((Long) -> Unit)?
+    var onDisconnect: ((Long) -> Unit)?
+    var onFromRadio: ((Long, ByteArray) -> Unit)?
     fun start()
     fun stop()
-    fun sendToRadio(bytes: ByteArray)
+    fun sendToRadio(bytes: ByteArray, generation: Long)
+    fun setRadio(id: String?) {}
+    fun scan(timeoutMs: Long): CompletableFuture<List<MeshtasticRadioInfo>> =
+        CompletableFuture.completedFuture(emptyList())
 }
+data class MeshtasticRadioInfo(val id: String, val name: String?, val bonded: Boolean)
 internal const val MESH_MAX_LINKS = 32
 
 
@@ -63,12 +69,14 @@ internal class MeshLink(
     val linkId: Long,
     val nodeNum: Long,
     var peerId: ByteArray,
+    val session: Int,
     /** True iff MY nodeId is the greater one (the Noise initiator). */
     val isGreater: Boolean,
     nowMs: Long,
 ) {
     var up = false
     var surfaced = false
+    var authenticated = false
     var lastRxMs = nowMs
     var lastPingMs = nowMs
     var txSeq = 0L
@@ -76,17 +84,22 @@ internal class MeshLink(
     val peerShort: String get() = peerId.toHex().take(8)
 }
 
+internal class MeshIdSource(
+    val message: Int = SecureRandom().nextInt(65536),
+    val packet: Long = SecureRandom().nextInt().toLong() and 0xffffffffL,
+    val session: () -> Int = { SecureRandom().nextInt(255) + 1 },
+)
+
 class MeshtasticBearer internal constructor(
     private val myId: ByteArray,
     private val radio: MeshtasticRadio,
+    private val ids: MeshIdSource = MeshIdSource(),
 ) : Bearer {
     /**
      * Production constructor: talk to a real Meshtastic radio over BLE.
      *
-     * PLAT-006 accessory authorization: `trustedAddress` pins the one radio this bearer may attach
-     * to; `requireBonded` (default true) refuses any peripheral the platform has not bonded. With
-     * neither criterion the radio layer does not scan at all, so a rogue peripheral advertising the
-     * Meshtastic service UUID can never become a link by default.
+     * `trustedAddress` pins the only radio this bearer may connect to. `requireBonded` (default true)
+     * additionally refuses an unbonded peripheral. Without a selected address it does not connect.
      */
     constructor(
         context: Context,
@@ -104,26 +117,31 @@ class MeshtasticBearer internal constructor(
     override var sink: LinkSink? = null
     /// Short transport tag for the consumer's UI (Bearer contract). Meshtastic/LoRa links surface as "LoRa".
     override val transportName = "LoRa"
+    override val preauthDeadlineMs: Long = MESH_PREAUTH_MS.toLong()
 
     private var work: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor()
     private val linksByNode = HashMap<Long, MeshLink>()
     private val linksByLinkId = HashMap<Long, MeshLink>()
     private val reassembler = MeshReassembler()
     private var nextLinkId = 1L
-    private var nextMsgId = 1
-    private var nextPktId = 1L
+    private var nextMsgId = ids.message
+    private var nextPktId = ids.packet
+    private var sessionId = 1
     private var myNodeNum: Long? = null
     private var stopped = false
     private var lastBeaconMs = 0L
     private var configNonce = 1L
+    private var radioGeneration: Long? = null
 
     override fun start() {
         if (work.isShutdown) work = Executors.newSingleThreadScheduledExecutor()
         submit {
             stopped = false
-            radio.onConnect = { submit { onRadioConnected() } }
-            radio.onDisconnect = { submit { onRadioDisconnected() } }
-            radio.onFromRadio = { bytes -> submit { onFromRadio(bytes) } }
+            radio.onConnect = { generation -> submit { onRadioConnected(generation) } }
+            radio.onDisconnect = { generation -> submit { onRadioDisconnected(generation) } }
+            radio.onFromRadio = { generation, bytes ->
+                submit { if (generation == radioGeneration) onFromRadio(bytes) }
+            }
             radio.start()
         }
         try {
@@ -153,17 +171,44 @@ class MeshtasticBearer internal constructor(
         }
     }
 
+    fun scan(timeoutMs: Long): CompletableFuture<List<MeshtasticRadioInfo>> = radio.scan(timeoutMs)
+
+    fun setRadio(id: String?) = radio.setRadio(id)
+
+    override fun authenticated(link: Long) {
+        submit {
+            val peer = linksByLinkId[link] ?: return@submit
+            if (!peer.authenticated) {
+                peer.authenticated = true
+                Log.i(TAG, "mesh link-authenticated peer=${peer.peerShort} node=${peer.nodeNum}")
+            }
+        }
+    }
+
+    override fun close(link: LinkId) {
+        submit {
+            val peer = linksByLinkId[link] ?: return@submit
+            shipFrame(MeshFrame.hello(myId, peer.isGreater, MESH_HELLO_SESSION_DROP), peer.nodeNum)
+            teardown(peer, "closed")
+        }
+    }
+
     // ---- Radio callbacks (all on the work thread) -----------------------------------------------------
 
-    private fun onRadioConnected() {
+    private fun onRadioConnected(generation: Long) {
         if (stopped) return
+        radioGeneration = generation
+        val next = ids.session()
+        sessionId = if (next == sessionId) next % 255 + 1 else next
         Log.i(TAG, "mesh radio-connected, requesting config")
         configNonce += 1
-        radio.sendToRadio(MeshtasticProto.encodeWantConfig(configNonce))
+        radio.sendToRadio(MeshtasticProto.encodeWantConfig(configNonce), generation)
         broadcastHello()
     }
 
-    private fun onRadioDisconnected() {
+    private fun onRadioDisconnected(generation: Long) {
+        if (generation != radioGeneration) return
+        radioGeneration = null
         for (link in ArrayList(linksByNode.values)) teardown(link, "radio down")
         myNodeNum = null
     }
@@ -181,6 +226,7 @@ class MeshtasticBearer internal constructor(
                     ?: return
                 handleFrame(inbound.from, body)
             }
+            is MeshInbound.ConfigComplete, is MeshInbound.QueueStatus -> {}
             null -> {}
         }
     }
@@ -191,7 +237,9 @@ class MeshtasticBearer internal constructor(
         if (body.isEmpty()) return
         linksByNode[node]?.let { it.lastRxMs = System.currentTimeMillis() }
         when (body[0].toInt() and 0xff) {
-            M_HELLO -> MeshFrame.helloPeerId(body)?.let { onHello(node, it) }
+            M_HELLO -> if (body.size > MESH_HELLO_SESSION_OFFSET) MeshFrame.helloPeerId(body)?.let {
+                onHello(node, it, body[MESH_HELLO_SESSION_OFFSET].toInt() and 0xff)
+            }
             M_PING -> {
                 val echo = body.copyOfRange(1, minOf(17, body.size))
                 shipFrame(MeshFrame.pong(echo), node)
@@ -205,22 +253,33 @@ class MeshtasticBearer internal constructor(
         }
     }
 
-    private fun onHello(node: Long, peerId: ByteArray) {
-        if (peerId.contentEquals(myId)) return   // our own HELLO reflected by the mesh
-        linksByNode[node]?.let { it.peerId = peerId; it.lastRxMs = System.currentTimeMillis(); return }
+    private fun onHello(node: Long, peerId: ByteArray, session: Int) {
+        if (peerId.contentEquals(myId)) return
+        val existing = linksByNode[node]
+        if (session == MESH_HELLO_SESSION_DROP) {
+            if (existing != null && existing.peerId.contentEquals(peerId)) teardown(existing, "peer closed")
+            return
+        }
+        if (existing != null) {
+            if (existing.session == session && existing.peerId.contentEquals(peerId)) {
+                existing.lastRxMs = System.currentTimeMillis()
+                return
+            }
+            teardown(existing, "peer restarted")
+        }
         if (linksByNode.size >= MESH_MAX_LINKS) {
             Log.w(TAG, "mesh link cap $MESH_MAX_LINKS reached; dropping node $node")
             return
         }
         val isGreater = meshKeepGreaterLeg(nodeIdGreater(myId, peerId))
-        val link = MeshLink(mint(), node, peerId, isGreater, System.currentTimeMillis())
+        val link = MeshLink(mint(), node, peerId, session, isGreater, System.currentTimeMillis())
         link.up = true
         link.surfaced = true
         linksByNode[node] = link
         linksByLinkId[link.linkId] = link
         Log.i(TAG, "mesh hello-recv peer=${link.peerShort} node=$node greater=$isGreater")
         // Answer with a unicast HELLO so the peer learns us even if it missed our broadcast beacon.
-        shipFrame(MeshFrame.hello(myId, isGreater), node)
+        shipFrame(MeshFrame.hello(myId, isGreater, sessionId), node)
         sink?.linkUp(link.linkId, link.role, peerId)
     }
 
@@ -234,12 +293,13 @@ class MeshtasticBearer internal constructor(
         val from = myNodeNum ?: 0L
         for (frag in frags) {
             val id = nextPktId; nextPktId = (nextPktId + 1) and 0xffffffffL
-            radio.sendToRadio(MeshtasticProto.encodeToRadioPacket(from, dest, id, 3, frag))
+            val generation = radioGeneration ?: return
+            radio.sendToRadio(MeshtasticProto.encodeToRadioPacket(from, dest, id, 3, frag), generation)
         }
     }
 
     private fun broadcastHello() {
-        shipFrame(MeshFrame.hello(myId, false), MESH_BROADCAST_ADDR)
+        shipFrame(MeshFrame.hello(myId, false, sessionId), MESH_BROADCAST_ADDR)
         lastBeaconMs = System.currentTimeMillis()
     }
 
@@ -288,149 +348,7 @@ class MeshtasticBearer internal constructor(
 
     internal fun runMaintenanceForTest(nowMs: Long) { submit { runMaintenance(nowMs) }; awaitIdle() }
     internal fun linkCountForTest(): Int { awaitIdle(); return linksByNode.size }
+    internal fun isAuthenticatedForTest(link: Long): Boolean { awaitIdle(); return linksByLinkId[link]?.authenticated == true }
     internal fun myNodeNumForTest(): Long? { awaitIdle(); return myNodeNum }
 }
 
-/** The REAL Meshtastic device connection: a BluetoothGatt client that scans for a Meshtastic radio,
- *  connects over its GATT service, and moves ToRadio/FromRadio protobuf frames. DEVICE-BOUND and excluded
- *  from the coverage denominator (Robolectric cannot drive a real GATT peer); exercised on device only.
- *
- *  Meshtastic BLE protocol:
- *    Service          6ba1b218-15a8-461f-9fa8-5dcae273eafd
- *    ToRadio  (write) f75c76d2-129e-4dad-a1dd-7866124401e7
- *    FromRadio (read) 2c55e69e-4993-11ed-b878-0242ac120002   each read returns one FromRadio, empty = drained
- *    FromNum (notify) ed9da18c-a800-4f66-a670-aa7547e34453   notifies when new FromRadio frames are queued
- */
-internal class AndroidMeshtasticRadio(private val context: Context) : MeshtasticRadio {
-    override var onConnect: (() -> Unit)? = null
-    override var onDisconnect: (() -> Unit)? = null
-    override var onFromRadio: ((ByteArray) -> Unit)? = null
-
-    private val serviceUuid = UUID.fromString("6ba1b218-15a8-461f-9fa8-5dcae273eafd")
-    private val toRadioUuid = UUID.fromString("f75c76d2-129e-4dad-a1dd-7866124401e7")
-    private val fromRadioUuid = UUID.fromString("2c55e69e-4993-11ed-b878-0242ac120002")
-    private val fromNumUuid = UUID.fromString("ed9da18c-a800-4f66-a670-aa7547e34453")
-
-    private var adapter: BluetoothAdapter? = null
-    private var gatt: BluetoothGatt? = null
-    private var toRadio: BluetoothGattCharacteristic? = null
-    private var fromRadio: BluetoothGattCharacteristic? = null
-    var trustedAddress: String? = null
-    var requireBonded: Boolean = true
-    private var consecutiveReads = 0
-    private val maxConsecutiveFromRadioReads = 64
-
-    private var running = false
-
-    @SuppressLint("MissingPermission")
-    override fun start() {
-        running = true
-        if (trustedAddress == null && !requireBonded) {
-            // PLAT-006: Documented default / explicit "no accessory": do not scan
-            return
-        }
-        val mgr = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager ?: return
-        adapter = mgr.adapter
-        val scanner = adapter?.bluetoothLeScanner ?: return
-        val filter = ScanFilter.Builder().setServiceUuid(ParcelUuid(serviceUuid)).build()
-        val settings = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build()
-        scanner.startScan(listOf(filter), settings, scanCallback)
-    }
-
-    @SuppressLint("MissingPermission")
-    override fun stop() {
-        running = false
-        runCatching { adapter?.bluetoothLeScanner?.stopScan(scanCallback) }
-        runCatching { gatt?.disconnect(); gatt?.close() }
-        gatt = null; toRadio = null; fromRadio = null
-    }
-
-    @SuppressLint("MissingPermission")
-    override fun sendToRadio(bytes: ByteArray) {
-        val g = gatt ?: return
-        val ch = toRadio ?: return
-        @Suppress("DEPRECATION")
-        run { ch.value = bytes; g.writeCharacteristic(ch) }
-    }
-
-    private val scanCallback = object : ScanCallback() {
-        override fun onScanResult(callbackType: Int, result: ScanResult) {
-            if (gatt != null) return
-            val addr = result.device.address
-            val bonded = adapter?.bondedDevices?.map { it.address }?.toSet()
-            if (!shouldConnectAccessory(addr, trustedAddress, requireBonded, bonded)) return
-            adapter?.bluetoothLeScanner?.stopScan(this)
-            gatt = result.device.connectGatt(context, false, gattCallback)
-        }
-    }
-
-    private val gattCallback = object : BluetoothGattCallback() {
-        @SuppressLint("MissingPermission")
-        override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
-            when (newState) {
-                BluetoothProfile.STATE_CONNECTED -> g.discoverServices()
-                BluetoothProfile.STATE_DISCONNECTED -> {
-                    toRadio = null; fromRadio = null; gatt = null
-                    onDisconnect?.invoke()
-                }
-            }
-        }
-
-        @SuppressLint("MissingPermission")
-        override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
-            val svc = g.getService(serviceUuid) ?: return
-            toRadio = svc.getCharacteristic(toRadioUuid)
-            fromRadio = svc.getCharacteristic(fromRadioUuid)
-            svc.getCharacteristic(fromNumUuid)?.let { g.setCharacteristicNotification(it, true) }
-            if (toRadio != null && fromRadio != null) {
-                onConnect?.invoke()
-                fromRadio?.let { g.readCharacteristic(it) }   // drain whatever is already queued
-            }
-        }
-
-        // A FromNum notify means new FromRadio frames are queued; kick off a read to drain them. Both the
-        // legacy (< API 33) and the value-carrying (API 33+) callbacks are overridden so this works on
-        // every Android version the module supports.
-        @SuppressLint("MissingPermission")
-        private fun onFromNum(g: BluetoothGatt, uuid: UUID) {
-            if (uuid == fromNumUuid) fromRadio?.let { g.readCharacteristic(it) }
-        }
-
-        // Each FromRadio read yields one protobuf frame; an empty value means the radio's queue is drained.
-        private fun onFromRadioValue(g: BluetoothGatt, uuid: UUID, value: ByteArray?) {
-            if (uuid != fromRadioUuid) return
-            if (value != null && value.isNotEmpty()) {
-                if (++consecutiveReads > maxConsecutiveFromRadioReads) {
-                    Log.w(TAG, "mesh abusive fromRadio stream; disconnecting")
-                    stop()
-                    onDisconnect?.invoke()
-                    return
-                }
-                onFromRadio?.invoke(value)
-                fromRadio?.let { g.readCharacteristic(it) }   // keep reading until an empty value drains it
-            } else {
-                consecutiveReads = 0
-            }
-        }
-
-        @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
-        override fun onCharacteristicChanged(g: BluetoothGatt, ch: BluetoothGattCharacteristic) =
-            onFromNum(g, ch.uuid)
-
-        override fun onCharacteristicChanged(g: BluetoothGatt, ch: BluetoothGattCharacteristic, value: ByteArray) =
-            onFromNum(g, ch.uuid)
-
-        @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
-        override fun onCharacteristicRead(g: BluetoothGatt, ch: BluetoothGattCharacteristic, status: Int) {
-            @Suppress("DEPRECATION")
-            onFromRadioValue(g, ch.uuid, ch.value)
-        }
-
-        override fun onCharacteristicRead(
-            g: BluetoothGatt,
-            ch: BluetoothGattCharacteristic,
-            value: ByteArray,
-            status: Int,
-        ) = onFromRadioValue(g, ch.uuid, value)
-    }
-}

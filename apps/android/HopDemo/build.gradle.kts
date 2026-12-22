@@ -1,6 +1,6 @@
 plugins {
     id("com.android.application") version "9.4.0" apply false
-    id("com.android.library") version "9.4.0" apply false
+    id("com.android.library") version "9.5.3" apply false
     id("org.jetbrains.kotlin.android") version "2.5.0" apply false
     id("org.jetbrains.kotlin.jvm") version "2.5.0" apply false   // :hop-sdk (the sh.hopme java-library)
     // Kotlin 2.0+ moved the Jetpack Compose compiler out of the Kotlin compiler distribution + AGP's
