@@ -7,7 +7,7 @@
 import CHop
 import Foundation
 #if canImport(HopContract)
-import HopContract
+import HopContract   // HopRole + the Bearer contract (pure Swift, no libhop)
 #endif
 
 /// A decrypted message delivered to this node.
@@ -370,7 +370,8 @@ public final class HopNode {
         guard id.count == 32 else {
             return HopStatus(relayed: 0, delivered: false, forwardHops: 0, forwardMs: 0)
         }
-        var relayed: UInt32 = 0, ms: UInt32 = 0
+        var relayed: UInt32 = 0
+        var ms: UInt32 = 0
         var delivered = false
         var hops: UInt8 = 0
         _ = id.withUnsafeBytes { hop_message_status(raw, $0.bindMemory(to: UInt8.self).baseAddress, &relayed, &delivered, &hops, &ms) }

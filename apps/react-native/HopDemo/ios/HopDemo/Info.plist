@@ -33,6 +33,14 @@
 		<key>NSAllowsLocalNetworking</key>
 		<true/>
 	</dict>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>HopDemo uses Bluetooth to find nearby peers.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_hoplan._tcp</string>
+	</array>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>HopDemo uses the local network to connect to nearby peers.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string></string>
 	<key>RCTNewArchEnabled</key>

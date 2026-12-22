@@ -6,9 +6,7 @@ buildscript {
         compileSdkVersion = 37
         targetSdkVersion = 36
         ndkVersion = "27.1.12297006"
-        // The native BLE and LAN AARs carry Kotlin 2.4 metadata. The consumer compiler must be at
-        // least 2.4 as well; a module-only compiler override still emits metadata the host app reads.
-        kotlinVersion = "2.4.10"
+        kotlinVersion = "2.2.10"
     }
     repositories {
         google()
@@ -23,31 +21,4 @@ buildscript {
 
 apply plugin: "com.facebook.react.rootproject"
 
-// The Hop Android SDK (sh.hopme:hop) is not on Maven Central, so a consumer has to point at the local
-// repository the AAR was published into. See docs/react-native-quickstart.md.
-//
-// WHY THIS IS HERE AND NOT ONLY IN THE SDK MODULE. @hop-mesh/react-native's own build.gradle already
-// declares this repository, and that is necessary but NOT sufficient: `sh.hopme:hop` is a TRANSITIVE
-// dependency from the app's point of view, and Gradle resolves transitives against the CONSUMER's
-// repositories. Without this block the app's :app:debugRuntimeClasspath searched only Central, Google
-// and JitPack and failed with "Could not find sh.hopme:hop:0.0.5", even though the module had the
-// repository and the AAR was on disk. Only a real consumer build surfaces that.
-//
-// Resolution order matches the SDK module's, so both agree: an explicit -PhopMavenRepository wins, then
-// HOP_MAVEN_REPOSITORY, then the SDK's module-relative default, which works because npm links the
-// package by symlink.
-allprojects {
-    repositories {
-        maven {
-            url = uri(
-                project.hasProperty("hopMavenRepository")
-                    ? project.property("hopMavenRepository").toString()
-                    : (System.getenv("HOP_MAVEN_REPOSITORY")
-                        ?: new File(rootDir, "../node_modules/@hop-mesh/react-native/android/.hop-maven").canonicalPath)
-            )
-            // Scoped to the SDK plus its bearer artifact groups, and nothing else.
-            content { includeGroupByRegex "sh\\.hop(?:\\..*)?" }
-        }
-    }
-}
 

@@ -1,11 +1,14 @@
 {
   "name": "@hop-mesh/react-native",
   "version": "0.0.3",
-  "private": true,
+  "publishConfig": {
+    "access": "public"
+  },
   "description": "Run a Hop mesh node in a React Native app: one TypeScript API over the native iOS (sdk/apple) and Android (sdk/android) client SDKs.",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/hopmesh/hop.git"
+    "url": "git+https://github.com/hopmesh/hop.git",
+    "directory": "sdk/react-native"
   },
   "homepage": "https://github.com/hopmesh/hop/tree/main/sdk/react-native",
   "bugs": {
@@ -19,20 +22,47 @@
   "files": [
     "src",
     "lib",
-    "android",
-    "ios",
+    "android/build.gradle",
+    "android/consumer-rules.pro",
+    "android/src/main/AndroidManifest.xml",
+    "android/src/main/java/sh/hopme/reactnative/HopMeshModule.kt",
+    "android/src/main/java/sh/hopme/reactnative/HopMeshPackage.kt",
+    "android/vendor/kotlin/**/*.kt",
+    "android/vendor/jniLibs/arm64-v8a/libhop.so",
+    "android/vendor/jniLibs/armeabi-v7a/libhop.so",
+    "android/vendor/jniLibs/x86/libhop.so",
+    "android/vendor/jniLibs/x86_64/libhop.so",
+    "android/vendor/signed-native/native-artifacts.json",
+    "android/vendor/signed-native/native-artifacts.json.sig",
+    "ios/HopMesh.swift",
+    "ios/HopMesh.m",
+    "ios/vendor/Sources/**/*.swift",
+    "ios/vendor/signed-native/native-artifacts.json",
+    "ios/vendor/signed-native/native-artifacts.json.sig",
+    "ios/vendor/signed-native/Info.plist",
+    "ios/vendor/libhop.xcframework/Info.plist",
+    "ios/vendor/libhop.xcframework/LICENSE.md",
+    "ios/vendor/libhop.xcframework/THIRD-PARTY-NOTICES.md",
+    "ios/vendor/libhop.xcframework/ios-arm64/libhop.a",
+    "ios/vendor/libhop.xcframework/ios-arm64/Headers/hop.h",
+    "ios/vendor/libhop.xcframework/ios-arm64/Headers/module.modulemap",
+    "ios/vendor/libhop.xcframework/ios-arm64_x86_64-simulator/libhop.a",
+    "ios/vendor/libhop.xcframework/ios-arm64_x86_64-simulator/Headers/hop.h",
+    "ios/vendor/libhop.xcframework/ios-arm64_x86_64-simulator/Headers/module.modulemap",
     "HopMesh.podspec",
     "react-native.config.js",
-    "!android/build",
-    "!android/.gradle",
-    "*.md"
+    "vendor.json",
+    "README.md",
+    "LICENSE.md",
+    "THIRD-PARTY-NOTICES.md"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "npm run build && node --test test/*.test.cjs",
     "coverage": "npm run build && node scripts/coverage-floor.cjs",
-    "prepare": "npm run build"
+    "prepare": "npm run build",
+    "prepack": "node scripts/stage-native.mjs --prepack"
   },
   "keywords": [
     "hop",
@@ -45,7 +75,7 @@
   ],
   "peerDependencies": {
     "react": "*",
-    "react-native": "*"
+    "react-native": ">=0.77.3"
   },
   "devDependencies": {
     "@types/node": "^26.4.1",
