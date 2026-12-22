@@ -251,6 +251,44 @@ test("LoRa selection enables its bearer and clearing it forgets the radio", asyn
   await assert.rejects(node.setBearerEnabled("lora", true), /lora needs a radio; call setLoraRadio first/);
 });
 
+test("LoRa scan validates durations before calling native", async () => {
+  let calls = 0;
+  const node = new HopNode(makeNative({ loraRadios: async () => { calls++; return []; } }), makeEmitter(), 7);
+  for (const scanMs of [0, 60001, 1.5, NaN]) {
+    await assert.rejects(node.loraRadios(scanMs), (error) =>
+      error.code === "hop_error" && error.message === "scanMs must be an integer from 1 to 60000");
+  }
+  assert.equal(calls, 0);
+});
+
+test("overlapping LoRa scans share one native request", async () => {
+  let calls = 0;
+  let finish;
+  const node = new HopNode(makeNative({
+    loraRadios: () => { calls++; return new Promise((resolve) => { finish = resolve; }); },
+  }), makeEmitter(), 7);
+  const first = node.loraRadios(8000);
+  const second = node.loraRadios(8000);
+  assert.equal(first, second);
+  assert.equal(calls, 1);
+  const radios = [{ id: "radio-1", name: "Radio", bonded: true }];
+  finish(radios);
+  assert.deepEqual(await first, radios);
+  assert.deepEqual(await second, radios);
+});
+
+test("LoRa-only bearer transitions reach subscribers", () => {
+  const emitter = makeEmitter();
+  const node = new HopNode(makeNative(), emitter, 7);
+  const seen = [];
+  node.onBearerState((snapshot) => seen.push(snapshot));
+  const states = { ble: "enabled", lan: "enabled", relay: "disabled", lora: "disabled" };
+  emitter.emit("HopMesh:bearerState", { node: 7, revision: 1, states });
+  emitter.emit("HopMesh:bearerState", { node: 7, revision: 2, states: { ...states, lora: "enabled" } });
+  assert.equal(seen.length, 2);
+  assert.equal(seen[1].states.lora, "enabled");
+});
+
 test("onBearerState decodes full snapshot and only fires for this node handle", async () => {
   const native = makeNative();
   const emitter = makeEmitter();

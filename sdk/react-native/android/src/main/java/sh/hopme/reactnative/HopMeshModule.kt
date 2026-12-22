@@ -48,8 +48,13 @@ private val BEARER_TAGS = mapOf("ble" to "BT", "lan" to "LAN", "lora" to "LoRa")
 
 private fun missingBearerPermission(context: Context, bearer: String): String? {
   val permissions = when (bearer) {
-    "ble", "lora" -> if (Build.VERSION.SDK_INT >= 31) {
+    "ble" -> if (Build.VERSION.SDK_INT >= 31) {
       listOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.BLUETOOTH_ADVERTISE)
+    } else {
+      listOf(Manifest.permission.ACCESS_FINE_LOCATION)
+    }
+    "lora" -> if (Build.VERSION.SDK_INT >= 31) {
+      listOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT)
     } else {
       listOf(Manifest.permission.ACCESS_FINE_LOCATION)
     }
@@ -82,6 +87,8 @@ class HopMeshModule(private val reactContext: ReactApplicationContext) :
     val pumpLock = java.util.concurrent.locks.ReentrantLock()
 
     private val stateLock = Any()
+    private var scanClosed = false
+    private var pendingScan: Promise? = null
     private var revision = 0
     private var lastStates = HOP_BEARERS.associateWith { if (it == "ble" || it == "lan") "enabled" else "disabled" }
 
@@ -111,6 +118,32 @@ class HopMeshModule(private val reactContext: ReactApplicationContext) :
           onBearerTransition(this@Entry)
         }
       }
+    }
+
+    @Synchronized fun beginScan(promise: Promise): Boolean {
+      if (scanClosed) {
+        promise.reject("hop_error", "node closed")
+        return false
+      }
+      if (pendingScan != null) {
+        promise.reject("hop_error", "scan already active")
+        return false
+      }
+      pendingScan = promise
+      return true
+    }
+
+    @Synchronized fun takeScan(promise: Promise): Boolean {
+      if (pendingScan !== promise) return false
+      pendingScan = null
+      return true
+    }
+
+    @Synchronized fun closeScan() {
+      scanClosed = true
+      val pending = pendingScan
+      pendingScan = null
+      pending?.reject("hop_error", "node closed")
     }
 
     fun snapshot(): Pair<BearerSnapshot, Boolean> {
@@ -276,6 +309,7 @@ class HopMeshModule(private val reactContext: ReactApplicationContext) :
   @ReactMethod
   fun closeNode(handle: Int, promise: Promise) {
     nodes.remove(handle)?.let { e ->
+      e.closeScan()
       e.pump?.cancel(true)
       e.pump = null
       e.pumpLock.lock()
@@ -491,7 +525,7 @@ class HopMeshModule(private val reactContext: ReactApplicationContext) :
     }
     val missing = if (enabled) missingBearerPermission(reactContext, bearer) else null
     if (missing != null) {
-      promise.reject("hop_bearer_unavailable", "$bearer needs $missing permission")
+      promise.reject("hop_bearer_unavailable", if (bearer == "lora") "lora needs Bluetooth permission" else "$bearer needs $missing permission")
       return
     }
     val tag = BEARER_TAGS[bearer]
@@ -509,16 +543,18 @@ class HopMeshModule(private val reactContext: ReactApplicationContext) :
   @ReactMethod
   fun loraRadios(handle: Int, scanMs: Double, promise: Promise) {
     val e = entry(handle, promise) ?: return
+    if (!scanMs.isFinite() || scanMs < 1 || scanMs > 60000 || scanMs % 1.0 != 0.0) {
+      promise.reject("hop_error", "scanMs must be an integer from 1 to 60000")
+      return
+    }
     val missing = missingBearerPermission(reactContext, "lora")
     if (missing != null) {
-      promise.reject("hop_bearer_unavailable", "lora needs $missing permission")
+      promise.reject("hop_bearer_unavailable", "lora needs Bluetooth permission")
       return
     }
-    if (!scanMs.isFinite() || scanMs <= 0 || scanMs > Int.MAX_VALUE || scanMs % 1.0 != 0.0) {
-      promise.reject("hop_error", "scanMs must be a positive integer")
-      return
-    }
+    if (!e.beginScan(promise)) return
     e.lora.scan(scanMs.toLong()).whenComplete { radios, error ->
+      if (!e.takeScan(promise)) return@whenComplete
       if (error != null) {
         promise.reject("hop_error", error)
       } else {
@@ -545,7 +581,7 @@ class HopMeshModule(private val reactContext: ReactApplicationContext) :
       }
       val missing = missingBearerPermission(reactContext, "lora")
       if (missing != null) {
-        promise.reject("hop_bearer_unavailable", "lora needs $missing permission")
+        promise.reject("hop_bearer_unavailable", "lora needs Bluetooth permission")
         return
       }
     }
@@ -891,6 +927,7 @@ class HopMeshModule(private val reactContext: ReactApplicationContext) :
   override fun invalidate() {
     super.invalidate()
     nodes.values.forEach {
+      it.closeScan()
       it.pump?.cancel(false)
       it.pump = null
       it.inFlight.clear()

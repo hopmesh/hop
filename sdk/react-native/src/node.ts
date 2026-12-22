@@ -184,6 +184,7 @@ function assertStatus(val: number): void {
  */
 export class HopNode {
   private closed = false;
+  private loraScan: Promise<HopLoraRadio[]> | null = null;
   private readonly subscriptions = new Set<Subscription>();
 
   constructor(
@@ -380,10 +381,17 @@ export class HopNode {
     return decodeBearerSnapshot(await this.native.setBearerEnabled(this.handle, bearer, enabled));
   }
   /** Discover nearby Meshtastic radios. */
-  async loraRadios(scanMs: number): Promise<HopLoraRadio[]> {
-    this.assertOpen();
-    assertSafeInteger(scanMs, "scanMs");
-    return this.native.loraRadios(this.handle, scanMs);
+  loraRadios(scanMs: number): Promise<HopLoraRadio[]> {
+    if (this.closed) return Promise.reject(new Error("node is closed"));
+    if (!Number.isInteger(scanMs) || scanMs < 1 || scanMs > 60000) {
+      return Promise.reject(Object.assign(new Error("scanMs must be an integer from 1 to 60000"), { code: "hop_error" }));
+    }
+    if (this.loraScan) return this.loraScan;
+    const flight = this.native.loraRadios(this.handle, scanMs).finally(() => {
+      if (this.loraScan === flight) this.loraScan = null;
+    });
+    this.loraScan = flight;
+    return flight;
   }
 
   /** Select and enable a radio, or disable LoRa and forget the selected radio. */
@@ -672,7 +680,7 @@ export class HopNode {
   }
 
   /**
-   * Subscribe to complete bearer snapshots. A callback always receives BLE, LAN, and relay together,
+   * Subscribe to complete bearer snapshots. A callback always receives every bearer together,
    * ordered by a revision the native runtime increases whenever any state changes.
    */
   onBearerState(cb: (snapshot: HopBearerSnapshot) => void): Subscription {
@@ -680,9 +688,7 @@ export class HopNode {
     return this.subscribe$(HopEvent.BearerState, decodeBearerSnapshot, (snapshot) => {
       if (
         lastSnapshot !== null &&
-        lastSnapshot.states.ble === snapshot.states.ble &&
-        lastSnapshot.states.lan === snapshot.states.lan &&
-        lastSnapshot.states.relay === snapshot.states.relay
+        HOP_BEARERS.every((bearer) => lastSnapshot!.states[bearer] === snapshot.states[bearer])
       ) {
         return;
       }
