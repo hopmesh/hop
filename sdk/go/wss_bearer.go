@@ -341,6 +341,11 @@ func (e *Endpoint) wssHandler() http.Handler {
 	})
 }
 
+// DialRelay connects an endpoint to a relay over WebSocket.
+func DialRelay(e *Endpoint, url string) error {
+	return e.dialWss(url, nil)
+}
+
 // dialWss connects to a reachable endpoint over WSS (we are the Noise initiator).
 func (e *Endpoint) dialWss(url string, tlsConfig *tls.Config) error {
 	dialer := websocket.Dialer{
