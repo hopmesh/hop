@@ -27,6 +27,10 @@ pub fn decode_bundle(bytes: &[u8]) -> Result<Bundle> {
 }
 
 #[cfg(test)]
+#[path = "canonical_trace_tests.rs"]
+mod trace_tests;
+
+#[cfg(test)]
 mod tests {
     use crate::bundle::{Bundle, BundleOpts, Destination, Payload};
     use crate::crypto::Identity;
