@@ -1283,7 +1283,13 @@ jobs:
         run: node tools/agent-output-guard.mjs
       - name: Self-test executable-reference policy
         run: bash tools/executable-reference-guard.test.sh
+      # The next guard lists tracked files through the git index, which Stoop does not observe: a
+      # change that only ADDS a file leaves every recorded input unchanged, so the old pass would be
+      # replayed without the guard ever seeing the new file. The probe makes the tracked file list
+      # part of the proof. The same applies to every step below that carries this probe.
       - name: Enforce immutable executable and publication references
+        env:
+          STOOP_PROBE: git ls-files
         run: python3 tools/executable-reference-guard.py
       - name: Self-test wasm tool installer
         run: bash core/hop-wasm/install-wasm-pack.test.sh
@@ -1431,16 +1437,22 @@ jobs:
       - name: Self-test identity secret guard
         run: bash tools/identity-secret-guard.test.sh
       - name: Identity secret guard
+        env:
+          STOOP_PROBE: git ls-files
         run: python3 tools/identity-secret-guard.py
       - name: Self-test changelog generation
         run: bash tools/gen-changelogs.test.sh
       - name: Self-test CI path ownership guard
         run: bash tools/ci-path-ownership-guard.test.sh
       - name: CI path ownership guard
+        env:
+          STOOP_PROBE: git ls-files
         run: python3 tools/ci-path-ownership-guard.py
       - name: Self-test Dependabot coverage guard
         run: bash tools/dependabot-coverage-guard.test.sh
       - name: Dependabot coverage guard
+        env:
+          STOOP_PROBE: git ls-files
         run: python3 tools/dependabot-coverage-guard.py
       - name: Self-test Dependabot fix tag authorization
         run: bash .github/scripts/dep-fix-tag.test.sh
@@ -1491,6 +1503,8 @@ jobs:
       - name: Self-test clean package exports and signed native artifacts
         run: bash tools/package-export-smoke.test.sh
       - name: Generate every exact Copybara export and validate package surfaces
+        env:
+          STOOP_PROBE: git ls-files
         run: |
           mkdir "$RUNNER_TEMP/package-exports"
           python3 tools/package-export-smoke.py check --output-root "$RUNNER_TEMP/package-exports"
