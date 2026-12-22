@@ -77,6 +77,69 @@ expect("price version lookup uses gcloud", "gcloud secrets versions list hop-bil
 expect("runtime apply refuses superseded main immediately", 'test "$tip" = "$DEPLOY_SHA"', 'test "$tip" != ""', last=True)
 expect("private staging output remains withheld", 'private-stage.log" 2>&1', 'private-stage.log"')
 expect("runtime readback spans every region", "locations/-/services", "locations/us-central1/services")
+expect("switch exemptions reject replacement", 'actions == ("delete",) and change.get("address") in deletes', 'change.get("address") in deletes')
+expect("switch direction must be known", 'off and not on and target == "true"', 'target == "true"')
+expect("alert address is forwarded", "TF_VAR_alert_email=$ALERT_EMAIL", "TF_VAR_alert_email=")
+
+# Run the actual saved-plan policy with prior state and a proposed change.
+workflow = guard.load(root / ".github/workflows/runtime-deploy.yml")
+policy = guard.named(guard.steps(workflow["jobs"]["deploy"]), "Refuse runtime deletion or replacement")["run"]
+match = re.search(r"(?ms)<<'PY'\n(.*?)\n\s*PY", policy)
+assert match, "runtime plan policy heredoc missing"
+on_deletes = [
+    "google_compute_url_map.off[0]",
+    "google_compute_target_https_proxy.off[0]",
+    "google_compute_global_forwarding_rule.off_https[0]",
+    "google_compute_global_forwarding_rule.off_https_v6[0]",
+]
+off_deletes = [
+    f"{name}[0]" for name in (
+        "google_compute_backend_service.relay", "google_compute_url_map.relay",
+        "google_compute_target_https_proxy.relay", "google_compute_global_forwarding_rule.https",
+        "google_compute_global_forwarding_rule.https_v6", "google_logging_project_bucket_config.relay_short",
+        "google_logging_project_sink.relay", "google_logging_project_exclusion.relay_from_default",
+        "google_monitoring_notification_channel.email", "google_logging_metric.relay_failed",
+        "google_monitoring_alert_policy.relay_failed", "google_monitoring_alert_policy.relay_5xx",
+        "google_logging_metric.relay_restart", "google_monitoring_alert_policy.relay_restart_loop",
+    )
+] + [
+    f'{name}["us-central1"]' for name in (
+        "google_cloud_run_v2_service.relay",
+        "google_compute_region_network_endpoint_group.relay",
+        "google_compute_backend_service.relay_region",
+    )
+]
+def policy_case(label, before, target, address, actions, accepted):
+    global passed
+    prior = [{"address": f"google_compute_url_map.{before}[0]"}]
+    if before == "relay":
+        prior.append({"address": 'google_cloud_run_v2_service.relay["us-central1"]',
+                      "type": "google_cloud_run_v2_service", "name": "relay", "index": "us-central1"})
+    plan = {"prior_state": {"values": {"root_module": {"resources": prior}}},
+            "resource_changes": [{"address": address, "change": {"actions": actions}}]}
+    with tempfile.TemporaryDirectory() as directory:
+        path = pathlib.Path(directory) / "plan.json"
+        path.write_text(json.dumps(plan))
+        env = dict(os.environ, RELAYS_ENABLED=target)
+        result = subprocess.run([sys.executable, "-c", match.group(1), str(path)], env=env, capture_output=True, text=True)
+    if (result.returncode == 0) != accepted:
+        raise AssertionError(f"{label}: exit {result.returncode}: {result.stderr}")
+    passed += 1
+    print(f"ok   [{label}]")
+
+for address in on_deletes:
+    policy_case(f"enable permits exact delete {address}", "off", "true", address, ["delete"], True)
+    policy_case(f"unchanged off rejects {address}", "off", "false", address, ["delete"], False)
+    policy_case(f"enable rejects replacement {address}", "off", "true", address, ["delete", "create"], False)
+for address in off_deletes:
+    policy_case(f"disable permits exact delete {address}", "relay", "false", address, ["delete"], True)
+    policy_case(f"unchanged on rejects {address}", "relay", "true", address, ["delete"], False)
+    policy_case(f"disable rejects replacement {address}", "relay", "false", address, ["create", "delete"], False)
+for before, target in (("off", "true"), ("relay", "false")):
+    for address in ("google_cloud_run_v2_service.accountd", "google_compute_backend_service.console",
+                    "google_firestore_database.default", 'google_cloud_run_v2_service.relay["europe-west1"]'):
+        policy_case(f"{before} rejects unrelated delete {address}", before, target, address, ["delete"], False)
+
 # Execute the inline parser against gcloud's real JSON array shape and a stale REST envelope.
 workflow = guard.load(root / ".github/workflows/runtime-deploy.yml")
 deploy_steps = guard.steps(workflow["jobs"]["deploy"])

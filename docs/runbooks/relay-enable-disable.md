@@ -31,10 +31,10 @@ An engineer can verify, write, and validate these items before asking the owner 
 1. **Wire alerting into the deployment workflow**:
    OpenTofu configuration `observability.tf` defines `variable "alert_email"`, a notification
    channel (`google_monitoring_notification_channel.email`), and alert policies for failed operations,
-   Cloud Run 5xx/429 spikes, and crash loops. Every alert resource is count-gated on
+   Cloud Run 5xx spikes, and crash loops. Every alert resource is count-gated on
    `(var.relays_enabled && var.alert_email != "")`.
-   In `hopmesh/hop`, `runtime-deploy.yml` forwards
-   `TF_VAR_alert_email: ${{ vars.ALERT_EMAIL || '' }}` in the `env` block of the deploy step.
+   In `hopmesh/hop`, `runtime-deploy.yml` reads `vars.ALERT_EMAIL` and writes
+   `TF_VAR_alert_email` to `GITHUB_ENV` for the plan and apply steps.
 2. **Provision the status page host (`status.hopme.sh`)**:
    BIZ-014 requires public status reporting before carrying traffic. DNS lookups for
    `status.hopme.sh` currently return `NXDOMAIN`. No DNS record exists in `dns.tf`
@@ -120,10 +120,8 @@ Follow this sequence in order. Do not skip steps.
 
 ### Preparation phase (Engineer)
 
-1. In `hopmesh/hop`, verify that `runtime-deploy.yml` forwards `TF_VAR_alert_email`:
-   ```yaml
-   TF_VAR_alert_email: ${{ vars.ALERT_EMAIL || '' }}
-   ```
+1. In `hopmesh/hop`, verify that `runtime-deploy.yml` reads `vars.ALERT_EMAIL`
+   and forwards it as `TF_VAR_alert_email` through `GITHUB_ENV`.
 2. Verify that `dns.tf` includes the DNS record for `status.hopme.sh`
    pointing to the active status provider.
 3. Confirm `services/hop-relayd` in `hopmesh/hop` is ready for deployment. No operational action may target `hopmesh/monorepo`.
@@ -133,7 +131,7 @@ Follow this sequence in order. Do not skip steps.
 4. The owner adds the repository variable `ALERT_EMAIL` in `hopmesh/hop`:
    Value: `[OWNER: valid email address for relay operational alerts, e.g. ops@hopme.sh]`
 5. The owner reviews region quotas and adds the repository variable `RELAY_REGION_ALLOWLIST` in `hopmesh/hop`:
-   Value: `[OWNER: target region allowlist JSON array, e.g. '["us-central1", "europe-west1", "asia-east1"]' or '[]' for all available regions, and spend commitment]`
+   Value: `[OWNER: nonempty target region allowlist JSON array, e.g. '["us-central1"]', and spend commitment]`
 6. The owner authorizes enabling the fleet by updating the repository variable `RELAYS_ENABLED` in `hopmesh/hop`:
    Value: `[OWNER: set repository variable RELAYS_ENABLED=true in hopmesh/hop Settings -> Secrets and variables -> Actions; do not target archived hopmesh/monorepo]`
 

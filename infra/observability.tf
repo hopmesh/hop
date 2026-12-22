@@ -95,22 +95,22 @@ resource "google_monitoring_alert_policy" "relay_failed" {
   notification_channels = [google_monitoring_notification_channel.email[0].id]
 }
 
-# Cloud Run 5xx / request failures across the relay services (covers 429 wake-churn + crash loops).
+# Cloud Run 5xx responses across relay services.
 resource "google_monitoring_alert_policy" "relay_5xx" {
   count        = (var.relays_enabled && var.alert_email != "") ? 1 : 0
   project      = var.project_id
-  display_name = "Relay Cloud Run 5xx/429"
+  display_name = "Relay Cloud Run 5xx"
   combiner     = "OR"
   conditions {
-    display_name = "request_count 4xx/5xx"
+    display_name = "request_count 5xx"
     condition_threshold {
-      filter          = "resource.type=\"cloud_run_revision\" AND metric.type=\"run.googleapis.com/request_count\" AND metric.labels.response_code_class!=\"2xx\""
+      filter          = "resource.type=\"cloud_run_revision\" AND resource.labels.service_name=monitoring.regex.full_match(\"hop-relay-.*\") AND metric.type=\"run.googleapis.com/request_count\" AND metric.labels.response_code_class=\"5xx\""
       comparison      = "COMPARISON_GT"
       threshold_value = 20
       duration        = "300s"
       aggregations {
         alignment_period   = "300s"
-        per_series_aligner = "ALIGN_RATE"
+        per_series_aligner = "ALIGN_DELTA"
       }
     }
   }
@@ -119,7 +119,7 @@ resource "google_monitoring_alert_policy" "relay_5xx" {
 
 # ---- F-24 (cont.): the remaining silent failure modes ---------------------------------------------
 #
-# The two alerts above catch FAILED ops (Firestore/handoff/spool) and Cloud Run 4xx/5xx. Two more:
+# The two alerts above catch FAILED ops (Firestore/handoff/spool) and Cloud Run 5xx. Two more:
 #   (a) a WEDGED driver loop: serve_healthz returns 503 when LAST_TICK is stale, the liveness probe
 #       then RESTARTS the instance, but with one instance per region a wedged instance IS the region
 #       until it recovers.
