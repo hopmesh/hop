@@ -35,6 +35,8 @@ resource "google_cloud_run_v2_service" "relay" {
   template {
     service_account = local.relay_service_account
     timeout         = "${var.ws_request_timeout_seconds}s"
+    # One WebSocket link is one request; the relay admits 1,024, while Cloud Run defaults to 80.
+    max_instance_request_concurrency = 1000
 
     scaling {
       min_instance_count = 0
