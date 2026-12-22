@@ -2,7 +2,7 @@ name: Stoop report
 
 on:
   workflow_run:
-    workflows: ["Apple pin guard", "Billing catalog and Resend (hop canonical)", "Bootstrap authority (hop canonical)", "Branch protection audit", "CI", "Deep fuzz", "Infrastructure drift (hop canonical)", "Deploy marketing site (Pages)", "Workflow freshness"]
+    workflows: ["Billing catalog and Resend (hop canonical)", "Bootstrap authority (hop canonical)", "Branch protection audit", "CI", "Deep fuzz", "Infrastructure drift (hop canonical)", "Deploy marketing site (Pages)", "Workflow freshness"]
     types: [completed]
 
 permissions: {}

@@ -1409,10 +1409,8 @@ jobs:
       # builds a local artifact instead. So sources can call C functions the pinned asset does not
       # carry and every job here stays green, which is how sources came to sit on a pin one ABI level
       # behind them.
-      # Only the SELF-TEST runs here. The live check downloads the pinned asset and CANNOT pass until
-      # a release with the current ABI exists, so it runs in apple-pin-guard.yml (loud, not a gate)
-      # rather than freezing every merge on a defect no PR can clear. What this step pins is that the
-      # guard can still FAIL, in every shape of the drift, which is the property worth gating.
+      # Only the SELF-TEST runs here. The release rail checks the newly stamped manifest against its
+      # signed xcframework before publication, rather than checking a stale published pin on every PR.
       - name: Self-test the Apple published pin guard
         run: bash tools/apple-pin-guard.test.sh
       - name: Self-test verified PlatformIO inputs
