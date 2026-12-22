@@ -43,6 +43,9 @@ with tempfile.TemporaryDirectory(prefix="hop-interop-") as temp:
             output = work / name
             output.parent.mkdir(parents=True, exist_ok=True)
             output.write_bytes(tar.extractfile(member).read())
+    if system == "apple-darwin":
+        # Match hop-install: release dylibs carry their build machine's install name.
+        subprocess.run(["install_name_tool", "-id", "@rpath/libhop.dylib", str(work / "lib" / libname)], check=True)
     print("Building tree libhop", flush=True)
     subprocess.run(["cargo", "build", "-p", "hop"], cwd=root, check=True, timeout=600)
     cc = os.environ.get("CC", "cc")
@@ -86,8 +89,8 @@ with tempfile.TemporaryDirectory(prefix="hop-interop-") as temp:
             raise SystemExit(f"FAIL {direction}: message submission failed; delivery was not tested")
         if enabled["service"] and not sent["service_sent"]:
             raise SystemExit(f"FAIL {direction}: service submission failed; delivery was not tested")
-        if enabled["channel"] and not sent["hosted"]:
-            raise SystemExit(f"FAIL {direction}: channel host setup failed")
+        if enabled["channel"] and not (sent["hosted"] and sent["published"] and got["subscribed"]):
+            raise SystemExit(f"FAIL {direction}: channel host, publish or subscription submission failed")
         observed = {"message": bool(got["message"]), "ack": bool(sent["ack"]),
                     "service": bool(sent["service"]), "channel": bool(got["channel"])}
         for leg, value in observed.items():

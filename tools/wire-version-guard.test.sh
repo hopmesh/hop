@@ -115,7 +115,7 @@ canonical_v10_with_v9_fork() {
   commit_fixture "$repo" canonical-v10
   canonical="$(git -C "$repo" rev-parse HEAD)"
   git -C "$repo" branch canonical-main "$canonical"
-  git -C "$repo" checkout -q --detach "$fork"
+  git -C "$repo" checkout -q --detach "$fork" || return 1
   write_version "$repo" 9
   printf 'schema-v9\n' > "$repo/core/hop-core/src/wire_schema.rs"
   write_corpus "$repo" 9 stale-fork
@@ -216,12 +216,18 @@ printf '9\n' > "$repo/sim/pkg/.wire-version"
 commit_fixture "$repo" v9
 expect_fail "wire version downgrade" "$repo" "$base"
 
-fixture="$(canonical_v10_with_v9_fork divergent-history)"
+fixture="$(canonical_v10_with_v9_fork divergent-history)" || {
+  echo "FAIL: could not create divergent-history fixture" >&2
+  exit 1
+}
 repo="${fixture%%$'\n'*}"
 base="${fixture##*$'\n'}"
 expect_fail "divergent v9 fork cannot replace exact canonical v10 commit" "$repo" "$base"
 
-fixture="$(canonical_v10_with_v9_fork stale-symbolic-base)"
+fixture="$(canonical_v10_with_v9_fork stale-symbolic-base)" || {
+  echo "FAIL: could not create stale-symbolic-base fixture" >&2
+  exit 1
+}
 repo="${fixture%%$'\n'*}"
 expect_fail "stale v9 fork cannot substitute the merge base of canonical-main" "$repo" canonical-main
 
