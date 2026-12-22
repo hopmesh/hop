@@ -235,8 +235,8 @@ not "fix" the README back to URLs on the strength of a 200 response.
   in their `[package]`, since FSL is not an SPDX id). Crates under `core/` use
   Apache-2.0.
 - The three published public crates (`hop-mesh-core`, `hop-mesh-store-sqlite`, and
-  `hop-mesh-store-firestore`) are published from the monorepo using `tools/crates-publish.py`
-  via `.github/workflows/crates-publish.yml`, mapping the local crate names to their
+  `hop-mesh-store-firestore`) are prepared with `tools/crates-publish.py` and published through
+  `.github/workflows/release.yml`, mapping the local crate names to their
   crates.io package identities and resolving sibling dependencies to versioned requirements.
 ## License note (per-component)
 

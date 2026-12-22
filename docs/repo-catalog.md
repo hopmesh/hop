@@ -128,8 +128,8 @@ only in-tree record of the local-to-published naming for three crates that are s
 grepping crates.io for `hop-store-sqlite` lands on a 404 and concludes we never shipped it.
 
 **Publishing from the monorepo.** The monorepo publishing path is restored via
-`tools/crates-publish.py dry-run` / `publish-all` and `.github/workflows/crates-publish.yml`,
-using `CRATE_RENAMES` in `tools/copybara/copy.bara.sky`. The dry run produces `.crate` archives
+`tools/crates-publish.py` and `.github/workflows/release.yml`, using the helper's `CRATE_RENAMES`.
+The packaging step produces `.crate` archives
 and metadata for `hop-mesh-core`, `hop-mesh-store-sqlite`, and `hop-mesh-store-firestore`,
 resolving all workspace dependencies into concrete crates.io version dependencies without path
 fallbacks, and publishing `hop-mesh-core` first before its dependents.
