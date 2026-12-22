@@ -72,6 +72,8 @@ class HopRuntimeIntegrationTest {
             rtA.bearers.checkPreauthDeadlines(now, deadlineMs = 12_000)
             assertEquals(1, slow.closed)
             assertEquals(listOf(1_000_001L, 1_000_002L), downs)
+            rtA.tick(now); rtB.tick(now)
+            assertTrue(rtA.node.isLinkUp(1_000_000))
             rtA.node.linkDown(1_000_000)
             rtA.tick(now + 1)
             assertEquals(1, a.closed)

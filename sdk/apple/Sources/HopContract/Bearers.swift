@@ -259,7 +259,7 @@ public final class BearerManager: Bearer {
         sink?.linkBytes(g, data)
     }
 
-    /// Counts links confirmed up as of the last reconciliation.
+    /// Counts links confirmed up as of the last tick (reconciliation).
     public func securedTransports() -> [String: Int] {
         lock.lock()
         let routes = fromGlobal.compactMap { securedLinks.contains($0.key) ? $0.value : nil }
@@ -277,7 +277,7 @@ public final class BearerManager: Bearer {
         if let (bearer, local) = route { bearer.authenticated(local) }
     }
 
-    /// Serialize passes; secured state reflects the last reconciliation. The node runs outside the manager lock.
+    /// Serialize passes; secured state reflects the last tick (reconciliation). The node runs outside the manager lock.
     public func reconcile(_ isUp: (LinkId) -> Bool) {
         reconcileLock.lock(); defer { reconcileLock.unlock() }
         lock.lock()

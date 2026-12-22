@@ -172,6 +172,8 @@ final class HopRuntimeTests: XCTestCase {
         rtA.bearers.checkPreauthDeadlines(now, deadlineMs: 12_000)
         XCTAssertEqual(slow.closed, 1)
         XCTAssertEqual(recorder.downs, [1_000_001, 1_000_002])
+        rtA.tick(nowMs: now); rtB.tick(nowMs: now)
+        XCTAssertTrue(nodeA.isLinkUp(1_000_000))
         nodeA.linkDown(1_000_000)
         rtA.tick(nowMs: now + 1)
         XCTAssertEqual(a.closed, 1)

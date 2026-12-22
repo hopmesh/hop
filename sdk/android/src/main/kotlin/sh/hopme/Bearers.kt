@@ -201,7 +201,7 @@ class BearerManager(baseLinkId: Long = 1, private val clockMs: () -> Long = Syst
         out
     }
 
-    /** Counts links confirmed up as of the last reconciliation. */
+    /** Counts links confirmed up as of the last tick (reconciliation). */
     fun securedTransports(): Map<String, Int> {
         val routes = synchronized(lock) { fromGlobal.filterKeys { securedLinks.contains(it) }.values.toList() }
         val out = HashMap<String, Int>()
@@ -220,7 +220,7 @@ class BearerManager(baseLinkId: Long = 1, private val clockMs: () -> Long = Syst
         route?.let { (bearer, local) -> bearer.authenticated(local) }
     }
 
-    /** Serialize passes; secured state reflects the last reconciliation. The node runs outside the manager lock. */
+    /** Serialize passes; secured state reflects the last tick (reconciliation). The node runs outside the manager lock. */
     fun reconcile(isUp: (Long) -> Boolean) = synchronized(reconcileLock) {
         val links = synchronized(lock) { fromGlobal.keys.toList() }
         for (id in links) {
