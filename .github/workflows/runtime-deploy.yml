@@ -517,12 +517,13 @@ jobs:
               # Cloud Run v2 cannot list every location in one call: the "-" wildcard answers with
               # the locations it skipped under "unreachable". Read each location the saved plan
               # manages instead, both where a service runs now and where one will after the apply.
+              # A data source of the same type is not a managed service and is left out.
               with open(sys.argv[1], encoding="utf-8") as source:
                   plan = json.load(source)
               locations = set()
               def collect(module):
                   for resource in module.get("resources", []):
-                      if resource.get("type") == "google_cloud_run_v2_service":
+                      if resource.get("mode") == "managed" and resource.get("type") == "google_cloud_run_v2_service":
                           locations.add(resource["values"]["location"])
                   for child in module.get("child_modules", []):
                       collect(child)
@@ -678,20 +679,24 @@ jobs:
           if not token:
               raise SystemExit("runtime readback access token is empty")
           services = {}
+          planned = set()
           try:
               # Same reading as the order check: each location the saved plan manages, one call per
-              # page, and no wildcard, which Cloud Run v2 answers only in part.
+              # page, and no wildcard, which Cloud Run v2 answers only in part. A service is known
+              # by its location and its id, so the same id in two locations is two services.
               with open(plan_path, encoding="utf-8") as source:
                   plan = json.load(source)
               locations = set()
-              def collect(module):
+              def collect(module, expected=None):
                   for resource in module.get("resources", []):
-                      if resource.get("type") == "google_cloud_run_v2_service":
+                      if resource.get("mode") == "managed" and resource.get("type") == "google_cloud_run_v2_service":
                           locations.add(resource["values"]["location"])
+                          if expected is not None:
+                              expected.add(f'locations/{resource["values"]["location"]}/services/{resource["values"]["name"]}')
                   for child in module.get("child_modules", []):
-                      collect(child)
+                      collect(child, expected)
               collect(((plan.get("prior_state") or {}).get("values") or {}).get("root_module") or {})
-              collect((plan.get("planned_values") or {}).get("root_module") or {})
+              collect((plan.get("planned_values") or {}).get("root_module") or {}, planned)
               if not locations or not all(
                   isinstance(item, str) and re.fullmatch(r"[a-z]+-[a-z]+[0-9]+", item) for item in locations
               ):
@@ -705,10 +710,16 @@ jobs:
                       request = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
                       with urllib.request.urlopen(request) as response:
                           data = json.load(response)
-                      if not isinstance(data, dict) or not isinstance(data.get("services", []), list) or data.get("unreachable"):
+                      if not isinstance(data, dict) or not isinstance(data.get("services", []), list):
+                          raise ValueError("invalid service list")
+                      unreachable = data.get("unreachable", [])
+                      if not isinstance(unreachable, list) or unreachable:
                           raise ValueError("incomplete service list")
                       for item in data.get("services", []):
-                          services[item["name"].rsplit("/", 1)[-1]] = item
+                          match = re.fullmatch(rf"projects/[^/]+/(locations/{location}/services/[^/]+)", item["name"])
+                          if not match or match.group(1) in services or not isinstance(item.get("labels", {}), dict):
+                              raise ValueError("invalid service identity or labels")
+                          services[match.group(1)] = item
                       page = data.get("nextPageToken")
                       if page is None or page == "":
                           break
@@ -718,20 +729,28 @@ jobs:
           except Exception:
               raise SystemExit("live runtime services could not be read back") from None
           required = {"hop-example", "hop-accountd", "hop-console"}
-          missing = sorted(required - services.keys())
+          names = {identity.rsplit("/", 1)[-1] for identity in services}
+          # Every service the plan manages must be live where the plan put it, not only somewhere.
+          missing = sorted((required - names) | (planned - services.keys()))
           if missing:
               raise SystemExit(f"missing runtime services: {missing}")
-          if relays_enabled == "true" and not any(name.startswith("hop-relay-") for name in services):
+          if relays_enabled == "true" and not any(name.startswith("hop-relay-") for name in names):
               raise SystemExit("relay fleet enabled but no regional relay service is live")
-          for name, item in services.items():
-              if name not in required and not name.startswith("hop-relay-"):
+          # Both labels are checked on every service the plan manages, and on any other service
+          # that carries a runtime name in the same locations. Neighbours with neither are left alone
+          # and are not counted as verified.
+          checked = 0
+          for identity, item in sorted(services.items()):
+              name = identity.rsplit("/", 1)[-1]
+              if identity not in planned and name not in required and not name.startswith("hop-relay-"):
                   continue
               labels = item.get("labels", {})
               if labels.get("hop-source-sha") != hop_sha:
-                  raise SystemExit(f"{name} carries wrong hop-source-sha")
+                  raise SystemExit(f"{identity} carries wrong hop-source-sha")
               if labels.get("hop-private-source-sha") != private_sha:
-                  raise SystemExit(f"{name} carries wrong hop-private-source-sha")
-          print(f"verified {len(services)} live services at hop={hop_sha[:8]} private={private_sha[:8]}")
+                  raise SystemExit(f"{identity} carries wrong hop-private-source-sha")
+              checked += 1
+          print(f"verified {checked} live runtime services at hop={hop_sha[:8]} private={private_sha[:8]}; other services left unchecked: {len(services) - checked}")
           PY
 
       - name: Probe public runtime entry points

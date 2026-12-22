@@ -82,7 +82,7 @@ expect("canonical step cannot skip", "      - name: Verify exact canonical sourc
 expect("canonical manual tip required", 'test "$tip" = "$DEPLOY_SHA" || { echo "::error::manual deploy superseded by $tip"; exit 1; }', 'true', first=True)
 expect("order manual tip required", 'test "$tip" = "$DEPLOY_SHA" || { echo "::error::manual deploy superseded by $tip"; exit 1; }', 'true', last=True)
 expect("order tip argument required", 'python3 - "$DEPLOY_SHA" "$tip" "$RUNNER_TEMP/live-runtime-commits.json"', 'python3 - "$DEPLOY_SHA" "$RUNNER_TEMP/live-runtime-commits.json"')
-expect("unreachable regions refused", 'if not isinstance(unreachable, list) or unreachable:', 'if False:')
+expect("unreachable regions refused", 'if not isinstance(unreachable, list) or unreachable:', 'if False:', first=True)
 expect("managed service identities agree", 'required = {"hop-example", "hop-accountd", "hop-console"}', 'required = {"hop-example", "hop-accountd", "different"}', last=True)
 expect("canonical fetch required", 'git fetch --no-tags --quiet origin refs/heads/main', 'true', first=True)
 expect("live reader must occur once", "      - name: Read live runtime commits\n", "      - name: Read live runtime commits\n        run: true\n      - name: Read live runtime commits\n")
@@ -112,7 +112,11 @@ expect("runtime readback reads the planned locations", "/locations/{location}/se
 expect("runtime readback cannot list every location at once", "/locations/{location}/services", "/locations/-/services", last=True)
 expect("runtime readback reads prior locations", 'collect(((plan.get("prior_state") or {}).get("values") or {}).get("root_module") or {})', 'pass', last=True)
 expect("runtime readback reads planned locations", 'collect((plan.get("planned_values") or {}).get("root_module") or {})', 'pass', last=True)
-expect("runtime readback refuses a partial list", ' or data.get("unreachable"):', ':')
+expect("runtime readback refuses a partial list", 'if not isinstance(unreachable, list) or unreachable:', 'if False:', last=True)
+expect("live reader ignores data sources", 'if resource.get("mode") == "managed" and resource.get("type")', 'if resource.get("type")', first=True)
+expect("runtime readback ignores data sources", 'if resource.get("mode") == "managed" and resource.get("type")', 'if resource.get("type")', last=True)
+expect("runtime readback keeps regional identities", 'services[match.group(1)] = item', 'services[match.group(1).rsplit("/", 1)[-1]] = item')
+expect("runtime readback requires planned services", 'missing = sorted((required - names) | (planned - services.keys()))', 'missing = sorted(required - names)')
 expect("runtime readback pagination required", 'page = data.get("nextPageToken")', 'page = None', last=True)
 expect("switch exemptions reject replacement", 'actions == ("delete",) and address in deletes', 'address in deletes')
 expect("switch must match the plan", 'not (planned is (target == "true") or planned == target)', 'False')
@@ -234,18 +238,28 @@ with tempfile.TemporaryDirectory(prefix="runtime-order-") as directory:
 # and a urlopen replaced through sitecustomize. The fake answers one location at a time, the way
 # Cloud Run v2 does, and records every URL so a case can prove which locations were read.
 def service_plan(prior, planned, nested=()):
-    def resources(locations):
-        return [{"type": "google_cloud_run_v2_service", "name": f"s{index}", "values": {"location": location}}
-                for index, location in enumerate(locations)]
+    def resources(services):
+        return [{"mode": "managed", "type": "google_cloud_run_v2_service", "name": f"s{index}",
+                 "values": {"location": location, "name": name}}
+                for index, (location, name) in enumerate(services)]
     return {
         "prior_state": {"values": {"root_module": {"resources": resources(prior) + [
             # A location on another resource type is not a Cloud Run location to read.
-            {"type": "google_compute_region_network_endpoint_group", "name": "relay", "values": {"location": "europe-west1"}},
+            {"mode": "managed", "type": "google_compute_region_network_endpoint_group", "name": "relay",
+             "values": {"location": "europe-west1"}},
+            # A data source of the same type reads a service this root does not manage, and a
+            # deferred one has no location yet. Neither is a location to read or a reason to stop.
+            {"mode": "data", "type": "google_cloud_run_v2_service", "name": "elsewhere",
+             "values": {"location": "us-west1", "name": "hop-console"}},
+            {"mode": "data", "type": "google_cloud_run_v2_service", "name": "deferred", "values": {}},
         ]}}},
         "planned_values": {"root_module": {"resources": resources(planned),
                                            "child_modules": [{"resources": resources(nested)}]}},
     }
 
+FIXED = [("us-central1", "hop-example"), ("us-central1", "hop-accountd"), ("us-central1", "hop-console")]
+one_location = service_plan(FIXED, FIXED)
+two_locations = service_plan(FIXED, FIXED, nested=[("us-east1", "hop-relay-us-east1")])
 PLAN_PATH = "/tmp/runtime-plan.json"
 live_run = guard.named(deploy_steps, "Read live runtime commits")["run"]
 assert live_run.count(PLAN_PATH) == 1, "live reader must name the saved plan once"
@@ -272,13 +286,13 @@ def fake(request):
         return Response({"services": [one], "nextPageToken": "next"})
     if location == "us-east1":
         if mode == "unreachable": return Response({"unreachable": ["projects/p/locations/us-east1"]})
+        if mode == "unreachable is not a list": return Response({"services": [], "unreachable": False})
         if mode == "foreign": return Response({"services": [{"name": "projects/p/locations/us-west1/services/one"}]})
         # The same service id in a second location is a different service.
         return Response({"services": [{"name": "projects/p/locations/us-east1/services/one"}]})
     raise RuntimeError("a location outside the saved plan was read")
 urllib.request.urlopen = fake
 '''
-two_locations = service_plan(["us-central1"], ["us-central1"], nested=["us-east1"])
 with tempfile.TemporaryDirectory(prefix="runtime-live-") as directory:
     directory = pathlib.Path(directory)
     path = directory / "live-runtime-commits.json"
@@ -291,13 +305,14 @@ with tempfile.TemporaryDirectory(prefix="runtime-live-") as directory:
         ("error", "fake-bearer-secret", two_locations, False),
         ("malformed", "fake-bearer-secret", two_locations, False),
         ("unreachable", "fake-bearer-secret", two_locations, False),
+        ("unreachable is not a list", "fake-bearer-secret", two_locations, False),
         ("duplicate", "fake-bearer-secret", two_locations, False),
         ("foreign", "fake-bearer-secret", two_locations, False),
         ("empty", "", two_locations, False),
         ("no plan", "fake-bearer-secret", None, False),
         ("no locations", "fake-bearer-secret", service_plan([], []), False),
-        ("wildcard location", "fake-bearer-secret", service_plan(["-"], ["us-central1"]), False),
-        ("path in location", "fake-bearer-secret", service_plan([], ["us-central1/../x"]), False),
+        ("wildcard location", "fake-bearer-secret", service_plan([("-", "hop-console")], FIXED), False),
+        ("path in location", "fake-bearer-secret", service_plan([], [("us-central1/../x", "hop-console")]), False),
     ):
         for leftover in (path, plan_path, calls_log):
             leftover.unlink(missing_ok=True)
@@ -311,7 +326,7 @@ with tempfile.TemporaryDirectory(prefix="runtime-live-") as directory:
         calls = calls_log.read_text().split()
         if (result.returncode == 0) != accepted or "secret-response-body" in output or "fake-bearer-secret" in output:
             raise AssertionError(f"live reader {mode}: exit {result.returncode}: {output}")
-        if any("/locations/-/" in url or "europe-west1" in url for url in calls):
+        if any("/locations/-/" in url or "europe-west1" in url or "us-west1" in url for url in calls):
             raise AssertionError(f"live reader {mode}: read a location the plan does not manage: {calls}")
         if mode == "pages":
             if json.loads(path.read_text()) != {
@@ -325,7 +340,7 @@ with tempfile.TemporaryDirectory(prefix="runtime-live-") as directory:
                 raise AssertionError(f"live reader made unexpected calls: {calls}")
         if mode == "unreachable" and "live runtime inventory is incomplete: us-east1" not in output:
             raise AssertionError("partial inventory did not fail closed")
-        if not accepted and mode != "unreachable" and "live runtime commits could not be read" not in output:
+        if not accepted and not mode.startswith("unreachable") and "live runtime commits could not be read" not in output:
             raise AssertionError(f"live reader {mode}: missing fixed error")
         if mode in ("no plan", "no locations", "wildcard location", "path in location", "empty") and calls:
             raise AssertionError(f"live reader {mode}: called the API without a valid plan: {calls}")
@@ -355,17 +370,23 @@ def fake(request):
         raise urllib.error.HTTPError(url, 500, "failed", {}, io.BytesIO(b"secret-response-body"))
     if location == "us-central1":
         if "pageToken=next" in url:
-            return Response({"services": [] if mode == "missing" else [service(location, "hop-console")]})
+            if mode == "missing": return Response({"services": []})
+            if mode == "foreign": return Response({"services": [service("us-east1", "hop-console")]})
+            stale = "c" * 40 if mode in ("shadowed", "stale console") else "a" * 40
+            return Response({"services": [service(location, "hop-console", source=stale)]})
         # An unmanaged neighbour carries no labels and must not fail the proof.
         return Response({"services": [service(location, "hop-example"), service(location, "hop-accountd"),
                                       {"name": "projects/p/locations/us-central1/services/other"}],
                          "nextPageToken": "next"})
     if location == "us-east1":
         if mode == "unreachable": return Response({"unreachable": ["projects/p/locations/us-east1"]})
-        if mode == "no relay": return Response({"services": []})
+        if mode == "unreachable is not a list": return Response({"services": [service(location, "hop-relay-us-east1")], "unreachable": False})
+        if mode == "planned relay missing": return Response({"services": []})
         if mode == "stale relay": return Response({"services": [service(location, "hop-relay-us-east1", source="c" * 40)]})
         if mode == "stale private": return Response({"services": [service(location, "hop-relay-us-east1", private="c" * 40)]})
-        return Response({"services": [service(location, "hop-relay-us-east1")]})
+        relay = [service(location, "hop-relay-us-east1")]
+        # A healthy service with the same id in a later location must not hide the stale one.
+        return Response({"services": relay + ([service(location, "hop-console")] if mode == "shadowed" else [])})
     raise RuntimeError("a location outside the saved plan was read")
 urllib.request.urlopen = fake
 '''
@@ -375,17 +396,26 @@ with tempfile.TemporaryDirectory(prefix="runtime-readback-") as directory:
     calls_log = directory / "calls.log"
     (directory / "sitecustomize.py").write_text(readback_fake)
     script = readback_run.replace(PLAN_PATH, str(plan_path))
+    unread = "live runtime services could not be read back"
     for mode, relays, plan, accepted, message in (
-        ("relays on", "true", two_locations, True, "verified 5 live services at hop=aaaaaaaa private=bbbbbbbb"),
-        ("relays off", "false", service_plan(["us-central1"], ["us-central1"]), True, "verified 4 live services"),
-        ("missing", "true", two_locations, False, "missing runtime services: ['hop-console']"),
-        ("no relay", "true", two_locations, False, "relay fleet enabled but no regional relay service is live"),
-        ("stale relay", "true", two_locations, False, "hop-relay-us-east1 carries wrong hop-source-sha"),
-        ("stale private", "true", two_locations, False, "hop-relay-us-east1 carries wrong hop-private-source-sha"),
-        ("unreachable", "true", two_locations, False, "live runtime services could not be read back"),
-        ("error", "true", two_locations, False, "live runtime services could not be read back"),
-        ("no plan", "true", None, False, "live runtime services could not be read back"),
-        ("wildcard location", "true", service_plan(["-"], ["us-central1"]), False, "live runtime services could not be read back"),
+        ("relays on", "true", two_locations, True, "verified 4 live runtime services at hop=aaaaaaaa private=bbbbbbbb; other services left unchecked: 1"),
+        ("relays off", "false", one_location, True, "verified 3 live runtime services at hop=aaaaaaaa private=bbbbbbbb; other services left unchecked: 1"),
+        # A service the plan manages is checked whatever it is called.
+        ("planned without labels", "false", service_plan(FIXED, FIXED + [("us-central1", "other")]), False,
+         "locations/us-central1/services/other carries wrong hop-source-sha"),
+        ("missing", "true", two_locations, False, "missing runtime services: ['hop-console', 'locations/us-central1/services/hop-console']"),
+        ("planned relay missing", "true", two_locations, False, "missing runtime services: ['locations/us-east1/services/hop-relay-us-east1']"),
+        ("no relay", "true", one_location, False, "relay fleet enabled but no regional relay service is live"),
+        ("stale console", "false", one_location, False, "locations/us-central1/services/hop-console carries wrong hop-source-sha"),
+        ("shadowed", "true", two_locations, False, "locations/us-central1/services/hop-console carries wrong hop-source-sha"),
+        ("stale relay", "true", two_locations, False, "locations/us-east1/services/hop-relay-us-east1 carries wrong hop-source-sha"),
+        ("stale private", "true", two_locations, False, "locations/us-east1/services/hop-relay-us-east1 carries wrong hop-private-source-sha"),
+        ("foreign", "true", two_locations, False, unread),
+        ("unreachable", "true", two_locations, False, unread),
+        ("unreachable is not a list", "true", two_locations, False, unread),
+        ("error", "true", two_locations, False, unread),
+        ("no plan", "true", None, False, unread),
+        ("wildcard location", "true", service_plan([("-", "hop-console")], FIXED), False, unread),
     ):
         plan_path.unlink(missing_ok=True)
         if plan is not None:
@@ -401,7 +431,7 @@ with tempfile.TemporaryDirectory(prefix="runtime-readback-") as directory:
             raise AssertionError(f"readback {mode}: exit {result.returncode}: {output}")
         if "secret-response-body" in output or "fake-bearer-secret" in output:
             raise AssertionError(f"readback {mode}: leaked a secret: {output}")
-        if any("/locations/-/" in url or "europe-west1" in url for url in calls):
+        if any("/locations/-/" in url or "europe-west1" in url or "us-west1" in url for url in calls):
             raise AssertionError(f"readback {mode}: read a location the plan does not manage: {calls}")
         if mode == "relays on":
             base = "https://run.googleapis.com/v2/projects/test/locations/"

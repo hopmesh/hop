@@ -30,15 +30,16 @@ CANONICAL = "Verify exact canonical source"
 # names what it skipped under "unreachable", which is how the first deploy on this rail stopped.
 PLAN_LOCATIONS = (
     "/tmp/runtime-plan.json",
-    'resource.get("type") == "google_cloud_run_v2_service"',
+    'resource.get("mode") == "managed" and resource.get("type") == "google_cloud_run_v2_service"',
     'plan.get("prior_state")',
     'plan.get("planned_values")',
     "/locations/{location}/services",
 )
 RUN_PINS = {
     CANONICAL: "5d145e6cea6718dd057e167a593e359d81354ec9931b9660f47e89b1ad65f909",
-    LIVE: "98c5ca5ba8b035acb41a86ed78cdeed09861284dac08234fc9638caf80f226aa",
+    LIVE: "4ede5cccce44ab09a0e3f793a9c1dff98a9763fbc12b52e9d62d4256f80cf611",
     ORDER: "2a4b24cc9cce83ce1158cd4e86f4f7c0c023c455eb398ac393134dab78607187",
+    READBACK: "4db4fe1b1bacfb1640304f828527eabc8b10948b6d06e1395f97f1c09614d70f",
 }
 
 
@@ -273,7 +274,9 @@ def check(root: Path) -> list[str]:
         errors.append("runtime order check must run in the public checkout with the event name")
     if names.index(ORDER) != names.index(APPLY) - 1:
         errors.append("runtime order check must immediately precede apply")
-    for step in (canonical, live, ordering):
+    # The proof step is pinned like the order steps: required strings can be satisfied by a comment
+    # or by a script that reads one location, and only the whole body says what runs.
+    for step in (canonical, live, ordering, named(deploy_steps, READBACK)):
         text = step.get("run", "")
         if hashlib.sha256(text.encode()).hexdigest() != RUN_PINS[step["name"]]:
             errors.append(f"runtime step script changed: {step['name']}")
@@ -300,7 +303,7 @@ def check(root: Path) -> list[str]:
         'required = {"hop-example", "hop-accountd", "hop-console"}',
         "urllib.request.Request(",
         *PLAN_LOCATIONS,
-        'data.get("unreachable")',
+        "if not isinstance(unreachable, list) or unreachable:",
         "nextPageToken",
     ):
         if readback.count(required) != 1:
