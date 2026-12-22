@@ -14,10 +14,11 @@ exact=false
 case "${1:-}" in
   "") ;;
   --exact) exact=true ;;
-  *) echo "usage: $0 [--exact]" >&2; exit 2 ;;
+  --dry-run) ;;
+  *) echo "usage: $0 [--exact|--dry-run]" >&2; exit 2 ;;
 esac
 if [ "$#" -gt 1 ]; then
-  echo "usage: $0 [--exact]" >&2
+  echo "usage: $0 [--exact|--dry-run]" >&2
   exit 2
 fi
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"

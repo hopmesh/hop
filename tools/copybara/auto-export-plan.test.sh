@@ -127,6 +127,10 @@ except SystemExit as error:
     raise AssertionError(f"preflight rejected the canonical push it must accept: {error}")
 assert calls, "preflight never reached its API call, so acceptance was not actually proven"
 
+plan._api = lambda path, token: {"object": {"sha": "1" * 40}}
+assert plan.preflight(base) is False, "superseded push should exit cleanly"
+plan._api = _stub_api
+
 for tweak in (
     {"EVENT_NAME": "workflow_dispatch"},
     {"REF": "refs/heads/dev"},
@@ -142,6 +146,22 @@ for tweak in (
     except SystemExit:
         continue
     raise AssertionError(f"preflight accepted a non-canonical push: {tweak}")
+
+# Find the last actual export even when a newer mirror commit is not an export.
+old_api = plan._api
+def history_api(path, token, repository=plan.EXPECTED):
+    assert repository == "hopmesh/hop-sdk-go"
+    return [
+        {"commit": {"message": "manual change"}},
+        {"commit": {"message": "export\n\nGitOrigin-RevId: " + "a" * 40}},
+    ]
+plan._api = history_api
+assert plan.last_export("hop-sdk-go", "t") == "a" * 40
+plan._api = lambda path, token, repository=plan.EXPECTED: {
+    "status": "ahead", "files": [{"filename": f"sdk/go/{n}"} for n in range(300)]
+}
+assert plan._changed_files({"SHA": "b" * 40, "GH_TOKEN": "t"}, "a" * 40) is None
+plan._api = old_api
 
 # mirror_exists and filter_existing_mirrors: drop 404 destination repos, keep non-404 errors,
 # emit notice for skipped components, and preserve any=false semantics when all are dropped.

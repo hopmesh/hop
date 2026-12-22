@@ -30,9 +30,9 @@ def _api_url():
     return os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
 
 
-def _api(path, token):
+def _api(path, token, repository=EXPECTED):
     req = urllib.request.Request(
-        f"{_api_url()}/repos/{EXPECTED}/" + path,
+        f"{_api_url()}/repos/{repository}/" + path,
         headers={
             "Accept": "application/vnd.github+json",
             "Authorization": "Bearer " + token,
@@ -91,8 +91,12 @@ def preflight(env):
     if failed:
         raise SystemExit("auto-export authority rejected: " + ", ".join(failed))
     current = _api("git/ref/heads/main", env["GH_TOKEN"]).get("object", {}).get("sha", "")
+    if not re.fullmatch(r"[0-9a-f]{40}", current):
+        raise SystemExit("auto-export authority rejected: canonical main SHA is invalid")
     if current != env["SHA"]:
-        raise SystemExit("auto-export authority rejected: push SHA is not current canonical main")
+        print("auto-export: superseded push, leaving export to the current main run", file=sys.stderr)
+        return False
+    return True
 
 
 def _fragment(config_text, pattern, label):
@@ -184,22 +188,37 @@ def check_trigger_coverage(components, declared, trigger=None):
     return True
 
 
-def _changed_files(env):
-    sha = env["SHA"]
-    base = env.get("BEFORE", "")
-    # A brand-new branch or unknown base has an all-zero BEFORE; fall back to the first parent.
-    if not re.fullmatch(r"[0-9a-f]{40}", base) or set(base) == {"0"}:
-        parents = _api("commits/" + sha, env["GH_TOKEN"]).get("parents", [])
-        base = parents[0]["sha"] if parents else sha
-    files, page = [], 1
+def last_export(component, token):
+    """Find the latest canonical revision recorded by an export on mirror main."""
+    page = 1
     while True:
-        data = _api(f"compare/{base}...{sha}?per_page=100&page={page}", env["GH_TOKEN"])
-        batch = data.get("files", [])
-        files += [f["filename"] for f in batch]
-        if len(batch) < 100:
-            break
+        commits = _api(f"commits?sha=main&per_page=100&page={page}", token,
+                       repository=f"{OWNER}/{component}")
+        if not isinstance(commits, list):
+            raise SystemExit(f"auto-export: invalid commit history for {component}")
+        for commit in commits:
+            message = commit.get("commit", {}).get("message", "")
+            revisions = re.findall(r"^GitOrigin-RevId: ([0-9a-f]{40})$", message, re.M)
+            if len(revisions) > 1:
+                raise SystemExit(f"auto-export: ambiguous origin revision for {component}")
+            if revisions:
+                return revisions[0]
+        if len(commits) < 100:
+            return None
         page += 1
-    return files
+
+
+def _changed_files(env, base):
+    data = _api(f"compare/{base}...{env['SHA']}?per_page=100", env["GH_TOKEN"])
+    if data.get("status") not in ("ahead", "identical"):
+        raise SystemExit(f"auto-export: exported revision {base} is not an ancestor of main")
+    files = data.get("files")
+    if not isinstance(files, list):
+        raise SystemExit("auto-export: compare returned no file list")
+    # GitHub caps compare files at 300. Export conservatively if the list could be truncated.
+    if len(files) >= 300:
+        return None
+    return [entry["filename"] for entry in files]
 
 
 def main():
@@ -208,13 +227,19 @@ def main():
     components = json.loads((here / "components.json").read_text())
     paths_by_component = origin_paths((here / "copy.bara.sky").read_text(), components)
     check_trigger_coverage(components, paths_by_component)
-    preflight(env)
-    files = _changed_files(env)
-    changed = changed_components(files, components, paths_by_component)
-    token = env.get("GITHUB_TOKEN") or env.get("GH_TOKEN")
-    changed = filter_existing_mirrors(changed, token=token)
+    if sys.argv[1:] not in ([], ["--dry-run"]):
+        raise SystemExit("usage: auto-export-plan.py [--dry-run]")
+    dry_run = sys.argv[1:] == ["--dry-run"]
+    changed = []
+    if preflight(env):
+        token = env.get("GITHUB_TOKEN") or env.get("GH_TOKEN")
+        for name in filter_existing_mirrors(components, token=token):
+            base = last_export(name, env["GH_TOKEN"])
+            files = _changed_files(env, base) if base else None
+            if files is None or name in changed_components(files, components, paths_by_component):
+                changed.append(name)
     out = env.get("GITHUB_OUTPUT")
-    if out:
+    if out and not dry_run:
         with open(out, "a", encoding="utf-8") as handle:
             handle.write("components=" + " ".join(changed) + "\n")
             handle.write("repos=" + ",".join(changed) + "\n")

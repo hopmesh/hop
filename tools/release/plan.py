@@ -137,9 +137,6 @@ def plan(root):
     entries = []
     for name, entry in sorted(components.items()):
         prefix = entry["prefix"]
-        # Only components that actually publish. The rest are mirrored but never tagged.
-        if not (root / prefix / ".github/workflows/release.yml").is_file():
-            continue
         version, source = resolve_version(prefix, root)
         if not SEMVER.match(version):
             raise PlanError(f"{name}: version {version!r} from {source} is not a bare X.Y.Z")
@@ -193,6 +190,9 @@ def partition_by_mirror(entries, token):
 
 
 def main():
+    if sys.argv[1:] not in ([], ["--dry-run"]):
+        raise PlanError("usage: plan.py [--dry-run]")
+    dry_run = sys.argv[1:] == ["--dry-run"]
     root = Path(os.environ.get("GITHUB_WORKSPACE") or ".").resolve()
     entries = plan(root)
     missing = []
@@ -200,7 +200,7 @@ def main():
     if token:
         entries, missing = partition_by_mirror(entries, token)
     output = os.environ.get("GITHUB_OUTPUT")
-    if output:
+    if output and not dry_run:
         # All single-line on purpose: a GITHUB_OUTPUT value containing a newline needs heredoc
         # framing, and create-github-app-token accepts a comma-separated repository list.
         with open(output, "a", encoding="utf-8") as handle:
