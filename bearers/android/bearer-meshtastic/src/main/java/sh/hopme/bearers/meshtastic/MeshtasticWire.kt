@@ -143,8 +143,8 @@ internal class ProtoReader(private val buf: ByteArray) {
 // ---- Meshtastic messages (the exact subset the bearer speaks) -----------------------------------------
 
 /** What the bearer acts on after decoding one FromRadio: our own node number, or a Hop-port data packet. */
- internal sealed class MeshInbound {
-     data class MyNodeNum(val num: Long) : MeshInbound()
+internal sealed class MeshInbound {
+    data class MyNodeNum(val num: Long) : MeshInbound()
      data class ConfigComplete(val nonce: Long) : MeshInbound()
      data class QueueStatus(val free: Long) : MeshInbound()
     data class HopData(val from: Long, val payload: ByteArray) : MeshInbound() {
@@ -171,9 +171,9 @@ internal object MeshtasticProto {
             .fixed32Field(2, to)
             .bytesField(4, encodeData(fragment))
             .fixed32Field(6, id)
-             .varintField(9, hopLimit.toLong())
+            .varintField(9, hopLimit.toLong())
              .apply { if (to != MESH_BROADCAST_ADDR) varintField(10, 1) }
-             .toBytes()
+            .toBytes()
         return ProtoWriter().bytesField(1, pkt).toBytes()
     }
 
@@ -188,9 +188,9 @@ internal object MeshtasticProto {
                     val sub = r.readBytes() ?: return null
                     decodeMeshPacket(sub)?.let { return it }
                 }
-                 field == 3 && wire == 2 -> {
-                     val sub = r.readBytes() ?: return null
-                     decodeMyNodeNum(sub)?.let { return MeshInbound.MyNodeNum(it) }
+                field == 3 && wire == 2 -> {
+                    val sub = r.readBytes() ?: return null
+                    decodeMyNodeNum(sub)?.let { return MeshInbound.MyNodeNum(it) }
                  }
                  field == 7 && wire == 0 -> return MeshInbound.ConfigComplete(r.readVarint() ?: return null)
                  field == 11 && wire == 2 -> {
@@ -201,8 +201,8 @@ internal object MeshtasticProto {
                          if (!status.skip(kind)) return null
                      }
                      return MeshInbound.QueueStatus(0)
-                 }
-                 else -> if (!r.skip(wire)) return null
+                }
+                else -> if (!r.skip(wire)) return null
             }
         }
     }
@@ -445,20 +445,14 @@ internal class MeshReassembler {
 internal fun meshKeepGreaterLeg(amGreater: Boolean): Boolean = amGreater
 
 /**
- * Pure accessory authorization gate (PLAT-006): require an explicitly configured trusted peripheral
- * address or bonded status. Returns false when no accessory is configured or when an untrusted
- * peripheral is discovered.
+ * The explicitly selected accessory is the only one the bearer may connect to. When requested,
+ * bonding is an additional requirement, never a substitute for selection.
  */
 internal fun shouldConnectAccessory(
     deviceAddress: String,
     trustedAddress: String?,
     requireBonded: Boolean,
-    bondedAddresses: Set<String>?,
-): Boolean {
-    if (trustedAddress != null) {
-        return deviceAddress.equals(trustedAddress, ignoreCase = true)
-    }
-    if (!requireBonded) return false
-    val bonded = bondedAddresses ?: return false
-    return bonded.any { it.equals(deviceAddress, ignoreCase = true) }
-}
+    bonded: Boolean,
+): Boolean =
+    trustedAddress != null && deviceAddress.equals(trustedAddress, ignoreCase = true) &&
+        (!requireBonded || bonded)

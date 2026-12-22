@@ -90,10 +90,8 @@ class MeshtasticBearer internal constructor(
     /**
      * Production constructor: talk to a real Meshtastic radio over BLE.
      *
-     * PLAT-006 accessory authorization: `trustedAddress` pins the one radio this bearer may attach
-     * to; `requireBonded` (default true) refuses any peripheral the platform has not bonded. With
-     * neither criterion the radio layer does not scan at all, so a rogue peripheral advertising the
-     * Meshtastic service UUID can never become a link by default.
+     * `trustedAddress` pins the only radio this bearer may connect to. `requireBonded` (default true)
+     * additionally refuses an unbonded peripheral. Without a selected address it does not connect.
      */
     constructor(
         context: Context,

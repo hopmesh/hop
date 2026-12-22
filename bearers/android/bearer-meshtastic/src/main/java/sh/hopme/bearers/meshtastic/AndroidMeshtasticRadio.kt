@@ -162,7 +162,7 @@ internal class AndroidMeshtasticRadio(private val context: Context) : Meshtastic
                     found[id] = MeshtasticRadioInfo(id, device.name ?: result.scanRecord?.deviceName, bonded)
                     return@safe
                 }
-                if (!running || gatt != null || !id.equals(trustedAddress, ignoreCase = true) || (requireBonded && !bonded)) return@safe
+                if (!running || gatt != null || !shouldConnectAccessory(id, trustedAddress, requireBonded, bonded)) return@safe
                 stopScan()
                 gatt = device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
                 if (gatt == null) retry()

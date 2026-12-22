@@ -193,16 +193,14 @@ extension CoreBluetoothMeshtasticRadio: CBCentralManagerDelegate, CBPeripheralDe
         peripheral.discoverServices([Self.serviceUUID])
     }
 
-    func centralManager(
-        _ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?
-    ) {
+    func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral,
+                        error: Error?) {
         guard peripheral === self.peripheral else { return }
         retry()
     }
 
-    func centralManager(
-        _ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?
-    ) {
+    func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral,
+                        error: Error?) {
         guard peripheral === self.peripheral else { return }
         retry()
     }
@@ -219,9 +217,8 @@ extension CoreBluetoothMeshtasticRadio: CBCentralManagerDelegate, CBPeripheralDe
             [Self.toRadioUUID, Self.fromRadioUUID, Self.fromNumUUID], for: service)
     }
 
-    func peripheral(
-        _ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?
-    ) {
+    func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService,
+                    error: Error?) {
         guard peripheral === self.peripheral else { return }
         guard error == nil else {
             retry()
