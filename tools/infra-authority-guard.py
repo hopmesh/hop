@@ -448,8 +448,12 @@ def check(root):
             errors.append("public example identity version is not bootstrap pinned")
     if relay_path.is_file():
         relay = relay_path.read_text(encoding="utf-8")
-        if "service_account = local.relay_service_account" not in relay:
+        relay_service = resource_block(relay, "google_cloud_run_v2_service", "relay") or ""
+        relay_template = top_level_block(relay_service, "template") or ""
+        if not has_exact_top_level_assignment(relay_template, "service_account", "local.relay_service_account"):
             errors.append("relay service does not use its dedicated runtime identity")
+        if not has_exact_top_level_assignment(relay_template, "max_instance_request_concurrency", "1000"):
+            errors.append("relay request concurrency is not pinned to 1000")
     console_path = root / "infra" / "console.tf"
     if console_path.is_file():
         console = console_path.read_text(encoding="utf-8")

@@ -106,6 +106,7 @@ def make_price_secret_destroyable(repo):
         raise AssertionError("price secret lifecycle not found")
     path.write_text(text.replace(block, bad, 1))
 expect("clean authority boundary")
+expect("relay request concurrency pinned", lambda r: replace(r, "infra/cloud_run.tf", "max_instance_request_concurrency = 1000", "max_instance_request_concurrency = 80"))
 expect("runtime backend prefix pinned", lambda r: replace(r, "infra/versions.tf", 'prefix = "relay-fleet"', 'prefix = "other"'))
 expect("bootstrap backend prefix pinned", lambda r: replace(r, "infra/bootstrap/versions.tf", 'prefix = "bootstrap"', 'prefix = "other"'))
 expect("bootstrap backend rejects extra credential", lambda r: replace(r, "infra/bootstrap/versions.tf", 'prefix = "bootstrap"', 'prefix = "bootstrap"\n    credentials = "bad"'))
