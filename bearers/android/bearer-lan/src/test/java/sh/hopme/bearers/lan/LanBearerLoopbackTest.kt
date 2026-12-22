@@ -10,9 +10,9 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
-import sh.hop.HopRole
-import sh.hop.LinkSink
-import sh.hop.toHex
+import sh.hopme.HopRole
+import sh.hopme.LinkSink
+import sh.hopme.toHex
 import java.io.EOFException
 import java.net.InetAddress
 import java.net.Socket
@@ -430,7 +430,7 @@ class LanBearerLoopbackTest {
     }
 
     @Test fun authenticatedLinkThroughBearerManagerSurvivesPastPreauthDeadlineWhileUnauthenticatedIsClosed() {
-        val mgr = sh.hop.BearerManager()
+        val mgr = sh.hopme.BearerManager()
         val rec = Rec()
         mgr.sink = rec
         val bearer = LanBearer(ctx, fill(0xF0))

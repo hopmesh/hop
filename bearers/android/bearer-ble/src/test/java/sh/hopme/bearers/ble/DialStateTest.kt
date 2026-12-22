@@ -5,7 +5,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import sh.hop.toHex
+import sh.hopme.toHex
 
 /**
  * cov/android-bearers: the pure Central dial bookkeeping + gating (DialState), lifted out of the

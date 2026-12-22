@@ -6,8 +6,8 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import sh.hop.nodeIdGreater
-import sh.hop.toHex
+import sh.hopme.nodeIdGreater
+import sh.hopme.toHex
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicInteger
 

@@ -242,7 +242,7 @@ class HopBearer internal constructor(
     // The driver forms pure-L2CAP BLE + LAN + cloud-relay links, all multiplexed by ONE BearerManager
     // and surfaced through bearerSink into the node seam. The manager's global link-id space starts
     // HIGH (1_000_000). (The legacy in-driver BLE/LAN/relay transports and Wi-Fi Direct were removed.)
-    internal val bearerMgr = sh.hop.BearerManager(baseLinkId = 1_000_000L)
+    internal val bearerMgr = sh.hopme.BearerManager(baseLinkId = 1_000_000L)
 
     /** Fixed display order, so toggling never makes rows jump around. */
     private val TRANSPORT_DISPLAY = listOf("BT" to "Bluetooth", "LAN" to "Local Net", "Relay" to "Relay")
@@ -291,7 +291,7 @@ class HopBearer internal constructor(
 
     // One transport id shared by the bearers (the BLE/LAN HELLO id + greater-id dedup tiebreaker);
     // distinct from the Hop node address - Noise is still negotiated over the bearer's DATA frames.
-    private val bearerId = sh.hop.randomNodeId()
+    private val bearerId = sh.hopme.randomNodeId()
     // Link ids currently owned by the BearerManager, so refresh() can tag them by transport. CORE-CONFINED:
     // added/removed and read ONLY inside core.post (pump() also runs on core), so it needs no lock.
     private val bearerLinks = HashSet<Long>()
@@ -316,8 +316,8 @@ class HopBearer internal constructor(
     // drop even though BearerManager forgets the transport mapping BEFORE it calls linkDown(). Touched
     // only from the manager's sink callbacks (one thread), but kept synchronized as a cheap guard.
     private val relayLinks = java.util.Collections.synchronizedSet(HashSet<Long>())
-    private val bearerSink = object : sh.hop.LinkSink {
-        override fun linkUp(link: Long, role: sh.hop.HopRole, peerId: ByteArray) {
+    private val bearerSink = object : sh.hopme.LinkSink {
+        override fun linkUp(link: Long, role: sh.hopme.HopRole, peerId: ByteArray) {
             // android-03: LINKFLOW at the manager seam - the GLOBAL link id + transport + peer, so a soak
             // can correlate a bearer-local "LINKFLOW LINK UP link=<local>" line with the node-facing
             // connected()/disconnected() churn. This is where the previously-missing bearer↔global↔node
@@ -334,7 +334,7 @@ class HopBearer internal constructor(
                 if (torndown) return@post   // a late link event after teardown must not touch a closed node
                 bearerLinks.add(link)
                 linkFlow.linkUp(link, t)   // quality-net-07: start per-link tx/rx counters
-                node.connected(link.toULong(), role == sh.hop.HopRole.DIALER)
+                node.connected(link.toULong(), role == sh.hopme.HopRole.DIALER)
                 pump()   // ship the dialer's queued Noise m1 immediately (mirrors legacy addLink / Apple linkUp)
             }
         }
@@ -398,7 +398,7 @@ class HopBearer internal constructor(
         // adapter, register the bearers, and start. BleBearer is pure-L2CAP by design (the proven
         // clean-room transport). NO Wi-Fi Direct bearer: WifiP2pManager.connect pops a system per-peer
         // approval dialog a passive mesh can't use (BLE + LAN cover Android peers; NSD/LAN is silent).
-        sh.hop.appInBackground = !appActive
+        sh.hopme.appInBackground = !appActive
         bearerMgr.sink = bearerSink
         bearerMgr.register(sh.hopme.bearers.ble.BleBearer(context, bearerId))
         bearerMgr.register(sh.hopme.bearers.lan.LanBearer(context, bearerId))
@@ -565,7 +565,7 @@ class HopBearer internal constructor(
     fun setForeground(fg: Boolean) {
         appActive = fg
         appInForeground = fg
-        sh.hop.appInBackground = !fg   // shared bearers: relax liveness deadline when backgrounded
+        sh.hopme.appInBackground = !fg   // shared bearers: relax liveness deadline when backgrounded
         if (fg) {   // the user is looking at the app → clear the unread badge + notifications
             unread.intValue = 0
             notifier.cancelAll()

@@ -14,9 +14,9 @@
 #   2. Even with the key, the only bundle ever published (hop-sdk-go v0.0.2) carries apple and linux
 #      slices only. It contains no android targets at all, so there would be nothing to extract.
 #
-# Meanwhile sh.hop:hop is on no Maven repository anywhere: Central returns 404 for both the metadata and
-# the POM, and a group search for sh.hop returns nothing. So a consumer that declares
-# `implementation "sh.hop:hop:<version>"` cannot resolve it from any remote, and @hop-mesh/react-native
+# Meanwhile sh.hopme:hop is on no Maven repository anywhere: Central returns 404 for both the metadata and
+# the POM, and a group search for sh.hopme returns nothing. So a consumer that declares
+# `implementation "sh.hopme:hop:<version>"` cannot resolve it from any remote, and @hop-mesh/react-native
 # was unbuildable on Android for exactly that reason.
 #
 # This script closes that gap locally, without a signature and without a registry, so the Android half of
@@ -25,7 +25,7 @@
 # WHAT IT DELIBERATELY DOES NOT DO
 # --------------------------------
 # It does not sign anything, and it does not publish to a remote. The artifacts it produces are for local
-# development and CI only. Publishing sh.hop:hop for real needs Sonatype credentials plus a signing key
+# development and CI only. Publishing sh.hopme:hop for real needs Sonatype credentials plus a signing key
 # and is a release decision, not a build step.
 #
 # WHY A MAVEN REPOSITORY AND NOT A BARE .aar
@@ -46,15 +46,15 @@
 #     maven {
 #       url = uri("<path>")
 #       content {
-#         includeGroup "sh.hop"
-#         includeGroup "sh.hop.bearers"
+#         includeGroup "sh.hopme"
+#         includeGroup "sh.hopme.bearers"
 #       }
 #     }
 #   }
 #   dependencies {
-#     implementation "sh.hop:hop:<version>"
-#     implementation "sh.hop.bearers:bearer-ble:<bearer-version>"
-#     implementation "sh.hop.bearers:bearer-lan:<bearer-version>"
+#     implementation "sh.hopme:hop:<version>"
+#     implementation "sh.hopme.bearers:bearer-ble:<bearer-version>"
+#     implementation "sh.hopme.bearers:bearer-lan:<bearer-version>"
 #   }
 #
 # PREREQUISITES, checked before doing any work:
@@ -123,7 +123,7 @@ fi
 
 version="$(python3 -c 'import re,sys; print(re.search(r"^version = \"([^\"]+)\"$", open(sys.argv[1]).read(), re.M).group(1))' "$here/build.gradle.kts")"
 bearer_version="$(python3 -c 'import re,sys; print(re.search(r"^version = \"([^\"]+)\"$", open(sys.argv[1]).read(), re.M).group(1))' "$root/bearers/android/build.gradle.kts")"
-echo "build-aar-dev: sh.hop:hop:$version, sh.hop.bearers:$bearer_version"
+echo "build-aar-dev: sh.hopme:hop:$version, sh.hopme.bearers:$bearer_version"
 
 # The four ABIs the AAR declares. Kept in the same order as build.gradle.kts's androidAbis so a mismatch
 # is easy to spot by eye.
@@ -158,12 +158,12 @@ test -f "$root/sdk/hop.h" || fail "sdk/hop.h is missing; it is the canonical C A
 mkdir -p "$here/include"
 cp "$root/sdk/hop.h" "$here/include/hop.h"
 
-echo "build-aar-dev: publishing sh.hop:hop to $repository"
+echo "build-aar-dev: publishing sh.hopme:hop to $repository"
 ( cd "$here" && gradle hopAar publishHopPublicationToHopRepository \
     -PhopNativeDir="$native" -PhopMavenRepository="$repository" --no-daemon -q )
 
-aar="$repository/sh/hop/hop/$version/hop-$version.aar"
-pom="$repository/sh/hop/hop/$version/hop-$version.pom"
+aar="$repository/sh/hopme/hop/$version/hop-$version.aar"
+pom="$repository/sh/hopme/hop/$version/hop-$version.pom"
 test -f "$aar" || fail "publish reported success but $aar is absent"
 test -f "$pom" || fail "publish reported success but $pom is absent"
 
@@ -171,10 +171,10 @@ echo "build-aar-dev: publishing bearer AARs to $repository"
 ( cd "$root/bearers/android" && gradle :bearer-ble:publishBearerPublicationToHopRepository :bearer-lan:publishBearerPublicationToHopRepository \
     -PhopMavenRepository="$repository" --no-daemon -q )
 
-ble_aar="$repository/sh/hop/bearers/bearer-ble/$bearer_version/bearer-ble-$bearer_version.aar"
-ble_pom="$repository/sh/hop/bearers/bearer-ble/$bearer_version/bearer-ble-$bearer_version.pom"
-lan_aar="$repository/sh/hop/bearers/bearer-lan/$bearer_version/bearer-lan-$bearer_version.aar"
-lan_pom="$repository/sh/hop/bearers/bearer-lan/$bearer_version/bearer-lan-$bearer_version.pom"
+ble_aar="$repository/sh/hopme/bearers/bearer-ble/$bearer_version/bearer-ble-$bearer_version.aar"
+ble_pom="$repository/sh/hopme/bearers/bearer-ble/$bearer_version/bearer-ble-$bearer_version.pom"
+lan_aar="$repository/sh/hopme/bearers/bearer-lan/$bearer_version/bearer-lan-$bearer_version.aar"
+lan_pom="$repository/sh/hopme/bearers/bearer-lan/$bearer_version/bearer-lan-$bearer_version.pom"
 test -f "$ble_aar" || fail "publish reported success but $ble_aar is absent"
 test -f "$ble_pom" || fail "publish reported success but $ble_pom is absent"
 test -f "$lan_aar" || fail "publish reported success but $lan_aar is absent"
@@ -206,22 +206,22 @@ for b_name, b_aar, b_pom in [("bearer-ble", ble_aar, ble_pom), ("bearer-lan", la
         sys.exit(f"build-aar-dev: {b_name} AAR has no classes.jar")
     b_pom_text = pathlib.Path(b_pom).read_text()
     if "<artifactId>hop</artifactId>" not in b_pom_text:
-        sys.exit(f"build-aar-dev: {b_name} POM does not declare sh.hop:hop dependency")
+        sys.exit(f"build-aar-dev: {b_name} POM does not declare sh.hopme:hop dependency")
     if "<packaging>aar</packaging>" not in b_pom_text:
         sys.exit(f"build-aar-dev: {b_name} POM does not declare aar packaging")
 
-print("build-aar-dev: verified all 3 required artifacts (sh.hop:hop, bearer-ble, bearer-lan)")
+print("build-aar-dev: verified all 3 required artifacts (sh.hopme:hop, bearer-ble, bearer-lan)")
 PY
 
 cat <<EOF
 
 build-aar-dev: published 3 artifacts (UNSIGNED, local only)
   repository: $repository
-  sh.hop:hop:$version:
+  sh.hopme:hop:$version:
     aar: $aar
-  sh.hop.bearers:bearer-ble:$bearer_version:
+  sh.hopme.bearers:bearer-ble:$bearer_version:
     aar: $ble_aar
-  sh.hop.bearers:bearer-lan:$bearer_version:
+  sh.hopme.bearers:bearer-lan:$bearer_version:
     aar: $lan_aar
 
 Consume them from a gradle module with:
@@ -230,15 +230,15 @@ Consume them from a gradle module with:
     maven {
       url = uri("$repository")
       content {
-        includeGroup "sh.hop"
-        includeGroup "sh.hop.bearers"
+        includeGroup "sh.hopme"
+        includeGroup "sh.hopme.bearers"
       }
     }
   }
   dependencies {
-    implementation "sh.hop:hop:$version"
-    implementation "sh.hop.bearers:bearer-ble:$bearer_version"
-    implementation "sh.hop.bearers:bearer-lan:$bearer_version"
+    implementation "sh.hopme:hop:$version"
+    implementation "sh.hopme.bearers:bearer-ble:$bearer_version"
+    implementation "sh.hopme.bearers:bearer-lan:$bearer_version"
   }
 
 Or point @hop-mesh/react-native at it without editing files:

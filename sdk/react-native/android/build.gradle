@@ -1,5 +1,5 @@
 // Gradle build for the @hop-mesh/react-native Android module. It depends on the published Hop Android
-// client SDK (sh.hop:hop, from sdk/android in the Hop monorepo), which bundles libhop's native
+// client SDK (sh.hopme:hop, from sdk/android in the Hop monorepo), which bundles libhop's native
 // ABI slices, and on the host app's React Native. Versions are read from the app's root project where
 // possible so this module tracks the app's toolchain.
 
@@ -20,7 +20,7 @@ apply plugin: "com.android.library"
 apply plugin: "org.jetbrains.kotlin.android"
 
 android {
-  namespace "sh.hop.reactnative"
+  namespace "sh.hopme.reactnative"
   compileSdkVersion getExtOr("compileSdkVersion", 34)
 
   defaultConfig {
@@ -56,7 +56,7 @@ configurations.matching { it.name == "kotlinCompilerClasspath" }.configureEach {
 def hopSdkVersion = getExtOr("hopSdkVersion", "0.0.5")
 def hopBearerVersion = getExtOr("hopBearerVersion", "0.0.3")
 
-// Where sh.hop:hop and the native bearer AARs are resolved from. They are not on Maven Central, so
+// Where sh.hopme:hop and the native bearer AARs are resolved from. They are not on Maven Central, so
 // a host must build the canonical local repository before Gradle evaluates this package.
 //
 // Order: an explicit rootProject ext wins, then HOP_MAVEN_REPOSITORY, then the package-local default.
@@ -65,9 +65,9 @@ def hopMavenRepository = rootProject.ext.has("hopMavenRepository")
   : (System.getenv("HOP_MAVEN_REPOSITORY") ?: new File(projectDir, ".hop-maven").absolutePath)
 
 def requiredHopAars = [
-  new File(hopMavenRepository, "sh/hop/hop/${hopSdkVersion}/hop-${hopSdkVersion}.aar"),
-  new File(hopMavenRepository, "sh/hop/bearers/bearer-ble/${hopBearerVersion}/bearer-ble-${hopBearerVersion}.aar"),
-  new File(hopMavenRepository, "sh/hop/bearers/bearer-lan/${hopBearerVersion}/bearer-lan-${hopBearerVersion}.aar"),
+  new File(hopMavenRepository, "sh/hopme/hop/${hopSdkVersion}/hop-${hopSdkVersion}.aar"),
+  new File(hopMavenRepository, "sh/hopme/bearers/bearer-ble/${hopBearerVersion}/bearer-ble-${hopBearerVersion}.aar"),
+  new File(hopMavenRepository, "sh/hopme/bearers/bearer-lan/${hopBearerVersion}/bearer-lan-${hopBearerVersion}.aar"),
 ]
 def missingHopAars = requiredHopAars.findAll { !it.isFile() }
 if (!missingHopAars.isEmpty()) {
@@ -83,7 +83,7 @@ Build the canonical local Maven repository from the Hop monorepo:
 
 Then either leave it there, or point this module elsewhere with
 HOP_MAVEN_REPOSITORY=<repo-path>. This bridge deliberately does not source-link bearer code:
-every bearer must resolve the one sh.hop:hop AAR through its POM.
+every bearer must resolve the one sh.hopme:hop AAR through its POM.
 """)
 }
 
@@ -98,8 +98,8 @@ repositories {
   maven {
     url = uri(hopMavenRepository)
     content {
-      includeGroup "sh.hop"
-      includeGroup "sh.hop.bearers"
+      includeGroup "sh.hopme"
+      includeGroup "sh.hopme.bearers"
     }
   }
 }
@@ -110,7 +110,7 @@ dependencies {
   // The old `react-native:+` therefore resolved to a years-old artifact on any current app. This is a
   // FLOOR, not a pin: a host app on a newer React Native wins by normal version conflict resolution.
   implementation "com.facebook.react:react-android:${getExtOr('reactNativeVersion', '0.77.3')}"
-  implementation "sh.hop:hop:${hopSdkVersion}"
-  implementation "sh.hop.bearers:bearer-ble:${hopBearerVersion}"
-  implementation "sh.hop.bearers:bearer-lan:${hopBearerVersion}"
+  implementation "sh.hopme:hop:${hopSdkVersion}"
+  implementation "sh.hopme.bearers:bearer-ble:${hopBearerVersion}"
+  implementation "sh.hopme.bearers:bearer-lan:${hopBearerVersion}"
 }

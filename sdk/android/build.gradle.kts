@@ -8,7 +8,7 @@ import org.gradle.plugins.signing.Sign
 // Android AAR with classes.jar, one libhop.so per supported ABI, and Prefab metadata/header content.
 plugins {
     // 2.2.10, deliberately BELOW the Kotlin of the other Android builds in this repo. This build
-    // PUBLISHES sh.hop:hop, and a published library must carry Kotlin metadata the OLDEST consumer
+    // PUBLISHES sh.hopme:hop, and a published library must carry Kotlin metadata the OLDEST consumer
     // can read: a newer compiler always reads older metadata, never the reverse. The floor is set by
     // the React Native 0.87 app (apps/react-native/HopDemo), whose Kotlin the app does not choose
     // itself: its versionless root classpath resolves kotlin-gradle-plugin by conflict resolution to
@@ -25,7 +25,7 @@ plugins {
     signing
 }
 
-group = "sh.hop"
+group = "sh.hopme"
 version = "0.0.5"
 
 repositories { mavenCentral() }
@@ -63,7 +63,7 @@ tasks.test {
     finalizedBy(tasks.named("jacocoTestReport"))
 }
 
-val smokeCoverageExcludes = listOf("sh/hop/SmokeKt.class", "sh/hop/Smoke*.class", "sh/hop/LoopbackBearer*.class")
+val smokeCoverageExcludes = listOf("sh/hopme/SmokeKt.class", "sh/hopme/Smoke*.class", "sh/hopme/LoopbackBearer*.class")
 
 tasks.named<JacocoReport>("jacocoTestReport") {
     dependsOn(tasks.test)
@@ -93,7 +93,7 @@ tasks.named<JacocoCoverageVerification>("jacocoTestCoverageVerification") {
 }
 
 application {
-    mainClass.set("sh.hop.SmokeKt")
+    mainClass.set("sh.hopme.SmokeKt")
 }
 
 tasks.named<JavaExec>("run") {
@@ -179,7 +179,7 @@ val hopMavenRepository = providers.gradleProperty("hopMavenRepository")
 publishing {
     publications {
         create<MavenPublication>("hop") {
-            groupId = "sh.hop"
+            groupId = "sh.hopme"
             artifactId = "hop"
             version = project.version.toString()
             artifact(hopAar)

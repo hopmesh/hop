@@ -1,13 +1,13 @@
 package sh.hopme.bearers.ble
 
-import sh.hop.Bearer
-import sh.hop.LinkId
-import sh.hop.HopRole
-import sh.hop.LinkSink
-import sh.hop.TAG
-import sh.hop.appInBackground
-import sh.hop.nodeIdGreater
-import sh.hop.toHex
+import sh.hopme.Bearer
+import sh.hopme.LinkId
+import sh.hopme.HopRole
+import sh.hopme.LinkSink
+import sh.hopme.TAG
+import sh.hopme.appInBackground
+import sh.hopme.nodeIdGreater
+import sh.hopme.toHex
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothGatt
 import android.bluetooth.BluetoothGattCallback

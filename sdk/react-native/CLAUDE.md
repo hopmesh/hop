@@ -2,7 +2,7 @@
 
 The **cross-platform React Native client SDK**: one TypeScript surface (`@hop-mesh/react-native`) over
 the two native Hop client SDKs. On iOS it bridges `sdk/apple` (the Swift `Hop` product); on Android it
-bridges `sdk/android` (the Kotlin `sh.hop` package, `sh.hop:hop` on Maven, which carries `libhop`). It
+bridges `sdk/android` (the Kotlin `sh.hopme` package, `sh.hopme:hop` on Maven, which carries `libhop`). It
 adds no protocol: it marshals values across the RN bridge and mirrors the native `HopNode` surface.
 
 ```
@@ -65,8 +65,8 @@ layer runs under plain Node. See `test/*.test.cjs`.
 `npm install` then `npm test` (runs `tsc` to `lib/` and the `node --test` suite). `npm run typecheck`
 for types only. CI runs exactly this via `./sdk/react-native/.github/actions/ci`. The native halves are compiled by a consuming app's build, not in this package's CI
 (same shape as the other client SDKs: the native artifact is provided by the platform SDK, here the
-`hop-sdk-apple` Swift package and the `sh.hop:hop` AAR). Keep the surface in sync with `sdk/apple`
-`Sources/Hop/Hop.swift` and `sdk/android` `src/main/kotlin/sh/hop/Hop.kt`.
+`hop-sdk-apple` Swift package and the `sh.hopme:hop` AAR). Keep the surface in sync with `sdk/apple`
+`Sources/Hop/Hop.swift` and `sdk/android` `src/main/kotlin/sh/hopme/Hop.kt`.
 
 ## Do not
 

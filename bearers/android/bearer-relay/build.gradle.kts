@@ -5,7 +5,7 @@ plugins {
     id("org.jetbrains.kotlin.android")
     jacoco
 }
-// bearer-relay - an INDEPENDENT Android bearer library depending only on the Kotlin SDK (sh.hop).
+// bearer-relay - an INDEPENDENT Android bearer library depending only on the Kotlin SDK (sh.hopme).
 android {
     namespace = "sh.hopme.bearers.relay"
     // okhttp 5.4.0 requires compileSdk >= 36 and core-ktx 1.19.0 requires >= 37 from every consumer.

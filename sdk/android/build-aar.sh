@@ -67,7 +67,7 @@ import pathlib
 import sys
 root = pathlib.Path(sys.argv[1])
 release = sys.argv[2]
-version = root / "sh/hop/hop" / release
+version = root / "sh/hopme/hop" / release
 required = [
     version / f"hop-{release}.aar",
     version / f"hop-{release}-sources.jar",

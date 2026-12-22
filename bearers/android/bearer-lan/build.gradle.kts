@@ -6,7 +6,7 @@ plugins {
     jacoco
 }
 // bearer-lan - the LAN transport (NSD + TCP) as a fully INDEPENDENT Android library depending only on
-// the Kotlin SDK (sh.hop). The Android mirror of bearers/apple/HopBearerLan.
+// the Kotlin SDK (sh.hopme). The Android mirror of bearers/apple/HopBearerLan.
 android {
     namespace = "sh.hopme.bearers.lan"
     compileSdk = 37 // aligned across both builds; core-ktx 1.19.0 requires >= 37 from every consumer

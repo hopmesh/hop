@@ -43,9 +43,9 @@ Compose composables  ->  HopClient (StateFlow + inbox Flow)  ->  HopEngine  ->  
 
 ```kotlin
 import androidx.compose.runtime.Composable
-import sh.hop.compose.HopEngine
-import sh.hop.compose.HopConversationScreen
-import sh.hop.compose.rememberHopClient
+import sh.hopme.compose.HopEngine
+import sh.hopme.compose.HopConversationScreen
+import sh.hopme.compose.rememberHopClient
 
 @Composable
 fun Chat(engine: HopEngine, peerBase58: String) {
@@ -75,13 +75,13 @@ The message appears in `state` optimistically as `HopDelivery.Pending`, and the 
 
 ### Android / Desktop (JVM)
 
-Bring a `HopNode` from the `sh.hop:hop` node SDK (`sdk/android` in the Hop monorepo) and wrap it
+Bring a `HopNode` from the `sh.hopme:hop` node SDK (`sdk/android` in the Hop monorepo) and wrap it
 with the ready-made adapter in [`examples/jvm/JnaHopEngine.kt`](./examples/jvm/JnaHopEngine.kt) (copy it
 into your app; it is shipped as an example so the library itself stays binding-neutral):
 
 ```kotlin
-import sh.hop.HopNode
-import sh.hop.compose.examples.jvm.JnaHopEngine
+import sh.hopme.HopNode
+import sh.hopme.compose.examples.jvm.JnaHopEngine
 
 val node = HopNode.openKeyed(dbPath, keystoreKey)!!   // encrypted at rest
 node.setName("Ada's Pixel")
@@ -111,7 +111,7 @@ seam changes.
 Prototype. The reactive client, the pure state reducer, the value types, and the Compose composables are
 built and unit-tested against a fake engine (`gradle allTests`, no native library needed). The engine
 adapters are app-supplied examples: `examples/jvm/JnaHopEngine.kt` for Android and Desktop over the
-`sh.hop:hop` node SDK, and an Apple-xcframework adapter on iOS. Iterating in the open.
+`sh.hopme:hop` node SDK, and an Apple-xcframework adapter on iOS. Iterating in the open.
 
 ## The Hop family
 

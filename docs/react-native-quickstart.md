@@ -13,7 +13,7 @@ Before you start, you need:
 
 ## Android: build the native dependency
 
-The Android half of the SDK depends on `sh.hop:hop` and the native BLE/LAN bearers `sh.hop.bearers:bearer-ble` and `sh.hop.bearers:bearer-lan`, which are not published to any remote Maven repository. You must build them locally and publish them to a local Maven repository first.
+The Android half of the SDK depends on `sh.hopme:hop` and the native BLE/LAN bearers `sh.hopme.bearers:bearer-ble` and `sh.hopme.bearers:bearer-lan`, which are not published to any remote Maven repository. You must build them locally and publish them to a local Maven repository first.
 
 From the root of this repository, run:
 
@@ -21,11 +21,11 @@ From the root of this repository, run:
 ./sdk/android/build-aar-dev.sh
 ```
 
-This script compiles `libhop` for all four Android ABIs, packages `sh.hop:hop` along with `bearer-ble` and `bearer-lan`, and publishes all three AARs and their POMs to a local Maven repository at `sdk/android/build/maven-repository` (or the path you pass with `--repository`).
+This script compiles `libhop` for all four Android ABIs, packages `sh.hopme:hop` along with `bearer-ble` and `bearer-lan`, and publishes all three AARs and their POMs to a local Maven repository at `sdk/android/build/maven-repository` (or the path you pass with `--repository`).
 
 **Why this is needed:**
-- Neither `sh.hop:hop` nor `sh.hop.bearers` was published to Maven Central (metadata and POM return 404).
-- The React Native bridge requires `sh.hop:hop` alongside `bearer-ble` and `bearer-lan`.
+- Neither `sh.hopme:hop` nor `sh.hopme.bearers` was published to Maven Central (metadata and POM return 404).
+- The React Native bridge requires `sh.hopme:hop` alongside `bearer-ble` and `bearer-lan`.
 - The signed publishable path (`sdk/android/build-aar.sh`) is blocked because it requires the `NATIVE_ARTIFACT_SIGNING_KEY` secret and the published bundle does not include Android slices. It also fails because it compares against `sdk/android/include/hop.h`, which does not exist in the repository.
 - The React Native Android module previously declared `implementation "com.facebook.react:react-native:+"`, which silently resolved to `0.71.0-rc.0` because modern React Native publishes `react-android` (versions 0.77 to 0.87) instead of `react-native`. The dependency has been updated to use `react-android` with a 0.77.3 floor.
 
@@ -42,8 +42,8 @@ repositories {
     maven {
         url = uri("/path/to/hop/sdk/android/build/maven-repository")
         content {
-            includeGroup "sh.hop"
-            includeGroup "sh.hop.bearers"
+            includeGroup "sh.hopme"
+            includeGroup "sh.hopme.bearers"
         }
     }
 }
@@ -120,8 +120,8 @@ repositories {
     maven {
         url = uri("/path/to/hop/sdk/android/build/maven-repository")
         content {
-            includeGroup "sh.hop"
-            includeGroup "sh.hop.bearers"
+            includeGroup "sh.hopme"
+            includeGroup "sh.hopme.bearers"
         }
     }
 }
@@ -143,5 +143,5 @@ npx react-native run-android
 
 ## Verification status
 
-- **Android:** The command `./sdk/android/build-aar-dev.sh` has been run successfully on macOS (Darwin 25.5.0, Apple M5 Max) and produced a valid local Maven repository with `sh.hop:hop:0.0.5`, `sh.hop.bearers:bearer-ble:0.0.3`, and `sh.hop.bearers:bearer-lan:0.0.3`. The React Native Android module compiles cleanly against these artifacts.
+- **Android:** The command `./sdk/android/build-aar-dev.sh` has been run successfully on macOS (Darwin 25.5.0, Apple M5 Max) and produced a valid local Maven repository with `sh.hopme:hop:0.0.5`, `sh.hopme.bearers:bearer-ble:0.0.3`, and `sh.hopme.bearers:bearer-lan:0.0.3`. The React Native Android module compiles cleanly against these artifacts.
 - **iOS:** The command `./sdk/apple/build-xcframework.sh` has not been verified in this session. The exact sequence for building and running the iOS example app is being verified by another agent and will be updated here.

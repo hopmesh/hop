@@ -12,8 +12,8 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
-import sh.hop.HopRole
-import sh.hop.LinkSink
+import sh.hopme.HopRole
+import sh.hopme.LinkSink
 import java.io.DataInputStream
 import java.net.InetSocketAddress
 import java.net.ServerSocket
