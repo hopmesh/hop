@@ -180,4 +180,31 @@ PY
 run_case commented-constructor fail "MeshtasticBearer is not constructed" "$work"
 echo "rn bridge lockstep commented-constructor fixture rejected"
 
+# The selector agrees and one argument type does not. This is the shape the LoRa scan shipped in
+# before review: HopMesh.m said NSInteger for a Swift Double.
+work="$(sandbox argument-type)"
+python3 - "$work/$objc" <<'PY'
+import sys
+p = sys.argv[1]
+t = open(p).read()
+old = 'scanMs:(double)scanMs'
+assert t.count(old) == 1
+open(p, "w").write(t.replace(old, 'scanMs:(NSInteger)scanMs', 1))
+PY
+run_case argument-type fail "loraRadios: argument 2 is (NSInteger) in ios/HopMesh.m but Double in ios/HopMesh.swift" "$work"
+echo "rn bridge lockstep argument-type fixture rejected"
+
+# A type the table does not know is reported, not waved through.
+work="$(sandbox unknown-argument-type)"
+python3 - "$work/$objc" <<'PY'
+import sys
+p = sys.argv[1]
+t = open(p).read()
+old = 'scanMs:(double)scanMs'
+assert t.count(old) == 1
+open(p, "w").write(t.replace(old, 'scanMs:(float)scanMs', 1))
+PY
+run_case unknown-argument-type fail "loraRadios: argument 2 is (float) in ios/HopMesh.m but Double in ios/HopMesh.swift" "$work"
+echo "rn bridge lockstep unknown-argument-type fixture rejected"
+
 echo "rn bridge lockstep guard tests passed"

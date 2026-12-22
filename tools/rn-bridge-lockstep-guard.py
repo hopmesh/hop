@@ -119,6 +119,61 @@ def objc_selectors(text):
     return found
 
 
+# An Objective-C argument type as written in RCT_EXTERN_METHOD, and the Swift parameter types that
+# take the same value from the bridge. React Native converts each JS argument by the Objective-C
+# type, so a mismatch compiles and links, and then hands Swift a value read from the wrong register.
+# A type missing from this table is reported, so a new one is added on purpose.
+OBJC_TO_SWIFT = {
+    "NSInteger": ("Int",),
+    "double": ("Double",),
+    "BOOL": ("Bool",),
+    "NSString *": ("String",),
+    "NSString * _Nullable": ("String?",),
+    "NSArray *": ("[String]",),
+    "RCTPromiseResolveBlock": ("RCTPromiseResolveBlock",),
+    "RCTPromiseRejectBlock": ("RCTPromiseRejectBlock",),
+}
+
+
+def objc_argument_types(text):
+    """{base name: [argument type, ...]} as written in each RCT_EXTERN_METHOD declaration."""
+    found = {}
+    for body in re.findall(r"RCT_EXTERN_METHOD\s*\(((?:[^()]|\([^()]*\))*)\)", text):
+        pairs = re.findall(r"([A-Za-z_][A-Za-z0-9_]*)\s*:\s*\(([^()]*)\)", body)
+        if pairs:
+            found[pairs[0][0]] = [" ".join(kind.split()) for _, kind in pairs]
+    return found
+
+
+def swift_parameter_types(text):
+    """{func name: [parameter type, ...]} for every @objc func, without @escaping."""
+    found = {}
+    for match in re.finditer(r"@objc(?:\([^)]*\))?\s+func\s+([A-Za-z][A-Za-z0-9_]*)\s*\(", text):
+        depth = 1
+        end = match.end()
+        while end < len(text) and depth:
+            depth += {"(": 1, ")": -1}.get(text[end], 0)
+            end += 1
+        if depth:
+            raise BridgeLockstepError(f"{SWIFT}: unterminated parameter list for {match.group(1)}")
+        parameters, nesting, current = [], 0, ""
+        for character in text[match.end():end - 1]:
+            nesting += {"(": 1, "[": 1, "<": 1, ")": -1, "]": -1, ">": -1}.get(character, 0)
+            if character == "," and nesting == 0:
+                parameters.append(current)
+                current = ""
+            else:
+                current += character
+        if current.strip():
+            parameters.append(current)
+        found[match.group(1)] = [
+            " ".join(parameter.split(":", 1)[1].split("=", 1)[0].replace("@escaping", "").split())
+            for parameter in parameters
+            if ":" in parameter
+        ]
+    return found
+
+
 def kotlin_methods(text):
     return sorted(
         set(
@@ -142,7 +197,8 @@ def check(root):
     swift_text = without_comments(read(root, SWIFT))
     kotlin_text = without_comments(read(root, KOTLIN))
     swift = swift_selectors(swift_text)
-    objc = objc_selectors(without_comments(read(root, OBJC)))
+    objc_text = without_comments(read(root, OBJC))
+    objc = objc_selectors(objc_text)
     kotlin = kotlin_methods(kotlin_text)
 
     problems = []
@@ -195,13 +251,32 @@ def check(root):
                 f"but ios/HopMesh.m declares {objc[name]}"
             )
 
+    # Argument types. The selector can agree while one argument does not: an integer declared in
+    # HopMesh.m for a Swift Double is converted as an integer and read by Swift as a double.
+    objc_types = objc_argument_types(objc_text)
+    swift_types = swift_parameter_types(swift_text)
+    for name in sorted(set(objc_types) & set(swift_types)):
+        declared, taken = objc_types[name], swift_types[name]
+        if len(declared) != len(taken):
+            problems.append(
+                f"{name}: ios/HopMesh.m declares {len(declared)} arguments "
+                f"but ios/HopMesh.swift takes {len(taken)}"
+            )
+            continue
+        for position, (kind, parameter) in enumerate(zip(declared, taken), start=1):
+            if parameter not in OBJC_TO_SWIFT.get(kind, ()):
+                problems.append(
+                    f"{name}: argument {position} is ({kind}) in ios/HopMesh.m "
+                    f"but {parameter} in ios/HopMesh.swift"
+                )
+
     if problems:
         raise BridgeLockstepError("\n  - " + "\n  - ".join(problems))
 
     bridged = [n for n in contract if n not in EVENT_EMITTER_PAIR]
     print(
         f"rn bridge lockstep OK: {len(bridged)} bridged methods agree across the contract, "
-        f"Swift, ObjC and Kotlin, selectors included"
+        f"Swift, ObjC and Kotlin, selectors and iOS argument types included"
     )
 
 
