@@ -203,6 +203,34 @@ For LAN, restart Metro with `RN_PROOF_BEARER=lan` and repeat the clean receiver 
 2026-09-09T06:45:12.714Z RNPROOF ready bearer=lan self=4fFc... states={"ble":"disabled","lan":"enabled","relay":"disabled"}
 ```
 
+## Link liveness bench
+
+Use the signed native bundle for both the APK and the Mac peer, then run the receiver commands above once
+with `RN_PROOF_BEARER=ble` and once with `RN_PROOF_BEARER=lan`. Restart Metro and the receiver between
+legs. Use the full `self` address from the corresponding `RNPROOF ready` record and a fresh nonce:
+
+```sh
+testkit/rn-mac-peer/.build/debug/RnMacPeer ble <receiver-address> <unique-nonce> --hold-seconds 15
+testkit/rn-mac-peer/.build/debug/RnMacPeer lan <receiver-address> <unique-nonce> --hold-seconds 15
+```
+
+For each leg, save the timestamps and all of these records:
+
+- `RNPROOF ready bearer=<bearer> ...` shows the selected bearer enabled and the others disabled.
+- `RNPROOF snapshot bearer=<bearer> elapsedMs=<milliseconds> states=...` shows the selected bearer
+  as `active` at elapsed 10000 ms or later. Snapshots run every two seconds for about 40 seconds from
+  receiver readiness.
+- `RNMAC hold bearer=<bearer> elapsed=<seconds> active=...` shows a nonzero count for `BT` or `LAN`
+  throughout the 15-second interval, including a final line with `elapsed=15` or greater. A zero count
+  resets the interval and a later interval must meet the full requirement.
+- The existing three records share the nonce: `RNMAC send ... result=queued`, `RNPROOF receipt ...
+  accepted=true`, and `RNMAC ack ... delivered=true`. The send must follow the completed interval.
+
+The snapshots are sampled observations, not continuous monitoring or a unique link identity. They do
+not exclude a drop and reconnect between samples, or prove liveness on other devices or networks.
+Capture the whole log and treat a missing sample, a reported drop, or an incomplete interval as a failure
+to establish this bench result.
+
 ## BLE-only result
 
 The sender command used the full address from the BLE readiness line and a new nonce:

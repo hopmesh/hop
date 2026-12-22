@@ -47,6 +47,18 @@ async function startProof() {
     const snapshot = await node.bearerSnapshot();
     displayLine = `${bearer} ${address}`;
     log(`ready bearer=${bearer} self=${address} states=${JSON.stringify(snapshot.states)}`);
+    const started = performance.now();
+    const reportSnapshot = async () => {
+      try {
+        const current = await node.bearerSnapshot();
+        const elapsedMs = Math.floor(performance.now() - started);
+        log(`snapshot bearer=${bearer} elapsedMs=${elapsedMs} states=${JSON.stringify(current.states)}`);
+        if (elapsedMs < 40000) setTimeout(reportSnapshot, 2000);
+      } catch (error) {
+        log(`snapshot-error bearer=${bearer} error=${String(error)}`);
+      }
+    };
+    setTimeout(reportSnapshot, 2000);
   } catch (error) {
     displayLine = `fatal ${String(error)}`;
     log(`fatal error=${String(error)}`);
