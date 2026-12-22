@@ -3,6 +3,7 @@ lib/
 *.log
 android/build/
 android/.gradle/
+android/.hop-maven/
 ios/build/
 ios/vendor/
 android/vendor/

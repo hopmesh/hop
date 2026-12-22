@@ -7,6 +7,15 @@ import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export function stageNative(argv = process.argv.slice(2), options = {}) {
+if (argv[0] === '--check-archive') {
+  if (argv.length !== 2 || argv[1].startsWith('--')) throw new Error('--check-archive requires one archive path');
+  const script = join(dirname(fileURLToPath(import.meta.url)), 'check-packed.py');
+  execFileSync('python3', [script, resolve(argv[1])], { stdio: 'inherit' });
+  return;
+}
+if (argv.length === 1 && argv[0] === '--prepack') {
+  return stageNative(process.env.npm_command === 'publish' ? ['--check', '--release'] : ['--check'], options);
+}
 const pkg = options.pkg ? resolve(options.pkg) : resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const root = options.root ? resolve(options.root) : resolve(pkg, '../..');
 const targets = {
@@ -182,7 +191,7 @@ function checkTree(dir) {
     for (const path of expected) {
       const allowed = name === 'ios'
         ? path.startsWith('ios/vendor/Sources/') && path.endsWith('.swift')
-          || /^ios\/vendor\/libhop\.xcframework\/(?:ios-arm64|ios-arm64_x86_64-simulator)\//.test(path)
+          || /^ios\/vendor\/libhop\.xcframework\/(?:ios-arm64|ios-arm64_x86_64-simulator)\/(?:libhop\.a|Headers\/(?:hop\.h|module\.modulemap))$/.test(path)
           || /^ios\/vendor\/libhop\.xcframework\/(?:Info\.plist|LICENSE\.md|THIRD-PARTY-NOTICES\.md)$/.test(path)
         : path.startsWith('android/vendor/kotlin/') && path.endsWith('.kt')
           || /^android\/vendor\/jniLibs\/(?:arm64-v8a|armeabi-v7a|x86|x86_64)\/libhop\.so$/.test(path);
@@ -205,7 +214,9 @@ function checkTree(dir) {
       for (const abi of Object.keys(targets)) requireFile(join(base, 'jniLibs', abi, 'libhop.so'));
     }
   }
-  requireFile(join(dir, 'THIRD-PARTY-NOTICES.md'));
+  const notices = join(dir, 'THIRD-PARTY-NOTICES.md');
+  requireFile(notices);
+  if (record.noticesSha256 !== hash(notices)) throw new Error('root notices hash differs');
   console.error('native staging verified');
 }
 if (check) {
@@ -247,7 +258,9 @@ if (check) {
           if (bundle) copyFile(join(source, 'Info.plist'), join(dest, 'signed-native/Info.plist'));
           for (const part of ['ios-arm64', 'ios-arm64_x86_64-simulator']) {
             if (!existsSync(join(source, part))) throw new Error(`missing framework slice ${part}`);
-            cpSync(join(source, part), join(framework, part), { recursive: true });
+            for (const file of ['libhop.a', 'Headers/hop.h', 'Headers/module.modulemap']) {
+              copyFile(join(source, part, file), join(framework, part, file));
+            }
           }
           for (const file of ['Info.plist', 'LICENSE.md', 'THIRD-PARTY-NOTICES.md']) copyFile(join(source, file), join(framework, file));
           execFileSync('python3', ['-c', 'import plistlib,sys; p=sys.argv[1]; d=plistlib.load(open(p,"rb")); d["AvailableLibraries"]=[x for x in d["AvailableLibraries"] if x["LibraryIdentifier"] in ("ios-arm64","ios-arm64_x86_64-simulator")]; assert len(d["AvailableLibraries"])==2; plistlib.dump(d,open(p,"wb"),sort_keys=True)', join(framework, 'Info.plist')]);
@@ -275,6 +288,7 @@ if (check) {
     } else if (!existsSync(join(pkg, 'THIRD-PARTY-NOTICES.md')) || selected.includes('ios')) {
       copyFile(join(root, 'THIRD-PARTY-NOTICES.md'), join(pkg, 'THIRD-PARTY-NOTICES.md'));
     }
+    record.noticesSha256 = hash(join(pkg, 'THIRD-PARTY-NOTICES.md'));
     writeFileSync(recordPath, `${JSON.stringify(record, null, 2)}\n`);
     console.log(`staged ${selected.join(', ')} native ${sourcesOnly ? 'sources' : 'artifacts'}`);
   } finally { rmSync(temp, { recursive: true, force: true }); }
