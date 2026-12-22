@@ -81,6 +81,40 @@ def select_native(response, sha):
     return result
 
 
+def recorded_native(tag, sha):
+    try:
+        release = api(f"/repos/{REPOSITORY}/releases/tags/{tag}")
+    except AuthorizationError as error:
+        raise AuthorizationError(f"public release record is not yet readable; retry after stage 1 publishes: {error}") from error
+    if not isinstance(release, dict) or not isinstance(release.get("body"), str):
+        raise AuthorizationError("public release record is malformed")
+    body = release["body"]
+    matches = re.findall(r"<!-- hop-release-record\r?\n([^\r\n]+)\r?\n-->", body)
+    if (release.get("tag_name") != tag or release.get("draft") is not False
+        or release.get("target_commitish") != sha
+        or len(matches) != 1 or body.count("hop-release-record") != 1):
+        raise AuthorizationError("public release record is missing or does not match the tag")
+    def unique_pairs(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise AuthorizationError(f"release record duplicates {key}")
+            result[key] = value
+        return result
+    record = json.loads(matches[0], object_pairs_hook=unique_pairs)
+    if (not isinstance(record, dict) or type(record.get("schema")) is not int or record["schema"] != 1
+        or record.get("version") != tag[1:] or record.get("source_sha") != sha
+        or type(record.get("native_run_id")) is not int or record["native_run_id"] < 1
+        or type(record.get("native_run_attempt")) is not int or record["native_run_attempt"] < 1):
+        raise AuthorizationError("public release record has an invalid native identity")
+    run_id, attempt = record["native_run_id"], record["native_run_attempt"]
+    native = api(f"/repos/{REPOSITORY}/actions/runs/{run_id}/attempts/{attempt}")
+    select_native({"total_count": 1, "workflow_runs": [native]}, sha)
+    if native["id"] != run_id or native["run_attempt"] != attempt:
+        raise AuthorizationError("recorded native attempt does not match GitHub")
+    return native
+
+
 def authorize(env):
     event = json.loads(Path(env["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
     tag, sha = validate_event(env, event)
@@ -100,8 +134,7 @@ def authorize(env):
     workspace = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))
     if workspace["workspace"]["package"]["version"] != tag[1:]:
         raise AuthorizationError("tag differs from workspace version")
-    response = api(f"/repos/{REPOSITORY}/actions/workflows/native-artifacts.yml/runs?head_sha={sha}&branch=main&event=push&per_page=100")
-    native = select_native(response, sha)
+    native = recorded_native(tag, sha)
     return {"eligible": "true", "source_sha": sha, "version": tag[1:], "native_run_id": native["id"],
             "native_run_attempt": native["run_attempt"]}
 
