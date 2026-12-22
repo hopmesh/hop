@@ -1,8 +1,8 @@
 # Canonical CI for the @hop-mesh/react-native SDK, referenced by the monorepo root workflow:
 #   uses: ./sdk/react-native/.github/actions/ci
 # It is a COMPOSITE ACTION rather than inline steps so the package's verification lives next to the
-# package, and so it can be lifted into a standalone repo unchanged if this SDK is ever split out. This
-# SDK is NOT mirrored or published today; see docs/repo-catalog.md for why.
+# package, and so it can be lifted into a standalone repo unchanged if this SDK is ever split out.
+# Native sources and libraries are staged into the npm package before packing.
 #
 # WHAT THIS GATE MISSED FOR ITS ENTIRE LIFE, and why the steps below exist.
 #

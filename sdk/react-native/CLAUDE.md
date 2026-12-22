@@ -1,9 +1,9 @@
 # sdk/react-native
 
 The **cross-platform React Native client SDK**: one TypeScript surface (`@hop-mesh/react-native`) over
-the two native Hop client SDKs. On iOS it bridges `sdk/apple` (the Swift `Hop` product); on Android it
-bridges `sdk/android` (the Kotlin `sh.hopme` package, `sh.hopme:hop` on Maven, which carries `libhop`). It
-adds no protocol: it marshals values across the RN bridge and mirrors the native `HopNode` surface.
+the two native Hop client SDKs. It stages Swift and Kotlin sources plus native libraries inside the
+package. It adds no protocol: it marshals values across the RN bridge and mirrors the native `HopNode`
+surface.
 
 ```
 src/base64.ts   dependency-free base64 <-> bytes + utf8 helpers (the single JS encode/decode point)
@@ -13,24 +13,16 @@ src/node.ts     HopNode: one method per bridge call; takes native+emitter by inj
 src/index.tsx   the Hop factory (ephemeral/withSecret/open) + HopAddress; wires the real native module
 ios/            HopMesh.swift (RCTEventEmitter wrapping the Swift HopNode) + HopMesh.m (RCT_EXTERN)
 android/        HopMeshModule.kt (wraps the Kotlin HopNode) + HopMeshPackage.kt + build.gradle
-HopMesh.podspec React-Core + the hop-sdk-apple Swift package (spm_dependency when supported)
+HopMesh.podspec React-Core + staged Swift sources and XCFramework
 .github/actions/ci  the composite action the ROOT ci.yml calls (this package's only gate)
 ```
 
-## Not mirrored, not published (deliberate)
+## Native staging
 
-Unlike every other `sdk/*`, this one is monorepo-only: no `tools/copybara/components.json` entry, no
-mirror repo, no `release.yml`, and `package.json` carries `"private": true` so a stray `npm publish`
-cannot push it. The cross-platform approach is being reworked, so the package is not on npm and the
-README says so. Two consequences worth holding onto:
-
-- **The root `React Native SDK (typecheck + tests)` job is the ONLY gate.** The other SDKs get a second
-  pass in their mirror's own CI; this one does not, so if that job is skipped or removed the package is
-  unverified. It is wired through `changes.outputs.sdk_react_native` and listed in `gate.needs`.
-- **Re-registering means more than adding a components.json line:** restore the mirror workflows
-  (`ci.yml`, `release.yml`, `sync-back.yml`, `cla.yml`) plus `CLA.md`/`CONTRIBUTING.md`, drop
-  `"private": true`, point the repository/homepage URLs back at the mirror, and bump the component
-  count in `tools/package-export-smoke.test.sh`. See `docs/repo-catalog.md`.
+`scripts/stage-native.mjs` stages sources and native libraries into the gitignored `ios/vendor` and
+`android/vendor` directories. Use `--bundle` for signed native release artifacts, `--platform` to select
+one platform, and `--sources-only` for compilation checks. The `prepack` check refuses source-only
+staging, modified or unlisted vendor files, and publishing from tree mode.
 
 ## The bridge contract (keep all three sides in lockstep)
 
@@ -63,9 +55,8 @@ layer runs under plain Node. See `test/*.test.cjs`.
 ## Verify
 
 `npm install` then `npm test` (runs `tsc` to `lib/` and the `node --test` suite). `npm run typecheck`
-for types only. CI runs exactly this via `./sdk/react-native/.github/actions/ci`. The native halves are compiled by a consuming app's build, not in this package's CI
-(same shape as the other client SDKs: the native artifact is provided by the platform SDK, here the
-`hop-sdk-apple` Swift package and the `sh.hopme:hop` AAR). Keep the surface in sync with `sdk/apple`
+for types only. CI runs the package action and compiles the native halves through HopDemo. Keep the
+surface in sync with `sdk/apple`
 `Sources/Hop/Hop.swift` and `sdk/android` `src/main/kotlin/sh/hopme/Hop.kt`.
 
 ## Do not

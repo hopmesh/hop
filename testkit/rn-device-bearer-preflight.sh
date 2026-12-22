@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Capture the physical-device inventory and stop before any bearer proof if the React Native
-# consumer cannot build and install with the native Hop SDK plus BLE and LAN AARs.
+# consumer cannot build and install with the staged Hop native libraries and bearer sources.
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -10,7 +10,6 @@ OUT="${TK_RESULTS_DIR:-$HERE/results/rn-device-bearer-$RUN_ID}"
 PIXEL="${TK_RN_PIXEL:-34241FDH2004KR}"
 IPHONE="${TK_RN_IPHONE:-0280AC9F-551E-55DA-A969-62D4242A003C}"
 APP="$ROOT/apps/react-native/HopDemo"
-MAVEN="$ROOT/sdk/react-native/android/.hop-maven"
 APK="$APP/android/app/build/outputs/apk/debug/app-debug.apk"
 ADDRS="$HERE/addrs.env"
 mkdir -p "$OUT"
@@ -70,7 +69,7 @@ def evidence(pattern, body):
             found.append(line.strip())
     return found
 
-bootstrap = text("build-aar-dev.log")
+bootstrap = text("stage-native.log")
 consumer = text("assemble-debug.log")
 install = text("install.log")
 sha = text("apk-sha256.log").strip().split()
@@ -97,10 +96,10 @@ record = {
     },
     "build": {
         "bootstrap": {
-            "command": command("build-aar-dev.command"),
-            "exitCode": int(command("build-aar-dev.exit") or "0"),
-            "evidence": evidence(r"build-aar-dev: (sh\.hop|verified|published 3 artifacts)|Building (arm64-v8a|armeabi-v7a|x86|x86_64)", bootstrap),
-            "log": str((out / "build-aar-dev.log").relative_to(root)),
+            "command": command("stage-native.command"),
+            "exitCode": int(command("stage-native.exit") or "0"),
+            "evidence": evidence(r"staged android native artifacts|Building (arm64-v8a|armeabi-v7a|x86|x86_64)", bootstrap),
+            "log": str((out / "stage-native.log").relative_to(root)),
         },
         "consumer": {
             "command": command("assemble-debug.command"),
@@ -141,9 +140,9 @@ capture apple-devices xcrun devicectl list devices
 capture iphone-lock xcrun devicectl device info lockState --device "$IPHONE"
 printf '%s\n' "$?" > "$OUT/iphone-lock.exit"
 
-capture build-aar-dev mise exec -- bash "$ROOT/sdk/android/build-aar-dev.sh" --repository "$MAVEN"
+capture stage-native bash -lc "cd '$ROOT' && mise exec -- bash tools/build-aar.sh && node sdk/react-native/scripts/stage-native.mjs --platform android"
 build_rc=$?
-printf '%s\n' "$build_rc" > "$OUT/build-aar-dev.exit"
+printf '%s\n' "$build_rc" > "$OUT/stage-native.exit"
 if [[ "$build_rc" -ne 0 ]]; then
   reason="native Android artifact bootstrap failed; BLE and LAN device sends were not attempted"
   write_summary bootstrap blocked "$build_rc" "$reason"
@@ -163,7 +162,6 @@ export ANDROID_HOME="${ANDROID_HOME:-/opt/homebrew/share/android-commandlinetool
 export ANDROID_SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
 export JAVA_HOME="${JAVA_HOME:-/opt/homebrew/opt/openjdk@17}"
 export PATH="$JAVA_HOME/bin:$HOME/.cargo/bin:$PATH"
-export HOP_MAVEN_REPOSITORY="$MAVEN"
 capture assemble-debug bash -lc "cd '$APP' && ./android/gradlew -p android :app:assembleDebug --stacktrace --no-daemon"
 assemble_rc=$?
 printf '%s\n' "$assemble_rc" > "$OUT/assemble-debug.exit"

@@ -2,7 +2,7 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { createHash } = require('node:crypto');
 const { execFileSync, spawnSync } = require('node:child_process');
-const { mkdtempSync, mkdirSync, writeFileSync, rmSync } = require('node:fs');
+const { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { dirname, join, resolve } = require('node:path');
 
@@ -11,8 +11,15 @@ function fixture() {
   const dir = mkdtempSync(join(tmpdir(), 'hop-stage-test-'));
   const platforms = {};
   const entries = {
-    ios: ['ios/vendor/libhop.xcframework/ios-arm64/libhop.a', 'ios/vendor/libhop.xcframework/ios-arm64_x86_64-simulator/libhop.a', 'ios/vendor/libhop.xcframework/Info.plist'],
-    android: ['arm64-v8a', 'armeabi-v7a', 'x86', 'x86_64'].map(abi => `android/vendor/jniLibs/${abi}/libhop.so`),
+    ios: [
+      ...['ios-arm64', 'ios-arm64_x86_64-simulator'].flatMap(slice => ['libhop.a', 'Headers/hop.h', 'Headers/module.modulemap'].map(file => `ios/vendor/libhop.xcframework/${slice}/${file}`)),
+      ...['Info.plist', 'LICENSE.md', 'THIRD-PARTY-NOTICES.md'].map(file => `ios/vendor/libhop.xcframework/${file}`),
+      ...['Hop/Hop.swift', 'Hop/Runtime.swift', 'HopContract/Bearers.swift', 'HopBearerBle/BleBearer.swift', 'HopBearerLan/LanBearer.swift', 'HopBearerMeshtastic/MeshtasticBearer.swift'].map(file => `ios/vendor/Sources/${file}`),
+    ],
+    android: [
+      ...['arm64-v8a', 'armeabi-v7a', 'x86', 'x86_64'].map(abi => `android/vendor/jniLibs/${abi}/libhop.so`),
+      ...['Hop.kt', 'Bearers.kt', 'Transport.kt', 'bearers/ble/BleBearer.kt', 'bearers/lan/LanBearer.kt', 'bearers/meshtastic/MeshtasticBearer.kt'].map(file => `android/vendor/kotlin/sh/hopme/${file}`),
+    ],
   };
   for (const [name, paths] of Object.entries(entries)) {
     const files = {};
@@ -35,6 +42,18 @@ test('tree staging cannot be published', () => {
     const result = spawnSync(process.execPath, [script, '--check', dir], { env: { ...process.env, npm_command: 'publish' }, encoding: 'utf8' });
     assert.notEqual(result.status, 0);
     assert.match(result.stderr, /local tree, not a signed bundle/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+test('a claimed bundle without a signed manifest is rejected', () => {
+  const dir = fixture();
+  try {
+    const recordPath = join(dir, 'vendor.json');
+    const record = JSON.parse(readFileSync(recordPath, 'utf8'));
+    record.platforms.ios.mode = 'bundle';
+    writeFileSync(recordPath, JSON.stringify(record));
+    const result = spawnSync(process.execPath, [script, '--check', dir], { encoding: 'utf8' });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /native-artifacts\.json/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 test('unlisted vendor files and modified artifacts are rejected', () => {

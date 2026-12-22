@@ -743,8 +743,9 @@ jobs:
           xcodebuild -workspace HopDemo.xcworkspace -scheme HopDemo \
             -sdk iphonesimulator -configuration Debug \
             -derivedDataPath "$RUNNER_TEMP/hop-rn-ios-build" \
-            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
-          nm "$RUNNER_TEMP/hop-rn-ios-build/Build/Products/Debug-iphonesimulator/HopDemo.app/HopDemo" | grep -q '_hop_abi_version'
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO ENABLE_DEBUG_DYLIB=NO build
+          nm "$RUNNER_TEMP/hop-rn-ios-build/Build/Products/Debug-iphonesimulator/HopDemo.app/HopDemo" > "$RUNNER_TEMP/hop-rn-symbols.txt"
+          grep -q '_hop_abi_version' "$RUNNER_TEMP/hop-rn-symbols.txt"
 
       # apple-07: the pure-logic layers are unit-tested headlessly (no device). The Hop SDK wrapper
       # runs the BearerManager multiplexer + full HopRuntime deliver/ACK tests (core-ffi-09); the BLE
@@ -1987,10 +1988,8 @@ jobs:
       - uses: jwaldrip/stoop@v0 # moving major tag
         with:
           scope: react-native-sdk
-      # The cross-platform RN client SDK wraps sdk/apple + sdk/android through one native bridge. This
-      # job verifies JavaScript and builds the Android module against local AARs. The macOS apple job
-      # builds HopMesh.swift and HopMesh.m as a CocoaPods target against current Apple SDK sources and
-      # libhop.xcframework. This SDK is not mirrored or published, so these are its only CI gates.
+      # Verify JavaScript and compile the staged Android sources. The Apple job builds the host app
+      # against the staged Swift sources and XCFramework.
       - uses: ./sdk/react-native/.github/actions/ci
         with:
           pkg-dir: sdk/react-native
@@ -2015,10 +2014,8 @@ jobs:
           STOOP_FULL: "1"
         shell: stoop sh {0}
         run: node sdk/react-native/scripts/stage-native.mjs --platform android --sources-only
-      # CAND-DEPS-01 / CAND-DEPS-02: Compile the native Android consumer (:hop-mesh_react-native)
-      # against the local AARs, verifying Gradle evaluation, AAR resolution, and Kotlin 2.4.0
-      # metadata compatibility for HopMeshModule.kt.
-      - name: Build React Native Android native consumer (compile Kotlin against AARs)
+      # Compile the staged Kotlin sources using the host application's Kotlin version.
+      - name: Build React Native Android native consumer
         working-directory: apps/react-native/HopDemo/android
         shell: stoop sh {0}
         run: |

@@ -45,33 +45,22 @@ BushidoPhone remains passcode-locked and refuses DDI mounting and process launch
 From the repository root:
 
 ```sh
-sdk/android/build-aar-dev.sh --repository sdk/react-native/android/.hop-maven
+bash tools/build-aar.sh
+node sdk/react-native/scripts/stage-native.mjs --platform android
 cd apps/react-native/HopDemo
 npm ci
 export ANDROID_HOME=/opt/homebrew/share/android-commandlinetools
 export ANDROID_SDK_ROOT="$ANDROID_HOME"
 export JAVA_HOME=/opt/homebrew/opt/openjdk@17
 export PATH="$JAVA_HOME/bin:$HOME/.cargo/bin:$PATH"
-export HOP_MAVEN_REPOSITORY="$(cd ../../.. && pwd)/sdk/react-native/android/.hop-maven"
 ./android/gradlew -p android :app:assembleDebug --stacktrace --no-daemon
 sha256sum android/app/build/outputs/apk/debug/app-debug.apk
 adb -s 34241FDH2004KR install -r android/app/build/outputs/apk/debug/app-debug.apk
 ```
 
-The successful run produced:
-
-```text
-build-aar-dev: verified all 3 required artifacts (sh.hop:hop, bearer-ble, bearer-lan)
-> Task :hop-mesh_react-native:compileDebugKotlin
-> Task :app:processDebugMainManifest
-> Task :app:assembleDebug
-BUILD SUCCESSFUL
-c425580202753bd437ebe35f7a2d09ced91d8bbecee11a1c7d5b0fd3ffb0d0c0  android/app/build/outputs/apk/debug/app-debug.apk
-Performing Streamed Install
-Success
-package:/data/app/.../com.hopdemo-.../base.apk
-versionCode=1 minSdk=29 targetSdk=36
-```
+This stages libraries built from the checkout. For a release artifact, stage the signed native bundle
+instead with `node sdk/react-native/scripts/stage-native.mjs --bundle /path/to/native-bundle` before
+building the app.
 
 `testkit/rn-device-bearer-preflight.sh <run-id>` records this inventory, build, hash, and install as JSON, written into a results directory it creates under `testkit` at run time. It stops before claiming hardware delivery unless a later stage supplies a unique nonce, sender ACK, and receiver log.
 

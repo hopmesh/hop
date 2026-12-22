@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -31,7 +31,16 @@ if (!['both', 'ios', 'android'].includes(platform)) throw new Error('invalid pla
 if (release && !check) throw new Error('--release requires --check');
 if (bundle && (sourcesOnly || xcframework || jniLibs)) throw new Error('--bundle cannot be combined with other source options');
 const sha = () => execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim();
-const hash = p => createHash('sha256').update(readFileSync(p)).digest('hex');
+function hash(path) {
+  const digest = createHash('sha256');
+  const buffer = Buffer.allocUnsafe(1024 * 1024);
+  const fd = openSync(path, 'r');
+  try {
+    let bytes;
+    while ((bytes = readSync(fd, buffer, 0, buffer.length, null)) > 0) digest.update(buffer.subarray(0, bytes));
+  } finally { closeSync(fd); }
+  return digest.digest('hex');
+}
 const version = p => JSON.parse(readFileSync(join(p, 'package.json'), 'utf8')).version;
 function files(dir) {
   if (!existsSync(dir)) return [];
@@ -71,6 +80,7 @@ function verifySigned(dir, name, entry) {
     join(root, 'tools'), manifestPath, signature, join(root, 'tools/native-artifacts-public.pem')], { stdio: 'inherit' });
   const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
   if (manifest.source_sha !== entry.sourceSha) throw new Error(`${name} signed source SHA differs`);
+  if (manifest.version !== version(dir)) throw new Error(`${name} signed version differs from package`);
   const verifyMember = (target, suffix, path) => {
     const artifact = manifest.artifacts.find(a => a.target === target);
     const matches = artifact?.archive.files.filter(f => f.path === suffix || f.path.endsWith('/' + suffix)) || [];
@@ -136,12 +146,18 @@ function checkTree(dir) {
     if (entry.mode === 'bundle') verifySigned(dir, name, entry);
     if (release) verifySources(dir, name);
     if (name === 'ios') {
-      for (const part of ['ios-arm64', 'ios-arm64_x86_64-simulator']) requireFile(join(base, 'libhop.xcframework', part, 'libhop.a'));
-      requireFile(join(base, 'libhop.xcframework/Info.plist'));
-    } else for (const abi of Object.keys(targets)) requireFile(join(base, 'jniLibs', abi, 'libhop.so'));
+      for (const source of ['Hop/Hop.swift', 'Hop/Runtime.swift', 'HopContract/Bearers.swift', 'HopBearerBle/BleBearer.swift', 'HopBearerLan/LanBearer.swift', 'HopBearerMeshtastic/MeshtasticBearer.swift']) requireFile(join(base, 'Sources', source));
+      for (const part of ['ios-arm64', 'ios-arm64_x86_64-simulator']) {
+        for (const file of ['libhop.a', 'Headers/hop.h', 'Headers/module.modulemap']) requireFile(join(base, 'libhop.xcframework', part, file));
+      }
+      for (const file of ['Info.plist', 'LICENSE.md', 'THIRD-PARTY-NOTICES.md']) requireFile(join(base, 'libhop.xcframework', file));
+    } else {
+      for (const source of ['Hop.kt', 'Bearers.kt', 'Transport.kt', 'bearers/ble/BleBearer.kt', 'bearers/lan/LanBearer.kt', 'bearers/meshtastic/MeshtasticBearer.kt']) requireFile(join(base, 'kotlin/sh/hopme', source));
+      for (const abi of Object.keys(targets)) requireFile(join(base, 'jniLibs', abi, 'libhop.so'));
+    }
   }
   requireFile(join(dir, 'THIRD-PARTY-NOTICES.md'));
-  console.log('native staging verified');
+  console.error('native staging verified');
 }
 if (check) {
   checkTree(check);
@@ -205,7 +221,11 @@ if (check) {
       for (const p of files(dest)) hashes[relative(pkg, p).split(sep).join('/')] = hash(p);
       record.platforms[name] = { mode: sourcesOnly ? 'sources-only' : bundle ? 'bundle' : 'tree', sourceSha, files: hashes };
     }
-    copyFile(join(root, 'THIRD-PARTY-NOTICES.md'), join(pkg, 'THIRD-PARTY-NOTICES.md'));
+    if (bundle && selected.includes('ios')) {
+      copyFile(join(pkg, 'ios/vendor/libhop.xcframework/THIRD-PARTY-NOTICES.md'), join(pkg, 'THIRD-PARTY-NOTICES.md'));
+    } else if (!existsSync(join(pkg, 'THIRD-PARTY-NOTICES.md')) || selected.includes('ios')) {
+      copyFile(join(root, 'THIRD-PARTY-NOTICES.md'), join(pkg, 'THIRD-PARTY-NOTICES.md'));
+    }
     writeFileSync(recordPath, `${JSON.stringify(record, null, 2)}\n`);
     console.log(`staged ${selected.join(', ')} native ${sourcesOnly ? 'sources' : 'artifacts'}`);
   } finally { rmSync(temp, { recursive: true, force: true }); }
