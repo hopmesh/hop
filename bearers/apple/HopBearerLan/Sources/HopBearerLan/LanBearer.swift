@@ -477,6 +477,10 @@ public final class LanBearer: Bearer {
         lanQueue.async { [weak self] in self?.linksByLinkId[link]?.sendData(bytes) }
     }
 
+    public func close(_ link: LinkId) {
+        lanQueue.async { [weak self] in self?.allLinksByLinkId[link]?.close("core-down") }
+    }
+
     private func mint() -> LinkId { let id = nextLinkId; nextLinkId += 1; return id }
 
     @discardableResult

@@ -209,6 +209,9 @@ void hop_node_tick(const struct HopNode *node, uint64_t now_ms);
 // bad int can never be UB.
 void hop_link_up(const struct HopNode *node, uint64_t link, uint32_t role);
 
+// Whether this exact link has completed its handshake and remains up.
+bool hop_link_is_up(const struct HopNode *node, uint64_t link);
+
 // One frame of opaque bytes arrived on `link`.
 void hop_bytes_received(const struct HopNode *node,
                         uint64_t link,

@@ -6,7 +6,9 @@
 
 import CHop
 import Foundation
-import HopContract   // HopRole + the Bearer contract (pure Swift, no libhop)
+#if canImport(HopContract)
+import HopContract
+#endif
 
 /// A decrypted message delivered to this node.
 public struct HopMessage {
@@ -277,6 +279,7 @@ public final class HopNode {
         hop_link_up(raw, link, (role == .dialer ? HopLinkRole_Dialer : HopLinkRole_Acceptor).rawValue)
     }
     public func linkDown(_ link: UInt64) { hop_link_down(raw, link) }
+    public func isLinkUp(_ link: UInt64) -> Bool { hop_link_is_up(raw, link) }
 
     public func bytesReceived(_ link: UInt64, _ bytes: Data) {
         bytes.withUnsafeBytes { hop_bytes_received(raw, link, $0.bindMemory(to: UInt8.self).baseAddress, UInt($0.count)) }
