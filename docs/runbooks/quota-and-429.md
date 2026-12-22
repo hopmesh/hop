@@ -62,7 +62,9 @@ designed ceiling; escalate to that project rather than tuning the ceiling.
 
 ## Alerting
 
-With `TF_VAR_alert_email` unset (its current state), the "Relay Cloud Run 5xx/429"
-alert policy is not created, so 429/wake-churn is invisible until someone notices.
-Set `TF_VAR_alert_email` when the fleet is on so this pages you. See
+No alert policy counts 429 responses. With `ALERT_EMAIL` set, three policies exist: "Relay FAILED
+ops (handoff/spool/presence)", "Relay Cloud Run 5xx", and "Relay crash/restart loop". The 5xx
+policy counts class 5xx only, and a 429 is class 4xx. So 429/wake-churn emails nobody unless it
+also produces 5xx responses, `FAILED` log lines, or restarts. Read the request counts by response
+code in the Cloud Run console. With `ALERT_EMAIL` unset, no policy exists at all. See
 `hopmesh/platform/infra/observability.tf`.

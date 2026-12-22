@@ -15,7 +15,9 @@ A variable change does not itself trigger a deployment.
 - Confirm `MAX_INSTANCES_PER_REGION` and the configured relay identity version are appropriate.
   The workflow requires both and does not supply a default. Confirm the identity secret version
   exists before enabling the fleet.
-- Confirm the public status reporting required for the launch is available.
+- Open the public status page, `https://hopme.sh/status/`. It checks the relay from the browser
+  that opens it. While relays are off it must say `Something answered at the relay's address, but
+  it was not the relay.` That sentence shows the page can report a missing relay.
 
 `runtime-deploy.yml` forwards `ALERT_EMAIL` as `TF_VAR_alert_email`. A configured email creates
 the notification channel and three alert policies even while relays are off. The 5xx policy
@@ -31,11 +33,28 @@ the sink and exclusion are removed on disable.
    policies exist in Cloud Monitoring. A plan that creates the relay frontend and creates or
    lacks the alert channel or a policy is rejected. This prevents enabling listeners in the
    same apply that first provisions alerting.
-3. With the deployment queue empty, set `RELAYS_ENABLED=true` and land another change on `main`.
-   Monitor the runtime deployment through its saved plan, apply, revision readback, and public
-   probes. The deploy verifies the relay WebSocket upgrade and its accept header.
+3. Check that every runtime deploy run has finished. This must print `0`:
+   ```sh
+   gh run list --repo hopmesh/hop --workflow runtime-deploy.yml --limit 20 --json status \
+     --jq '[.[] | select(.status != "completed")] | length'
+   ```
+   A run that already exists when the variable changes can still deploy with the old value, so
+   wait for `0` before changing it. Then set `RELAYS_ENABLED=true` and land another change on
+   `main`. The deploy job prints the value it used as `RELAYS_ENABLED` in its environment. Read
+   it there before treating a run as the one that enabled relays:
+   ```sh
+   gh run view <run-id> --repo hopmesh/hop --log | grep -m1 'RELAYS_ENABLED: '
+   ```
+   Monitor that runtime deployment through its saved plan, apply, revision readback, and public
+   probes. With relays on, the deploy waits up to ten minutes for
+   `https://relay.hopme.sh/healthz` to answer 200 with the header `X-Hop-Service: hop-relayd`,
+   then verifies the relay WebSocket upgrade and its accept header. The header is what tells the
+   relay apart: while the relay backend is not live, the load balancer sends that host to
+   `hop-example`, which also answers `/healthz` with 200 and completes a WebSocket upgrade.
 4. Check the channel and policies again, and exercise a message exchange between two nodes.
-   Confirm `delivered=true` and `forwardHops=2`.
+   Confirm `delivered=true` and `forwardHops=2`. That exchange is the proof that the relay
+   carries messages. The deploy probe and the status page show only that the relay answers.
+5. Reload `https://hopme.sh/status/`. It must say `The relay answered at <time>.`
 
 Two copies of `relaymac` on one Mac are enough for that exchange; no handset is needed. From the
 repository root, build the Apple frameworks from the current core as the CI Apple job does, build
@@ -85,4 +104,8 @@ deploy and its revision readback. The relay services, regional backends, NEGs, a
 chain are removed, while the off-state listener resumes serving the other applications. The shared
 addresses, certificates, DNS, and relay log bucket remain. If the listener swap fails because an
 address is in use, re-run the failed job. Verify the off-state listener and application endpoints;
-a plain HTTP HEAD request is not evidence that a WebSocket upgrade is unavailable.
+a plain HTTP HEAD request is not evidence that a WebSocket upgrade is unavailable. With relays off,
+`https://relay.hopme.sh/healthz` still answers 200 and a WebSocket upgrade there still completes,
+both from `hop-example`. The missing `X-Hop-Service: hop-relayd` header is the evidence that the
+relay is gone, and the status page says `Something answered at the relay's address, but it was not
+the relay.`
