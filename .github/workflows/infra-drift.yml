@@ -137,7 +137,7 @@ jobs:
         run: |
           set -uo pipefail
           set +e
-          tofu plan -input=false -no-color -detailed-exitcode -lock=false -out=drift.tfplan \
+          tofu plan -input=false -no-color -json -detailed-exitcode -lock=false -out=drift.tfplan \
             >"$RUNNER_TEMP/runtime-drift.log" 2>&1
           rc=$?
           set -e
@@ -162,6 +162,46 @@ jobs:
               exit 1
               ;;
             *)
+              python3 - "$RUNNER_TEMP/runtime-drift.log" <<'PY'
+          import json, re, sys
+
+          emitted = False
+          with open(sys.argv[1], encoding="utf-8", errors="replace") as log:
+              for line in log:
+                  try:
+                      event = json.loads(line)
+                  except (ValueError, RecursionError):
+                      continue
+                  if not isinstance(event, dict) or event.get("type") != "diagnostic":
+                      continue
+                  diagnostic = event.get("diagnostic")
+                  if not isinstance(diagnostic, dict) or diagnostic.get("severity") != "error":
+                      continue
+                  address = diagnostic.get("address")
+                  if not isinstance(address, str) or len(address) > 200 or not re.fullmatch(r'[A-Za-z0-9_.\[\]"-]+', address):
+                      address = "(none)"
+                  text = " ".join(value for value in (diagnostic.get("summary"), diagnostic.get("detail")) if isinstance(value, str))
+                  http_match = re.search(r'\bError\s+([45][0-9]{2})\b', text, re.IGNORECASE)
+                  permission_match = re.search(r"\bPermission '([a-z][A-Za-z]*(?:\.[A-Za-z]+){1,3})' denied\b", text, re.IGNORECASE)
+                  http = http_match.group(1) if http_match else "-"
+                  permission = permission_match.group(1) if permission_match and re.fullmatch(r'[a-z][A-Za-z]*(?:\.[A-Za-z]+){1,3}', permission_match.group(1)) else "-"
+                  if permission != "-" or re.search(r'\b(?:403|PERMISSION_DENIED)\b', text, re.IGNORECASE):
+                      category = "permission"
+                  elif re.search(r'\b(?:404|NOT_FOUND)\b', text, re.IGNORECASE):
+                      category = "not_found"
+                  elif re.search(r'\b(?:429|RESOURCE_EXHAUSTED)\b', text, re.IGNORECASE):
+                      category = "quota"
+                  elif re.search(r'\b(?:401|UNAUTHENTICATED)\b|(?:token|credential).{0,80}(?:invalid|expired|missing|failed|failure)|(?:invalid|expired|missing).{0,80}(?:token|credential)', text, re.IGNORECASE):
+                      category = "auth"
+                  elif re.search(r'\b(?:unsupported argument|invalid (?:value for )?(?:variable|configuration)|variable validation|validation failed)\b', text, re.IGNORECASE):
+                      category = "invalid_config"
+                  else:
+                      category = "other"
+                  print(f"drift plan error: address={address} class={category} http={http} permission={permission}")
+                  emitted = True
+          if not emitted:
+              print("drift plan error: address=(none) class=other http=- permission=-")
+          PY
               echo "::error::runtime infrastructure drift check failed; detailed output withheld"
               exit "$rc"
               ;;
