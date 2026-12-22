@@ -110,7 +110,7 @@ internal class AndroidMeshtasticRadio(private val context: Context) : Meshtastic
         }
     }
 
-    private fun beginScan() = safe {
+    private fun beginScan(): Unit = safe {
         if (scanning || gatt != null || (scanFuture == null && (!running || trustedAddress == null))) return@safe
         val scanner = adapter?.bluetoothLeScanner
         if (scanner == null) {
@@ -126,12 +126,12 @@ internal class AndroidMeshtasticRadio(private val context: Context) : Meshtastic
         scanning = true
     }
 
-    private fun stopScan() = safe {
+    private fun stopScan(): Unit = safe {
         if (scanning) adapter?.bluetoothLeScanner?.stopScan(scanCallback)
         scanning = false
     }
 
-    private fun disconnect(report: Boolean) = safe {
+    private fun disconnect(report: Boolean): Unit = safe {
         val old = gatt
         gatt = null
         session?.close(); session = null
@@ -152,7 +152,7 @@ internal class AndroidMeshtasticRadio(private val context: Context) : Meshtastic
         handler.postDelayed({ if (token == generation) beginScan() }, delay)
     }
 
-    private val scanCallback = object : ScanCallback() {
+    private val scanCallback: ScanCallback = object : ScanCallback() {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
             handler.post { safe {
                 val device = result.device
@@ -194,7 +194,7 @@ internal class AndroidMeshtasticRadio(private val context: Context) : Meshtastic
         onConnect?.invoke()
     }
 
-    private val gattCallback = object : BluetoothGattCallback() {
+    private val gattCallback: BluetoothGattCallback = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) { handler.post { safe {
             if (g !== gatt) return@safe
             if (status != BluetoothGatt.GATT_SUCCESS || newState == BluetoothProfile.STATE_DISCONNECTED) { retry(); return@safe }
