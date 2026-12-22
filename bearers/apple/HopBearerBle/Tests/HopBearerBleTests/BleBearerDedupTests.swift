@@ -221,6 +221,40 @@ final class BleBearerDedupTests: XCTestCase {
         XCTAssertEqual(link.sent.count, 1)
     }
 
+    func testSingleCloseRunsOnBleRunLoop() {
+        let (b, _) = makeBearer(myId: nodeId(0x02))
+        let first = FakeLink(1, peer: nodeId(0x01), isDialer: true)
+        let second = FakeLink(2, peer: nodeId(0x03), isDialer: false)
+        b.onUp(first); b.onUp(second)
+        let submitted = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async { b.close(1); submitted.signal() }
+        XCTAssertEqual(submitted.wait(timeout: .now() + 2), .success)
+        XCTAssertNil(first.closedWhy, "closing must be scheduled on the BLE run loop")
+        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(first.closedWhy, "core-down")
+        XCTAssertNil(second.closedWhy)
+    }
+
+    func testLateAuthenticationCannotReduceAdmissionCount() {
+        let (b, _) = makeBearer(myId: nodeId(0x02))
+        let old = FakeLink(1, peer: nil, isDialer: true)
+        b.adopt(old)
+        b.onClose(old)
+        b.authenticated(1)
+        for id in 2..<(2 + BLE_MAX_PREAUTH_LINKS) {
+            b.adopt(FakeLink(LinkId(id), peer: nil, isDialer: true))
+        }
+        let rejected = FakeLink(100, peer: nil, isDialer: true)
+        b.adopt(rejected)
+        XCTAssertEqual(rejected.closedWhy, "preauth-limit")
+        XCTAssertEqual(b.debugTrackedLinkCount, BLE_MAX_PREAUTH_LINKS)
+        b.authenticated(2)
+        let accepted = FakeLink(101, peer: nil, isDialer: true)
+        b.adopt(accepted)
+        XCTAssertNil(accepted.closedWhy)
+        XCTAssertEqual(b.debugTrackedLinkCount, BLE_MAX_PREAUTH_LINKS + 1)
+    }
+
     func testCloseAllLinksClosesEverySurvivor() {
         let (b, _) = makeBearer(myId: nodeId(0x02))
         let l1 = FakeLink(1, peer: nodeId(0x01), isDialer: true)
