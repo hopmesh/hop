@@ -52,22 +52,30 @@ rejected("auto_export write direction", workflow.replace("SYNC_DIRECTION=export 
 rejected("auto_export skips preflight", workflow.replace("python3 tools/copybara/auto-export-plan.py", "true", 1))
 rejected("auto_export broad token", workflow.replace("repositories: ${{ steps.plan.outputs.repos }}", "repositories: hop", 1))
 
-sync_back = (root / "sdk/go/.github/workflows/sync-back.yml").read_text()
-guard.check_sync_back_text(sync_back, "hop-sdk-go")
+# Mirror-side pull_request_target sync-back is retired. The canonical dispatch path remains guarded
+# by the import assertions above.
+for name, entry in components.items():
+    assert not (root / entry["prefix"] / ".github/workflows/sync-back.yml").exists(), name
 
-
-def rejected_sync_back(name, changed):
+# Reintroducing the retired privileged trigger must be rejected.
+import tempfile
+with tempfile.TemporaryDirectory() as temporary:
+    fixture = Path(temporary)
+    for relative in (".github/workflows/sync-components.yml", "tools/copybara/components.json",
+                     "tools/copybara/auto-export-plan.py"):
+        target = fixture / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes((root / relative).read_bytes())
+    guard.check(fixture)
+    retired = fixture / components["hop-sdk-go"]["prefix"] / ".github/workflows/sync-back.yml"
+    retired.parent.mkdir(parents=True)
+    retired.write_text("on: pull_request_target\n")
     try:
-        guard.check_sync_back_text(changed, "hop-sdk-go")
-    except guard.SyncAuthorityError:
-        return
-    raise AssertionError(f"sync-back authority guard accepted: {name}")
-
-
-rejected_sync_back("repository secret fallback", sync_back.replace("      name: component-sync\n", "", 1))
-rejected_sync_back("canonical repository drift", sync_back.replace("repositories: hop", "repositories: fork"))
-rejected_sync_back("mirror code checkout", sync_back.replace("    steps:\n", "    steps:\n      - uses: actions/checkout@" + "0" * 40 + " # v4\n", 1))
-rejected_sync_back("component drift", sync_back.replace("component=hop-sdk-go", "component=hop-sdk-apple"))
+        guard.check(fixture)
+    except guard.SyncAuthorityError as error:
+        assert "retired sync-back workflow returned" in str(error)
+    else:
+        raise AssertionError("guard accepted a restored sync-back workflow")
 
 print("sync authority guard tests passed")
 PY

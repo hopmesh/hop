@@ -211,7 +211,7 @@ step "abi-manifest generator self-test" bash tools/codegen/generate-abi-manifest
 step "abi-signatures verifier self-test" bash tools/codegen/verify-abi-signatures.test.sh
 step "abi-version guard"              bash tools/codegen/check-abi-version.sh
 # Only the self-test: the live pin check downloads the pinned xcframework, and a pre-push script that
-# reaches the network gets switched off. apple-pin-guard.yml runs the live half.
+# reaches the network gets switched off. The release rail checks the stamped pair.
 step "apple-pin guard self-test"      bash tools/apple-pin-guard.test.sh
 step "required-checks guard"          bash tools/check-required-checks.sh
 step "repo-integrity guard"           bash tools/repo-integrity-guard.sh

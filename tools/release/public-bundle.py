@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+"""Download and verify the public canonical release bundle for an authorized tag."""
+import argparse
+import importlib.util
+import json
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+SHA = re.compile(r"^[0-9a-f]{40}$")
+TAG = re.compile(r"^v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$")
+
+
+class PublicBundleError(RuntimeError):
+    pass
+
+
+def command(*args):
+    result = subprocess.run(args, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+    if result.returncode:
+        raise PublicBundleError(f"{args[0]} failed: {result.stderr.decode('utf-8', 'replace').strip()}")
+    return result.stdout
+
+
+def release_metadata(tag, attempts=12, delay=5):
+    path = f"/repos/hopmesh/hop/releases/tags/{tag}"
+    for index in range(attempts):
+        result = subprocess.run(["gh", "api", path], cwd=ROOT, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, check=False)
+        if result.returncode == 0:
+            value = json.loads(result.stdout)
+            if value.get("tag_name") != tag or value.get("draft") is not False or value.get("prerelease") is not False:
+                raise PublicBundleError("canonical release identity is wrong or not public")
+            return value
+        error = result.stderr.decode("utf-8", "replace")
+        if "HTTP 404" not in error:
+            raise PublicBundleError(f"canonical release lookup failed: {error.strip()}")
+        if index + 1 < attempts:
+            print(f"canonical release {tag} is not public yet", file=sys.stderr)
+            time.sleep(delay)
+    raise PublicBundleError(f"canonical release {tag} is not public after {attempts} checks")
+
+
+def expected_names():
+    spec = importlib.util.spec_from_file_location("native_artifacts", ROOT / "tools/native-artifacts.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return set(module.NATIVE_TARGET_FILENAMES.values()) | {
+        "native-artifacts.json", "native-artifacts.json.sig", "native-artifacts.provenance.sigstore.json"
+    }
+
+
+def validate_assets(release):
+    assets = release.get("assets")
+    if not isinstance(assets, list):
+        raise PublicBundleError("canonical release asset list is malformed")
+    names = [asset.get("name") for asset in assets if isinstance(asset, dict)]
+    if len(names) != len(assets) or len(set(names)) != len(names) or set(names) != expected_names():
+        raise PublicBundleError("canonical release asset inventory differs from the signed bundle")
+    if any(asset.get("state") != "uploaded" for asset in assets):
+        raise PublicBundleError("canonical release contains an incomplete asset")
+
+
+def download(tag, source, output):
+    release = release_metadata(tag)
+    validate_assets(release)
+    if output.exists():
+        raise PublicBundleError("output path already exists")
+    output.mkdir(parents=True)
+    success = False
+    try:
+        command("gh", "release", "download", tag, "--repo", "hopmesh/hop", "--dir", str(output))
+        manifest = json.loads((output / "native-artifacts.json").read_text(encoding="utf-8"))
+        run_id = manifest["builder"]["run_id"]
+        attempt = manifest["builder"]["run_attempt"]
+        if type(run_id) is not int or run_id < 1 or type(attempt) is not int or attempt < 1:
+            raise PublicBundleError("signed manifest run identity is invalid")
+        command(sys.executable, str(ROOT / "tools/native-artifacts.py"), "verify-provenance",
+                "--manifest", str(output / "native-artifacts.json"),
+                "--signature", str(output / "native-artifacts.json.sig"),
+                "--public-key", str(ROOT / "tools/native-artifacts-public.pem"),
+                "--directory", str(output), "--provenance-bundle",
+                str(output / "native-artifacts.provenance.sigstore.json"), "--source-sha", source,
+                "--tag", tag, "--run-id", str(run_id), "--run-attempt", str(attempt))
+        success = True
+    finally:
+        if not success:
+            shutil.rmtree(output)
+    print(f"public release verified: {tag} source={source} run={run_id}/{attempt}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--tag", required=True)
+    parser.add_argument("--source-sha", required=True)
+    parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args()
+    if not TAG.fullmatch(args.tag) or not SHA.fullmatch(args.source_sha):
+        parser.error("tag or source SHA is invalid")
+    if args.dry_run:
+        print(f"would verify public release {args.tag} for {args.source_sha}")
+        return
+    download(args.tag, args.source_sha, args.output)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (PublicBundleError, OSError, ValueError, KeyError) as error:
+        raise SystemExit(f"public bundle rejected: {error}") from error

@@ -31,9 +31,19 @@ by the ratchet, and delivery is durable and store-and-forward. **Zero gems**, `F
 gem install hop-endpoint
 ```
 
-You also need `libhop`, the Rust protocol core, as a prebuilt binary or a local build, pointed to with
-`HOP_LIBDIR`. It is a sibling crate in the Hop monorepo and is not separately published. Ruby 3.0+
-(`Fiddle`, `OpenSSL`, `Socket`, `Net::HTTP`, `JSON` are all stdlib).
+Install the matching `libhop` native library from the [Hop release](https://github.com/hopmesh/hop/releases).
+For example, on x86-64 Linux, replace `X.Y.Z` with the package version:
+
+```sh
+VERSION=X.Y.Z
+mkdir -p hop-native
+gh release download "v$VERSION" --repo hopmesh/hop \
+  --pattern 'libhop-x86_64-unknown-linux-gnu.tar.gz' --dir hop-native
+tar -xzf hop-native/libhop-x86_64-unknown-linux-gnu.tar.gz -C hop-native
+export HOP_LIBDIR="$PWD/hop-native/lib"
+```
+
+Choose the archive for your platform and architecture when using another target. Ruby 3.0+ is required.
 
 ## Quick start
 

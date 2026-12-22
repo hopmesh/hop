@@ -19,6 +19,28 @@ spec = importlib.util.spec_from_file_location(
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
 
+# The legacy audit remains tested against a fixture, not the retired real mirror workflows.
+import tempfile
+fixture = tempfile.TemporaryDirectory()
+root = Path(fixture.name)
+components_fixture = {
+    "hop-sdk-go": {"prefix": "sdk/go"},
+    "hop-sdk-crystal": {"prefix": "sdk/crystal"},
+    "hop-sdk-apple": {"prefix": "sdk/apple"},
+}
+mapping = root / "tools/copybara/components.json"
+mapping.parent.mkdir(parents=True)
+mapping.write_text(json.dumps(components_fixture))
+for entry in components_fixture.values():
+    workflow = root / entry["prefix"] / ".github/workflows/release.yml"
+    workflow.parent.mkdir(parents=True)
+    workflow.write_text(
+        "jobs:\n  publish:\n    environment: release\n    steps:\n"
+        "      - run: echo ok\n        env:\n"
+        "          APP_ID: ${{ secrets.HOP_SOURCE_APP_ID }}\n"
+        "          APP_KEY: ${{ secrets.HOP_SOURCE_APP_PRIVATE_KEY }}\n"
+    )
+
 # --- it must find every publishing component and the secrets each one references ------------------
 reqs = mod.workflow_requirements(root)
 components = json.loads((root / "tools/copybara/components.json").read_text())
@@ -141,35 +163,9 @@ try:
     assert len(broken) == 0, f"audit must pass when all secrets are seeded, got {broken}"
 finally:
     mod.gh_json = original
-# Verify workflow wrapper declared-disarmed pattern (INFRA-020)
+# The mirror-side release audit workflow is retired with the mirror release workflows.
 import subprocess, tempfile
-workflow = root / ".github/workflows/branch-protection-audit.yml"
 import re
-text = workflow.read_text(encoding="utf-8")
-match = re.search(r"mirror-secrets:.*?steps:.*?run: \|\n(.*?)(?=^\s+[A-Za-z0-9_-]+:|\Z)", text, re.S)
-assert match, "mirror-secrets step not found"
-step = "\n".join(line[10:] for line in match.group(1).splitlines())
-
-# Case 1: unprovisioned declared in manifest -> warns as declared-disarmed, exits 0
-res = subprocess.run(["bash", "-c", step], cwd=str(root), capture_output=True, text=True)
-assert res.returncode == 0, f"mirror-secrets step must exit 0 when declared unprovisioned, got {res.returncode}: {res.stderr}"
-assert "mirror-secret audit declared-disarmed" in res.stdout or "mirror-secret audit declared-disarmed" in res.stderr
-
-# Case 2: manifest claims provisioned: true but secret is empty -> fails closed with exit 1
-step_armed = step.replace("tools/workflow-secrets.json", "$ARMED_MANIFEST")
-with tempfile.NamedTemporaryFile("w", suffix=".json") as tf:
-    manifest = json.loads((root / "tools/workflow-secrets.json").read_text())
-    manifest["secrets"]["MIRROR_SECRET_AUDIT_TOKEN"]["provisioned"] = True
-    json.dump(manifest, tf)
-    tf.flush()
-    res_armed = subprocess.run(
-        ["bash", "-c", f"ARMED_MANIFEST={tf.name} {step_armed}"],
-        cwd=str(root),
-        capture_output=True,
-        text=True,
-    )
-    assert res_armed.returncode != 0, f"mirror-secrets step must fail when armed but unseeded, got {res_armed.returncode}"
-    assert "mirror-secret audit is armed but unseeded" in res_armed.stdout or "mirror-secret audit is armed but unseeded" in res_armed.stderr
 
 # --- mirror protection tests (INFRA-019) -----------------------------------------------------------
 def fake_prot_unprotected(path):

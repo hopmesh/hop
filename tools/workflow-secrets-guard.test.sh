@@ -298,23 +298,15 @@ def presence(label, environ, scopes, expect_error):
     assert not expect_error, f"{label}: guard accepted it"
 
 
-# Only the two repository-scoped audit credentials remain in this scope. The broad organization PAT
-# is retired; workflow tokens now come from the protected component-sync App credentials.
+# Only the branch protection audit credential remains in this scope.
 live = {
     "BRANCH_PROTECTION_TOKEN": "false",
-    "MIRROR_SECRET_AUDIT_TOKEN": "false",
 }
 presence("repository and organization inventory", live, ["organization", "repository"], None)
 # A provisioned:false to-do that has since been satisfied must force the manifest to be updated.
 presence(
     "provisioned:false name that is now set",
     {**live, "BRANCH_PROTECTION_TOKEN": "true"},
-    ["organization", "repository"],
-    "clear provisioned:false",
-)
-presence(
-    "provisioned:false mirror secret that is now set",
-    {**live, "MIRROR_SECRET_AUDIT_TOKEN": "true"},
     ["organization", "repository"],
     "clear provisioned:false",
 )

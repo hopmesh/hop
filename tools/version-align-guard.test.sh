@@ -92,6 +92,67 @@ expect "$TMP/android_dep_drift" fail "android_sdk_dep_names_a_version_the_sdk_do
 lay_down_android "$TMP/android_dep_absent" "0.2.4" "" "0.2.0"
 expect "$TMP/android_dep_absent" fail "android_sdk_dep_missing_entirely"
 
+# Exact mode exercises the real writer's complete inventory in a disposable fixture.
+python3 - "$HERE/.." "$TMP/exact_ok" <<'PY'
+import importlib.util, shutil, sys
+from pathlib import Path
+root, fixture = map(Path, sys.argv[1:])
+spec = importlib.util.spec_from_file_location("writer", root / "tools/release/set-version.py")
+writer = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(writer)
+files = list(writer.TARGETS) + list(writer.LOCKS) + [
+    "sdk/go/cmd/hop-install/main.go", "sdk/node/package-lock.json",
+    "sdk/react-native/package-lock.json", "tools/release/set-version.py",
+    "tools/version-align-guard.sh",
+]
+for name in files:
+    destination = fixture / name
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(root / name, destination)
+for path, value in writer.replacements(fixture, "0.2.0").items():
+    path.write_text(value)
+PY
+if bash "$TMP/exact_ok/tools/version-align-guard.sh" --exact >/dev/null 2>&1; then
+  pass=$((pass + 1)); echo "ok   [exact_match]: guard passed"
+else
+  fail=$((fail + 1)); echo "FAIL [exact_match]: guard rejected aligned versions"
+fi
+cp "$TMP/exact_ok/sdk/node/package-lock.json" "$TMP/node-lock"
+perl -pe 'if (!$done && s/"version": "0.2.0"/"version": "0.2.1"/) { $done = 1 }' "$TMP/node-lock" > "$TMP/exact_ok/sdk/node/package-lock.json"
+if bash "$TMP/exact_ok/tools/version-align-guard.sh" --exact >/dev/null 2>&1; then
+  fail=$((fail + 1)); echo "FAIL [npm_lock_drift]: guard accepted patch drift"
+else
+  pass=$((pass + 1)); echo "ok   [npm_lock_drift]: guard rejected patch drift"
+fi
+cp "$TMP/node-lock" "$TMP/exact_ok/sdk/node/package-lock.json"
+cp "$TMP/exact_ok/Cargo.toml" "$TMP/cargo-manifest"
+sed 's/hop-core = { path = "core\/hop-core", version = "0.2.0"/hop-core = { path = "core\/hop-core", version = "0.2.1"/' "$TMP/cargo-manifest" > "$TMP/exact_ok/Cargo.toml"
+if bash "$TMP/exact_ok/tools/version-align-guard.sh" --exact >/dev/null 2>&1; then
+  fail=$((fail + 1)); echo "FAIL [cargo_dependency_drift]: guard accepted patch drift"
+else
+  pass=$((pass + 1)); echo "ok   [cargo_dependency_drift]: guard rejected patch drift"
+fi
+cp "$TMP/cargo-manifest" "$TMP/exact_ok/Cargo.toml"
+cp "$TMP/exact_ok/Cargo.lock" "$TMP/cargo-lock"
+perl -0777 -pe 's/^\[\[package\]\]\nname = "hop-core"\n.*?(?=^\[\[package\]\]|\z)//ms' "$TMP/cargo-lock" > "$TMP/exact_ok/Cargo.lock"
+if bash "$TMP/exact_ok/tools/version-align-guard.sh" --exact >/dev/null 2>&1; then
+  fail=$((fail + 1)); echo "FAIL [missing_lock_record]: guard accepted missing local package"
+else
+  pass=$((pass + 1)); echo "ok   [missing_lock_record]: guard rejected missing local package"
+fi
+cp "$TMP/cargo-lock" "$TMP/exact_ok/Cargo.lock"
+rm "$TMP/exact_ok/sdk/node/package.json"
+if bash "$TMP/exact_ok/tools/version-align-guard.sh" --exact >/dev/null 2>&1; then
+  fail=$((fail + 1)); echo "FAIL [missing_manifest]: guard accepted missing declaration"
+else
+  pass=$((pass + 1)); echo "ok   [missing_manifest]: guard rejected missing declaration"
+fi
+if bash "$TMP/exact_ok/tools/version-align-guard.sh" --unknown >/dev/null 2>&1; then
+  fail=$((fail + 1)); echo "FAIL [invalid_mode]: guard accepted an unknown option"
+else
+  pass=$((pass + 1)); echo "ok   [invalid_mode]: guard rejected an unknown option"
+fi
+
 echo
 if [ "$fail" -eq 0 ]; then
   echo "version-align-guard.test: all $pass cases passed"

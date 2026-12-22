@@ -6,10 +6,20 @@
 # advertising an older contract. This guard fails CI if any SDK's DECLARED version drifts in major or
 # minor from the anchor.
 #
-# Packages with no in-tree version (Swift/SPM, Android, anything consumed purely by git tag) are
-# versioned by their release TAG; the per-repo release workflow checks that tag against this same anchor
-# at publish time, so there is nothing to read here for them.
+# Packages with no in-tree version, such as SwiftPM and Go, are versioned by the release tag.
+# Use --exact to require all declared versions to match the complete workspace version.
 set -uo pipefail
+exact=false
+case "${1:-}" in
+  "") ;;
+  --exact) exact=true ;;
+  --dry-run) ;;
+  *) echo "usage: $0 [--exact|--dry-run]" >&2; exit 2 ;;
+esac
+if [ "$#" -gt 1 ]; then
+  echo "usage: $0 [--exact|--dry-run]" >&2
+  exit 2
+fi
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT" || exit 1
 
@@ -28,18 +38,44 @@ if [ -z "$anchor" ]; then
 fi
 anchor_mm="${anchor%.*}"
 
+# Exact mode uses the writer's own inventory, including every dependency pin and lock record. A
+# missing or malformed declaration is an error, not a tag-versioned package.
+if $exact; then
+  python3 - "$ROOT" "$anchor" <<'PY' || exit 1
+import importlib.util
+import sys
+from pathlib import Path
+root, version = Path(sys.argv[1]), sys.argv[2]
+spec = importlib.util.spec_from_file_location("set_version", root / "tools/release/set-version.py")
+writer = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(writer)
+try:
+    desired = writer.replacements(root, version)
+    drift = [str(path.relative_to(root)) for path, value in desired.items()
+             if path.read_text(encoding="utf-8") != value]
+    if drift:
+        raise ValueError("version drift: " + ", ".join(drift))
+except (OSError, ValueError) as error:
+    raise SystemExit(f"version-align-guard: FAIL {error}") from error
+PY
+fi
+
 fail=0
 check() {  # LABEL VERSION
   local label="$1" v="$2"
   [ -z "$v" ] && return 0   # no in-tree version -> tag-versioned, checked by the release workflow
   local mm="${v%.*}"
-  if [ "$mm" != "$anchor_mm" ]; then
+  if $exact && [ "$v" != "$anchor" ]; then
+    echo "version-align-guard: DRIFT $label is $v (anchor is $anchor)" >&2
+    fail=1
+  elif [ "$mm" != "$anchor_mm" ]; then
     echo "version-align-guard: DRIFT $label is $v (major.minor $mm, anchor is $anchor_mm) - a major/minor bump must move every package together" >&2
     fail=1
   fi
 }
 
 check "sdk/node (package.json)"     "$(ver_in sdk/node/package.json '"version"')"
+check "sdk/react-native (package.json)" "$(ver_in sdk/react-native/package.json '"version"')"
 check "sdk/python (pyproject.toml)" "$(ver_in sdk/python/pyproject.toml '^version *=')"
 check "sdk/ruby (gemspec)"          "$(ver_in sdk/ruby/hop-endpoint.gemspec 'spec\.version')"
 check "sdk/crystal (shard.yml)"     "$(ver_in sdk/crystal/shard.yml '^version:')"
@@ -66,6 +102,8 @@ check "copybara mirror preamble (copy.bara.sky)" "$(ver_in tools/copybara/copy.b
 # workspace version on the same protocol line as the package and Rust mirrors.
 check "copybara Elixir native workspace (elixir-native-Cargo.toml)" \
   "$(ver_in tools/copybara/elixir-native-Cargo.toml '^version = ')"
+check "sdk/elixir native package (Cargo.toml)" \
+  "$(ver_in sdk/elixir/native/hop_endpoint/Cargo.toml '^version = ')"
 
 check "bearers/android (build.gradle.kts)" "$(ver_in bearers/android/build.gradle.kts '^version *=')"
 
@@ -88,7 +126,11 @@ if [ -n "$sdk_android" ] && [ -z "$bearer_sdk_dep" ]; then
 fi
 
 if [ "$fail" -ne 0 ]; then
-  echo "version-align-guard: FAIL (a package's major.minor drifted from the anchor $anchor_mm)" >&2
+  echo "version-align-guard: FAIL (a declared version drifted from the anchor $anchor)" >&2
   exit 1
 fi
-echo "version-align-guard: OK (every declared SDK version tracks the anchor major.minor $anchor_mm; patch may differ)"
+if $exact; then
+  echo "version-align-guard: OK (every declared version matches $anchor)"
+else
+  echo "version-align-guard: OK (every declared SDK version tracks the anchor major.minor $anchor_mm; patch may differ)"
+fi

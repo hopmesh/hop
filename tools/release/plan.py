@@ -1,21 +1,5 @@
 #!/usr/bin/env python3
-"""Resolve the release version of every mirrored component that publishes.
-
-A component releases when its PUBLIC mirror gets a `vX.Y.Z` tag: that tag is what fires the mirror's
-own `.github/workflows/release.yml`, which publishes to npm / PyPI / RubyGems / crates / Hex / SwiftPM
-via OIDC trusted publishing. Nothing in the monorepo created those tags, so no mirror had ever been
-tagged or released.
-
-The tag must equal the component's OWN declared version, because every mirror release workflow asserts
-exactly that (`test "${GITHUB_REF_NAME#v}" = <manifest version>`) and fails the release otherwise. So
-the version is read from each component's real manifest here, per ecosystem, rather than assuming one
-version across the fleet. tools/version-align-guard.sh already keeps those manifests within
-major/minor of the Rust workspace anchor while allowing patch drift, and this respects that drift.
-
-Components whose ecosystem carries no in-repo version (SwiftPM and Go are tag-driven; the Android and
-embedded SDKs publish artifacts rather than a versioned manifest) fall back to the workspace anchor,
-which is the version their release workflows treat as authoritative.
-"""
+"""Resolve the declared release version of every configured mirror."""
 
 import json
 import os
@@ -137,9 +121,6 @@ def plan(root):
     entries = []
     for name, entry in sorted(components.items()):
         prefix = entry["prefix"]
-        # Only components that actually publish. The rest are mirrored but never tagged.
-        if not (root / prefix / ".github/workflows/release.yml").is_file():
-            continue
         version, source = resolve_version(prefix, root)
         if not SEMVER.match(version):
             raise PlanError(f"{name}: version {version!r} from {source} is not a bare X.Y.Z")
@@ -193,6 +174,9 @@ def partition_by_mirror(entries, token):
 
 
 def main():
+    if sys.argv[1:] not in ([], ["--dry-run"]):
+        raise PlanError("usage: plan.py [--dry-run]")
+    dry_run = sys.argv[1:] == ["--dry-run"]
     root = Path(os.environ.get("GITHUB_WORKSPACE") or ".").resolve()
     entries = plan(root)
     missing = []
@@ -200,7 +184,7 @@ def main():
     if token:
         entries, missing = partition_by_mirror(entries, token)
     output = os.environ.get("GITHUB_OUTPUT")
-    if output:
+    if output and not dry_run:
         # All single-line on purpose: a GITHUB_OUTPUT value containing a newline needs heredoc
         # framing, and create-github-app-token accepts a comma-separated repository list.
         with open(output, "a", encoding="utf-8") as handle:

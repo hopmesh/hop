@@ -30,10 +30,21 @@ store-and-forward. One dependency (`package:ffi`), the same C ABI every Hop SDK 
 dart pub add hop_endpoint
 ```
 
-You also need `libhop`, the Rust protocol core, as a prebuilt binary or a local build. For `dart test`
-and CLI use, point `HOP_LIBDIR` at it (or build in-repo with `cargo build -p hop`). In a Flutter app,
-bundle the platform shared library so the loader finds it by name (see [Flutter](#flutter) below). It
-is a sibling crate in the Hop monorepo and is not separately published. Dart 3.1+.
+Install the matching `libhop` native library from the [Hop release](https://github.com/hopmesh/hop/releases).
+For example, on x86-64 Linux, replace `X.Y.Z` with the package version:
+
+```sh
+VERSION=X.Y.Z
+mkdir -p hop-native
+gh release download "v$VERSION" --repo hopmesh/hop \
+  --pattern 'libhop-x86_64-unknown-linux-gnu.tar.gz' --dir hop-native
+tar -xzf hop-native/libhop-x86_64-unknown-linux-gnu.tar.gz -C hop-native
+export HOP_LIBDIR="$PWD/hop-native/lib"
+```
+
+Choose the archive for your platform and architecture when using another target. In a Flutter app,
+bundle the platform shared library so the loader finds it by name (see [Flutter](#flutter) below).
+Dart 3.1+ is required.
 
 ## Quick start
 

@@ -8,7 +8,7 @@ were disabled on 2026-09-04), which is why the first hop export was dispatched w
 
 As of the 2026-08 mirror retirement, three components mirrored; twenty were retired and their repos
 deleted from the `hopmesh` org. One of the twenty, `hop-bearers-apple`, has been WIRED for return
-(`components.json`, `copy.bara.sky`, and the subtree's `release.yml` and `sync-back.yml` all name it)
+(the component and Copybara configuration named it in the earlier mirror setup)
 but its repository has NOT been created: `hopmesh/hop-bearers-apple` returns 404 and has never
 existed, so nothing has ever been exported to it and no consumer can resolve it. Recreating it is a
 human action per `tools/copybara/bootstrap-mirrors.sh`, followed by one seeded `init_history` export.
@@ -128,8 +128,8 @@ only in-tree record of the local-to-published naming for three crates that are s
 grepping crates.io for `hop-store-sqlite` lands on a 404 and concludes we never shipped it.
 
 **Publishing from the monorepo.** The monorepo publishing path is restored via
-`tools/crates-publish.py dry-run` / `publish-all` and `.github/workflows/crates-publish.yml`,
-using `CRATE_RENAMES` in `tools/copybara/copy.bara.sky`. The dry run produces `.crate` archives
+`tools/crates-publish.py` and `.github/workflows/release.yml`, using the helper's `CRATE_RENAMES`.
+The packaging step produces `.crate` archives
 and metadata for `hop-mesh-core`, `hop-mesh-store-sqlite`, and `hop-mesh-store-firestore`,
 resolving all workspace dependencies into concrete crates.io version dependencies without path
 fallbacks, and publishing `hop-mesh-core` first before its dependents.

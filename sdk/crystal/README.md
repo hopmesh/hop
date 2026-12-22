@@ -36,10 +36,22 @@ dependencies:
     github: hopmesh/hop-sdk-crystal
 ```
 
-You also need `libhop`, the Rust protocol core, as a prebuilt binary or a local build. Crystal links it
-at compile time; its default `-L` points at a local build, or add your `libhop` dir to
-`CRYSTAL_LIBRARY_PATH` (or `HOP_LIBDIR`). It is a sibling crate in the Hop monorepo and is not
-separately published.
+Install the matching `libhop` native library from the [Hop release](https://github.com/hopmesh/hop/releases).
+For example, on x86-64 Linux, replace `X.Y.Z` with the package version:
+
+```sh
+VERSION=X.Y.Z
+mkdir -p hop-native
+gh release download "v$VERSION" --repo hopmesh/hop \
+  --pattern 'libhop-x86_64-unknown-linux-gnu.tar.gz' --dir hop-native
+tar -xzf hop-native/libhop-x86_64-unknown-linux-gnu.tar.gz -C hop-native
+export HOP_LIBDIR="$PWD/hop-native/lib"
+export CRYSTAL_LIBRARY_PATH="$HOP_LIBDIR${CRYSTAL_LIBRARY_PATH:+:$CRYSTAL_LIBRARY_PATH}"
+export LD_LIBRARY_PATH="$HOP_LIBDIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+```
+
+Choose the archive for your platform and architecture when using another target. Crystal uses
+`CRYSTAL_LIBRARY_PATH` at link time; the Linux loader uses `LD_LIBRARY_PATH` at runtime.
 
 ## Quick start
 

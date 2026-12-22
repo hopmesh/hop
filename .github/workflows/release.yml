@@ -1,0 +1,497 @@
+name: Release packages
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+  actions: read
+  checks: read
+
+env:
+  DART_VERSION: '3.5.4'
+  DART_SHA256: '8d0c5e34f2a9d6b9f5ebf05252ae1703893f6087d547c631b390aef2d0cd6967'
+
+jobs:
+  authorize-ci:
+    runs-on: ubuntu-latest
+    outputs:
+      eligible: ${{ steps.tag.outputs.eligible }}
+      version: ${{ steps.tag.outputs.version }}
+      source_sha: ${{ steps.tag.outputs.source_sha }}
+      native_run_id: ${{ steps.tag.outputs.native_run_id }}
+      native_run_attempt: ${{ steps.tag.outputs.native_run_attempt }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Authorize canonical protected tag and native run
+        id: tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tools/release/authorize-registry.py
+      - name: Authorize source CI gate
+        if: ${{ steps.tag.outputs.eligible == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ steps.tag.outputs.source_sha }}
+        run: python3 tools/native-artifacts.py authorize-ci --source-sha "$SOURCE_SHA"
+
+  build-npm:
+    needs: authorize-ci
+    if: ${{ needs.authorize-ci.outputs.eligible == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.authorize-ci.outputs.source_sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 22.23.1
+      - name: Build Node package
+        env:
+          VERSION: ${{ needs.authorize-ci.outputs.version }}
+          SOURCE_SHA: ${{ needs.authorize-ci.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          test "$(node -p "require('./sdk/node/package.json').version")" = "$VERSION"
+          mkdir "$RUNNER_TEMP/release"
+          npm pack ./sdk/node --pack-destination "$RUNNER_TEMP/release"
+          python3 tools/release-artifact.py create --directory "$RUNNER_TEMP/release" --canonical-source-sha "$SOURCE_SHA"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: registry-npm-${{ github.run_id }}
+          path: ${{ runner.temp }}/release/*
+          if-no-files-found: error
+          overwrite: true
+
+  build-pypi:
+    needs: authorize-ci
+    if: ${{ needs.authorize-ci.outputs.eligible == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.authorize-ci.outputs.source_sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.14.0'
+      - name: Build Python distributions
+        env:
+          VERSION: ${{ needs.authorize-ci.outputs.version }}
+          SOURCE_SHA: ${{ needs.authorize-ci.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          test "$(python3 -c 'import tomllib; print(tomllib.load(open("sdk/python/pyproject.toml", "rb"))["project"]["version"])')" = "$VERSION"
+          python3 -m pip install --require-hashes --only-binary=:all: -r tools/release/python-build-requirements.txt
+          mkdir "$RUNNER_TEMP/release"
+          python3 -m build --no-isolation --outdir "$RUNNER_TEMP/release" sdk/python
+          python3 tools/release-artifact.py create --directory "$RUNNER_TEMP/release" --canonical-source-sha "$SOURCE_SHA"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: registry-pypi-${{ github.run_id }}
+          path: ${{ runner.temp }}/release/*
+          if-no-files-found: error
+          overwrite: true
+
+  build-rubygems:
+    needs: authorize-ci
+    if: ${{ needs.authorize-ci.outputs.eligible == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.authorize-ci.outputs.source_sha }}
+          persist-credentials: false
+      - uses: ruby/setup-ruby@95ef2b042f9d7a56d8268cba8559e2842e2ad01b # v1.321.0
+        with:
+          ruby-version: '3.3.12'
+      - name: Build Ruby gem
+        env:
+          VERSION: ${{ needs.authorize-ci.outputs.version }}
+          SOURCE_SHA: ${{ needs.authorize-ci.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          test "$(cd sdk/ruby && ruby -e 'puts Gem::Specification.load("hop-endpoint.gemspec").version')" = "$VERSION"
+          mkdir "$RUNNER_TEMP/release"
+          (cd sdk/ruby && gem build hop-endpoint.gemspec --output "$RUNNER_TEMP/release/hop-endpoint-$VERSION.gem")
+          python3 tools/release-artifact.py create --directory "$RUNNER_TEMP/release" --canonical-source-sha "$SOURCE_SHA"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: registry-rubygems-${{ github.run_id }}
+          path: ${{ runner.temp }}/release/*
+          if-no-files-found: error
+          overwrite: true
+
+  build-hex:
+    needs: authorize-ci
+    if: ${{ needs.authorize-ci.outputs.eligible == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.authorize-ci.outputs.source_sha }}
+          persist-credentials: false
+      - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
+        with:
+          otp-version: '27.3.4.3'
+          elixir-version: '1.18.4'
+          rebar3-version: '3.27.0'
+      - name: Build Hex archive
+        env:
+          VERSION: ${{ needs.authorize-ci.outputs.version }}
+          SOURCE_SHA: ${{ needs.authorize-ci.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          test "$(sed -n 's/.*version: *"\([^"]*\)".*/\1/p' sdk/elixir/mix.exs | head -1)" = "$VERSION"
+          mix local.hex 2.2.1 --force
+          mkdir "$RUNNER_TEMP/release"
+          bash sdk/elixir/build-hex-package.sh --output "$RUNNER_TEMP/release/hop_endpoint-$VERSION.tar"
+          python3 tools/release-artifact.py create --directory "$RUNNER_TEMP/release" --canonical-source-sha "$SOURCE_SHA"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: registry-hex-${{ github.run_id }}
+          path: ${{ runner.temp }}/release/*
+          if-no-files-found: error
+          overwrite: true
+
+  build-pubdev:
+    needs: authorize-ci
+    if: ${{ needs.authorize-ci.outputs.eligible == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.authorize-ci.outputs.source_sha }}
+          persist-credentials: false
+      - name: Install pinned Dart SDK
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/dartsdk.zip"
+          curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location "https://storage.googleapis.com/dart-archive/channels/stable/release/${DART_VERSION}/sdk/dartsdk-linux-x64-release.zip" --output "$archive"
+          printf '%s  %s\n' "$DART_SHA256" "$archive" | sha256sum -c -
+          unzip -q "$archive" -d "$RUNNER_TEMP/dart"
+          echo "$RUNNER_TEMP/dart/dart-sdk/bin" >> "$GITHUB_PATH"
+      - name: Build Dart package archive
+        env:
+          VERSION: ${{ needs.authorize-ci.outputs.version }}
+          SOURCE_SHA: ${{ needs.authorize-ci.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          test "$(sed -n 's/^version: *//p' sdk/flutter/pubspec.yaml)" = "$VERSION"
+          (cd sdk/flutter && dart pub get && dart pub publish --dry-run)
+          mkdir "$RUNNER_TEMP/release"
+          tar --exclude='./.dart_tool' --exclude='./pubspec.lock' --sort=name --owner=0 --group=0 --numeric-owner --mtime='2020-01-01 00:00:00' -czf "$RUNNER_TEMP/release/hop_endpoint-$VERSION.tar.gz" -C sdk/flutter .
+          python3 tools/release-artifact.py create --directory "$RUNNER_TEMP/release" --canonical-source-sha "$SOURCE_SHA"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: registry-pubdev-${{ github.run_id }}
+          path: ${{ runner.temp }}/release/*
+          if-no-files-found: error
+          overwrite: true
+
+  build-crates:
+    needs: authorize-ci
+    if: ${{ needs.authorize-ci.outputs.eligible == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.authorize-ci.outputs.source_sha }}
+          persist-credentials: false
+      - name: Build crate archives
+        env:
+          SOURCE_SHA: ${{ needs.authorize-ci.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          python3 tools/crates-publish.py dry-run --output-dir "$RUNNER_TEMP/crates"
+          mkdir "$RUNNER_TEMP/release"
+          cp "$RUNNER_TEMP/crates/"*.crate "$RUNNER_TEMP/crates/"*.metadata.json "$RUNNER_TEMP/release/"
+          python3 tools/release-artifact.py create --directory "$RUNNER_TEMP/release" --canonical-source-sha "$SOURCE_SHA"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: registry-crates-${{ github.run_id }}
+          path: ${{ runner.temp }}/release/*
+          if-no-files-found: error
+          overwrite: true
+
+  npm:
+    needs: [authorize-ci, build-npm]
+    if: ${{ needs.authorize-ci.outputs.eligible == 'true' }}
+    runs-on: ubuntu-latest
+    environment: registry
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.authorize-ci.outputs.source_sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: registry-npm-${{ github.run_id }}
+          path: ${{ runner.temp }}/release
+      - name: Verify immutable Node package
+        env:
+          SOURCE_SHA: ${{ needs.authorize-ci.outputs.source_sha }}
+        run: |
+          attempt="$(python3 -c 'import json,os; n=json.load(open(os.environ["RUNNER_TEMP"]+"/release/release-manifest.json"))["run_attempt"]; assert 0<n<=int(os.environ["GITHUB_RUN_ATTEMPT"]); print(n)')"
+          python3 tools/release-artifact.py verify --directory "$RUNNER_TEMP/release" --canonical-source-sha "$SOURCE_SHA" --run-attempt "$attempt"
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 22.23.1
+          registry-url: https://registry.npmjs.org
+      - name: Install OIDC-capable npm
+        run: npm install -g npm@11.5.1
+      - name: Publish Node package if absent
+        env:
+          VERSION: ${{ needs.authorize-ci.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tools/release/registry.py npm --version "$VERSION" --directory "$RUNNER_TEMP/release"
+
+  pypi:
+    needs: [authorize-ci, build-pypi]
+    if: ${{ needs.authorize-ci.outputs.eligible == 'true' }}
+    runs-on: macos-15
+    environment: registry
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.authorize-ci.outputs.source_sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: registry-pypi-${{ github.run_id }}
+          path: ${{ runner.temp }}/release
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.14.0'
+      - name: Verify immutable Python distributions
+        env:
+          SOURCE_SHA: ${{ needs.authorize-ci.outputs.source_sha }}
+        run: |
+          attempt="$(python3 -c 'import json,os; n=json.load(open(os.environ["RUNNER_TEMP"]+"/release/release-manifest.json"))["run_attempt"]; assert 0<n<=int(os.environ["GITHUB_RUN_ATTEMPT"]); print(n)')"
+          python3 tools/release-artifact.py verify --directory "$RUNNER_TEMP/release" --canonical-source-sha "$SOURCE_SHA" --run-attempt "$attempt"
+      - name: Install hash-locked publishing tooling
+        run: 'python3 -m pip install --require-hashes --only-binary=:all: -r tools/copybara/requirements-bootstrap-publish.txt'
+      - name: Publish Python package if absent
+        env:
+          VERSION: ${{ needs.authorize-ci.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tools/release/registry.py pypi --version "$VERSION" --directory "$RUNNER_TEMP/release"
+
+  rubygems:
+    needs: [authorize-ci, build-rubygems]
+    if: ${{ needs.authorize-ci.outputs.eligible == 'true' }}
+    runs-on: ubuntu-latest
+    environment: registry
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.authorize-ci.outputs.source_sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: registry-rubygems-${{ github.run_id }}
+          path: ${{ runner.temp }}/release
+      - uses: ruby/setup-ruby@95ef2b042f9d7a56d8268cba8559e2842e2ad01b # v1.321.0
+        with:
+          ruby-version: '3.3.12'
+      - name: Verify immutable Ruby gem
+        env:
+          SOURCE_SHA: ${{ needs.authorize-ci.outputs.source_sha }}
+        run: |
+          attempt="$(python3 -c 'import json,os; n=json.load(open(os.environ["RUNNER_TEMP"]+"/release/release-manifest.json"))["run_attempt"]; assert 0<n<=int(os.environ["GITHUB_RUN_ATTEMPT"]); print(n)')"
+          python3 tools/release-artifact.py verify --directory "$RUNNER_TEMP/release" --canonical-source-sha "$SOURCE_SHA" --run-attempt "$attempt"
+      - name: Publish Ruby gem if absent
+        env:
+          VERSION: ${{ needs.authorize-ci.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tools/release/registry.py rubygems --version "$VERSION" --directory "$RUNNER_TEMP/release"
+
+  hex:
+    needs: [authorize-ci, build-hex]
+    if: ${{ needs.authorize-ci.outputs.eligible == 'true' }}
+    runs-on: ubuntu-latest
+    environment: registry
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.authorize-ci.outputs.source_sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: registry-hex-${{ github.run_id }}
+          path: ${{ runner.temp }}/release
+      - name: Verify immutable Hex archive
+        env:
+          SOURCE_SHA: ${{ needs.authorize-ci.outputs.source_sha }}
+        run: |
+          attempt="$(python3 -c 'import json,os; n=json.load(open(os.environ["RUNNER_TEMP"]+"/release/release-manifest.json"))["run_attempt"]; assert 0<n<=int(os.environ["GITHUB_RUN_ATTEMPT"]); print(n)')"
+          python3 tools/release-artifact.py verify --directory "$RUNNER_TEMP/release" --canonical-source-sha "$SOURCE_SHA" --run-attempt "$attempt"
+      - name: Publish Hex package if absent
+        env:
+          VERSION: ${{ needs.authorize-ci.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tools/release/registry.py hex --version "$VERSION" --directory "$RUNNER_TEMP/release"
+
+  pubdev:
+    needs: [authorize-ci, build-pubdev]
+    if: ${{ needs.authorize-ci.outputs.eligible == 'true' }}
+    runs-on: ubuntu-latest
+    environment: registry
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.authorize-ci.outputs.source_sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: registry-pubdev-${{ github.run_id }}
+          path: ${{ runner.temp }}/release
+      - name: Verify immutable Dart package
+        env:
+          SOURCE_SHA: ${{ needs.authorize-ci.outputs.source_sha }}
+        run: |
+          attempt="$(python3 -c 'import json,os; n=json.load(open(os.environ["RUNNER_TEMP"]+"/release/release-manifest.json"))["run_attempt"]; assert 0<n<=int(os.environ["GITHUB_RUN_ATTEMPT"]); print(n)')"
+          python3 tools/release-artifact.py verify --directory "$RUNNER_TEMP/release" --canonical-source-sha "$SOURCE_SHA" --run-attempt "$attempt"
+      - name: Install pinned Dart SDK
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/dartsdk.zip"
+          curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location "https://storage.googleapis.com/dart-archive/channels/stable/release/${DART_VERSION}/sdk/dartsdk-linux-x64-release.zip" --output "$archive"
+          printf '%s  %s\n' "$DART_SHA256" "$archive" | sha256sum -c -
+          unzip -q "$archive" -d "$RUNNER_TEMP/dart"
+          echo "$RUNNER_TEMP/dart/dart-sdk/bin" >> "$GITHUB_PATH"
+      - name: Publish Dart package if absent
+        env:
+          VERSION: ${{ needs.authorize-ci.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/dart-package"
+          tar -xzf "$RUNNER_TEMP/release/hop_endpoint-$VERSION.tar.gz" -C "$RUNNER_TEMP/dart-package"
+          python3 tools/release/registry.py pubdev --version "$VERSION" --directory "$RUNNER_TEMP/dart-package"
+
+  crates:
+    needs: [authorize-ci, build-crates]
+    if: ${{ needs.authorize-ci.outputs.eligible == 'true' }}
+    runs-on: ubuntu-latest
+    environment: registry
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.authorize-ci.outputs.source_sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: registry-crates-${{ github.run_id }}
+          path: ${{ runner.temp }}/release
+      - name: Verify immutable crate archives
+        env:
+          SOURCE_SHA: ${{ needs.authorize-ci.outputs.source_sha }}
+        run: |
+          attempt="$(python3 -c 'import json,os; n=json.load(open(os.environ["RUNNER_TEMP"]+"/release/release-manifest.json"))["run_attempt"]; assert 0<n<=int(os.environ["GITHUB_RUN_ATTEMPT"]); print(n)')"
+          python3 tools/release-artifact.py verify --directory "$RUNNER_TEMP/release" --canonical-source-sha "$SOURCE_SHA" --run-attempt "$attempt"
+      - name: Publish missing crates in dependency order
+        env:
+          VERSION: ${{ needs.authorize-ci.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tools/release/registry.py crates --version "$VERSION" --directory "$RUNNER_TEMP/release"
+
+  verify:
+    needs: [authorize-ci, npm, pypi, rubygems, hex, pubdev, crates]
+    if: ${{ needs.authorize-ci.outputs.eligible == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.authorize-ci.outputs.source_sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 22.23.1
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: '1.22.12'
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.12.13'
+      - uses: ruby/setup-ruby@95ef2b042f9d7a56d8268cba8559e2842e2ad01b # v1.321.0
+        with:
+          ruby-version: '3.3.12'
+      - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
+        with:
+          otp-version: '27.3.4.3'
+          elixir-version: '1.18.4'
+          rebar3-version: '3.27.0'
+      - name: Install pinned Dart and Rust toolchains
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/dartsdk.zip"
+          curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location "https://storage.googleapis.com/dart-archive/channels/stable/release/${DART_VERSION}/sdk/dartsdk-linux-x64-release.zip" --output "$archive"
+          printf '%s  %s\n' "$DART_SHA256" "$archive" | sha256sum -c -
+          unzip -q "$archive" -d "$RUNNER_TEMP/dart"
+          echo "$RUNNER_TEMP/dart/dart-sdk/bin" >> "$GITHUB_PATH"
+          rustup toolchain install 1.97.0 --profile minimal
+      - name: Verify signed native bundle from the public release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ needs.authorize-ci.outputs.source_sha }}
+          VERSION: ${{ needs.authorize-ci.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 tools/release/public-bundle.py --tag "v$VERSION" --source-sha "$SOURCE_SHA" --output "$RUNNER_TEMP/native-bundle"
+          python3 tools/native-artifacts.py extract --manifest "$RUNNER_TEMP/native-bundle/native-artifacts.json" --signature "$RUNNER_TEMP/native-bundle/native-artifacts.json.sig" --public-key tools/native-artifacts-public.pem --directory "$RUNNER_TEMP/native-bundle" --target x86_64-unknown-linux-gnu --destination "$RUNNER_TEMP/native"
+      - name: Install packages from registries
+        env:
+          VERSION: ${{ needs.authorize-ci.outputs.version }}
+          HOP_LIBDIR: ${{ runner.temp }}/native/lib
+          RUSTUP_TOOLCHAIN: '1.97.0'
+        run: bash tools/release/verify-registries.sh "$VERSION"
+      - name: Verify Go module and relay acceptance
+        env:
+          VERSION: ${{ needs.authorize-ci.outputs.version }}
+          SOURCE_SHA: ${{ needs.authorize-ci.outputs.source_sha }}
+          RUSTUP_TOOLCHAIN: '1.97.0'
+        run: |
+          set -euo pipefail
+          cargo build -p hop-relayd --locked
+          bash sdk/go/acceptance/run.sh --version "v$VERSION" --relay-bin "$PWD/target/debug/hop-relayd"

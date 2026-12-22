@@ -109,98 +109,24 @@ archive:
 5. **Enforcement**: Guarded in CI by `tools/archive-readiness-guard.py` (self-tested by
    `tools/archive-readiness-guard.test.sh`).
 
-#### The credential that makes provenance work (and why nothing published without it)
+#### Main-owned release authority
 
-Verifying provenance means reading the CANONICAL repository from a PUBLIC mirror: every mirror's
-`release.yml` mints a GitHub App token and `release-provenance.py` follows the `GitOrigin-RevId` label
-on the mirror commit back to the canonical repository SHA, then checks that SHA's CI. That needs two secrets to
-resolve inside the mirror's `release` environment:
+`.github/workflows/release-tags.yml` runs after a successful canonical `main` push completes
+native artifacts or component sync. `tools/release/publish.py` authorizes the source CI run,
+verifies the signed native bundle, and matches each mirror commit by exported tree content.
+It creates the mirror releases and tags, then publishes the canonical Hop release and its tag.
+Apple receives a tag-only child commit with its binary URL and checksum updated; the
+`apple-pin-guard.py` checks that manifest and asset before publication.
 
-| Secret | Value |
-| --- | --- |
-| `HOP_SOURCE_APP_ID` | the App's id |
-| `HOP_SOURCE_APP_PRIVATE_KEY` | the App's PEM private key |
+Registry publishers that need native files use the verified artifact from the successful native
+workflow run because the tag event can arrive before the draft GitHub release becomes public. The
+final consumer check waits for that public release and verifies its signed assets. Native workflow
+artifacts are retained for 90 days, which bounds recovery when a journal has not yet sealed its bundle.
 
-**Neither was ever seeded, on any mirror, at any scope**, so no component had ever published: 15 of 15
-mirrors had their registry token in place (npm, PyPI, crates, RubyGems, Hex, Maven, PlatformIO) and
-failed one step earlier. GitHub resolves an unset secret to the EMPTY STRING instead of erroring, so
-the only symptom was a third-party action complaining `The 'client-id' (or deprecated 'app-id') input
-must be set to a non-empty string`, which names no secret and no repository. Run
-`python3 tools/release/check-mirror-secrets.py` to see the real state; it compares what each
-release workflow REFERENCES against what is seeded at repository, environment, and organization scope.
+The mirror-side release and `sync-back.yml` workflows are retired. Contributions from mirrors
+use the canonical sync workflow's import dispatch path. Mirror branch protection must still
+permit the component sync App's fast-forward exports.
 
-**Use a dedicated read-only App, never the sync App.** `hop-component-sync` holds
-`contents: write` + `workflows: write` on all 21 repositories, and it lacks `actions`/`checks` read
-anyway, so minting would fail. More importantly this key lives on PUBLIC repositories: if the sync
-App's key leaked, someone could rewrite every mirror and inject workflows, whereas a read-only App
-leaks as read-only. That separation is why the workflows name it `HOP_SOURCE_APP_*` and not
-`HOP_SYNC_APP_*`.
-
-To arm publishing:
-
-1. Create a GitHub App (org `hopmesh`), e.g. `hop-source-read`, with repository permissions
-   **`actions: read`, `checks: read`, `contents: read` and nothing else**. Install it on
-   **`hopmesh/hop` only**: the mirrors hold the key to mint the token, they are not its target.
-2. Seed both values ONCE as organization secrets scoped to the publishing mirrors, rather than
-   fifteen times (the release workflows read them through the `release` environment):
-
-   ```sh
-   gh secret set HOP_SOURCE_APP_ID --org hopmesh --visibility selected \
-     --repos "$(python3 tools/release/check-mirror-secrets.py --json \
-                | python3 -c 'import json,sys; print(",".join(e["component"] for e in json.load(sys.stdin)))')"
-   gh secret set HOP_SOURCE_APP_PRIVATE_KEY --org hopmesh --visibility selected \
-     --repos "<same list>" < /path/to/app-private-key.pem
-   ```
-
-3. Confirm with `python3 tools/release/check-mirror-secrets.py` (expects
-   `all 3 publishing mirrors have every referenced secret seeded`), then re-run one mirror's failed
-   `release` workflow to publish that component without creating a new tag.
-
-Seeding the secrets is NOT sufficient on its own, and the three failure signatures at the mint step
-say which piece is missing. Read the error rather than re-seeding:
-
-| Mint step error | Meaning |
-| --- | --- |
-| `'client-id' ... must be set to a non-empty string` | the secrets do not resolve in this repo (unset, or scoped to the wrong repositories). Run the checker. |
-| `Failed to create token for "hopmesh/hop": Not Found` (404, `get-a-repository-installation-for-the-authenticated-app`) | the App id and key are a valid pair, but the App is **not installed** on the org with `hop` selected. Install it; `gh api orgs/hopmesh/installations` should list it. |
-| a 401, or `integration not found` | the id and the private key are not from the same App. |
-| a permissions error naming actions/checks/contents | installed, but that permission was added after installation and the pending request was never approved. |
-
-The three live mirrors (`hop-sdk-go`, `hop-sdk-crystal`, `hop-sdk-apple`) are tag-only, so any of them
-is safe to test the credential on: each exercises mint, provenance, and artifact verification without
-pushing to a registry, so a misconfiguration costs nothing irreversible. The registry-pushing mirrors
-that once made this a choice were retired in 2026-08. `hop-bearers-apple` is configured as a fourth
-and cannot be used for this: its repository does not exist yet, so a token minted for it fails at the
-installation lookup rather than telling you anything about the credential.
-
-The `release` environment on each mirror is an approval gate, so a release still waits for a human
-even once the credential exists.
-
-#### Mirror branch and environment protection rules (INFRA-019)
-
-Every publishing mirror (`hop-sdk-apple`, `hop-sdk-go`, `hop-sdk-crystal`) must enforce:
-
-1. **Default branch protection:** `main` must be protected, enforcing admin parity (`enforce_admins: true`),
-   blocking force pushes (`allow_force_pushes: false`), and blocking deletions (`allow_deletions: false`).
-   Status checks and pull request reviews are deliberately not required on mirror `main` because the
-   mirrors receive direct fast-forward pushes from the Copybara export (`sync-components.yml`, `hop-sync`
-   App token), and required status checks would block every export.
-2. **Release environment protection:** The `release` environment must configure `required_reviewers`
-   including `jwaldrip` and a `deployment_branch_policy` restricted to tag pattern `v*`.
-
-`tools/release/check-mirror-secrets.py --audit-protection` audits these rules across all mirrors.
-
-#### Canonical app installation and sync-back credentials (INFRA-023)
-
-The `hop-source` GitHub App must be installed on the canonical `hopmesh/hop` repository with
-`actions: read`, `checks: read`, and `contents: read` permissions. Mirror release workflows mint tokens
-via this App to verify canonical-source provenance. The audit verifies this installation through
-organization installations and repository selection; listing selected repositories requires the
-`read:user` scope on the audit token.
-
-Mirror `sync-back.yml` workflows reference `HOP_SYNC_APP_ID` and `HOP_SYNC_APP_PRIVATE_KEY` in the
-`component-sync` environment. On mirrors where these are not provisioned, sync-back runs as
-manual-dispatch only.
 ### ESP32 prebuilt archives: the download path is RETIRED
 
 `libhop-esp-release.yml` used to build two ESP32 `libhop.a` archives plus `sdk/hop.h` and publish them
@@ -245,10 +171,8 @@ provisioned in. Three checks hold it to reality, and they answer different quest
 The static pass cannot detect a DELETED secret, only a manifest that disagrees with the workflow files.
 That is what the presence jobs are for: deleting `BRANCH_PROTECTION_TOKEN` makes them red.
 
-`MIRROR_SECRET_AUDIT_TOKEN` is declared `provisioned: false`: the `mirror-secrets` job in
-`branch-protection-audit.yml` FAILS until that PAT exists, because a check that cannot read the thing it
-audits must not report success. Either add the PAT (`secrets: read` on the mirrors, plus `admin:org`),
-or delete that job and run `python3 tools/release/check-mirror-secrets.py` by hand.
+Mirror-side release workflows no longer mint source tokens; the canonical release rail reads
+the source through its own workflow token.
 
 ### C ABI header (`sdk/hop.h`)
 
@@ -312,8 +236,8 @@ not "fix" the README back to URLs on the strength of a 200 response.
   in their `[package]`, since FSL is not an SPDX id). Crates under `core/` use
   Apache-2.0.
 - The three published public crates (`hop-mesh-core`, `hop-mesh-store-sqlite`, and
-  `hop-mesh-store-firestore`) are published from the monorepo using `tools/crates-publish.py`
-  via `.github/workflows/crates-publish.yml`, mapping the local crate names to their
+  `hop-mesh-store-firestore`) are prepared with `tools/crates-publish.py` and published through
+  `.github/workflows/release.yml`, mapping the local crate names to their
   crates.io package identities and resolving sibling dependencies to versioned requirements.
 ## License note (per-component)
 

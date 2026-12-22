@@ -19,6 +19,7 @@ PLATFORMIO_REF_RE = re.compile(
 )
 PUBLISH_RE = re.compile(
     r"cargo\s+publish|crates-publish\.py\s+publish|npm\s+publish|pio\s+pkg\s+publish|mix\s+hex\.publish|"
+    r"tools/release/registry\.py\s+(?:npm|pypi|rubygems|hex|pubdev|crates)\b|"
     r"\bgem\s+push\b|bundle\s+exec\s+rake\s+release|gh\s+release\s+create|"
     r"gh-action-pypi-publish@|softprops/action-gh-release@|hex\.pm/api/packages/|"
     r"publishHopPublicationToHopRepository|pod\s+trunk\s+push|trunk-publish\.py\s+publish"
@@ -218,8 +219,21 @@ def scan_installs(path, text, errors):
             errors.append(f"{path}:{line_number}: Homebrew install is not immutable")
         if re.search(r"\bpipx\s+install\b", code):
             errors.append(f"{path}:{line_number}: pipx install cannot enforce the repository hash lock")
+        # Consumer verification installs the version selected by the validated release tag. These two
+        # exact commands are the only dynamic install exceptions; all other installs remain pinned.
+        release_verification = (
+            path.as_posix() == "tools/release/verify-registries.sh"
+            and '[[ "$version" =~ ^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$ ]]' in joined
+        )
+        dynamic_pip = release_verification and code.strip() == (
+            'python3 -m pip install --target "$tmp/python" "hop-endpoint==$version"'
+        )
+        dynamic_npm = release_verification and code.strip() == (
+            'npm install --prefix "$tmp/node" "@hop-mesh/endpoint@$version"'
+        )
         if (
             re.search(r"(?:\bpip|/pip\"|\buv\s+pip)\s+install\b", code)
+            and not dynamic_pip
             and not (
                 "--require-hashes" in code
                 and re.search(r"(?:^|\s)(?:-r|--requirement)(?:\s|=)", code)
@@ -241,7 +255,7 @@ def scan_installs(path, text, errors):
             )
             if "--locked" not in code or ("--version" not in code or not (re.search(r"--version\s+[\"']?[0-9]+\.[0-9]+\.[0-9]+", code) or exact_variable)):
                 errors.append(f"{path}:{line_number}: cargo install must use --locked and an exact version")
-        if re.search(r"\bnpm\s+install\b", code) and not re.search(r"@[0-9]+\.[0-9]+\.[0-9]+", code):
+        if re.search(r"\bnpm\s+install\b", code) and not dynamic_npm and not re.search(r"@[0-9]+\.[0-9]+\.[0-9]+", code):
             errors.append(f"{path}:{line_number}: npm install must use an exact package version or npm ci")
         if "mix local.hex" in code and not re.search(r"local\.hex\s+[0-9]+\.[0-9]+\.[0-9]+", code):
             errors.append(f"{path}:{line_number}: mix local.hex must use an exact version")
@@ -413,6 +427,56 @@ def workflow_jobs(text):
     return jobs
 
 
+def workflow_steps(body):
+    """Split ordinary job steps, ignoring comments rather than treating them as execution."""
+    starts = list(re.finditer(r"(?m)^      - (?:name|uses|run|id):", body))
+    return [body[item.start():(starts[index + 1].start() if index + 1 < len(starts) else len(body))]
+            for index, item in enumerate(starts)]
+
+
+def executable_step(body, command, allowed_if=None):
+    """Return the unique active step executing a command, or None if it can skip or fail open."""
+    found = []
+    for index, step in enumerate(workflow_steps(body)):
+        lines = active_lines(step)
+        for line in lines:
+            code = line.strip()
+            if code.startswith("run:"):
+                code = code[4:].strip()
+            if not code.startswith(command):
+                continue
+            if len(code) > len(command) and code[len(command)] not in " \t":
+                continue
+            if any(operator in code for operator in ("||", "&&", ";", "#")):
+                continue
+            conditions = re.findall(r"(?m)^        if:\s*(.+)$", step)
+            if conditions != ([] if allowed_if is None else [allowed_if]):
+                continue
+            if re.search(r"(?m)^\s*continue-on-error:\s*(?!false\s*$)", step):
+                continue
+            found.append(index)
+    return found[0] if len(found) == 1 else None
+
+
+def active_action(body, action):
+    found = []
+    for index, step in enumerate(workflow_steps(body)):
+        if not any(re.match(rf"^\s*-\s*uses:\s*{re.escape(action)}@", line)
+                   for line in active_lines(step)):
+            continue
+        if re.search(r"(?m)^        if:", step) or re.search(r"(?m)^\s*continue-on-error:", step):
+            continue
+        found.append(index)
+    return found[0] if len(found) == 1 else None
+
+
+def success_only_job(body, eligible=True):
+    conditions = re.findall(r"(?m)^    if:\s*(.+)$", body)
+    expected = "${{ needs.authorize-ci.outputs.eligible == 'true' }}"
+    return (conditions == ([expected] if eligible else [])
+            and not re.search(r"(?m)^    continue-on-error:", body))
+
+
 def scan_release_authority(path, text, errors):
     active_text = "\n".join(active_lines(text))
     if not is_workflow(path) or not PUBLISH_RE.search(active_text) or path.name == "crates-publish.yml":
@@ -424,6 +488,48 @@ def scan_release_authority(path, text, errors):
         for name, block in jobs.items()
         if PUBLISH_RE.search("\n".join(active_lines(block)))
     ]
+    registry_jobs = [(name, block) for name, block in publish_jobs if "tools/release/registry.py " in block]
+    if registry_jobs:
+        if len(registry_jobs) != len(publish_jobs):
+            errors.append(f"{path}: registry workflow mixes helper and other publication paths")
+        authorizer = jobs.get("authorize-ci", "")
+        tag_step = executable_step(authorizer, "python3 tools/release/authorize-registry.py")
+        ci_step = executable_step(
+            authorizer, "python3 tools/native-artifacts.py authorize-ci --source-sha",
+            "${{ steps.tag.outputs.eligible == 'true' }}",
+        )
+        if (not success_only_job(authorizer, eligible=False) or tag_step is None or ci_step is None
+            or tag_step >= ci_step):
+            errors.append(f"{path}: registry workflow lacks active canonical tag and CI authorization")
+        for name, block in registry_jobs:
+            builder = jobs.get(f"build-{name}", "")
+            helper = f"tools/release/registry.py {name} "
+            publish_step = executable_step(block, f"python3 {helper.strip()}")
+            if name not in {"npm", "pypi", "rubygems", "hex", "pubdev", "crates"} or publish_step is None:
+                errors.append(f"{path}: registry publication identity does not match its job: {name}")
+            if PUBLISH_RE.search("\n".join(active_lines(block.replace(helper, "", 1)))):
+                errors.append(f"{path}: registry job {name} contains another publication path")
+            if ("environment: registry" not in block or not success_only_job(block)
+                or not re.search(r"needs:.*authorize-ci", block)
+                or not re.search(rf"needs:.*build-{re.escape(name)}", block)):
+                errors.append(f"{path}: registry job {name} lacks its authorized build or registry environment")
+            download_step = active_action(block, "actions/download-artifact")
+            verify_step = executable_step(block, "python3 tools/release-artifact.py verify")
+            if (download_step is None or verify_step is None or publish_step is None
+                or not download_step < verify_step < publish_step):
+                errors.append(f"{path}: registry job {name} does not verify the immutable build artifact before publication")
+            if BUILD_RE.search("\n".join(active_lines(block))):
+                errors.append(f"{path}: registry job {name} also builds or tests")
+            if (executable_step(builder, "python3 tools/release-artifact.py create") is None
+                or active_action(builder, "actions/upload-artifact") is None
+                or not success_only_job(builder)
+                or "secrets." in builder or "environment:" in builder
+                or re.search(r"\b(?:id-token|attestations|packages|pages):\s*write", builder)
+                or PUBLISH_RE.search("\n".join(active_lines(builder)))):
+                errors.append(f"{path}: registry builder {name} is missing, privileged, or does not bind an artifact")
+            if not re.search(r"needs:\s*(?:\[[^\]]*\bauthorize-ci\b[^\]]*\]|authorize-ci\s*$)", builder, re.MULTILINE):
+                errors.append(f"{path}: registry builder {name} lacks CI authorization")
+        return
     if len(build_jobs) != 1:
         errors.append(f"{path}: publishing workflow must have exactly one manifest-producing build job")
     else:
@@ -503,6 +609,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", default=".")
     parser.add_argument("--json", action="store_true")
+    parser.add_argument("--dry-run", action="store_true", help="check without writing")
     args = parser.parse_args()
     root = Path(args.root).resolve()
     errors, counts, images = check(root)

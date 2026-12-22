@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Enforce the component sync workflow's fixed authority boundary."""
 
+import argparse
 import json
 import re
 from pathlib import Path
@@ -148,32 +149,6 @@ def check_text(text, components):
     require("github.com/hopmesh/monorepo" not in text, "archived canonical repository remains")
 
 
-def check_sync_back_text(text, component):
-    require("pull_request_target:" in text, f"sync-back trigger drifted: {component}")
-    require("actions/checkout@" not in text, f"sync-back executes mirror code: {component}")
-    require(
-        text.count("      name: component-sync") == 1,
-        f"sync-back protected environment drifted: {component}",
-    )
-    require(text.count(TOKEN_ACTION) == 1, f"sync-back App token action drifted: {component}")
-    # Newline-anchored on purpose: a bare "repositories: hop" substring also matches
-    # "repositories: hop-sdk-go", which would let a token scoped to the MIRROR satisfy a check that
-    # exists to prove it is scoped to the canonical repo.
-    require("repositories: hop\n" in text, f"sync-back token is not scoped to the canonical repo: {component}")
-    require("permission-actions: write" in text, f"sync-back token cannot dispatch: {component}")
-    require("permission-contents: write" not in text, f"sync-back token can write contents: {component}")
-    require("--repo hopmesh/hop" in text, f"sync-back dispatch repository drifted: {component}")
-    require(
-        f"-f component={component}" in text,
-        f"sync-back component identity drifted: {component}",
-    )
-    require("-f direction=import" in text, f"sync-back direction drifted: {component}")
-    require(
-        "-f pr_number=${{ github.event.pull_request.number }}" in text,
-        f"sync-back does not pass the mirror PR number: {component}",
-    )
-
-
 def check(root):
     root = Path(root)
     workflow = (root / ".github/workflows/sync-components.yml").read_text(encoding="utf-8")
@@ -194,14 +169,14 @@ def check(root):
         require(literal in plan, f"auto-export plan preflight weakened: {literal}")
     for component, entry in components.items():
         sync_back = root / entry["prefix"] / ".github/workflows/sync-back.yml"
-        check_sync_back_text(sync_back.read_text(encoding="utf-8"), component)
-    print(
-        f"sync authority verified: components={len(components)} "
-        f"sync_backs={len(components)} image_digests=2"
-    )
+        require(not sync_back.exists(), f"retired sync-back workflow returned: {component}")
+    print(f"sync authority verified: components={len(components)} image_digests=2")
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dry-run", action="store_true", help="check without writing")
+    parser.parse_args()
     try:
         check(Path(__file__).resolve().parent.parent)
     except (SyncAuthorityError, OSError, ValueError, json.JSONDecodeError) as error:
