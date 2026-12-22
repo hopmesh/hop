@@ -56,6 +56,20 @@ test('a claimed bundle without a signed manifest is rejected', () => {
     assert.match(result.stderr, /native-artifacts\.json/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+test('an extra library is rejected even if its hash is listed', () => {
+  const dir = fixture();
+  try {
+    const path = 'android/vendor/jniLibs/x86/extra.so';
+    writeFileSync(join(dir, path), 'extra');
+    const recordPath = join(dir, 'vendor.json');
+    const record = JSON.parse(readFileSync(recordPath, 'utf8'));
+    record.platforms.android.files[path] = createHash('sha256').update('extra').digest('hex');
+    writeFileSync(recordPath, JSON.stringify(record));
+    const result = spawnSync(process.execPath, [script, '--check', dir], { encoding: 'utf8' });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /disallowed vendor file/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
 test('unlisted vendor files and modified artifacts are rejected', () => {
   const dir = fixture();
   try {

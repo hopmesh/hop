@@ -142,7 +142,21 @@ function checkTree(dir) {
     const actual = files(base).map(p => relative(dir, p).split(sep).join('/')).sort();
     const expected = Object.keys(entry.files || {}).sort();
     if (JSON.stringify(actual) !== JSON.stringify(expected)) throw new Error(`${name} vendor inventory differs`);
-    for (const path of expected) if (hash(join(dir, path)) !== entry.files[path]) throw new Error(`vendor hash differs: ${path}`);
+    const signedFiles = new Set([
+      `${name}/vendor/signed-native/native-artifacts.json`,
+      `${name}/vendor/signed-native/native-artifacts.json.sig`,
+      ...(name === 'ios' ? ['ios/vendor/signed-native/Info.plist'] : []),
+    ]);
+    for (const path of expected) {
+      const allowed = name === 'ios'
+        ? path.startsWith('ios/vendor/Sources/') && path.endsWith('.swift')
+          || /^ios\/vendor\/libhop\.xcframework\/(?:ios-arm64|ios-arm64_x86_64-simulator)\//.test(path)
+          || /^ios\/vendor\/libhop\.xcframework\/(?:Info\.plist|LICENSE\.md|THIRD-PARTY-NOTICES\.md)$/.test(path)
+        : path.startsWith('android/vendor/kotlin/') && path.endsWith('.kt')
+          || /^android\/vendor\/jniLibs\/(?:arm64-v8a|armeabi-v7a|x86|x86_64)\/libhop\.so$/.test(path);
+      if (!allowed && !(entry.mode === 'bundle' && signedFiles.has(path))) throw new Error(`disallowed vendor file: ${path}`);
+      if (hash(join(dir, path)) !== entry.files[path]) throw new Error(`vendor hash differs: ${path}`);
+    }
     if (entry.mode === 'bundle') verifySigned(dir, name, entry);
     if (release) verifySources(dir, name);
     if (name === 'ios') {
