@@ -90,6 +90,63 @@ expect("drift requires release environment", "infra-drift.yml", "environment: re
 expect("drift cannot invoke gcloud mutations", "infra-drift.yml", 'echo "runtime infrastructure matches applied configuration"', 'gcloud projects add-iam-policy-binding "$PROJECT_ID"')
 expect("drift restores applied inputs", "infra-drift.yml", "tofu output -json drift_inputs", "tofu output -json other")
 expect("drift failure output remains withheld", "infra-drift.yml", "detailed output withheld", 'cat "$RUNNER_TEMP/runtime-drift.log"')
+expect("drift restores raw strings", "infra-drift.yml", "value if isinstance(value, str) else json.dumps(value", "json.dumps(value")
+expect("drift captures plan exit code", "infra-drift.yml", "set +e\n          tofu plan", "tofu plan")
+expect("drift forwards alert address", "infra-drift.yml", '"alert_email": "ALERT_EMAIL"', '"alert_email": ""')
+
+drift_doc = guard.load(root / ".github/workflows/infra-drift.yml")
+restore_run = guard.step_by_name(drift_doc["jobs"]["runtime"], "Restore non-secret applied runtime inputs")[1]["run"]
+restore_match = re.search(r"(?ms)<<'PY'\n(.*?)\n\s*PY", restore_run)
+assert restore_match
+with tempfile.TemporaryDirectory() as directory:
+    temp = pathlib.Path(directory)
+    keys = ("relay_image", "example_image", "accountd_image", "console_image",
+            "deployment_source_sha", "private_source_sha", "billing_price_ids_version",
+            "deployment_environment", "relay_identity_version", "example_identity_version")
+    inputs = temp / "inputs.json"
+    output = temp / "env"
+    inputs.write_text(json.dumps({key: "raw-string" for key in keys}))
+    import os
+    names = ("PROJECT_ID DEPLOYMENT_ENVIRONMENT RELAY_IDENTITY_VERSION EXAMPLE_IDENTITY_VERSION "
+             "RELAYS_ENABLED CLOUD_RUN_INGRESS MAX_INSTANCES_PER_REGION RELAY_REGION_ALLOWLIST ALERT_EMAIL").split()
+    env = dict(os.environ, **{name: "raw-string" for name in names})
+    env["RELAY_REGION_ALLOWLIST"] = '[ "us-central1" ]'
+    subprocess.run([sys.executable, "-c", restore_match.group(1), str(inputs), str(output)], env=env, check=True)
+    rows = output.read_text().splitlines()
+    assert 'TF_VAR_region_allowlist=["us-central1"]' in rows
+    assert all(row.endswith("=raw-string") for row in rows if not row.startswith("TF_VAR_region_allowlist="))
+    for name in names:
+        for char in ("\n", "\r"):
+            output.unlink(missing_ok=True)
+            result = subprocess.run([sys.executable, "-c", restore_match.group(1), str(inputs), str(output)],
+                                    env=dict(env, **{name: "bad" + char + "INJECTED=value"}), capture_output=True)
+            assert result.returncode != 0 and not output.exists(), name
+    for key in keys:
+        for char in ("\n", "\r"):
+            output.unlink(missing_ok=True)
+            values = {name: "raw-string" for name in keys}
+            values[key] = "bad" + char + "INJECTED=value"
+            inputs.write_text(json.dumps(values))
+            result = subprocess.run([sys.executable, "-c", restore_match.group(1), str(inputs), str(output)],
+                                    env=env, capture_output=True)
+            assert result.returncode != 0 and not output.exists(), key
+passed += 1
+print("ok   [drift input strings are written without quotes]")
+
+plan_run = guard.step_by_name(drift_doc["jobs"]["runtime"], "Fail on runtime drift without disclosing private build detail")[1]["run"]
+with tempfile.TemporaryDirectory() as directory:
+    temp = pathlib.Path(directory)
+    tofu = temp / "tofu"
+    tofu.write_text('#!/bin/bash\nif [ "$1" = plan ]; then exit 2; fi\nprintf \'%s\\n\' \'{\"resource_changes\":[{\"address\":\"example.changed\",\"change\":{\"actions\":[\"update\"]}}]}\'\n')
+    tofu.chmod(0o755)
+    import os
+    result = subprocess.run(["bash", "-e", "-c", plan_run], cwd=temp,
+                            env=dict(os.environ, PATH=f"{temp}:{os.environ['PATH']}", RUNNER_TEMP=str(temp)),
+                            capture_output=True, text=True)
+    assert result.returncode == 1 and "example.changed: update" in result.stdout, (result.returncode, result.stdout, result.stderr)
+    assert "drift check failed" not in result.stdout
+passed += 1
+print("ok   [drift exit 2 reports changed address under bash errexit]")
 
 expect("bootstrap cannot use opaque tfvars", "bootstrap-apply.yml", "Materialize reviewed non-secret bootstrap inputs", "Materialize BOOTSTRAP_TFVARS inputs")
 expect("bootstrap cannot target another repository", "bootstrap-apply.yml", "github_repository        = \"hopmesh/hop\"", "github_repository        = \"hopmesh/legacy\"")
