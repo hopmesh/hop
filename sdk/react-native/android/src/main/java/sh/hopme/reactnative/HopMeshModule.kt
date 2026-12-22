@@ -11,6 +11,10 @@
 // outgoing packet events.
 package sh.hopme.reactnative
 
+import android.Manifest
+import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
 import android.util.Base64
 import com.facebook.react.bridge.Arguments
 import com.facebook.react.bridge.Promise
@@ -37,6 +41,24 @@ import sh.hopme.HopRuntime
 import sh.hopme.randomNodeId
 import sh.hopme.bearers.ble.BleBearer
 import sh.hopme.bearers.lan.LanBearer
+
+private fun missingBearerPermission(context: Context, bearer: String): String? {
+  val permissions = when (bearer) {
+    "ble" -> if (Build.VERSION.SDK_INT >= 31) {
+      listOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.BLUETOOTH_ADVERTISE)
+    } else {
+      listOf(Manifest.permission.ACCESS_FINE_LOCATION)
+    }
+    "lan" -> if (Build.VERSION.SDK_INT >= 37 && context.applicationInfo.targetSdkVersion >= 37) {
+      listOf("android.permission.ACCESS_LOCAL_NETWORK")
+    } else {
+      emptyList()
+    }
+    else -> emptyList()
+  }
+  return permissions.firstOrNull { context.checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+}
+
 class HopMeshModule(private val reactContext: ReactApplicationContext) :
   ReactContextBaseJavaModule(reactContext) {
 
@@ -63,6 +85,8 @@ class HopMeshModule(private val reactContext: ReactApplicationContext) :
       val transportId = randomNodeId()
       runtime.register(BleBearer(context, transportId))
       runtime.register(LanBearer(context, transportId))
+      if (missingBearerPermission(context, "ble") != null) runtime.bearers.setEnabled("BT", false)
+      if (missingBearerPermission(context, "lan") != null) runtime.bearers.setEnabled("LAN", false)
 
       val innerSink = runtime.bearers.sink
       runtime.bearers.sink = object : sh.hopme.LinkSink {
@@ -82,7 +106,7 @@ class HopMeshModule(private val reactContext: ReactApplicationContext) :
 
     fun snapshot(): Pair<BearerSnapshot, Boolean> {
       val enabled = runtime.bearers.bearerStates()
-      val active = runtime.bearers.activeTransports()
+      val active = runtime.bearers.securedTransports()
       val states = mapOf(
         "ble" to nativeState("BT", enabled, active),
         "lan" to nativeState("LAN", enabled, active),
@@ -454,6 +478,11 @@ class HopMeshModule(private val reactContext: ReactApplicationContext) :
   @ReactMethod
   fun setBearerEnabled(handle: Int, bearer: String, enabled: Boolean, promise: Promise) {
     val e = entry(handle, promise) ?: return
+    val missing = if (enabled) missingBearerPermission(reactContext, bearer) else null
+    if (missing != null) {
+      promise.reject("hop_bearer_unavailable", "$bearer needs $missing permission")
+      return
+    }
     when (bearer) {
       "ble" -> e.runtime.bearers.setEnabled("BT", enabled)
       "lan" -> e.runtime.bearers.setEnabled("LAN", enabled)
@@ -671,6 +700,8 @@ class HopMeshModule(private val reactContext: ReactApplicationContext) :
   fun startPump(handle: Int, intervalMs: Double, promise: Promise) {
     val e = entry(handle, promise) ?: return
     e.pump?.cancel(false)
+    if (missingBearerPermission(reactContext, "ble") != null) e.runtime.bearers.setEnabled("BT", false)
+    if (missingBearerPermission(reactContext, "lan") != null) e.runtime.bearers.setEnabled("LAN", false)
     e.runtime.start()
     emitBearerSnapshot(e, force = true)
     val period = maxOf(intervalMs.toLong(), 10L)

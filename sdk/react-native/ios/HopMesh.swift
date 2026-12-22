@@ -11,18 +11,6 @@
 // outgoing packet events.
 
 import Foundation
-import Hop
-import HopContract
-#if canImport(HopBearerBle)
-import HopBearerBle
-#endif
-#if canImport(HopBearerLan)
-import HopBearerLan
-#endif
-// React-Core pod). Without this import every one of them is "cannot find type ... in scope" and the @objc
-// class is rejected for not inheriting from NSObject. It was missing because this file had never actually
-// been compiled: every iOS build died earlier, at `import Hop`, so the second defect was hidden behind the
-// first. No CI job builds a React Native iOS app, so nothing caught either.
 import React
 
 @objc(HopMesh)
@@ -71,12 +59,13 @@ final class HopMesh: RCTEventEmitter {
       // The transport id is process-local and intentionally unrelated to the node address. BLE and LAN
       // receive the same 16 bytes so their peer tiebreaker and duplicate-link behavior agree.
       let transportId = randomNodeId()
-#if canImport(HopBearerBle)
-      runtime.register(BleBearer(myId: transportId))
-#endif
-#if canImport(HopBearerLan)
-      runtime.register(LanBearer(myId: transportId))
-#endif
+      let info = Bundle.main.infoDictionary ?? [:]
+      if BleBearer.missingHostKey(info) == nil {
+        runtime.register(BleBearer(myId: transportId))
+      }
+      if LanBearer.missingHostKey(info) == nil {
+        runtime.register(LanBearer(myId: transportId))
+      }
 
       let sink = ForwardingSink(inner: runtime.bearers.sink, onTransition: onBearerTransition)
       self.forwardingSink = sink
@@ -84,7 +73,7 @@ final class HopMesh: RCTEventEmitter {
     }
     func snapshot() -> (body: [String: Any], changed: Bool) {
       let enabled = runtime.bearers.bearerStates()
-      let active = runtime.bearers.activeTransports()
+      let active = runtime.bearers.securedTransports()
       let states = [
         "ble": nativeState(tag: "BT", enabled: enabled, active: active),
         "lan": nativeState(tag: "LAN", enabled: enabled, active: active),
@@ -120,7 +109,8 @@ final class HopMesh: RCTEventEmitter {
 
   override func supportedEvents() -> [String]! {
     ["HopMesh:message", "HopMesh:serviceRequest", "HopMesh:serviceResponse", "HopMesh:outgoing",
-     "HopMesh:bearerState", "HopMesh:hpsMessage", "HopMesh:hpsInvite"]
+      "HopMesh:bearerState", "HopMesh:hpsMessage", "HopMesh:hpsInvite",
+    ]
   }
 
   override func startObserving() { hasListeners = true }
@@ -346,7 +336,10 @@ final class HopMesh: RCTEventEmitter {
   func status(_ handle: Int, id idB64: String, resolver resolve: RCTPromiseResolveBlock, rejecter reject: RCTPromiseRejectBlock) {
     guard let node = node(handle) else { return reject("hop_error", "unknown node handle", nil) }
     let s = node.status(of: data(idB64))
-    resolve(["relayed": Int(s.relayed), "delivered": s.delivered, "forwardHops": Int(s.forwardHops), "forwardMs": Int(s.forwardMs)])
+    resolve([
+      "relayed": Int(s.relayed), "delivered": s.delivered, "forwardHops": Int(s.forwardHops),
+      "forwardMs": Int(s.forwardMs),
+    ])
   }
 
   @objc(acceptInbox:id:resolver:rejecter:)
@@ -444,8 +437,14 @@ final class HopMesh: RCTEventEmitter {
     guard let entry = entry(for: handle) else { return reject("hop_error", "unknown node handle", nil) }
     switch bearer {
     case "ble":
+      if enabled, let key = BleBearer.missingHostKey(Bundle.main.infoDictionary ?? [:]) {
+        return reject("hop_bearer_unavailable", "ble needs \(key) in Info.plist", nil)
+      }
       entry.runtime.bearers.setEnabled("BT", enabled)
     case "lan":
+      if enabled, let key = LanBearer.missingHostKey(Bundle.main.infoDictionary ?? [:]) {
+        return reject("hop_bearer_unavailable", "lan needs \(key) in Info.plist", nil)
+      }
       entry.runtime.bearers.setEnabled("LAN", enabled)
     case "relay":
       if enabled {

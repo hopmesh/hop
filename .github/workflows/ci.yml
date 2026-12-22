@@ -208,6 +208,10 @@ jobs:
             sdk_react_native:
               - 'sdk/react-native/**'
               - 'apps/react-native/HopDemo/**'
+              - 'bearers/apple/**'
+              - 'bearers/android/**'
+              - 'sdk/apple/Sources/**'
+              - 'sdk/android/src/**'
 
   rust:
     name: Rust (test · clippy · fmt)
@@ -737,66 +741,31 @@ jobs:
             sdk/react-native/package-lock.json
             apps/react-native/HopDemo/package-lock.json
 
-      # CAND-DEPS-03: Compile the iOS half of @hop-mesh/react-native against the current Hop
-      # sources and the libhop.xcframework built above. Build only the HopMesh CocoaPods target,
-      # not the app, so this needs neither a signing identity nor a booted simulator. The fixture
-      # is isolated under RUNNER_TEMP because the app's committed lock still names the prior Apple
-      # SDK release. CHop is a local development pod here so the gate consumes this commit's
-      # freshly built framework instead of requiring a release to exist before CI can compile.
-      - name: Build React Native iOS native consumer (compile Swift and Objective-C against XCFramework)
+      # Run 51027644032: CocoaPods mkdir reported "Input/output error @ dir_s_mkdir",
+      # and "stoop: not recorded: overlay ran out of file descriptors". Keep setup unwrapped.
+      - name: Install React Native iOS dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd sdk/react-native && npm ci --ignore-scripts --no-audit --no-fund)
+          (cd sdk/react-native && node scripts/stage-native.mjs --platform ios)
+          (cd apps/react-native/HopDemo && npm ci --ignore-scripts --no-audit --no-fund)
+          cd apps/react-native/HopDemo/ios
+          pod install --no-repo-update
+
+      - name: Build React Native iOS app against staged XCFramework
+        env:
+          STOOP_FULL: "1"
         shell: stoop sh {0}
         run: |
           set -euo pipefail
-          # Native compilation needs the React Native headers and autolinking CLI. npm prepares the
-          # local SDK dependency from its source directory, so install that package's locked build tools
-          # first. The package's JavaScript build and tests still run in react-native-sdk.
-          (cd sdk/react-native && npm ci --ignore-scripts --no-audit --no-fund)
-          (cd apps/react-native/HopDemo && npm ci --ignore-scripts --no-audit --no-fund)
-
-          fixture="$RUNNER_TEMP/hop-rn-ios-gate"
-          app="$fixture/apps/react-native/HopDemo"
-          apple="$fixture/sdk/apple"
-          rm -rf "$fixture"
-          mkdir -p "$app/ios" "$apple"
-
-          cp -R apps/react-native/HopDemo/ios/HopDemo.xcodeproj \
-            apps/react-native/HopDemo/ios/HopDemo "$app/ios/"
-          cp apps/react-native/HopDemo/ios/Podfile "$app/ios/Podfile"
-          cp apps/react-native/HopDemo/package.json "$app/package.json"
-          ln -s "$GITHUB_WORKSPACE/apps/react-native/HopDemo/node_modules" "$app/node_modules"
-
-          cp sdk/apple/CHop.podspec sdk/apple/HopContract.podspec sdk/apple/HopSDK.podspec \
-            sdk/apple/LICENSE.md "$apple/"
-          # The framework step swaps the working manifest to Package.local.swift. The podspecs read
-          # their version from the canonical manifest, so recover this commit's copy for the fixture.
-          git show HEAD:sdk/apple/Package.swift > "$apple/Package.swift"
-          # CocoaPods does not traverse a symlinked source directory while expanding source_files.
-          cp -R sdk/apple/Sources "$apple/"
-          ln -s "$GITHUB_WORKSPACE/sdk/apple/Frameworks/libhop.xcframework" \
-            "$apple/libhop.xcframework"
-
-          python3 - "$app/ios/Podfile" <<'PY'
-          from pathlib import Path
-          import sys
-
-          path = Path(sys.argv[1])
-          text = path.read_text()
-          old = "pod 'CHop', :podspec => '../../../../sdk/apple/CHop.podspec'"
-          new = "pod 'CHop', :path => '../../../../sdk/apple'"
-          if text.count(old) != 1:
-              raise SystemExit(f"expected one CHop pod declaration, found {text.count(old)}")
-          path.write_text(text.replace(old, new))
-          PY
-
-          cd "$app/ios"
-          pod install --no-repo-update
-          xcodebuild \
-            -project Pods/Pods.xcodeproj \
-            -target HopMesh \
-            -sdk iphonesimulator \
-            -configuration Debug \
-            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
-            build
+          cd apps/react-native/HopDemo/ios
+          xcodebuild -workspace HopDemo.xcworkspace -scheme HopDemo \
+            -sdk iphonesimulator -configuration Debug \
+            -derivedDataPath "$RUNNER_TEMP/hop-rn-ios-build" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO ENABLE_DEBUG_DYLIB=NO build
+          nm "$RUNNER_TEMP/hop-rn-ios-build/Build/Products/Debug-iphonesimulator/HopDemo.app/HopDemo" > "$RUNNER_TEMP/hop-rn-symbols.txt"
+          grep -Eq '[[:space:]][Tt][[:space:]]_hop_abi_version$' "$RUNNER_TEMP/hop-rn-symbols.txt"
 
       # apple-07: the pure-logic layers are unit-tested headlessly (no device). The Hop SDK wrapper
       # runs the BearerManager multiplexer + full HopRuntime deliver/ACK tests (core-ffi-09); the BLE
@@ -2064,10 +2033,8 @@ jobs:
       - uses: jwaldrip/stoop@v0 # moving major tag
         with:
           scope: react-native-sdk
-      # The cross-platform RN client SDK wraps sdk/apple + sdk/android through one native bridge. This
-      # job verifies JavaScript and builds the Android module against local AARs. The macOS apple job
-      # builds HopMesh.swift and HopMesh.m as a CocoaPods target against current Apple SDK sources and
-      # libhop.xcframework. This SDK is not mirrored or published, so these are its only CI gates.
+      # Verify JavaScript and compile the staged Android sources. The Apple job builds the host app
+      # against the staged Swift sources and XCFramework.
       - uses: ./sdk/react-native/.github/actions/ci
         with:
           pkg-dir: sdk/react-native
@@ -2087,25 +2054,56 @@ jobs:
         with:
           distribution: temurin
           java-version: 17.0.19+10
-      # Build local Maven AAR dependencies (sh.hop:hop, bearer-ble, bearer-lan).
-      # Uses --no-native so compilation and metadata compatibility are gated deterministically
-      # without the multi-minute overhead of cargo-ndk cross-compilation across 4 Android ABIs.
-      # Native runtime execution on device remains unproven here (covered by on-device workflows).
-      - name: Build local Maven AAR dependencies (sh.hop:hop, bearer-ble, bearer-lan)
-        # The following Kotlin compilation consumes the generated local Maven artifacts.
+      # Restore the Gradle user home so this job stops fetching every plugin and dependency from
+      # Maven Central on every run; Central rate limits the shared runner addresses (HTTP 429).
+      # Runs on main write the cache, every other run only reads it. Cleanup stays off because
+      # Stoop skips Gradle steps whose inputs are unchanged.
+      - name: Restore Gradle dependencies
+        uses: gradle/actions/setup-gradle@9c971963bec38e04b3d30dcc455b5382be2fdbfb # v6.3.0
+        with:
+          cache-cleanup: never
+      - name: Stage Android native sources
+        env:
+          STOOP_FULL: "1"
+        shell: stoop sh {0}
+        run: node sdk/react-native/scripts/stage-native.mjs --platform android --sources-only
+      # Compile the staged Kotlin sources using the host application's Kotlin version.
+      - name: Build React Native Android native consumer
+        working-directory: apps/react-native/HopDemo/android
         env:
           STOOP_FULL: "1"
         shell: stoop sh {0}
         run: |
-          bash sdk/android/build-aar-dev.sh --no-native --repository sdk/react-native/android/.hop-maven
-      # CAND-DEPS-01 / CAND-DEPS-02: Compile the native Android consumer (:hop-mesh_react-native)
-      # against the local AARs, verifying Gradle evaluation, AAR resolution, and Kotlin 2.4.0
-      # metadata compatibility for HopMeshModule.kt.
-      - name: Build React Native Android native consumer (compile Kotlin against AARs)
+          set -euo pipefail
+          ./gradlew :hop-mesh_react-native:compileDebugKotlin --no-daemon --stacktrace --info 2>&1 | tee "$RUNNER_TEMP/hop-rn-kotlin.log"
+          node -e '
+            const s = require("fs").readFileSync(process.argv[1], "utf8");
+            const start = s.indexOf("> Task :hop-mesh_react-native:compileDebugKotlin");
+            const end = start < 0 ? -1 : s.indexOf("Finished executing kotlin compiler", start);
+            const trace = end < 0 ? "" : s.slice(start, end);
+            const versions = [...trace.matchAll(/starting the daemon as:.*kotlin-compiler-embeddable\/([0-9.]+)\//g)].map(m => m[1]);
+            if (!versions.length || versions.some(v => v !== "2.2.10")) {
+              throw new Error(`Kotlin compiler execution did not establish 2.2.10: ${versions.join(", ") || "unobserved"}`);
+            }
+            console.log("Kotlin compiler executed: 2.2.10");
+          ' "$RUNNER_TEMP/hop-rn-kotlin.log"
+
+      - name: Check Android module configuration cache
         working-directory: apps/react-native/HopDemo/android
+        env:
+          STOOP_FULL: "1"
         shell: stoop sh {0}
         run: |
-          ./gradlew :hop-mesh_react-native:compileDebugKotlin --no-daemon --stacktrace
+          set -euo pipefail
+          # These local test inputs exercise Gradle packaging only; they are not runtime libraries.
+          for abi in arm64-v8a armeabi-v7a x86 x86_64; do
+            dir="../../../../sdk/react-native/android/vendor/jniLibs/$abi"
+            mkdir -p "$dir"
+            printf 'configuration-cache fixture\n' > "$dir/libhop.so"
+          done
+          ./gradlew :hop-mesh_react-native:assembleDebug --configuration-cache --no-daemon
+          ./gradlew :hop-mesh_react-native:assembleDebug --configuration-cache --no-daemon | tee "$RUNNER_TEMP/hop-rn-config-cache.log"
+          grep -q 'Configuration cache entry reused' "$RUNNER_TEMP/hop-rn-config-cache.log"
 
   infrastructure:
     name: Infrastructure validation

@@ -752,20 +752,9 @@ with tempfile.TemporaryDirectory(prefix="hop-package-export-test-") as temporary
         else:
             shutil.copy2(src, dest)
     demo_gradle = broken_consumer / "apps/react-native/HopDemo/android/build.gradle"
-    # Narrow whatever form the consumer currently uses down to the exact parent group. Matching on
-    # the current pattern instead would tie the fixture to one spelling, and asserting only that the
-    # text CHANGED would turn a legitimate rewrite of the filter into a spurious failure. Assert the
-    # post-condition: after this, the fixture really does exclude the published subgroups.
-    narrowed = re.sub(
-        r"includeGroup(?:ByRegex)?\s+\"[^\"]*\"",
-        'includeGroup "sh.hopme"',
-        demo_gradle.read_text(),
-    )
-    assert 'includeGroup "sh.hopme"' in narrowed and "includeGroupByRegex" not in narrowed, (
-        "broken-consumer fixture failed to produce an exact parent group filter; the repository "
-        "block in apps/react-native/HopDemo/android/build.gradle no longer matches"
-    )
-    demo_gradle.write_text(narrowed)
+    # Introduce the defective filter explicitly: the React Native consumer no longer needs a local
+    # Hop Maven repository, but the generic consumer guard must still reject this shape.
+    demo_gradle.write_text(demo_gradle.read_text() + '\nallprojects { repositories { maven { content { includeGroup "sh.hopme" } } } }\n')
     rejected(
         lambda: exports.validate_gradle_consumers(broken_consumer),
         "validate_gradle_consumers fails closed on an exact parent group filter",
@@ -844,14 +833,14 @@ with tempfile.TemporaryDirectory(prefix="hop-package-export-test-") as temporary
     (npm_bad_dep / "sdk/node/package.json").write_text(json.dumps(bad_dep_pkg))
     rejected(lambda: exports.validate_npm_surface(npm_bad_dep), "npm local file dependency")
 
-    rn_not_private = temporary / "rn-not-private"
-    shutil.copytree(root / "sdk/node", rn_not_private / "sdk/node")
-    shutil.copytree(root / "sdk/react-native", rn_not_private / "sdk/react-native")
-    shutil.copy2(root / "Cargo.toml", rn_not_private / "Cargo.toml")
-    bad_rn_pkg = json.loads((rn_not_private / "sdk/react-native/package.json").read_text())
-    bad_rn_pkg["private"] = False
-    (rn_not_private / "sdk/react-native/package.json").write_text(json.dumps(bad_rn_pkg))
-    rejected(lambda: exports.validate_npm_surface(rn_not_private), "react-native not marked private")
+    rn_not_public = temporary / "rn-not-public"
+    shutil.copytree(root / "sdk/node", rn_not_public / "sdk/node")
+    shutil.copytree(root / "sdk/react-native", rn_not_public / "sdk/react-native")
+    shutil.copy2(root / "Cargo.toml", rn_not_public / "Cargo.toml")
+    bad_rn_pkg = json.loads((rn_not_public / "sdk/react-native/package.json").read_text())
+    bad_rn_pkg["publishConfig"]["access"] = "restricted"
+    (rn_not_public / "sdk/react-native/package.json").write_text(json.dumps(bad_rn_pkg))
+    rejected(lambda: exports.validate_npm_surface(rn_not_public), "react-native publish access is not public")
 
     # 2. Python surface fail-closed checks
     py_bad_name = temporary / "py-bad-name"

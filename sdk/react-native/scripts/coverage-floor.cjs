@@ -21,68 +21,49 @@ const { spawnSync } = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
 
-const FLOORS = { line: 87.0, branch: 93.0, function: 63.0 };
-
+// The existing ratchet measures the SDK in lib. Staging is a separate CLI with its own floor so
+// its addition cannot change the SDK denominator or leave release-input validation unmeasured.
+const SDK_FLOORS = { line: 87.0, branch: 93.0, function: 63.0 };
+const STAGING_FLOORS = { line: 99.0, branch: 89.0 };
 const pkg = path.resolve(__dirname, "..");
-const result = spawnSync(
-  process.execPath,
-  ["--test", "--experimental-test-coverage", ...fs.readdirSync(path.join(pkg, "test"))
-    .filter((file) => file.endsWith(".test.cjs")).sort().map((file) => path.join("test", file))],
-  { cwd: pkg, encoding: "utf8" }
-);
+const tests = fs.readdirSync(path.join(pkg, "test"))
+  .filter((file) => file.endsWith(".test.cjs")).sort().map((file) => path.join("test", file));
 
-const output = `${result.stdout || ""}${result.stderr || ""}`;
-process.stdout.write(output);
-
-if (result.status !== 0) {
-  console.error("\ncoverage floor: the test suite itself failed; fix that before reading coverage");
-  process.exit(result.status === null ? 1 : result.status);
-}
-
-// The summary row looks like:  ℹ all files      |  80.33 |    90.91 |   45.28 |
-const summary = output
-  .split("\n")
-  .map((line) => line.replace(/^\s*[^\w|]*\s*/, ""))
-  .find((line) => line.startsWith("all files"));
-
-if (!summary) {
-  // A missing summary is an unknown, never a pass. If node changes its coverage output shape this
-  // must go red and be fixed, not silently stop enforcing anything.
-  console.error(
-    "\ncoverage floor: could not find the 'all files' summary row in the coverage report.\n" +
-      "The report format changed, or coverage did not run. Refusing to report success."
+function coverageFloor(label, include, files, floors) {
+  const result = spawnSync(
+    process.execPath,
+    ["--test", "--experimental-test-coverage", `--test-coverage-include=${include}`, ...files],
+    { cwd: pkg, encoding: "utf8" }
   );
-  process.exit(1);
-}
+  const output = `${result.stdout || ""}${result.stderr || ""}`;
+  process.stdout.write(output);
+  if (result.status !== 0) {
+    console.error(`${label} coverage: tests failed`);
+    process.exit(result.status === null ? 1 : result.status);
+  }
 
-const numbers = summary.match(/(\d+(?:\.\d+)?)/g);
-if (!numbers || numbers.length < 3) {
-  console.error(`\ncoverage floor: could not parse percentages from: ${summary}`);
-  process.exit(1);
+  const summary = output.split("\n")
+    .map((line) => line.replace(/^\s*[^\w|]*\s*/, ""))
+    .find((line) => line.startsWith("all files"));
+  const numbers = summary && summary.match(/(\d+(?:\.\d+)?)/g);
+  if (!numbers || numbers.length < 3) {
+    console.error(`${label} coverage: missing or invalid coverage summary`);
+    process.exit(1);
+  }
+  const actual = { line: Number(numbers[0]), branch: Number(numbers[1]), function: Number(numbers[2]) };
+  console.log(`\n${label} coverage floor:`);
+  let failed = false;
+  for (const [metric, floor] of Object.entries(floors)) {
+    const value = actual[metric];
+    const ok = value >= floor;
+    if (!ok) failed = true;
+    console.log(`  ${metric.padEnd(9)} ${value.toFixed(2).padStart(6)}%  floor ${floor.toFixed(2)}%  ${ok ? "ok" : "BELOW FLOOR"}`);
+  }
+  if (failed) {
+    console.error(`${label} coverage fell below the ratchet`);
+    process.exit(1);
+  }
 }
-
-const actual = {
-  line: Number(numbers[0]),
-  branch: Number(numbers[1]),
-  function: Number(numbers[2]),
-};
-
-let failed = false;
-console.log("\ncoverage floor:");
-for (const metric of ["line", "branch", "function"]) {
-  const value = actual[metric];
-  const floor = FLOORS[metric];
-  const ok = value >= floor;
-  if (!ok) failed = true;
-  console.log(
-    `  ${metric.padEnd(9)} ${value.toFixed(2).padStart(6)}%  floor ${floor.toFixed(2)}%  ${ok ? "ok" : "BELOW FLOOR"}`
-  );
-}
-
-if (failed) {
-  console.error(
-    "\ncoverage floor: coverage fell below the ratchet. Add tests rather than lowering the floor."
-  );
-  process.exit(1);
-}
-console.log("coverage floor: ok");
+coverageFloor("SDK", "lib/**", tests, SDK_FLOORS);
+coverageFloor("Staging", "**/scripts/stage-native.mjs", [path.join("test", "stage-native.test.cjs")], STAGING_FLOORS);
+console.log("coverage floors: ok");

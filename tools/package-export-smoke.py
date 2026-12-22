@@ -1500,7 +1500,7 @@ def validate_npm_surface(root):
     require(rn_pkg_path.is_file(), "sdk/react-native/package.json is missing")
     rn_pkg = json.loads(rn_pkg_path.read_text(encoding="utf-8"))
     require(rn_pkg.get("name") == "@hop-mesh/react-native", f"unexpected react-native package name: {rn_pkg.get('name')}")
-    require(rn_pkg.get("private") is True, "@hop-mesh/react-native must be marked private: true")
+    require(rn_pkg.get("publishConfig", {}).get("access") == "public", "@hop-mesh/react-native must declare public publish access")
     return {"status": "ok", "package": "@hop-mesh/endpoint", "version": pkg.get("version")}
 
 

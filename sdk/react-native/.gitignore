@@ -3,7 +3,12 @@ lib/
 *.log
 android/build/
 android/.gradle/
+android/.hop-maven/
 ios/build/
+ios/vendor/
+android/vendor/
+vendor.json
+THIRD-PARTY-NOTICES.md
 .DS_Store
 *.db
 *.db.key
