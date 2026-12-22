@@ -89,8 +89,15 @@ runs:
         [ -n "$floor" ] || { echo "::error::React Native floor missing"; exit 1; }
         jna="$(sed -n 's/.*implementation "net\.java\.dev\.jna:jna:\([^"@]*\)@aar".*/\1/p' "$gradle_file" | head -1)"
         [ -n "$jna" ] || { echo "::error::JNA version missing"; exit 1; }
+        # A missing coordinate (404) fails. Maven Central rate limits shared runner addresses, so any
+        # other answer after the retries is a warning: the Android consumer build still resolves JNA.
         for url in \
           "https://repo1.maven.org/maven2/com/facebook/react/react-android/${floor}/react-android-${floor}.pom" \
           "https://repo1.maven.org/maven2/net/java/dev/jna/jna/${jna}/jna-${jna}.aar"; do
-          curl -sSf --head --retry 3 --retry-delay 2 "$url" >/dev/null
+          code="$(curl -sS --head --retry 4 --retry-delay 5 -o /dev/null -w '%{http_code}' "$url" || true)"
+          case "$code" in
+            200) ;;
+            404) echo "::error::native coordinate does not exist: $url"; exit 1 ;;
+            *) echo "::warning::could not check $url (HTTP ${code:-none}); coordinate not verified in this run" ;;
+          esac
         done
