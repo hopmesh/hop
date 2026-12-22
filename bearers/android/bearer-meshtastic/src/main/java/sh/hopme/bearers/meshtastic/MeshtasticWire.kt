@@ -123,8 +123,9 @@ internal class ProtoReader(private val buf: ByteArray) {
     }
 
     fun readBytes(): ByteArray? {
-        val len = readVarint()?.toInt() ?: return null
-        if (len < 0 || i + len > buf.size) return null
+        val rawLength = readVarint() ?: return null
+        if (rawLength < 0 || rawLength > (buf.size - i).toLong()) return null
+        val len = rawLength.toInt()
         val out = buf.copyOfRange(i, i + len)
         i += len
         return out
@@ -172,7 +173,7 @@ internal object MeshtasticProto {
             .bytesField(4, encodeData(fragment))
             .fixed32Field(6, id)
             .varintField(9, hopLimit.toLong())
-             .apply { if (to != MESH_BROADCAST_ADDR) varintField(10, 1) }
+            .apply { if (to != MESH_BROADCAST_ADDR) varintField(10, 1) }
             .toBytes()
         return ProtoWriter().bytesField(1, pkt).toBytes()
     }
@@ -191,16 +192,17 @@ internal object MeshtasticProto {
                 field == 3 && wire == 2 -> {
                     val sub = r.readBytes() ?: return null
                     decodeMyNodeNum(sub)?.let { return MeshInbound.MyNodeNum(it) }
-                 }
-                 field == 7 && wire == 0 -> return MeshInbound.ConfigComplete(r.readVarint() ?: return null)
-                 field == 11 && wire == 2 -> {
-                     val status = ProtoReader(r.readBytes() ?: return null)
-                     while (true) {
-                         val (number, kind) = status.readTag() ?: break
-                         if (number == 2 && kind == 0) return MeshInbound.QueueStatus(status.readVarint() ?: return null)
-                         if (!status.skip(kind)) return null
-                     }
-                     return MeshInbound.QueueStatus(0)
+                }
+                field == 7 && wire == 0 -> return MeshInbound.ConfigComplete(r.readVarint() ?: return null)
+                field == 11 && wire == 2 -> {
+                    val status = ProtoReader(r.readBytes() ?: return null)
+                    var free = 0L
+                    while (!status.atEnd) {
+                        val (number, kind) = status.readTag() ?: return null
+                        if (number == 2 && kind == 0) free = status.readVarint() ?: return null
+                        else if (!status.skip(kind)) return null
+                    }
+                    return MeshInbound.QueueStatus(free)
                 }
                 else -> if (!r.skip(wire)) return null
             }
@@ -444,15 +446,3 @@ internal class MeshReassembler {
 /** Keep the leg whose "I am the greater id" role matches, identical to the LAN/BLE bearers. */
 internal fun meshKeepGreaterLeg(amGreater: Boolean): Boolean = amGreater
 
-/**
- * The explicitly selected accessory is the only one the bearer may connect to. When requested,
- * bonding is an additional requirement, never a substitute for selection.
- */
-internal fun shouldConnectAccessory(
-    deviceAddress: String,
-    trustedAddress: String?,
-    requireBonded: Boolean,
-    bonded: Boolean,
-): Boolean =
-    trustedAddress != null && deviceAddress.equals(trustedAddress, ignoreCase = true) &&
-        (!requireBonded || bonded)

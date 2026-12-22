@@ -10,22 +10,105 @@ class MeshRadioSessionTest {
         var received = 0
         var failures = 0
         var timer: (() -> Unit)? = null
+        val timers = mutableListOf<() -> Unit>()
+        var configured = 0
+        var onReceive: (() -> Unit)? = null
+        var rejectWrite = false
+        var rejectRead = false
         override fun write(bytes: ByteArray): Boolean {
             check(outstanding == null)
+            if (rejectWrite) return false
             outstanding = "write"
             writes.add(bytes)
             return true
         }
         override fun read(): Boolean {
             check(outstanding == null)
+            if (rejectRead) return false
             outstanding = "read"
             return true
         }
-        override fun schedule(delayMs: Long, action: () -> Unit) { assertEquals(10_000L, delayMs); timer = action }
-        override fun received(bytes: ByteArray) { received++ }
+        override fun schedule(delayMs: Long, action: () -> Unit) {
+            assertEquals(10_000L, delayMs); timer = action; timers.add(action)
+        }
+        override fun received(bytes: ByteArray) { received++; onReceive?.invoke() }
+        override fun configured() { configured++ }
         override fun failed() { failures++ }
         fun wrote(s: MeshRadioSession) { assertEquals("write", outstanding); outstanding = null; s.written(true) }
         fun read(s: MeshRadioSession, bytes: ByteArray) { assertEquals("read", outstanding); outstanding = null; s.readComplete(bytes, true) }
+    }
+
+    @Test fun rejectsOversizedNestedQueueField() {
+        val malformed = byteArrayOf(0x0a) + ByteArray(9) { 0xff.toByte() } + byteArrayOf(1)
+        assertNull(MeshtasticProto.decodeFromRadio(ProtoWriter().bytesField(11, malformed).toBytes()))
+    }
+
+    @Test fun readBudgetsDependOnMatchingNonce() {
+        val p = Port(); val s = MeshRadioSession(p)
+        s.send(MeshtasticProto.encodeWantConfig(9), 9); p.wrote(s)
+        p.read(s, ProtoWriter().varintField(7, 8).toBytes())
+        repeat(70) { p.read(s, byteArrayOf(8, 1)) }
+        assertEquals(0, p.configured)
+        p.read(s, ProtoWriter().varintField(7, 9).toBytes())
+        assertEquals(1, p.configured)
+        repeat(64) { p.read(s, byteArrayOf(8, 1)) }
+        p.read(s, byteArrayOf(8, 1))
+        assertEquals(1, p.failures)
+
+        val p2 = Port(); val s2 = MeshRadioSession(p2)
+        s2.send(MeshtasticProto.encodeWantConfig(9), 9); p2.wrote(s2)
+        repeat(1024) { p2.read(s2, byteArrayOf(8, 1)) }
+        assertEquals(0, p2.failures)
+        p2.read(s2, byteArrayOf(8, 1))
+        assertEquals(1, p2.failures)
+    }
+
+    @Test fun staleTimersAndCancellationCannotResumeWrites() {
+        val p = Port(); val s = MeshRadioSession(p)
+        val zero = ProtoWriter().bytesField(11, byteArrayOf()).toBytes()
+        s.send(MeshtasticProto.encodeWantConfig(9), 9); p.wrote(s)
+        p.read(s, zero); p.read(s, zero); p.read(s, byteArrayOf())
+        s.send(byteArrayOf(42))
+        p.timers[0]()
+        assertNull(p.outstanding)
+        s.close()
+        p.timers[1]()
+        assertNull(p.outstanding)
+    }
+
+    @Test fun failedReadAndWriteStopTheSession() {
+        val p = Port(); val s = MeshRadioSession(p)
+        p.rejectWrite = true
+        s.send(MeshtasticProto.encodeWantConfig(9), 9)
+        assertEquals(1, p.failures)
+        val q = Port(); val t = MeshRadioSession(q)
+        t.send(MeshtasticProto.encodeWantConfig(9), 9)
+        q.rejectRead = true
+        q.wrote(t)
+        assertEquals(1, q.failures)
+    }
+
+    @Test fun failedCompletionStopsTheSession() {
+        val p = Port(); val s = MeshRadioSession(p)
+        s.send(MeshtasticProto.encodeWantConfig(9), 9)
+        p.outstanding = null
+        s.written(false)
+        assertEquals(1, p.failures)
+        val q = Port(); val t = MeshRadioSession(q)
+        t.send(MeshtasticProto.encodeWantConfig(9), 9); q.wrote(t)
+        q.outstanding = null
+        t.readComplete(null, false)
+        assertEquals(1, q.failures)
+    }
+
+    @Test fun receiveCallbackCannotOvertakeDrain() {
+        val p = Port(); val s = MeshRadioSession(p)
+        s.send(MeshtasticProto.encodeWantConfig(9), 9); p.wrote(s)
+        p.onReceive = { s.send(byteArrayOf(42)); p.onReceive = null }
+        p.read(s, byteArrayOf(8, 1))
+        assertEquals("read", p.outstanding)
+        p.read(s, byteArrayOf())
+        assertEquals("write", p.outstanding)
     }
 
     @Test fun configurationPrecedesEarlyPackets() {

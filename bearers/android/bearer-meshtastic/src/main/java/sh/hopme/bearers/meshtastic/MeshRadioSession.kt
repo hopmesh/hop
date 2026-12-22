@@ -23,6 +23,7 @@ internal class MeshRadioSession(private val port: MeshRadioPort) {
     private var queueFree = true
     private var backpressureGeneration = 0
     private var active = true
+    private var dispatching = false
 
     fun send(bytes: ByteArray, nonce: Long? = null) {
         if (!active) return
@@ -58,6 +59,8 @@ internal class MeshRadioSession(private val port: MeshRadioPort) {
             reads = 0
         } else {
             if (++reads > if (configured) 64 else 1024) return fail()
+            pendingRead = true
+            dispatching = true
             when (val value = MeshtasticProto.decodeFromRadio(bytes)) {
                 is MeshInbound.ConfigComplete -> if (value.nonce == configNonce) {
                     configured = true
@@ -77,7 +80,7 @@ internal class MeshRadioSession(private val port: MeshRadioPort) {
                 else -> Unit
             }
             port.received(bytes)
-            pendingRead = true
+            dispatching = false
         }
         pump()
     }
@@ -96,7 +99,7 @@ internal class MeshRadioSession(private val port: MeshRadioPort) {
     }
 
     private fun pump() {
-        if (!active || operation != null) return
+        if (!active || operation != null || dispatching) return
         if (configWritten && pendingRead) {
             pendingRead = false
             operation = "read"

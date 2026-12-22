@@ -50,12 +50,12 @@ import java.util.concurrent.TimeUnit
 
 /** The seam between the state machine and the physical Meshtastic device. Moves opaque protobuf frames. */
 internal interface MeshtasticRadio {
-    var onConnect: (() -> Unit)?
-    var onDisconnect: (() -> Unit)?
-    var onFromRadio: ((ByteArray) -> Unit)?
+    var onConnect: ((Long) -> Unit)?
+    var onDisconnect: ((Long) -> Unit)?
+    var onFromRadio: ((Long, ByteArray) -> Unit)?
     fun start()
     fun stop()
-    fun sendToRadio(bytes: ByteArray)
+    fun sendToRadio(bytes: ByteArray, generation: Long)
     fun setRadio(id: String?) {}
     fun scan(timeoutMs: Long): CompletableFuture<List<MeshtasticRadioInfo>> =
         CompletableFuture.completedFuture(emptyList())
@@ -83,9 +83,16 @@ internal class MeshLink(
     val peerShort: String get() = peerId.toHex().take(8)
 }
 
+internal class MeshIdSource(
+    val message: Int = SecureRandom().nextInt(65536),
+    val packet: Long = SecureRandom().nextInt().toLong() and 0xffffffffL,
+    val session: () -> Int = { SecureRandom().nextInt(255) + 1 },
+)
+
 class MeshtasticBearer internal constructor(
     private val myId: ByteArray,
     private val radio: MeshtasticRadio,
+    private val ids: MeshIdSource = MeshIdSource(),
 ) : Bearer {
     /**
      * Production constructor: talk to a real Meshtastic radio over BLE.
@@ -115,23 +122,24 @@ class MeshtasticBearer internal constructor(
     private val linksByLinkId = HashMap<Long, MeshLink>()
     private val reassembler = MeshReassembler()
     private var nextLinkId = 1L
-    private val random = SecureRandom()
-    private var nextMsgId = random.nextInt(65536)
-    private var nextPktId = random.nextInt().toLong() and 0xffffffffL
+    private var nextMsgId = ids.message
+    private var nextPktId = ids.packet
     private var sessionId = 1
     private var myNodeNum: Long? = null
     private var stopped = false
     private var lastBeaconMs = 0L
     private var configNonce = 1L
+    private var radioGeneration: Long? = null
 
     override fun start() {
         if (work.isShutdown) work = Executors.newSingleThreadScheduledExecutor()
         submit {
             stopped = false
-            sessionId = random.nextInt(255) + 1
-            radio.onConnect = { submit { onRadioConnected() } }
-            radio.onDisconnect = { submit { onRadioDisconnected() } }
-            radio.onFromRadio = { bytes -> submit { onFromRadio(bytes) } }
+            radio.onConnect = { generation -> submit { onRadioConnected(generation) } }
+            radio.onDisconnect = { generation -> submit { onRadioDisconnected(generation) } }
+            radio.onFromRadio = { generation, bytes ->
+                submit { if (generation == radioGeneration) onFromRadio(bytes) }
+            }
             radio.start()
         }
         try {
@@ -175,15 +183,20 @@ class MeshtasticBearer internal constructor(
 
     // ---- Radio callbacks (all on the work thread) -----------------------------------------------------
 
-    private fun onRadioConnected() {
+    private fun onRadioConnected(generation: Long) {
         if (stopped) return
+        radioGeneration = generation
+        val next = ids.session()
+        sessionId = if (next == sessionId) next % 255 + 1 else next
         Log.i(TAG, "mesh radio-connected, requesting config")
         configNonce += 1
-        radio.sendToRadio(MeshtasticProto.encodeWantConfig(configNonce))
+        radio.sendToRadio(MeshtasticProto.encodeWantConfig(configNonce), generation)
         broadcastHello()
     }
 
-    private fun onRadioDisconnected() {
+    private fun onRadioDisconnected(generation: Long) {
+        if (generation != radioGeneration) return
+        radioGeneration = null
         for (link in ArrayList(linksByNode.values)) teardown(link, "radio down")
         myNodeNum = null
     }
@@ -268,7 +281,8 @@ class MeshtasticBearer internal constructor(
         val from = myNodeNum ?: 0L
         for (frag in frags) {
             val id = nextPktId; nextPktId = (nextPktId + 1) and 0xffffffffL
-            radio.sendToRadio(MeshtasticProto.encodeToRadioPacket(from, dest, id, 3, frag))
+            val generation = radioGeneration ?: return
+            radio.sendToRadio(MeshtasticProto.encodeToRadioPacket(from, dest, id, 3, frag), generation)
         }
     }
 

@@ -19,26 +19,44 @@ import Foundation
 import CoreBluetooth
 import HopContract
 final class CoreBluetoothMeshtasticRadio: NSObject, MeshtasticRadio, MeshRadioPort {
-    var onConnect: (() -> Void)?
-    var onDisconnect: (() -> Void)?
-    var onFromRadio: (([UInt8]) -> Void)?
-    var trustedPeripheralIdentifier: UUID?
+    var onConnect: ((UInt64) -> Void)?
+    var onDisconnect: ((UInt64) -> Void)?
+    var onFromRadio: ((UInt64, [UInt8]) -> Void)?
+    private let selection = MeshRadioSelection()
+    var trustedPeripheralIdentifier: UUID? {
+        get { selection.get() }
+        set { selection.set(newValue) }
+    }
     static let serviceUUID = CBUUID(string: "6ba1b218-15a8-461f-9fa8-5dcae273eafd")
     static let toRadioUUID = CBUUID(string: "f75c76d2-129e-4dad-a1dd-7866124401e7")
     static let fromRadioUUID = CBUUID(string: "2c55e69e-4993-11ed-b878-0242ac120002")
     static let fromNumUUID = CBUUID(string: "ed9da18c-a800-4f66-a670-aa7547e34453")
 
     private let cbQueue = DispatchQueue(label: "hop.mesh.cb")
+    private let queueKey = DispatchSpecificKey<Bool>()
     private var central: CBCentralManager?
+    private var inventoryCentral: CBCentralManager?
     private var peripheral: CBPeripheral?
     private var toRadio: CBCharacteristic?
     private var fromRadio: CBCharacteristic?
     private var session: MeshRadioSession?
+    private var sessionGeneration: UInt64 = 0
     private var running = false
     private var retryMs = 1000
+    private var retryNotBefore: UInt64 = 0
     private var generation = 0
     private var scanCompletion: (([MeshtasticRadioInfo]) -> Void)?
     private var found: [String: MeshtasticRadioInfo] = [:]
+
+    override init() {
+        super.init()
+        cbQueue.setSpecific(key: queueKey, value: true)
+    }
+
+    private func onQueueSync(_ action: () -> Void) {
+        if DispatchQueue.getSpecific(key: queueKey) == true { action() }
+        else { cbQueue.sync(execute: action) }
+    }
 
     func start() {
         cbQueue.async {
@@ -61,15 +79,15 @@ final class CoreBluetoothMeshtasticRadio: NSObject, MeshtasticRadio, MeshRadioPo
     }
 
     func setRadio(_ id: String?) {
-        cbQueue.async {
-            let identifier = id.flatMap(UUID.init(uuidString:))
-            guard identifier != self.trustedPeripheralIdentifier else { return }
-            self.trustedPeripheralIdentifier = identifier
-            self.generation += 1
-            self.central?.stopScan()
-            self.disconnect(report: true)
-            self.retryMs = 1000
-            self.scanIfPowered()
+        let identifier = id.flatMap(UUID.init(uuidString:))
+        guard selection.set(identifier) else { return }
+        onQueueSync {
+            generation += 1
+            central?.stopScan()
+            disconnect(report: true)
+            retryMs = 1000
+            retryNotBefore = 0
+            scanIfPowered()
         }
     }
 
@@ -81,24 +99,20 @@ final class CoreBluetoothMeshtasticRadio: NSObject, MeshtasticRadio, MeshRadioPo
             }
             self.found.removeAll()
             self.scanCompletion = completion
-            if self.central == nil {
-                self.central = CBCentralManager(delegate: self, queue: self.cbQueue)
-            } else {
-                self.central?.stopScan()
-                self.scanIfPowered()
-            }
+            self.inventoryCentral = CBCentralManager(delegate: self, queue: self.cbQueue)
             self.cbQueue.asyncAfter(deadline: .now() + .milliseconds(timeoutMs)) {
                 guard let finish = self.scanCompletion else { return }
                 self.scanCompletion = nil
-                self.central?.stopScan()
+                self.inventoryCentral?.stopScan()
+                self.inventoryCentral = nil
                 finish(Array(self.found.values))
-                self.scanIfPowered()
             }
         }
     }
 
-    func send(toRadio bytes: [UInt8]) {
+    func send(toRadio bytes: [UInt8], generation: UInt64) {
         cbQueue.async {
+            guard generation == self.sessionGeneration else { return }
             var reader = ProtoReader(bytes)
             let tag = reader.readTag()
             let nonce =
@@ -123,16 +137,29 @@ final class CoreBluetoothMeshtasticRadio: NSObject, MeshtasticRadio, MeshRadioPo
     func schedule(delayMs: Int, action: @escaping () -> Void) {
         cbQueue.asyncAfter(deadline: .now() + .milliseconds(delayMs), execute: action)
     }
-    func received(_ bytes: [UInt8]) { onFromRadio?(bytes) }
+    func received(_ bytes: [UInt8]) { onFromRadio?(sessionGeneration, bytes) }
     func configured() { retryMs = 1000 }
     func failed() { retry() }
 
+    func setSessionForTest(_ generation: UInt64, session: MeshRadioSession) {
+        onQueueSync { sessionGeneration = generation; self.session = session }
+    }
+
+    func awaitQueueForTest() { onQueueSync {} }
+
+    func holdRetryForTest(_ delayMs: UInt64) {
+        onQueueSync { retryNotBefore = DispatchTime.now().uptimeNanoseconds + delayMs * 1_000_000 }
+    }
+
+    func routeDiscovery(_ id: UUID, inventory: Bool, connect: () -> Void) {
+        guard inventory || DispatchTime.now().uptimeNanoseconds >= retryNotBefore else { return }
+        selection.discovered(id, inventory: inventory, connect: connect)
+    }
+
     private func scanIfPowered() {
         guard let central, central.state == .poweredOn else { return }
-        guard
-            scanCompletion != nil
-                || (running && trustedPeripheralIdentifier != nil && peripheral == nil)
-        else { return }
+        guard running, trustedPeripheralIdentifier != nil, peripheral == nil,
+              DispatchTime.now().uptimeNanoseconds >= retryNotBefore else { return }
         central.scanForPeripherals(withServices: [Self.serviceUUID])
     }
 
@@ -145,7 +172,7 @@ final class CoreBluetoothMeshtasticRadio: NSObject, MeshtasticRadio, MeshRadioPo
         fromRadio = nil
         if let previous {
             central?.cancelPeripheralConnection(previous)
-            if report { onDisconnect?() }
+            if report { onDisconnect?(sessionGeneration) }
         }
     }
 
@@ -155,6 +182,7 @@ final class CoreBluetoothMeshtasticRadio: NSObject, MeshtasticRadio, MeshRadioPo
         generation += 1
         let token = generation
         let delay = retryMs
+        retryNotBefore = DispatchTime.now().uptimeNanoseconds + UInt64(delay) * 1_000_000
         retryMs = min(retryMs * 2, 30_000)
         cbQueue.asyncAfter(deadline: .now() + .milliseconds(delay)) {
             if self.generation == token { self.scanIfPowered() }
@@ -164,6 +192,11 @@ final class CoreBluetoothMeshtasticRadio: NSObject, MeshtasticRadio, MeshRadioPo
 
 extension CoreBluetoothMeshtasticRadio: CBCentralManagerDelegate, CBPeripheralDelegate {
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        if central === inventoryCentral {
+            if central.state == .poweredOn { central.scanForPeripherals(withServices: [Self.serviceUUID]) }
+            return
+        }
+        guard central === self.central else { return }
         if central.state != .poweredOn, peripheral != nil { retry() }
         scanIfPowered()
     }
@@ -172,20 +205,19 @@ extension CoreBluetoothMeshtasticRadio: CBCentralManagerDelegate, CBPeripheralDe
         _ central: CBCentralManager, didDiscover peripheral: CBPeripheral,
         advertisementData: [String: Any], rssi RSSI: NSNumber
     ) {
-        if scanCompletion != nil {
+        if central === inventoryCentral {
             let id = peripheral.identifier.uuidString
             found[id] = MeshtasticRadioInfo(id: id, name: peripheral.name, bonded: false)
             return
         }
-        guard running, self.peripheral == nil,
-            meshShouldConnectAccessory(
-                discoveredIdentifier: peripheral.identifier,
-                trustedIdentifier: trustedPeripheralIdentifier)
-        else { return }
-        self.peripheral = peripheral
-        peripheral.delegate = self
-        central.stopScan()
-        central.connect(peripheral)
+        guard central === self.central, running, self.peripheral == nil,
+              DispatchTime.now().uptimeNanoseconds >= retryNotBefore else { return }
+        routeDiscovery(peripheral.identifier, inventory: false) {
+            self.peripheral = peripheral
+            peripheral.delegate = self
+            central.stopScan()
+            central.connect(peripheral)
+        }
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
@@ -251,8 +283,9 @@ extension CoreBluetoothMeshtasticRadio: CBCentralManagerDelegate, CBPeripheralDe
             retry()
             return
         }
+        sessionGeneration &+= 1
         session = MeshRadioSession(port: self)
-        onConnect?()
+        onConnect?(sessionGeneration)
     }
 
     func peripheral(

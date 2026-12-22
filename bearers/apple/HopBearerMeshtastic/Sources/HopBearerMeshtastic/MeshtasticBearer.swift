@@ -25,12 +25,12 @@ import HopContract
 /// Connection lifecycle is reported via `onConnect` / `onDisconnect`. Callbacks are delivered on the
 /// bearer's `meshQueue`.
 protocol MeshtasticRadio: AnyObject {
-    var onConnect: (() -> Void)? { get set }
-    var onDisconnect: (() -> Void)? { get set }
-    var onFromRadio: (([UInt8]) -> Void)? { get set }
+    var onConnect: ((UInt64) -> Void)? { get set }
+    var onDisconnect: ((UInt64) -> Void)? { get set }
+    var onFromRadio: ((UInt64, [UInt8]) -> Void)? { get set }
     func start()
     func stop()
-    func send(toRadio bytes: [UInt8])
+    func send(toRadio bytes: [UInt8], generation: UInt64)
     func setRadio(_ id: String?)
     func scan(timeoutMs: Int, completion: @escaping ([MeshtasticRadioInfo]) -> Void)
 }
@@ -84,13 +84,15 @@ public final class MeshtasticBearer: Bearer {
     private var linksByLinkId = [LinkId: MeshLink]()
     private let reassembler = MeshReassembler()
     private var nextLinkId: LinkId = 1
-    private var nextMsgId = UInt16.random(in: UInt16.min...UInt16.max)
-    private var nextPktId = UInt32.random(in: UInt32.min...UInt32.max)
+    private var nextMsgId: UInt16
+    private var nextPktId: UInt32
+    private let nextSessionId: () -> UInt8
     private var sessionId: UInt8 = 1
     private var stopped = false
     private var maintenanceTimer: DispatchSourceTimer?
     private var lastBeaconMs: UInt64 = 0
     private var configNonce: UInt32 = 1
+    private var radioGeneration: UInt64?
 
     /// Production entry point: talk to a real Meshtastic radio over CoreBluetooth.
     /// `trustedPeripheralIdentifier` enforces explicit accessory authorization (default: nil / "no accessory").
@@ -101,10 +103,18 @@ public final class MeshtasticBearer: Bearer {
     }
 
     /// Test/injection entry point: drive the state machine against any `MeshtasticRadio`.
-    init(myId: Data, radio: MeshtasticRadio) {
+    init(myId: Data, radio: MeshtasticRadio,
+         messageId: UInt16 = UInt16.random(in: UInt16.min...UInt16.max),
+         packetId: UInt32 = UInt32.random(in: UInt32.min...UInt32.max),
+         sessionId: @escaping () -> UInt8 = { UInt8.random(in: 1...255) }) {
         self.myId = myId
         self.radio = radio
+        self.nextMsgId = messageId
+        self.nextPktId = packetId
+        self.nextSessionId = sessionId
     }
+
+    deinit { radio.stop() }
 
     // MARK: - Bearer lifecycle
 
@@ -113,12 +123,13 @@ public final class MeshtasticBearer: Bearer {
         meshQueue.async { [weak self] in
             guard let self else { return }
             self.stopped = false
-            self.sessionId = UInt8.random(in: 1...255)
             // Hop every radio callback onto meshQueue so the state machine stays single-threaded no matter
             // which thread the radio delivers on (CoreBluetooth uses its own dispatch queue).
-            self.radio.onConnect = { [weak self] in self?.meshQueue.async { self?.onRadioConnected() } }
-            self.radio.onDisconnect = { [weak self] in self?.meshQueue.async { self?.onRadioDisconnected() } }
-            self.radio.onFromRadio = { [weak self] bytes in self?.meshQueue.async { self?.onFromRadio(bytes) } }
+            self.radio.onConnect = { [weak self] generation in self?.meshQueue.async { self?.onRadioConnected(generation) } }
+            self.radio.onDisconnect = { [weak self] generation in self?.meshQueue.async { self?.onRadioDisconnected(generation) } }
+            self.radio.onFromRadio = { [weak self] generation, bytes in
+                self?.meshQueue.async { if self?.radioGeneration == generation { self?.onFromRadio(bytes) } }
+            }
             self.startMaintenance()
             self.radio.start()
         }
@@ -166,16 +177,21 @@ public final class MeshtasticBearer: Bearer {
 
     // MARK: - Radio callbacks (all on meshQueue)
 
-    private func onRadioConnected() {
+    private func onRadioConnected(_ generation: UInt64) {
         guard !stopped else { return }
+        radioGeneration = generation
+        let next = nextSessionId()
+        sessionId = next == sessionId ? (next == 255 ? 1 : next + 1) : next
         log("STATE", "mesh radio-connected, requesting config")
         configNonce &+= 1
-        radio.send(toRadio: MeshtasticProto.encodeWantConfig(configNonce))
+        radio.send(toRadio: MeshtasticProto.encodeWantConfig(configNonce), generation: generation)
         // Beacon our presence right away so peers already on the mesh learn us without waiting a cycle.
         broadcastHello()
     }
 
-    private func onRadioDisconnected() {
+    private func onRadioDisconnected(_ generation: UInt64) {
+        guard generation == radioGeneration else { return }
+        radioGeneration = nil
         log("STATE", "mesh radio-disconnected, tearing down \(linksByNode.count) link(s)")
         for link in Array(linksByNode.values) { teardown(link, why: "radio down") }
         reassembler.clear()
@@ -268,7 +284,8 @@ public final class MeshtasticBearer: Bearer {
             let id = nextPktId; nextPktId = nextPktId &+ 1
             let radioFrame = MeshtasticProto.encodeToRadioPacket(
                 from: from, to: dest, id: id, hopLimit: 3, fragment: frag)
-            radio.send(toRadio: radioFrame)
+            guard let generation = radioGeneration else { return }
+            radio.send(toRadio: radioFrame, generation: generation)
         }
     }
 

@@ -6,22 +6,32 @@ import HopContract
 /// A fake Meshtastic radio: records every ToRadio the bearer writes and lets a test push connect /
 /// disconnect / FromRadio events straight into the bearer's callbacks. No CoreBluetooth, no hardware.
 final class FakeRadio: MeshtasticRadio {
-    var onConnect: (() -> Void)?
-    var onDisconnect: (() -> Void)?
-    var onFromRadio: (([UInt8]) -> Void)?
+    var onConnect: ((UInt64) -> Void)?
+    var onDisconnect: ((UInt64) -> Void)?
+    var onFromRadio: ((UInt64, [UInt8]) -> Void)?
+    var generation: UInt64 = 0
 
     private(set) var sent = [[UInt8]]()
+    var pending: [(UInt64, [UInt8])] = []
+    var deferWrites = false
     private(set) var started = false
     private(set) var stopped = false
 
     func start() { started = true }
     func stop() { stopped = true }
-    func send(toRadio bytes: [UInt8]) { sent.append(bytes) }
+    func send(toRadio bytes: [UInt8], generation: UInt64) {
+        if deferWrites { pending.append((generation, bytes)) }
+        else if generation == self.generation { sent.append(bytes) }
+    }
+    func flush() {
+        sent.append(contentsOf: pending.filter { $0.0 == generation }.map { $0.1 })
+        pending.removeAll()
+    }
 
     // Test drivers.
-    func fireConnect() { onConnect?() }
-    func fireDisconnect() { onDisconnect?() }
-    func deliver(fromRadio bytes: [UInt8]) { onFromRadio?(bytes) }
+    func fireConnect() { generation += 1; onConnect?(generation) }
+    func fireDisconnect() { onDisconnect?(generation) }
+    func deliver(fromRadio bytes: [UInt8]) { onFromRadio?(generation, bytes) }
 
     /// Deliver a FromRadio carrying MyNodeInfo{my_node_num}.
     func deliverMyNodeNum(_ num: UInt32) {

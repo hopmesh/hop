@@ -153,9 +153,10 @@ struct ProtoReader {
     }
 
     mutating func readBytes() -> [UInt8]? {
-        guard let len = readVarint(), i + Int(len) <= buf.count else { return nil }
-        let out = Array(buf[i..<i + Int(len)])
-        i += Int(len)
+        guard let rawLength = readVarint(), rawLength <= UInt64(buf.count - i) else { return nil }
+        let len = Int(rawLength)
+        let out = Array(buf[i..<i + len])
+        i += len
         return out
     }
 
@@ -245,14 +246,15 @@ enum MeshtasticProto {
             case (11, 2):
                 guard let bytes = r.readBytes() else { return nil }
                 var status = ProtoReader(bytes)
-                while let (number, kind) = status.readTag() {
+                var free: UInt32 = 0
+                while !status.atEnd {
+                    guard let (number, kind) = status.readTag() else { return nil }
                     if number == 2 && kind == 0 {
-                        guard let value = status.readVarint(), let free = UInt32(exactly: value) else { return nil }
-                        return .queueStatus(free)
-                    }
-                    guard status.skip(kind) else { return nil }
+                        guard let value = status.readVarint(), let decoded = UInt32(exactly: value) else { return nil }
+                        free = decoded
+                    } else if !status.skip(kind) { return nil }
                 }
-                return .queueStatus(0)
+                return .queueStatus(free)
             default:
                 guard r.skip(wire) else { return nil }
             }

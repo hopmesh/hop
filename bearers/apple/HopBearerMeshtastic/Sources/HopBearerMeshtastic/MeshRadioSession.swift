@@ -19,7 +19,7 @@ final class MeshRadioSession {
         let bytes: [UInt8]
         let config: Bool
     }
-    private let port: MeshRadioPort
+    private weak var port: MeshRadioPort?
     private var writes: [Write] = []
     private var operation: String?
     private var pendingRead = false
@@ -31,6 +31,7 @@ final class MeshRadioSession {
     private var queueFree = true
     private var backpressureGeneration = 0
     private var active = true
+    private var dispatching = false
 
     init(port: MeshRadioPort) { self.port = port }
 
@@ -78,17 +79,19 @@ final class MeshRadioSession {
                 fail()
                 return
             }
+            pendingRead = true
+            dispatching = true
             switch MeshtasticProto.decodeFromRadio(bytes) {
             case .configComplete(let nonce) where nonce == configNonce:
                 configured = true
                 reads = 0
-                port.configured()
+                port?.configured()
             case .queueStatus(let free):
                 queueFree = free > 0
                 backpressureGeneration += 1
                 let generation = backpressureGeneration
                 if !queueFree {
-                    port.schedule(delayMs: 10_000) { [weak self] in
+                    port?.schedule(delayMs: 10_000) { [weak self] in
                         guard let self, self.active, self.backpressureGeneration == generation
                         else { return }
                         self.queueFree = true
@@ -97,8 +100,8 @@ final class MeshRadioSession {
                 }
             default: break
             }
-            port.received(bytes)
-            pendingRead = true
+            port?.received(bytes)
+            dispatching = false
         }
         pump()
     }
@@ -113,21 +116,21 @@ final class MeshRadioSession {
 
     private func fail() {
         close()
-        port.failed()
+        port?.failed()
     }
 
     private func pump() {
-        guard active, operation == nil else { return }
+        guard active, operation == nil, !dispatching else { return }
         if configWritten && pendingRead {
             pendingRead = false
             operation = "read"
-            if !port.read() { fail() }
+            if port?.read() != true { fail() }
             return
         }
         guard let first = writes.first, first.config || (configWritten && queueFree) else { return }
         writes.removeFirst()
         writingConfig = first.config
         operation = "write"
-        if !port.write(first.bytes) { fail() }
+        if port?.write(first.bytes) != true { fail() }
     }
 }

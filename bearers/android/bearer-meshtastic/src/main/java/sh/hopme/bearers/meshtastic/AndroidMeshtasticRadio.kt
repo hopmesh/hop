@@ -10,10 +10,17 @@ import android.bluetooth.BluetoothGattDescriptor
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
 import android.bluetooth.le.ScanCallback
+import android.bluetooth.le.BluetoothLeScanner
 import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
 import android.content.Context
+import android.content.BroadcastReceiver
+import android.content.Intent
+import android.content.IntentFilter
+import android.os.Build
+import android.os.SystemClock
+import java.util.concurrent.CountDownLatch
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelUuid
@@ -22,11 +29,23 @@ import java.util.concurrent.CompletableFuture
 
 /** The Bluetooth adapter runs every operation and callback on one handler. */
 @SuppressLint("MissingPermission")
-internal class AndroidMeshtasticRadio(private val context: Context) : MeshtasticRadio {
-    override var onConnect: (() -> Unit)? = null
-    override var onDisconnect: (() -> Unit)? = null
-    override var onFromRadio: ((ByteArray) -> Unit)? = null
-    var trustedAddress: String? = null
+internal class AndroidMeshtasticRadio(
+    private val context: Context,
+    private val requestMtu: (BluetoothGatt) -> Boolean = { it.requestMtu(512) },
+    private val discoverServices: (BluetoothGatt) -> Boolean = { it.discoverServices() },
+    private val startScanner: (BluetoothLeScanner, List<ScanFilter>, ScanSettings, ScanCallback) -> Unit =
+        { scanner, filters, settings, callback -> scanner.startScan(filters, settings, callback) },
+    private val stopScanner: (BluetoothLeScanner, ScanCallback) -> Unit = { scanner, callback -> scanner.stopScan(callback) },
+    private val connectDevice: (Context, BluetoothDevice, BluetoothGattCallback) -> BluetoothGatt? =
+        { context, device, callback -> device.connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_LE) },
+) : MeshtasticRadio {
+    override var onConnect: ((Long) -> Unit)? = null
+    override var onDisconnect: ((Long) -> Unit)? = null
+    override var onFromRadio: ((Long, ByteArray) -> Unit)? = null
+    private val selection = MeshRadioSelection()
+    var trustedAddress: String?
+        get() = selection.get()
+        set(value) { selection.set(value) }
     var requireBonded = true
 
     private val handler = Handler(Looper.getMainLooper())
@@ -39,33 +58,59 @@ internal class AndroidMeshtasticRadio(private val context: Context) : Meshtastic
         (context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
     private var running = false
     private var scanning = false
+    private var scanSerial = 0L
+    private var activeScanCallback: ScanCallback? = null
+    private var receiverRegistered = false
+    private var retryNotBeforeMs = 0L
     private var gatt: BluetoothGatt? = null
+    private enum class Stage { IDLE, CONNECTING, MTU, DISCOVERY, DESCRIPTOR, READY }
+    private var stage = Stage.IDLE
     private var toRadio: BluetoothGattCharacteristic? = null
     private var fromRadio: BluetoothGattCharacteristic? = null
     private var session: MeshRadioSession? = null
+    private var sessionGeneration = 0L
     private var retryMs = 1000L
     private var generation = 0
     private var scanFuture: CompletableFuture<List<MeshtasticRadioInfo>>? = null
     private val found = LinkedHashMap<String, MeshtasticRadioInfo>()
 
-    override fun start() = handler.post { running = true; beginScan() }.let { Unit }
+    override fun start() = handler.post { safe {
+        running = true
+        if (!receiverRegistered) {
+            val filter = IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED)
+            if (Build.VERSION.SDK_INT >= 33) context.registerReceiver(powerReceiver, filter, Context.RECEIVER_EXPORTED)
+            else @Suppress("DEPRECATION") context.registerReceiver(powerReceiver, filter)
+            receiverRegistered = true
+        }
+        beginScan()
+    } }.let { Unit }
     override fun stop() = handler.post {
         running = false
         generation++
         stopScan()
         disconnect(false)
-    }.let { Unit }
-
-    override fun setRadio(id: String?) = handler.post {
-        if (trustedAddress != id) {
-            trustedAddress = id
-            generation++
-            stopScan()
-            disconnect(true)
-            retryMs = 1000
-            beginScan()
+        if (receiverRegistered) {
+            context.unregisterReceiver(powerReceiver)
+            receiverRegistered = false
         }
     }.let { Unit }
+
+    override fun setRadio(id: String?) {
+        if (!selection.set(id)) return
+        val done = CountDownLatch(1)
+        val apply = {
+            try {
+                generation++
+                stopScan()
+                disconnect(true)
+                retryMs = 1000
+                retryNotBeforeMs = 0
+                beginScan()
+            } finally { done.countDown() }
+        }
+        if (Looper.myLooper() == handler.looper) apply()
+        else { handler.post(apply); done.await() }
+    }
 
     override fun scan(timeoutMs: Long): CompletableFuture<List<MeshtasticRadioInfo>> {
         val future = CompletableFuture<List<MeshtasticRadioInfo>>()
@@ -90,7 +135,8 @@ internal class AndroidMeshtasticRadio(private val context: Context) : Meshtastic
         return future
     }
 
-    override fun sendToRadio(bytes: ByteArray) = handler.post {
+    override fun sendToRadio(bytes: ByteArray, generation: Long) = handler.post {
+        if (generation != sessionGeneration) return@post
         val reader = ProtoReader(bytes)
         val tag = reader.readTag()
         val nonce = if (tag == (3 to 0)) reader.readVarint() else null
@@ -106,12 +152,13 @@ internal class AndroidMeshtasticRadio(private val context: Context) : Meshtastic
             try { gatt?.close() } catch (_: SecurityException) {}
             gatt = null; toRadio = null; fromRadio = null
             scanFuture?.completeExceptionally(e); scanFuture = null
-            onDisconnect?.invoke()
+            onDisconnect?.invoke(sessionGeneration)
         }
     }
 
     private fun beginScan(): Unit = safe {
         if (scanning || (scanFuture == null && (gatt != null || !running || trustedAddress == null))) return@safe
+        if (scanFuture == null && SystemClock.elapsedRealtime() < retryNotBeforeMs) return@safe
         val scanner = adapter?.bluetoothLeScanner
         if (scanner == null) {
             if (running || scanFuture != null) {
@@ -122,24 +169,45 @@ internal class AndroidMeshtasticRadio(private val context: Context) : Meshtastic
         }
         val filter = ScanFilter.Builder().setServiceUuid(ParcelUuid(serviceUuid)).build()
         val settings = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build()
-        scanner.startScan(listOf(filter), settings, scanCallback)
-        scanning = true
+        val token = ++scanSerial
+        val inventory = scanFuture != null
+        val callback = makeScanCallback(token, inventory)
+        activeScanCallback = callback
+        try {
+            startScanner(scanner, listOf(filter), settings, callback)
+            scanning = true
+        } catch (_: IllegalStateException) {
+            activeScanCallback = null
+            scanning = false
+        }
     }
 
-    private fun stopScan(): Unit = safe {
-        if (scanning) adapter?.bluetoothLeScanner?.stopScan(scanCallback)
-        scanning = false
+    private fun stopScan(): Boolean {
+        val callback = activeScanCallback
+        activeScanCallback = null
+        scanSerial++
+        return try {
+            if (scanning && callback != null) adapter?.bluetoothLeScanner?.let { stopScanner(it, callback) }
+            scanning = false
+            true
+        } catch (_: IllegalStateException) {
+            scanning = false
+            false
+        } catch (e: SecurityException) {
+            safe { throw e }
+            false
+        }
     }
 
     private fun disconnect(report: Boolean): Unit = safe {
         val old = gatt
         gatt = null
+        stage = Stage.IDLE
         session?.close(); session = null
         toRadio = null; fromRadio = null
         if (old != null) {
-            old.disconnect()
-            old.close()
-            if (report) onDisconnect?.invoke()
+            try { old.disconnect() } finally { old.close() }
+            if (report) onDisconnect?.invoke(sessionGeneration)
         }
     }
 
@@ -148,30 +216,68 @@ internal class AndroidMeshtasticRadio(private val context: Context) : Meshtastic
         if (!running || trustedAddress == null) return
         val token = ++generation
         val delay = retryMs
+        retryNotBeforeMs = SystemClock.elapsedRealtime() + delay
         retryMs = (retryMs * 2).coerceAtMost(30_000)
         handler.postDelayed({ if (token == generation) beginScan() }, delay)
     }
 
-    private val scanCallback: ScanCallback = object : ScanCallback() {
+    private fun makeScanCallback(token: Long, inventory: Boolean): ScanCallback = object : ScanCallback() {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
             handler.post { safe {
+                if (token != scanSerial) return@safe
                 val device = result.device
                 val id = device.address
                 val bonded = device.bondState == BluetoothDevice.BOND_BONDED
-                if (scanFuture != null) {
-                    found[id] = MeshtasticRadioInfo(id, device.name ?: result.scanRecord?.deviceName, bonded)
+                if (inventory) {
+                    if (scanFuture != null) found[id] = MeshtasticRadioInfo(id, device.name ?: result.scanRecord?.deviceName, bonded)
                     return@safe
                 }
-                if (!running || gatt != null || !shouldConnectAccessory(id, trustedAddress, requireBonded, bonded)) return@safe
-                stopScan()
-                gatt = device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
-                if (gatt == null) retry()
+                if (!running || gatt != null || SystemClock.elapsedRealtime() < retryNotBeforeMs) return@safe
+                selection.discovered(id, bonded, requireBonded, inventory) {
+                    if (!stopScan() || !running) return@discovered
+                    stage = Stage.CONNECTING
+                    gatt = connectDevice(context, device, gattCallback)
+                    if (gatt == null) retry()
+                }
             } }
         }
-        override fun onScanFailed(errorCode: Int) { handler.post { scanning = false; retry() } }
+        override fun onScanFailed(errorCode: Int) { handler.post {
+            if (token != scanSerial) return@post
+            scanning = false
+            activeScanCallback = null
+            if (inventory) {
+                val future = scanFuture
+                scanFuture = null
+                future?.completeExceptionally(IllegalStateException("Bluetooth scan failed: $errorCode"))
+                beginScan()
+            } else if (running && gatt == null) retry()
+        } }
+    }
+
+    internal fun scanCallbackForTest(inventory: Boolean): ScanCallback = makeScanCallback(++scanSerial, inventory)
+    internal fun primeGattForTest(gatt: BluetoothGatt) { this.gatt = gatt; stage = Stage.CONNECTING }
+    internal fun primeDescriptorForTest() { stage = Stage.DESCRIPTOR }
+    internal fun gattCallbackForTest(): BluetoothGattCallback = gattCallback
+    internal fun holdRetryForTest(delayMs: Long) { retryNotBeforeMs = SystemClock.elapsedRealtime() + delayMs }
+    internal fun setSessionForTest(generation: Long, session: MeshRadioSession) {
+        sessionGeneration = generation
+        this.session = session
+    }
+
+    private val powerReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action != BluetoothAdapter.ACTION_STATE_CHANGED) return
+            handler.post { safe {
+                if (adapter?.isEnabled != true) {
+                    stopScan()
+                    if (gatt != null) retry()
+                } else beginScan()
+            } }
+        }
     }
 
     private fun installSession() {
+        val token = ++sessionGeneration
         session = MeshRadioSession(object : MeshRadioPort {
             override fun write(bytes: ByteArray): Boolean {
                 val g = gatt ?: return false
@@ -185,38 +291,48 @@ internal class AndroidMeshtasticRadio(private val context: Context) : Meshtastic
                 return try { g.readCharacteristic(ch) } catch (_: SecurityException) { safe { throw SecurityException() }; false }
             }
             override fun schedule(delayMs: Long, action: () -> Unit) { handler.postDelayed(action, delayMs) }
-            override fun received(bytes: ByteArray) { onFromRadio?.invoke(bytes) }
+            override fun received(bytes: ByteArray) { onFromRadio?.invoke(token, bytes) }
             override fun configured() { retryMs = 1000 }
             override fun failed() { retry() }
         })
-        onConnect?.invoke()
+        onConnect?.invoke(token)
     }
 
     private val gattCallback: BluetoothGattCallback = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) { handler.post { safe {
             if (g !== gatt) return@safe
             if (status != BluetoothGatt.GATT_SUCCESS || newState == BluetoothProfile.STATE_DISCONNECTED) { retry(); return@safe }
-            if (newState == BluetoothProfile.STATE_CONNECTED && !g.requestMtu(512)) retry()
+            if (newState == BluetoothProfile.STATE_CONNECTED && stage == Stage.CONNECTING) {
+                stage = Stage.MTU
+                if (!requestMtu(g)) retry()
+            }
         } } }
         override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) { handler.post { safe {
-            if (g === gatt && (status != BluetoothGatt.GATT_SUCCESS || !g.discoverServices())) retry()
+            if (g !== gatt || stage != Stage.MTU) return@safe
+            if (status != BluetoothGatt.GATT_SUCCESS) { retry(); return@safe }
+            stage = Stage.DISCOVERY
+            if (!discoverServices(g)) retry()
         } } }
         override fun onServicesDiscovered(g: BluetoothGatt, status: Int) { handler.post { safe {
-            if (g !== gatt) return@safe
+            if (g !== gatt || stage != Stage.DISCOVERY) return@safe
             val service = if (status == BluetoothGatt.GATT_SUCCESS) g.getService(serviceUuid) else null
             toRadio = service?.getCharacteristic(toUuid)
             fromRadio = service?.getCharacteristic(fromUuid)
             val notify = service?.getCharacteristic(notifyUuid)
             val descriptor = notify?.getDescriptor(cccdUuid)
             if (toRadio == null || fromRadio == null || notify == null || descriptor == null || !g.setCharacteristicNotification(notify, true)) { retry(); return@safe }
+            stage = Stage.DESCRIPTOR
             @Suppress("DEPRECATION")
             descriptor.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
             @Suppress("DEPRECATION")
             if (!g.writeDescriptor(descriptor)) retry()
         } } }
         override fun onDescriptorWrite(g: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) { handler.post {
-            if (g === gatt && descriptor.uuid == cccdUuid) {
-                if (status == BluetoothGatt.GATT_SUCCESS) installSession() else retry()
+            if (g === gatt && descriptor.uuid == cccdUuid && stage == Stage.DESCRIPTOR) {
+                if (status == BluetoothGatt.GATT_SUCCESS) {
+                    stage = Stage.READY
+                    installSession()
+                } else retry()
             }
         } }
         override fun onCharacteristicWrite(g: BluetoothGatt, ch: BluetoothGattCharacteristic, status: Int) { handler.post {
