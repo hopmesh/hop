@@ -191,6 +191,9 @@ sensitive = diagnostic(f"Failure {secret}", f"image {digest}", "invalid address"
 plan_case("drift exit 0", 0, [], ["runtime infrastructure matches applied configuration"])
 plan_case("drift exit 2", 2, [], ["example.changed: update", "::error::runtime infrastructure drift detected"])
 plan_case("drift permission diagnostic", 1, [permission_event], [permission_line, failure])
+compute_resource = "projects/p/global/addresses/a"
+compute_event = diagnostic("Error when reading or editing GlobalAddress", f"googleapi: Error 403: Required 'compute.globalAddresses.get' permission for '{compute_resource}', forbidden", "google_compute_global_address.lb")
+plan_case("drift compute permission form", 1, [compute_event], ["drift plan error: address=google_compute_global_address.lb class=permission http=403 permission=compute.globalAddresses.get", failure], forbidden=(compute_resource,))
 plan_case("drift missing resource", 1, [not_found], ["drift plan error: address=(none) class=not_found http=404 permission=-", failure])
 plan_case("drift validation error", 1, [validation], ["drift plan error: address=(none) class=invalid_config http=- permission=-", failure])
 plan_case("drift two diagnostics", 1, [permission_event, not_found], [permission_line, "drift plan error: address=(none) class=not_found http=404 permission=-", failure])

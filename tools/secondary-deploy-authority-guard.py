@@ -14,7 +14,7 @@ BILLING = ".github/workflows/billing-catalog.yml"
 DRIFT = ".github/workflows/infra-drift.yml"
 BOOTSTRAP = ".github/workflows/bootstrap-apply.yml"
 BOOTSTRAP_PROOF_SHA256 = "17bcf1cbf80e21485f3bbb3177a49200bd58d18437cefbfae27d5df6e54566cd"
-DRIFT_PLAN_SHA256 = "f53284734716f67585f574194eff4268a7a34b0909b57c0c5276755b4cf5989a"
+DRIFT_PLAN_SHA256 = "3c3d15cbb93f46d39e58e4ef2d0acd27faa4c16fc3eb49b2255b67d3a7ea7524"
 
 
 def load(path: Path) -> dict:
