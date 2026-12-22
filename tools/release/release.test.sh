@@ -222,6 +222,8 @@ with tempfile.TemporaryDirectory() as temp:
         event["workflow_run"][key] = original
 print("release tests passed")
 PY
+bash "$root/tools/release/set-version.test.sh"
+bash "$root/tools/copybara/bootstrap-mirrors.test.sh"
 bash "$root/tools/release/authorize-registry.test.sh"
 bash "$root/tools/release/registry.test.sh"
 bash "$root/tools/release/registry-workflow.test.sh"

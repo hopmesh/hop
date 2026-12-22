@@ -9,6 +9,7 @@ import io
 import json
 import os
 import sys
+import tempfile
 import threading
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -162,6 +163,44 @@ plan._api = lambda path, token, repository=plan.EXPECTED: {
 }
 assert plan._changed_files({"SHA": "b" * 40, "GH_TOKEN": "t"}, "a" * 40) is None
 plan._api = old_api
+
+# Exercise the actual planner after an older changed push was superseded by an unrelated push.
+# The current BEFORE would miss sdk/go; its mirror watermark still names the older source.
+newest, before, watermark = "c" * 40, "b" * 40, "a" * 40
+requests = []
+def planner_api(path, token, repository=plan.EXPECTED):
+    requests.append((repository, path))
+    if repository != plan.EXPECTED:
+        origin = watermark if repository.endswith("/hop-sdk-go") else newest
+        return [{"commit": {"message": f"export\n\nGitOrigin-RevId: {origin}"}}]
+    if path == "git/ref/heads/main":
+        return {"object": {"sha": newest}}
+    if path.startswith("compare/"):
+        files = [{"filename": "sdk/go/hop.go"}] if path.startswith(f"compare/{watermark}...") else []
+        return {"status": "ahead", "files": files}
+    raise AssertionError(f"unexpected API path {path}")
+saved_api, saved_filter, saved_argv = plan._api, plan.filter_existing_mirrors, sys.argv
+env_keys = tuple(base) + ("BEFORE", "GITHUB_OUTPUT")
+saved_env = {key: os.environ.get(key) for key in env_keys}
+try:
+    plan._api = planner_api
+    plan.filter_existing_mirrors = lambda entries, token=None: list(entries)
+    with tempfile.TemporaryDirectory() as temp:
+        output = Path(temp) / "output"
+        os.environ.update({**base, "SHA": newest, "BEFORE": before, "GITHUB_OUTPUT": str(output)})
+        sys.argv = ["auto-export-plan.py"]
+        plan.main()
+        observed = dict(line.split("=", 1) for line in output.read_text().splitlines())
+        assert observed["components"] == "hop-sdk-go", observed
+        assert observed["any"] == "true", observed
+        assert any(path.startswith(f"compare/{watermark}...{newest}") for _, path in requests)
+finally:
+    plan._api, plan.filter_existing_mirrors, sys.argv = saved_api, saved_filter, saved_argv
+    for key, value in saved_env.items():
+        if value is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = value
 
 # mirror_exists and filter_existing_mirrors: drop 404 destination repos, keep non-404 errors,
 # emit notice for skipped components, and preserve any=false semantics when all are dropped.

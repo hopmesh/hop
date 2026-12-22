@@ -27,15 +27,19 @@ def check(workflow):
         assert f"tools/release/registry.py {registry} " in job
     assert set(("npm", "pypi", "rubygems", "hex", "pubdev", "crates")) <= authority.needs_of(jobs["verify"])
     assert "tools/native-artifacts.py verify-provenance" in jobs["verify"]
-    assert "sdk/go/acceptance/run.sh" in jobs["verify"]
-    assert '--relay-bin "$PWD/target/debug/hop-relayd"' in jobs["verify"]
-    assert '--bundle "$RUNNER_TEMP/native-bundle"' not in jobs["verify"]
+    commands = [line.strip() for line in jobs["verify"].splitlines()
+                if line.strip().startswith("bash sdk/go/acceptance/run.sh")]
+    assert commands == [
+        'bash sdk/go/acceptance/run.sh --version "v$VERSION" --relay-bin "$PWD/target/debug/hop-relayd"'
+    ], f"unexpected Go acceptance command: {commands}"
 
 check(text)
 for original, broken in (
     ("needs: [authorize-ci, build-npm]", "needs: [build-npm]"),
     ("environment: registry", "environment: release"),
     ("tools/release-artifact.py verify", "tools/release-artifact.py missing"),
+    ('--relay-bin "$PWD/target/debug/hop-relayd"', '--relay-bin "$PWD/target/debug/hop-relayd" --source-sha "$SOURCE_SHA"'),
+    ('--relay-bin "$PWD/target/debug/hop-relayd"', '--relay-bin "$PWD/target/debug/hop-relayd" --in-tree'),
 ):
     changed = text.replace(original, broken, 1)
     assert changed != text

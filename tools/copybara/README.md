@@ -59,10 +59,12 @@ state tracking so it can run continuously.
    ```
 
 2. **Create the sync GitHub App.** Install it on `hopmesh/hop` and every mirror. Grant Actions
-   read/write, Contents read/write, and Pull requests read. In `hopmesh/hop`, create a protected
-   `component-sync` environment restricted to `main`, require a reviewer other than the dispatcher,
-   enable prevention of self-review, and store `HOP_SYNC_APP_ID` and `HOP_SYNC_APP_PRIVATE_KEY` only as
-   environment secrets. Mirror dispatch workflows that retain these credentials need the same protected
+   read/write, Contents read/write, Workflows write, and Pull requests read. In `hopmesh/hop`, create a
+   `component-sync` environment restricted to protected `main`, with no required reviewer or wait timer.
+   Store `HOP_SYNC_APP_ID` and `HOP_SYNC_APP_PRIVATE_KEY` only as environment secrets. The automatic
+   sync and release jobs use this unattended environment; manual imports are authorized by the workflow
+   dispatch checks, not by a separate environment review. Mirror dispatch workflows that retain these
+   credentials need the same protected
    environment. Do not create repository or organization copies of these secrets, a shared PAT, or a
    `COPYBARA_TOKEN`. Live environments `component-sync`, `release`, and `github-pages` enforce deployment
    branch policy restricted to protected `main` branches (`protected_branches: true, custom_branch_policies: false`),
@@ -71,8 +73,10 @@ state tracking so it can run continuously.
    dispatches on arbitrary non-main refs cannot access environment authority.
 
 3. **Protect release authority.** The canonical `component-sync` environment supplies the sync App.
-   The canonical native workflow signs its bundle in the `release` environment. The release rail
-   verifies that bundle and its provenance before creating the mirror releases and the canonical tag.
+   The native workflow signs its bundle in the `release` environment, which also admits only protected
+   `main` and has no reviewer or wait timer on its automatic path. Create `registry` with only a `v*`
+   tag policy and no reviewer or wait timer. Restrict creation, update, and deletion of `v*` tags to
+   the sync App. The release rail verifies the signed bundle and its provenance before publication.
 
 4. **Seed each mirror** with its full history (one-off, per component). ITERATIVE mode needs a baseline,
    so the FIRST export passes `init_history=true`:

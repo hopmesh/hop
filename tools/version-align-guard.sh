@@ -38,6 +38,28 @@ if [ -z "$anchor" ]; then
 fi
 anchor_mm="${anchor%.*}"
 
+# Exact mode uses the writer's own inventory, including every dependency pin and lock record. A
+# missing or malformed declaration is an error, not a tag-versioned package.
+if $exact; then
+  python3 - "$ROOT" "$anchor" <<'PY' || exit 1
+import importlib.util
+import sys
+from pathlib import Path
+root, version = Path(sys.argv[1]), sys.argv[2]
+spec = importlib.util.spec_from_file_location("set_version", root / "tools/release/set-version.py")
+writer = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(writer)
+try:
+    desired = writer.replacements(root, version)
+    drift = [str(path.relative_to(root)) for path, value in desired.items()
+             if path.read_text(encoding="utf-8") != value]
+    if drift:
+        raise ValueError("version drift: " + ", ".join(drift))
+except (OSError, ValueError) as error:
+    raise SystemExit(f"version-align-guard: FAIL {error}") from error
+PY
+fi
+
 fail=0
 check() {  # LABEL VERSION
   local label="$1" v="$2"

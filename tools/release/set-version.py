@@ -6,6 +6,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 VERSION = r"[0-9]+\.[0-9]+\.[0-9]+"
+STRICT_VERSION = re.compile(r"^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$")
 # Each entry names a release-owned literal, not incidental example versions in prose.
 TARGETS = {
     "Cargo.toml": [(rf'(?m)^(version = ")({VERSION})(")', 1),
@@ -28,15 +29,24 @@ TARGETS = {
     "tools/copybara/copy.bara.sky": [(rf'(?m)^(version = ")({VERSION})(")', 1),
                                     (rf'(?m)^(hop-(?:core|endpoint-core|store-sqlite|store-firestore) = \{{ version = ")({VERSION})(")', 4)],
 }
-LOCKS = (
-    "Cargo.lock", "core/hop-core/Cargo.lock", "core/hop-wasm/Cargo.lock",
-    "core/stores/hop-store-firestore/Cargo.lock", "core/stores/hop-store-sqlite/Cargo.lock",
-    "fuzz/Cargo.lock", "sdk/elixir/native/hop_endpoint/Cargo.lock",
-    "tools/copybara/elixir-native-Cargo.lock",
-)
+LOCK_REQUIRED = {
+    "Cargo.lock": {"hop", "hop-core", "hop-endpoint", "hop-endpoint-core", "hop-example-origin",
+                   "hop-gateway", "hop-relayd", "hop-sim", "hop-store-firestore", "hop-store-sqlite",
+                   "hop-telemetryd", "hop-wasm"},
+    "core/hop-core/Cargo.lock": {"hop-mesh-core"},
+    "core/hop-wasm/Cargo.lock": {"hop-wasm"},
+    "core/stores/hop-store-firestore/Cargo.lock": {"hop-mesh-store-firestore"},
+    "core/stores/hop-store-sqlite/Cargo.lock": {"hop-mesh-store-sqlite"},
+    "fuzz/Cargo.lock": {"hop", "hop-core", "hop-endpoint-core", "hop-store-sqlite"},
+    "sdk/elixir/native/hop_endpoint/Cargo.lock": {"hop", "hop-core", "hop-endpoint-core", "hop-store-sqlite", "hop_endpoint"},
+    "tools/copybara/elixir-native-Cargo.lock": {"hop", "hop-core", "hop-endpoint-core", "hop-store-sqlite", "hop_endpoint"},
+}
+LOCKS = tuple(LOCK_REQUIRED)
 
 
 def replacements(root, version):
+    if not STRICT_VERSION.fullmatch(version):
+        raise ValueError("version must be a bare X.Y.Z without leading zeroes")
     pending = {}
     for filename, rules in TARGETS.items():
         path = root / filename
@@ -59,11 +69,14 @@ def replacements(root, version):
     for filename in LOCKS:
         path = root / filename
         content = path.read_text(encoding="utf-8")
+        seen = set()
         def update_package(match):
             block = match.group(0)
             name = re.search(r'(?m)^name = "([^"]+)"$', block)
-            if name and (name.group(1) == "hop" or name.group(1).startswith("hop-")
-                         or name.group(1) == "hop_endpoint") and not re.search(r"(?m)^source =", block):
+            if name and name.group(1) in LOCK_REQUIRED[filename] and not re.search(r"(?m)^source =", block):
+                if name.group(1) in seen:
+                    raise ValueError(f"{filename}: duplicate local package {name.group(1)}")
+                seen.add(name.group(1))
                 block, count = re.subn(rf'(?m)^(version = ")({VERSION})(")$',
                                        lambda m: m.group(1) + version + m.group(3), block)
                 if count != 1:
@@ -71,6 +84,8 @@ def replacements(root, version):
             return block
         pending[path] = re.sub(r'(?ms)^\[\[package\]\]\n.*?(?=^\[\[package\]\]|\Z)',
                                update_package, content)
+        if missing := LOCK_REQUIRED[filename] - seen:
+            raise ValueError(f"{filename}: missing local packages {sorted(missing)}")
 
     for filename in ("sdk/node/package-lock.json", "sdk/react-native/package-lock.json"):
         path = root / filename
@@ -88,8 +103,8 @@ def main():
     parser.add_argument("version")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
-    if not re.fullmatch(VERSION, args.version):
-        parser.error("version must be a bare X.Y.Z")
+    if not STRICT_VERSION.fullmatch(args.version):
+        parser.error("version must be a bare X.Y.Z without leading zeroes")
     pending = replacements(ROOT, args.version)
     for path, content in pending.items():
         if path.read_text(encoding="utf-8") != content:

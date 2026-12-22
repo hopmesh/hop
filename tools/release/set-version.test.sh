@@ -4,6 +4,7 @@ root="$(cd "$(dirname "$0")/../.." && pwd)"
 python3 - "$root" <<'PY'
 import importlib.util
 import shutil
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -15,13 +16,19 @@ spec.loader.exec_module(module)
 with tempfile.TemporaryDirectory() as temp:
     fixture = Path(temp)
     files = list(module.TARGETS) + list(module.LOCKS) + [
-        "sdk/go/cmd/hop-install/main.go", "sdk/node/package-lock.json", "sdk/react-native/package-lock.json"
+        "sdk/go/cmd/hop-install/main.go", "sdk/node/package-lock.json", "sdk/react-native/package-lock.json",
+        "tools/release/set-version.py"
     ]
     for name in files:
         dest = fixture / name
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(root / name, dest)
     before = {name: (fixture / name).read_bytes() for name in files}
+    for invalid in ("0.0.04", "00.0.4", "0.01.4"):
+        result = subprocess.run([sys.executable, str(fixture / "tools/release/set-version.py"), invalid],
+                                capture_output=True)
+        assert result.returncode != 0, f"accepted invalid version {invalid}"
+        assert all((fixture / name).read_bytes() == before[name] for name in files), "invalid version wrote files"
     changes = module.replacements(fixture, "0.0.4")
     assert all((fixture / name).read_bytes() == before[name] for name in files), "planning wrote files"
     for path, data in changes.items():
