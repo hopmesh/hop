@@ -2,6 +2,7 @@
 """Set the coordinated release version in the repository's package manifests."""
 import argparse
 import re
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -28,6 +29,19 @@ TARGETS = {
     "services/hop-endpoint/Cargo.toml": [(rf'(?m)^(hop-gateway\s*=\s*\{{[^\n]*version\s*=\s*")({VERSION})(")', 1)],
     "tools/copybara/copy.bara.sky": [(rf'(?m)^(version = ")({VERSION})(")', 1),
                                     (rf'(?m)^(hop-(?:core|endpoint-core|store-sqlite|store-firestore) = \{{ version = ")({VERSION})(")', 4)],
+    # The SwiftPM binary target, the Apple README and the local installer name the release whose
+    # archive they fetch, and tools/package-export-smoke.py refuses an export whose manifest names
+    # another version. Only the version moves here. The checksum beside the URL belongs to a
+    # published archive: the release rail writes the tagged manifest from the signed bundle
+    # (tools/release/publish.py), and the value in this file is measured again after the release.
+    "sdk/apple/Package.swift": [(rf'(releases/download/v)({VERSION})(/libhop\.xcframework\.zip")', 1)],
+    "sdk/apple/README.md": [(rf'(hop-sdk-apple\.git", from: ")({VERSION})(")', 1),
+                            (rf'(`v)({VERSION})(/libhop\.xcframework\.zip`)', 1),
+                            (rf'(install-local-xcframework\.py --version v)({VERSION})(`)', 1)],
+    "sdk/apple/install-local-xcframework.py": [
+        (rf'(?m)^(\s*parser\.add_argument\("--version", default="v)({VERSION})("\))', 1)],
+    # The quickstart on the site tells a new user which crate version to depend on.
+    "apps/web/site/src/pages/docs/quickstart.astro": [(rf'(?m)^(hop-mesh-core = ")({VERSION})(")', 1)],
 }
 LOCK_REQUIRED = {
     "Cargo.lock": {"hop", "hop-core", "hop-endpoint", "hop-endpoint-core", "hop-example-origin",
@@ -108,11 +122,18 @@ def main():
     if not STRICT_VERSION.fullmatch(args.version):
         parser.error("version must be a bare X.Y.Z without leading zeroes")
     pending = replacements(ROOT, args.version)
+    changed = False
     for path, content in pending.items():
         if path.read_text(encoding="utf-8") != content:
+            changed = True
             print(path.relative_to(ROOT))
             if not args.dry_run:
                 path.write_text(content, encoding="utf-8")
+    if changed:
+        # The generated wasm glue in sim/pkg is named after the crate version, so it is stale after
+        # every version change. It is build output, not a literal this script can rewrite.
+        print("set-version: next, run sim/build-wasm.sh and commit sim/pkg "
+              "(sim/check-pkg-fresh.sh fails in CI until you do)", file=sys.stderr)
 
 
 if __name__ == "__main__":
