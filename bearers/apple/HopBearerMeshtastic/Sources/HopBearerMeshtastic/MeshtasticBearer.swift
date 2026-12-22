@@ -60,6 +60,7 @@ final class MeshLink {
     let isGreater: Bool
     var up = false
     var surfaced = false
+    var authenticated = false
     var lastRxMs: UInt64
     var lastPingMs: UInt64
     var txSeq: UInt64 = 0
@@ -169,6 +170,14 @@ public final class MeshtasticBearer: Bearer {
 
     public func scan(timeoutMs: Int, completion: @escaping ([MeshtasticRadioInfo]) -> Void) {
         radio.scan(timeoutMs: timeoutMs, completion: completion)
+    }
+
+    public func authenticated(_ link: LinkId) {
+        meshQueue.async { [weak self] in
+            guard let self, let peer = self.linksByLinkId[link], !peer.authenticated else { return }
+            peer.authenticated = true
+            log("STATE", "mesh link-authenticated peer=\(peer.peerShort) node=\(peer.nodeNum)")
+        }
     }
 
     public func close(_ link: LinkId) {
@@ -347,6 +356,8 @@ extension MeshtasticBearer {
 
     /// The peer node num of the link the manager assigned `linkId`, or nil.
     func testNodeNum(for linkId: LinkId) -> UInt32? { meshQueue.sync { self.linksByLinkId[linkId]?.nodeNum } }
+
+    func testIsAuthenticated(_ link: LinkId) -> Bool { meshQueue.sync { self.linksByLinkId[link]?.authenticated == true } }
 
     var testLinkCount: Int { meshQueue.sync { self.linksByNode.count } }
     var testMyNodeNum: UInt32? { meshQueue.sync { self.myNodeNum } }

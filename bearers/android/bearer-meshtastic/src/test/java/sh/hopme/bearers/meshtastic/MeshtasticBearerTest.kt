@@ -149,6 +149,24 @@ class MeshtasticBearerTest {
 
     // ---- tests ----------------------------------------------------------------------------------------
 
+    @Test fun authenticatedLinkReceivesCallbackAndSurvivesDeadline() {
+        val manager = BearerManager(clockMs = { 1_000L })
+        val radio = FakeRadio()
+        val bearer = MeshtasticBearer(myId, radio)
+        val sink = RecordingSink()
+        manager.sink = sink
+        manager.register(bearer)
+        manager.start(); bearer.awaitIdle()
+        radio.fireConnect(); bearer.awaitIdle()
+        deliverFrame(bearer, radio, MeshFrame.hello(peerId, false))
+        manager.reconcile { true }
+        assertTrue(bearer.isAuthenticatedForTest(1L))
+        manager.checkPreauthDeadlines(121_000)
+        assertTrue(sink.downs.isEmpty())
+        assertEquals(1, bearer.linkCountForTest())
+        manager.stop()
+    }
+
     @Test fun pendingLinkUsesMeshtasticDeadline() {
         val manager = BearerManager(clockMs = { 1_000L })
         val radio = FakeRadio()

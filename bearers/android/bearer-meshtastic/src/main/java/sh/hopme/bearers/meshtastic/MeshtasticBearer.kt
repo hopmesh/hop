@@ -76,6 +76,7 @@ internal class MeshLink(
 ) {
     var up = false
     var surfaced = false
+    var authenticated = false
     var lastRxMs = nowMs
     var lastPingMs = nowMs
     var txSeq = 0L
@@ -173,6 +174,16 @@ class MeshtasticBearer internal constructor(
     fun scan(timeoutMs: Long): CompletableFuture<List<MeshtasticRadioInfo>> = radio.scan(timeoutMs)
 
     fun setRadio(id: String?) = radio.setRadio(id)
+
+    override fun authenticated(link: Long) {
+        submit {
+            val peer = linksByLinkId[link] ?: return@submit
+            if (!peer.authenticated) {
+                peer.authenticated = true
+                Log.i(TAG, "mesh link-authenticated peer=${peer.peerShort} node=${peer.nodeNum}")
+            }
+        }
+    }
 
     override fun close(link: LinkId) {
         submit {
@@ -337,6 +348,7 @@ class MeshtasticBearer internal constructor(
 
     internal fun runMaintenanceForTest(nowMs: Long) { submit { runMaintenance(nowMs) }; awaitIdle() }
     internal fun linkCountForTest(): Int { awaitIdle(); return linksByNode.size }
+    internal fun isAuthenticatedForTest(link: Long): Boolean { awaitIdle(); return linksByLinkId[link]?.authenticated == true }
     internal fun myNodeNumForTest(): Long? { awaitIdle(); return myNodeNum }
 }
 

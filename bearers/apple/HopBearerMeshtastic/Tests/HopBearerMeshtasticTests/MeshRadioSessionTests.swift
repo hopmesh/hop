@@ -52,6 +52,30 @@ final class MeshRadioSessionTests: XCTestCase {
         }
     }
 
+    func testAuthenticatedLinkReceivesCallbackAndSurvivesDeadline() {
+        let manager = BearerManager(clockMs: { 1_000 })
+        let radio = FakeRadio()
+        let bearer = MeshtasticBearer(myId: Data(repeating: 0x80, count: 16), radio: radio)
+        let sink = RecordingSink()
+        manager.sink = sink
+        manager.register(bearer)
+        manager.start()
+        _ = bearer.testLinkCount
+        radio.fireConnect()
+        _ = bearer.testLinkCount
+        let hello = MeshFrame.hello(myId: Data(repeating: 1, count: 16), isGreater: false)
+        for fragment in meshFragment(hello, msgId: 1)! {
+            radio.deliverHopPacket(from: 42, payload: fragment)
+        }
+        _ = bearer.testLinkCount
+        manager.reconcile { _ in true }
+        XCTAssertTrue(bearer.testIsAuthenticated(1))
+        manager.checkPreauthDeadlines(121_000)
+        XCTAssertTrue(sink.downs.isEmpty)
+        XCTAssertEqual(bearer.testLinkCount, 1)
+        manager.stop()
+    }
+
     func testPendingLinkUsesMeshtasticDeadline() {
         let manager = BearerManager(clockMs: { 1_000 })
         let radio = FakeRadio()
