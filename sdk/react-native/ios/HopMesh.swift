@@ -53,9 +53,10 @@ final class HopMesh: RCTEventEmitter {
 
     private let stateLock = NSLock()
     private var revision = 0
-    private var lastStates = [
-      "ble": "enabled", "lan": "enabled", "relay": "disabled", "lora": "disabled",
-    ]
+    private var lastStates = Dictionary(
+      uniqueKeysWithValues: HOP_BEARERS.map {
+        ($0, $0 == "ble" || $0 == "lan" ? "enabled" : "disabled")
+      })
     private var forwardingSink: ForwardingSink?
 
     init(handle: Int, node: HopNode, onBearerTransition: @escaping () -> Void) {
@@ -557,12 +558,10 @@ final class HopMesh: RCTEventEmitter {
       if enabled, let key = BleBearer.missingHostKey(Bundle.main.infoDictionary ?? [:]) {
         return reject("hop_bearer_unavailable", "ble needs \(key) in Info.plist", nil)
       }
-      entry.runtime.bearers.setEnabled("BT", enabled)
     case "lan":
       if enabled, let key = LanBearer.missingHostKey(Bundle.main.infoDictionary ?? [:]) {
         return reject("hop_bearer_unavailable", "lan needs \(key) in Info.plist", nil)
       }
-      entry.runtime.bearers.setEnabled("LAN", enabled)
     case "lora":
       if enabled && entry.loraRadio == nil {
         return reject("hop_bearer_unavailable", "lora needs a radio; call setLoraRadio first", nil)
@@ -570,7 +569,6 @@ final class HopMesh: RCTEventEmitter {
       if enabled, let key = MeshtasticBearer.missingHostKey(Bundle.main.infoDictionary ?? [:]) {
         return reject("hop_bearer_unavailable", "lora needs \(key) in Info.plist", nil)
       }
-      entry.runtime.bearers.setEnabled(BEARER_TAGS[bearer]!, enabled)
     case "relay":
       if enabled {
         return reject(
@@ -580,6 +578,9 @@ final class HopMesh: RCTEventEmitter {
       }
     default:
       return reject("hop_error", "unrecognized bearer: \(bearer)", nil)
+    }
+    if let tag = BEARER_TAGS[bearer] {
+      entry.runtime.bearers.setEnabled(tag, enabled)
     }
     resolve(emitBearerSnapshot(entry).body)
   }

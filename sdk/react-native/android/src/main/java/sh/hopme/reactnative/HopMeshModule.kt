@@ -75,7 +75,7 @@ class HopMeshModule(private val reactContext: ReactApplicationContext) :
     private val onBearerTransition: (Entry) -> Unit,
   ) {
     val runtime = HopRuntime(node)
-    lateinit var lora: MeshtasticBearer
+    val lora: MeshtasticBearer
     var loraRadio: String? = null
     @Volatile var pump: ScheduledFuture<*>? = null
     val inFlight = ConcurrentHashMap.newKeySet<String>()
@@ -83,7 +83,7 @@ class HopMeshModule(private val reactContext: ReactApplicationContext) :
 
     private val stateLock = Any()
     private var revision = 0
-    private var lastStates = mapOf("ble" to "enabled", "lan" to "enabled", "relay" to "disabled", "lora" to "disabled")
+    private var lastStates = HOP_BEARERS.associateWith { if (it == "ble" || it == "lan") "enabled" else "disabled" }
 
     init {
       // This is a process-local 16-byte transport identity, deliberately distinct from Hop's stable
@@ -481,6 +481,10 @@ class HopMeshModule(private val reactContext: ReactApplicationContext) :
   @ReactMethod
   fun setBearerEnabled(handle: Int, bearer: String, enabled: Boolean, promise: Promise) {
     val e = entry(handle, promise) ?: return
+    if (bearer !in HOP_BEARERS) {
+      promise.reject("hop_error", "unrecognized bearer: $bearer")
+      return
+    }
     if (bearer == "lora" && enabled && e.loraRadio == null) {
       promise.reject("hop_bearer_unavailable", "lora needs a radio; call setLoraRadio first")
       return
@@ -490,24 +494,15 @@ class HopMeshModule(private val reactContext: ReactApplicationContext) :
       promise.reject("hop_bearer_unavailable", "$bearer needs $missing permission")
       return
     }
-    when (bearer) {
-      "ble" -> e.runtime.bearers.setEnabled("BT", enabled)
-      "lan" -> e.runtime.bearers.setEnabled("LAN", enabled)
-      "lora" -> e.runtime.bearers.setEnabled(BEARER_TAGS.getValue(bearer), enabled)
-      "relay" -> {
-        if (enabled) {
-          promise.reject(
-            "hop_bearer_unavailable",
-            "relay is intentionally outside the cross-platform native bridge; probe it through its native bearer package",
-          )
-          return
-        }
-      }
-      else -> {
-        promise.reject("hop_error", "unrecognized bearer: $bearer")
-        return
-      }
+    val tag = BEARER_TAGS[bearer]
+    if (tag == null && enabled) {
+      promise.reject(
+        "hop_bearer_unavailable",
+        "relay is intentionally outside the cross-platform native bridge; probe it through its native bearer package",
+      )
+      return
     }
+    if (tag != null) e.runtime.bearers.setEnabled(tag, enabled)
     promise.resolve(emitBearerSnapshot(e))
   }
 
