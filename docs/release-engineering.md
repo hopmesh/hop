@@ -142,6 +142,37 @@ gh api --method DELETE "repos/hopmesh/hop/releases/$RELEASE_ID"
 Substitute the actual version in the lookup and set `RELEASE_ID` to the ID it returns. Do not use
 this deletion to recover a version whose mirror tag already exists.
 
+#### Cutting a version
+
+The version pull request holds the output of the first two commands below and nothing else. The
+third checks it:
+
+```bash
+python3 tools/release/set-version.py X.Y.Z
+bash sim/build-wasm.sh
+bash tools/version-align-guard.sh --exact
+```
+
+`set-version.py` writes every release-owned literal: the package manifests and their lock files,
+the Copybara preambles, the Apple manifest URL, the Apple README and local installer default, and
+the crate version in the site quickstart. `sim/build-wasm.sh` regenerates `sim/pkg`, because the
+generated wasm glue is named after the crate version and `sim/check-pkg-fresh.sh` refuses a stale
+copy. The exact guard then reads the writer's own inventory, so a literal the writer owns cannot
+be left behind.
+
+The checksum in `sdk/apple/Package.swift` does not move in that pull request. It names a published
+archive, and the archive for the new version does not exist until the release has run. The rail
+writes the tagged Apple manifest from the signed bundle, so the tag is correct without it. After
+the release is public, pin the new archive in a second pull request that changes only that
+checksum and its provenance comment, and prove it against the live URL:
+
+```bash
+python3 tools/apple-pin-guard.py
+```
+
+Until that pin lands, the mirror's `main` names the new URL with the previous checksum, so a
+consumer that tracks the branch instead of a tag cannot resolve the binary target.
+
 The mirror-side release and `sync-back.yml` workflows are retired. Contributions from mirrors
 use the canonical sync workflow's import dispatch path. Mirror branch protection must still
 permit the component sync App's fast-forward exports.
