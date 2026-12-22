@@ -34,10 +34,12 @@ class MeshtasticBearerTest {
         val sent = ArrayList<ByteArray>()
         val pending = ArrayList<Pair<Long, ByteArray>>()
         var deferWrites = false
-        var started = false
+        @Volatile var started = false
         var stopped = false
-        override fun start() { started = true }
-        override fun stop() { stopped = true }
+        var beforeStop: (() -> Unit)? = null
+        var onStart: (() -> Unit)? = null
+        override fun start() { started = true; onStart?.invoke() }
+        override fun stop() { beforeStop?.invoke(); started = false; stopped = true }
         override fun sendToRadio(bytes: ByteArray, generation: Long) {
             if (deferWrites) pending.add(generation to bytes)
             else if (generation == this.generation) sent.add(bytes)
@@ -148,6 +150,34 @@ class MeshtasticBearerTest {
     }
 
     // ---- tests ----------------------------------------------------------------------------------------
+
+    @Test fun rapidRestartWaitsForStopAndKeepsOneMaintenanceSchedule() {
+        val radio = FakeRadio()
+        val bearer = MeshtasticBearer(myId, radio)
+        bearer.start()
+        bearer.awaitIdle()
+        val stopping = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        val restarted = java.util.concurrent.CountDownLatch(1)
+        radio.beforeStop = { stopping.countDown(); release.await() }
+        radio.onStart = { restarted.countDown() }
+        bearer.stop()
+        assertTrue(stopping.await(2, java.util.concurrent.TimeUnit.SECONDS))
+        bearer.start()
+        try {
+            assertFalse(restarted.await(200, java.util.concurrent.TimeUnit.MILLISECONDS))
+        } finally {
+            release.countDown()
+        }
+        bearer.awaitIdle()
+        radio.beforeStop = null
+        radio.onStart = null
+        repeat(30) { bearer.stop(); bearer.start() }
+        bearer.awaitIdle()
+        assertTrue(radio.started)
+        assertEquals(1, bearer.maintenanceSchedulesForTest())
+        bearer.stop()
+    }
 
     @Test fun authenticatedLinkReceivesCallbackAndSurvivesDeadline() {
         val manager = BearerManager(clockMs = { 1_000L })
