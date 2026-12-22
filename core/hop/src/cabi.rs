@@ -631,6 +631,12 @@ pub unsafe extern "C" fn hop_link_up(node: *const HopNode, link: u64, role: u32)
     })
 }
 
+/// Whether this exact link has completed its handshake and remains up.
+#[no_mangle]
+pub unsafe extern "C" fn hop_link_is_up(node: *const HopNode, link: u64) -> bool {
+    catch(false, || matches!(node_ref(node), Some(node) if node.node().is_link_up(link)))
+}
+
 /// One frame of opaque bytes arrived on `link`.
 #[no_mangle]
 pub unsafe extern "C" fn hop_bytes_received(

@@ -1,7 +1,9 @@
 // Runtime: ties a HopNode (libhop) to the BearerManager. Lives in Hop (needs the node); the
 // bearer contract it drives lives in HopContract.
 import Foundation
+#if canImport(HopContract)
 import HopContract
+#endif
 
 /// Ties a HopNode (the C ABI) to a BearerManager: every bearer link drives the node's seam, and
 /// `pump()` drains the node's outbound packets back to the owning bearer. A host creates a node, adds
@@ -31,5 +33,9 @@ public final class HopRuntime {
 
     /// Drain the node's queued outbound packets, routing each to the bearer that owns its link.
     public func pump() { node.drainOutgoing { link, bytes in self.bearers.send(bytes, on: link) } }
-    public func tick(nowMs: UInt64) { node.tick(nowMs: nowMs) }
+    public func tick(nowMs: UInt64) {
+        node.tick(nowMs: nowMs)
+        bearers.reconcile { self.node.isLinkUp($0) }
+        bearers.checkPreauthDeadlines(nowMs)
+    }
 }

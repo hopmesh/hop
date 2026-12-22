@@ -23,6 +23,7 @@ public protocol LinkSink: AnyObject {
 public protocol Bearer: AnyObject {
     var sink: LinkSink? { get set }
     var transportName: String { get }   // short UI tag ("BT"/"LAN"/"P2P"/"Relay"); cosmetic
+    var preauthDeadlineMs: UInt64 { get }
     func start()
     func stop()
     func send(_ bytes: Data, on link: LinkId)
@@ -31,6 +32,7 @@ public protocol Bearer: AnyObject {
 }
 
 public extension Bearer {
+    var preauthDeadlineMs: UInt64 { 10_000 }
     func close(_ link: LinkId) {}
     func authenticated(_ link: LinkId) {}
 }
@@ -51,6 +53,7 @@ public final class BearerManager: Bearer {
     private var fromGlobal: [LinkId: (Bearer, LinkId)] = [:]
     private var pendingLinks: [LinkId: (Bearer, LinkId)] = [:]
     private var pendingOpenedMs: [LinkId: UInt64] = [:]
+    private var securedLinks: Set<LinkId> = []
     public static let preauthDeadlineMs: UInt64 = 10_000
     /// Enablement keyed by `transportName`, NOT by bearer object. Absent means enabled.
     ///
@@ -154,7 +157,12 @@ public final class BearerManager: Bearer {
         lock.lock()
         let orphans = toGlobal[oid]?.values.sorted() ?? []
         toGlobal[oid] = nil
-        for g in orphans { fromGlobal[g] = nil }
+        for g in orphans {
+            fromGlobal[g] = nil
+            pendingLinks[g] = nil
+            pendingOpenedMs[g] = nil
+            securedLinks.remove(g)
+        }
         lock.unlock()
         for g in orphans { sink?.linkDown(g) }
     }
@@ -245,33 +253,75 @@ public final class BearerManager: Bearer {
         sink?.linkBytes(g, data)
     }
 
+    /// Counts only links confirmed up by the core.
+    public func securedTransports() -> [String: Int] {
+        lock.lock()
+        let routes = fromGlobal.compactMap { securedLinks.contains($0.key) ? $0.value : nil }
+        lock.unlock()
+        var out: [String: Int] = [:]
+        for (bearer, _) in routes { out[bearer.transportName, default: 0] += 1 }
+        return out
+    }
+
     public func markSecured(_ globalLinkId: LinkId) {
         lock.lock()
         pendingOpenedMs.removeValue(forKey: globalLinkId)
-        let route = pendingLinks.removeValue(forKey: globalLinkId) ?? fromGlobal[globalLinkId]
+        let route = pendingLinks.removeValue(forKey: globalLinkId)
         lock.unlock()
-        route?.0.authenticated(route!.1)
+        if let (bearer, local) = route { bearer.authenticated(local) }
     }
 
-    public func checkPreauthDeadlines(_ nowMs: UInt64, deadlineMs: UInt64 = preauthDeadlineMs) {
-        var expired: [(Bearer, LinkId)] = []
+    /// Evaluate the node outside the manager lock, then apply only still-current link states.
+    public func reconcile(_ isUp: (LinkId) -> Bool) {
         lock.lock()
-        for (g, opened) in pendingOpenedMs {
-            if nowMs >= opened && (nowMs - opened) > deadlineMs {
-                if let route = pendingLinks.removeValue(forKey: g) {
-                    expired.append(route)
+        let links = Array(fromGlobal.keys)
+        lock.unlock()
+        for id in links {
+            let up = isUp(id)
+            var authenticated: (Bearer, LinkId)?
+            var closed: (Bearer, LinkId)?
+            lock.lock()
+            if fromGlobal[id] != nil {
+                if up && securedLinks.insert(id).inserted {
+                    authenticated = pendingLinks.removeValue(forKey: id)
+                    pendingOpenedMs.removeValue(forKey: id)
+                } else if !up && securedLinks.contains(id) {
+                    closed = removeLinkLocked(id)
                 }
             }
+            lock.unlock()
+            if let (bearer, local) = authenticated { bearer.authenticated(local) }
+            if let (bearer, local) = closed {
+                bearer.close(local)
+                sink?.linkDown(id)
+            }
         }
-        for (b, l) in expired {
-            if let g = toGlobal[ObjectIdentifier(b)]?[l] {
-                pendingOpenedMs.removeValue(forKey: g)
+    }
+
+    private func removeLinkLocked(_ id: LinkId) -> (Bearer, LinkId)? {
+        guard let route = fromGlobal.removeValue(forKey: id) else { return nil }
+        toGlobal[ObjectIdentifier(route.0)]?[route.1] = nil
+        pendingLinks[id] = nil
+        pendingOpenedMs[id] = nil
+        securedLinks.remove(id)
+        return route
+    }
+
+    public func checkPreauthDeadlines(_ nowMs: UInt64, deadlineMs: UInt64? = nil) {
+        var expired: [(LinkId, Bearer, LinkId)] = []
+        lock.lock()
+        for (id, opened) in pendingOpenedMs {
+            guard let route = pendingLinks[id] else { continue }
+            if nowMs >= opened && nowMs - opened >= (deadlineMs ?? route.0.preauthDeadlineMs),
+                let (bearer, local) = removeLinkLocked(id)
+            {
+                expired.append((id, bearer, local))
             }
         }
         lock.unlock()
-        for (b, l) in expired {
-            b.close(l)
-            down(b, l)
+        for (id, bearer, local) in expired {
+            bearer.close(local)
+            sink?.linkDown(id)
         }
     }
 
@@ -284,6 +334,7 @@ public final class BearerManager: Bearer {
             fromGlobal[g] = nil
             pendingLinks[g] = nil
             pendingOpenedMs[g] = nil
+            securedLinks.remove(g)
         }
         lock.unlock()
         guard let g else { return }

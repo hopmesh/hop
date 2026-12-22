@@ -716,6 +716,37 @@
         }
       ]
     },
+    "hop_link_is_up": {
+      "name": "hop_link_is_up",
+      "return_type": {
+        "raw": "bool",
+        "is_pointer": false,
+        "is_const": false,
+        "width_bits": 8,
+        "signed": false
+      },
+      "parameter_count": 2,
+      "parameters": [
+        {
+          "raw": "const struct HopNode *",
+          "is_pointer": true,
+          "is_const": true,
+          "width_bits": 64,
+          "signed": false,
+          "name": "node",
+          "is_callback": false
+        },
+        {
+          "raw": "uint64_t",
+          "is_pointer": false,
+          "is_const": false,
+          "width_bits": 64,
+          "signed": false,
+          "name": "link",
+          "is_callback": false
+        }
+      ]
+    },
     "hop_bytes_received": {
       "name": "hop_bytes_received",
       "return_type": {

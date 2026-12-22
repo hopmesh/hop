@@ -126,7 +126,7 @@ lesson applied up front.
 
 ## Bearer pre-authentication deadline (Contract 4, PLAT-005)
 
-A link that is not authenticated (Noise handshake complete) within `PREAUTH_DEADLINE` (10 seconds: `PREAUTH_DEADLINE_S = 10.0` on Apple, `PREAUTH_DEADLINE_MS = 10_000L` on Android) is closed and its admission lease released, independent of transport liveness. Message-oriented transports cap a single inbound message at the core's `MAX_LINK_PACKET_BYTES` (64 KiB) before materialising it.
+A link that is not authenticated (Noise handshake complete) within the bearer's `preauthDeadlineMs` (default 10,000 ms) is closed and its admission lease released, independent of transport liveness. The runtime tick reconciles each link's state with the core before checking deadlines. Message-oriented transports cap a single inbound message at the core's `MAX_LINK_PACKET_BYTES` (64 KiB) before materialising it.
 
 On Apple Multipeer (`HopBearerMultipeer`), because `MCSession` lacks an individual peer disconnect API, closed and reaped unauthenticated peers are tracked as dead peers; the bearer cycles the `MCSession` upon unauthenticated peer exhaustion (approaching the 8-peer OS ceiling or becoming idle with dead peers lingering) to prevent permanent slot starvation (PLAT-015).
 

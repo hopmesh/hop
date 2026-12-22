@@ -21,6 +21,7 @@ interface LinkSink {
 interface Bearer {
     var sink: LinkSink?
     val transportName: String      // short UI tag ("BT"/"LAN"/"P2P"/"Relay")
+    val preauthDeadlineMs: Long get() = 10_000L
     fun start()
     fun stop()
     fun send(bytes: ByteArray, link: Long)
@@ -42,6 +43,7 @@ class BearerManager(baseLinkId: Long = 1) : Bearer {
     private val fromGlobal = HashMap<Long, Pair<Bearer, Long>>()
     private val pendingLinks = HashMap<Long, Pair<Bearer, Long>>()
     private val pendingOpenedMs = HashMap<Long, Long>()
+    private val securedLinks = HashSet<Long>()
     /** Enablement keyed by [Bearer.transportName], NOT by bearer object. ABSENT MEANS ENABLED.
      *
      *  The name is the key because the guarantee is stated per name ("no bearer carrying that
@@ -136,7 +138,12 @@ class BearerManager(baseLinkId: Long = 1) : Bearer {
         doStop(bearer)
         val orphans = synchronized(lock) {
             val gs = toGlobal.remove(bearer)?.values?.sorted() ?: emptyList()
-            gs.forEach { fromGlobal.remove(it) }
+            gs.forEach {
+                fromGlobal.remove(it)
+                pendingLinks.remove(it)
+                pendingOpenedMs.remove(it)
+                securedLinks.remove(it)
+            }
             gs
         }
         orphans.forEach { sink?.linkDown(it) }
@@ -193,33 +200,71 @@ class BearerManager(baseLinkId: Long = 1) : Bearer {
         out
     }
 
+    /** Counts only links confirmed up by the core. */
+    fun securedTransports(): Map<String, Int> = synchronized(lock) {
+        val out = HashMap<String, Int>()
+        for ((id, route) in fromGlobal) {
+            if (securedLinks.contains(id)) {
+                val name = route.first.transportName
+                out[name] = (out[name] ?: 0) + 1
+            }
+        }
+        out
+    }
+
     fun markSecured(globalLinkId: Long) {
         val route = synchronized(lock) {
             pendingOpenedMs.remove(globalLinkId)
-            val r = pendingLinks.remove(globalLinkId) ?: fromGlobal[globalLinkId]
-            r
+            pendingLinks.remove(globalLinkId)
         }
         route?.let { (bearer, local) -> bearer.authenticated(local) }
     }
 
-    fun checkPreauthDeadlines(nowMs: Long = System.currentTimeMillis(), deadlineMs: Long = PREAUTH_DEADLINE_MS) {
-        val expired = ArrayList<Pair<Bearer, Long>>()
+    /** Evaluate the node outside the manager lock, then apply only still-current link states. */
+    fun reconcile(isUp: (Long) -> Boolean) {
+        val links = synchronized(lock) { fromGlobal.keys.toList() }
+        for (id in links) {
+            val up = isUp(id)
+            var authenticated: Pair<Bearer, Long>? = null
+            var closed: Pair<Bearer, Long>? = null
+            synchronized(lock) {
+                val route = fromGlobal[id]
+                if (route != null) {
+                    if (up && securedLinks.add(id)) {
+                        authenticated = pendingLinks.remove(id)
+                        pendingOpenedMs.remove(id)
+                    } else if (!up && securedLinks.contains(id)) {
+                        closed = removeLinkLocked(id)
+                    }
+                }
+            }
+            authenticated?.let { (bearer, local) -> bearer.authenticated(local) }
+            closed?.let { (bearer, local) -> bearer.close(local); sink?.linkDown(id) }
+        }
+    }
+
+    private fun removeLinkLocked(id: Long): Pair<Bearer, Long>? {
+        val route = fromGlobal.remove(id) ?: return null
+        toGlobal[route.first]?.remove(route.second)
+        pendingLinks.remove(id)
+        pendingOpenedMs.remove(id)
+        securedLinks.remove(id)
+        return route
+    }
+
+    fun checkPreauthDeadlines(nowMs: Long = System.currentTimeMillis(), deadlineMs: Long? = null) {
+        val expired = ArrayList<Pair<Long, Pair<Bearer, Long>>>()
         synchronized(lock) {
-            val it = pendingLinks.entries.iterator()
-            while (it.hasNext()) {
-                val entry = it.next()
-                val g = entry.key
-                val opened = pendingOpenedMs[g] ?: continue
-                if (nowMs - opened > deadlineMs) {
-                    it.remove()
-                    pendingOpenedMs.remove(g)
-                    expired.add(entry.value)
+            for ((id, opened) in pendingOpenedMs.toMap()) {
+                val route = pendingLinks[id] ?: continue
+                if (nowMs >= opened && nowMs - opened >= (deadlineMs ?: route.first.preauthDeadlineMs)) {
+                    removeLinkLocked(id)?.let { expired.add(id to it) }
                 }
             }
         }
-        for ((bearer, local) in expired) {
-            bearer.close(local)
-            down(bearer, local)
+        for ((id, route) in expired) {
+            route.first.close(route.second)
+            sink?.linkDown(id)
         }
     }
 
@@ -255,6 +300,7 @@ class BearerManager(baseLinkId: Long = 1) : Bearer {
                 fromGlobal.remove(g)
                 pendingLinks.remove(g)
                 pendingOpenedMs.remove(g)
+                securedLinks.remove(g)
             }
             g
         } ?: return
@@ -289,5 +335,9 @@ class HopRuntime(val node: HopNode, baseLinkId: Long = 1_000_000) {
     fun start() = bearers.start()
     fun stop() = bearers.stop()
     fun pump() = node.drainOutgoing { link, bytes -> bearers.send(bytes, link) }
-    fun tick(nowMs: Long) = node.tick(nowMs)
+    fun tick(nowMs: Long) {
+        node.tick(nowMs)
+        bearers.reconcile { node.isLinkUp(it) }
+        bearers.checkPreauthDeadlines(nowMs)
+    }
 }

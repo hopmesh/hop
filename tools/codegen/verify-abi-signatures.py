@@ -962,6 +962,7 @@ WRAPPER_EXCLUSIONS = {
         "hop_verify_reach_record",
     },
     "embedded": {
+        "hop_link_is_up",
         "hop_accept_inbox",
         "hop_cluster_join",
         "hop_cluster_join_passphrase",
@@ -980,6 +981,7 @@ WRAPPER_EXCLUSIONS = {
         "hop_verify_reach_record",
     },
     "go": {
+        "hop_link_is_up",
         "hop_drain_outgoing",
         "hop_hps_browse",
         "hop_hps_members",
@@ -1003,6 +1005,7 @@ WRAPPER_EXCLUSIONS = {
         "hop_verify_reach_record",
     },
     "node": {
+        "hop_link_is_up",
         "hop_is_secured",
         "hop_message_status",
         "hop_node_rehydrate_dropped",
@@ -1010,6 +1013,7 @@ WRAPPER_EXCLUSIONS = {
         "hop_validate_wire_bundle",
     },
     "python": {
+        "hop_link_is_up",
         "hop_is_secured",
         "hop_message_status",
         "hop_node_rehydrate_dropped",
@@ -1021,6 +1025,7 @@ WRAPPER_EXCLUSIONS = {
         "hop_validate_wire_bundle",
     },
     "ruby": {
+        "hop_link_is_up",
         "hop_is_secured",
         "hop_message_status",
         "hop_node_rehydrate_dropped",
@@ -1032,6 +1037,7 @@ WRAPPER_EXCLUSIONS = {
         "hop_validate_wire_bundle",
     },
     "crystal": {
+        "hop_link_is_up",
         "hop_is_secured",
         "hop_message_status",
         "hop_node_rehydrate_dropped",
@@ -1043,6 +1049,7 @@ WRAPPER_EXCLUSIONS = {
         "hop_validate_wire_bundle",
     },
     "flutter": {
+        "hop_link_is_up",
         "hop_is_secured",
         "hop_message_status",
         "hop_node_rehydrate_dropped",

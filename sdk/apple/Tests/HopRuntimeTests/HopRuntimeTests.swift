@@ -16,10 +16,14 @@ private final class LoopbackBearer: Bearer {
     private let isDialer: Bool
     private let myPeerId: Data
     private let linkId: LinkId = 1
+    private(set) var closed = 0
+    private(set) var authenticatedCount = 0
     init(isDialer: Bool, peerId: Data) { self.isDialer = isDialer; self.myPeerId = peerId }
     func start() { sink?.linkUp(linkId, role: isDialer ? .dialer : .acceptor, peerId: partner?.myPeerId ?? Data()) }
     func stop() { sink?.linkDown(linkId) }
     func send(_ bytes: Data, on link: LinkId) { partner?.deliver(bytes) }
+    func close(_ link: LinkId) { closed += 1; sink?.linkDown(link) }
+    func authenticated(_ link: LinkId) { authenticatedCount += 1 }
     fileprivate func deliver(_ bytes: Data) { sink?.linkBytes(linkId, bytes) }
 }
 
@@ -113,6 +117,58 @@ final class HopRuntimeTests: XCTestCase {
         _ = node.sendTo(peer: exact, body: Data([1]))
         _ = node.sendServiceRequest(to: exact, service: "svc", method: "get", args: Data())
         _ = node.sendServiceResponse(to: exact, forRequestId: exact, status: 200, body: Data())
+    }
+
+    func testRuntimeReconcilesRealLinksBeforeTheirDeadlines() throws {
+        guard let nodeA = HopNode.ephemeral(), let nodeB = HopNode.ephemeral() else {
+            return XCTFail("ephemeral() returned nil")
+        }
+        let a = LoopbackBearer(isDialer: true, peerId: Data())
+        let b = LoopbackBearer(isDialer: false, peerId: Data())
+        let pending = LoopbackBearer(isDialer: true, peerId: Data())
+        a.partner = b
+        b.partner = a
+        let rtA = HopRuntime(node: nodeA)
+        let rtB = HopRuntime(node: nodeB)
+        defer {
+            rtA.stop()
+            rtB.stop()
+        }
+        var now = UInt64(Date().timeIntervalSince1970 * 1000)
+        rtA.tick(nowMs: now)
+        rtB.tick(nowMs: now)
+        rtA.register(a)
+        rtB.register(b)
+        rtA.start()
+        rtB.start()
+        for _ in 0..<30 {
+            rtA.pump()
+            rtB.pump()
+            rtA.tick(nowMs: now)
+            rtB.tick(nowMs: now)
+        }
+        XCTAssertTrue(nodeA.isLinkUp(1_000_000))
+        XCTAssertTrue(nodeB.isLinkUp(1_000_000))
+        XCTAssertEqual(a.authenticatedCount, 1)
+        XCTAssertEqual(b.authenticatedCount, 1)
+
+        rtA.register(pending)
+        pending.start()
+        XCTAssertFalse(nodeA.isLinkUp(1_000_001))
+        now = UInt64(Date().timeIntervalSince1970 * 1000) + 10_001
+        rtA.tick(nowMs: now)
+        rtB.tick(nowMs: now)
+        XCTAssertEqual(a.closed, 0)
+        XCTAssertEqual(pending.closed, 1)
+        XCTAssertEqual(rtA.bearers.securedTransports(), ["LOOP": 1])
+        XCTAssertNil(rtA.bearers.transportName(of: 1_000_001))
+
+        nodeA.linkDown(1_000_000)
+        rtA.tick(nowMs: now + 1)
+        XCTAssertEqual(a.closed, 1)
+        XCTAssertFalse(nodeA.isLinkUp(1_000_000))
+        XCTAssertTrue(rtA.bearers.securedTransports().isEmpty)
+        XCTAssertNil(rtA.bearers.transportName(of: 1_000_000))
     }
 
     func testRuntimeAndBearerDeliverAndAck() throws {
