@@ -23,7 +23,7 @@ def check(workflow):
     assert "authorize-ci" in jobs
     assert "tools/native-artifacts.py authorize-ci --source-sha" in jobs["authorize-ci"]
     assert "tools/release/authorize-registry.py" in jobs["authorize-ci"]
-    for registry in ("npm", "pypi", "rubygems", "hex", "pubdev", "crates"):
+    for registry in ("npm", "npm-react-native", "pypi", "rubygems", "hex", "pubdev", "crates"):
         job = jobs[registry]
         assert "authorize-ci" in authority.needs_of(job)
         assert f"build-{registry}" in authority.needs_of(job)
@@ -31,7 +31,7 @@ def check(workflow):
         assert "actions/download-artifact@" in job
         assert "tools/release-artifact.py verify" in job
         assert f"tools/release/registry.py {registry} " in job
-    assert set(("npm", "pypi", "rubygems", "hex", "pubdev", "crates")) <= authority.needs_of(jobs["verify"])
+    assert set(("npm", "npm-react-native", "pypi", "rubygems", "hex", "pubdev", "crates")) <= authority.needs_of(jobs["verify"])
     assert "tools/release/public-bundle.py" in jobs["verify"]
     assert "tools/native-artifacts.py download-github" not in jobs["verify"]
     commands = [line.strip() for line in jobs["verify"].splitlines()
@@ -43,6 +43,7 @@ def check(workflow):
 check(text)
 for original, broken in (
     ("needs: [authorize-ci, build-npm]", "needs: [build-npm]"),
+    ("needs: [authorize-ci, build-npm-react-native]", "needs: [build-npm-react-native]"),
     ("environment: registry", "environment: release"),
     ("tools/release-artifact.py verify", "tools/release-artifact.py missing"),
     ('run: python3 tools/native-artifacts.py authorize-ci --source-sha "$SOURCE_SHA"',

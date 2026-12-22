@@ -87,9 +87,9 @@ Moved OUT, and no longer here at all, so do not look for them in this tree:
 | `mockups/` | `hopmesh/internal` (private) |
 | `docs/audits/`, `business/` | `hopmesh/internal` |
 
-`sdk/react-native` also stays here. It is a real client SDK, but the cross-platform surface is being
-reworked, so it is deliberately not mirrored or published: no `components.json` entry, no Copybara
-workflows, and no release pipeline. It is verified by this repo's own `React Native SDK` CI job.
+`sdk/react-native` stays in this repository and is not mirrored. The release workflow publishes
+`@hop-mesh/react-native` to npm with its native iOS and Android dependencies bundled. Its first
+publication requires the npm package and trusted publisher to be configured before the release.
 
 ## Registry fallout of the mirror retirement
 
