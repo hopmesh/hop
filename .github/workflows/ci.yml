@@ -745,7 +745,7 @@ jobs:
             -derivedDataPath "$RUNNER_TEMP/hop-rn-ios-build" \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO ENABLE_DEBUG_DYLIB=NO build
           nm "$RUNNER_TEMP/hop-rn-ios-build/Build/Products/Debug-iphonesimulator/HopDemo.app/HopDemo" > "$RUNNER_TEMP/hop-rn-symbols.txt"
-          grep -q '_hop_abi_version' "$RUNNER_TEMP/hop-rn-symbols.txt"
+          grep -Eq '[[:space:]][Tt][[:space:]]_hop_abi_version$' "$RUNNER_TEMP/hop-rn-symbols.txt"
 
       # apple-07: the pure-logic layers are unit-tested headlessly (no device). The Hop SDK wrapper
       # runs the BearerManager multiplexer + full HopRuntime deliver/ACK tests (core-ffi-09); the BLE
