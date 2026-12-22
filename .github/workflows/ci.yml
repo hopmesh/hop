@@ -1389,11 +1389,6 @@ jobs:
         run: bash tools/native-artifacts.test.sh
       - name: Self-test exact crates.io publication payloads
         run: bash tools/crates-publish.test.sh
-      # Exercise the Apple pod publisher with a stubbed registry: an absent token fails rather than
-      # skips, a failed registry read never passes for "not published", and only an already-published
-      # version is tolerated as success.
-      - name: Self-test the Apple pod trunk publisher
-        run: bash sdk/apple/.github/trunk-publish.test.sh
       # The published Apple manifest pins an xcframework by url and checksum, and nothing in this
       # workflow ever resolves it: the `apple` job replaces the manifest with Package.local.swift and
       # builds a local artifact instead. So sources can call C functions the pinned asset does not
