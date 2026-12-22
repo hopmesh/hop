@@ -61,7 +61,7 @@ adb -s 34241FDH2004KR install -r android/app/build/outputs/apk/debug/app-debug.a
 The successful run produced:
 
 ```text
-build-aar-dev: verified all 3 required artifacts (sh.hopme:hop, bearer-ble, bearer-lan)
+build-aar-dev: verified all 3 required artifacts (sh.hop:hop, bearer-ble, bearer-lan)
 > Task :hop-mesh_react-native:compileDebugKotlin
 > Task :app:processDebugMainManifest
 > Task :app:assembleDebug
@@ -329,9 +329,9 @@ Verdict: exercised on the physical Pixel 7 and the Mac Wi-Fi radio with unique n
 
 The first full app assembly exposed three consumer constraints that module compilation had not:
 
-1. An exact `includeGroup "sh.hopme"` filter excluded `sh.hopme.bearers` and produced `Could not find sh.hopme.bearers:bearer-ble:0.0.3` plus the LAN equivalent.
+1. An exact `includeGroup "sh.hop"` filter excluded `sh.hop.bearers` and produced `Could not find sh.hop.bearers:bearer-ble:0.0.3` plus the LAN equivalent.
 2. The module emitted Kotlin 2.4.0 metadata while the app compiler expected 2.2.0: `Module was compiled with an incompatible version of Kotlin. The binary version of its metadata is 2.4.0, expected version is 2.2.0.`
-3. The demo declared `minSdk 24`, but BLE uses `listenUsingInsecureL2capChannel()` and `createInsecureL2capChannel()`, which first appear in API 29. Manifest merge failed with `uses-sdk:minSdkVersion 24 cannot be smaller than version 29 declared in library [sh.hopme.bearers:bearer-ble:0.0.3]`.
+3. The demo declared `minSdk 24`, but BLE uses `listenUsingInsecureL2capChannel()` and `createInsecureL2capChannel()`, which first appear in API 29. Manifest merge failed with `uses-sdk:minSdkVersion 24 cannot be smaller than version 29 declared in library [sh.hop.bearers:bearer-ble:0.0.3]`.
 
 The documented Apple build also changed ten tracked generated files. Restore them before committing. The initial Mac binary then trapped on `UniFFI API checksum mismatch`; rebuilding both the framework and generated bindings from the same snapshot fixed it.
 
