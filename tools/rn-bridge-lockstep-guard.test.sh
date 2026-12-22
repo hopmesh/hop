@@ -16,11 +16,11 @@ trap 'rm -rf "$tmp"' EXIT
 native_ts="$pkg/src/native.ts"
 swift="$pkg/ios/HopMesh.swift"
 objc="$pkg/ios/HopMesh.m"
-kotlin="$pkg/android/src/main/java/sh/hop/reactnative/HopMeshModule.kt"
+kotlin="$pkg/android/src/main/java/sh/hopme/reactnative/HopMeshModule.kt"
 
 sandbox() {
   work="$tmp/case-$1"
-  mkdir -p "$work/$pkg/src" "$work/$pkg/ios" "$work/$pkg/android/src/main/java/sh/hop/reactnative"
+  mkdir -p "$work/$pkg/src" "$work/$pkg/ios" "$work/$pkg/android/src/main/java/sh/hopme/reactnative"
   cp "$root/$native_ts" "$work/$native_ts"
   cp "$root/$swift"     "$work/$swift"
   cp "$root/$objc"      "$work/$objc"

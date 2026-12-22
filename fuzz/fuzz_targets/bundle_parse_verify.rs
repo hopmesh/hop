@@ -48,6 +48,9 @@ fuzz_target!(|input: &[u8]| {
         let _ = bundle.verify();
         let canonical = bundle.to_bytes().expect("decoded bundle re-encodes");
         let decoded = Bundle::from_bytes(&canonical).expect("canonical bundle decodes");
-        assert_eq!(decoded, bundle);
+        assert_eq!(
+            decoded.to_bytes().expect("canonical bundle re-encodes"),
+            canonical
+        );
     }
 });

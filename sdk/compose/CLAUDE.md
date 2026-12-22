@@ -22,8 +22,8 @@ jvmSharedMain the JVM wall-clock actual, shared by android + desktop. Nothing el
 iosMain      the wall-clock actual (NSDate). The engine on iOS is app-supplied over the Apple xcframework
              (sdk/apple); see IosEngine.kt. The seam means no binding is hard-wired here.
 examples/    NOT compiled into the library. jvm/JnaHopEngine.kt is the ready-to-copy adapter from
-             `sh.hop:hop`'s JNA HopNode to HopEngine (Android + Desktop); ChatApp.kt is a full screen.
-             Kept out of the compiled artifact so it carries no `sh.hop:hop` dependency of its own.
+             `sh.hopme:hop`'s JNA HopNode to HopEngine (Android + Desktop); ChatApp.kt is a full screen.
+             Kept out of the compiled artifact so it carries no `sh.hopme:hop` dependency of its own.
 ```
 
 `Clock.kt` (`internal expect fun hopNowMillis`) is the SDK's ONLY expect/actual. Everything else is plain
@@ -55,4 +55,4 @@ rule; `tools/docs-token-guard.sh` scans this tree).
 Not mirrored. The Copybara mirror was retired in 2026-08, so `sdk/compose` lives only in the Hop
 monorepo: no `tools/copybara/components.json` entry, no separate repo, and no per-component
 `release.yml`. `build.gradle.kts` still declares the Kotlin Multiplatform Maven publication
-(`sh.hop:hop-compose`), but nothing publishes it today.
+(`sh.hopme:hop-compose`), but nothing publishes it today.

@@ -114,7 +114,7 @@ final class HopMesh: RCTEventEmitter {
   private var hasListeners = false
 
   // Serial queue that owns every pump tick so a node is never polled from two threads at once.
-  private let pumpQueue = DispatchQueue(label: "sh.hop.reactnative.pump")
+  private let pumpQueue = DispatchQueue(label: "sh.hopme.reactnative.pump")
 
   override static func requiresMainQueueSetup() -> Bool { false }
 

@@ -15,11 +15,11 @@ plugins {
 // to be right for the day it is.
 version = "0.0.3"
 // The bearers get their OWN namespace under the SDK's, so a transport is obviously a transport in a
-// dependency list rather than sitting flat beside `sh.hop:hop`. Maven Central verifies namespaces per
-// ROOT, and a subgroup of a verified namespace is covered by that verification, so `sh.hop.bearers`
+// dependency list rather than sitting flat beside `sh.hopme:hop`. Maven Central verifies namespaces per
+// ROOT, and a subgroup of a verified namespace is covered by that verification, so `sh.hopme.bearers`
 // needs no separate Central ownership proof. (That is what ruled out the READMEs' old
 // `sh.hopme.bearers`: hopme.sh is a DIFFERENT root domain and would have needed its own verification.)
-group = "sh.hop.bearers"
+group = "sh.hopme.bearers"
 
 // The PUBLISHED Hop Android SDK version every bearer depends on. Declared in gradle.properties (inside
 // the exported subtree, so the mirror build can read it) and INDEPENDENT of the bearers' own version:
@@ -29,12 +29,12 @@ val hopSdkVersion: String = providers.gradleProperty("hopSdkVersion").get()
 
 // ---- Publishing convention for every bearer module -------------------------------------------------
 //
-// Each bearer publishes its OWN AAR to Maven Central as `sh.hop:hop-bearer-<transport>`, so a consumer
+// Each bearer publishes its OWN AAR to Maven Central as `sh.hopme:hop-bearer-<transport>`, so a consumer
 // pulls in only the transports it wants (the same "1 isolated lib per bearer" promise the READMEs make,
 // finally backed by real artifacts).
 //
-// WHY `sh.hop` AND NOT `sh.hopme.bearers`: Maven Central verifies namespaces per groupId. `sh.hop` is
-// already verified and already publishing (sdk/android ships `sh.hop:hop` there), so reusing it means
+// WHY `sh.hopme` AND NOT `sh.hopme.bearers`: Maven Central verifies namespaces per groupId. `sh.hopme` is
+// already verified and already publishing (sdk/android ships `sh.hopme:hop` there), so reusing it means
 // these artifacts can ship without a second namespace verification. Kotlin package names
 // (`sh.hopme.bearers.ble`) are a separate namespace and are unchanged. The READMEs previously advertised
 // `sh.hopme.bearers:bearer-ble`, a coordinate nothing has ever published to; they are corrected here.
@@ -48,7 +48,7 @@ val hopSdkVersion: String = providers.gradleProperty("hopSdkVersion").get()
 // an in-tree shim that recompiles sdk/android's shared source and is NOT itself published. Letting
 // Gradle generate the POM would emit that internal project as a dependency coordinate no consumer can
 // resolve. So the dependency list is DERIVED from each module's real `implementation` configuration and
-// the shim is rewritten to the published `sh.hop:hop` AAR it stands in for. Derived, not hardcoded: add
+// the shim is rewritten to the published `sh.hopme:hop` AAR it stands in for. Derived, not hardcoded: add
 // okhttp to a bearer and its POM gains okhttp automatically. This mirrors sdk/android, which also
 // hand-authors its POM dependencies, but keeps them in sync with the build by construction.
 subprojects {
@@ -59,7 +59,7 @@ subprojects {
     group = rootProject.group
     version = rootProject.version
 
-    // The gradle module name IS the artifact id: bearer-ble -> sh.hop.bearers:bearer-ble. The namespace
+    // The gradle module name IS the artifact id: bearer-ble -> sh.hopme.bearers:bearer-ble. The namespace
     // already says "bearers", so no `hop-` prefix is needed to disambiguate, and the AAR on disk stays
     // self-describing (bearer-ble-0.0.2.aar).
     val artifact = name
@@ -158,7 +158,7 @@ subprojects {
                             configurations.getByName("implementation").allDependencies.forEach { dep ->
                                 if (dep is ProjectDependency) {
                                     if (dep.name == "hop-sdk") {
-                                        declare("sh.hop", "hop", hopSdkVersion, "aar")
+                                        declare("sh.hopme", "hop", hopSdkVersion, "aar")
                                     }
                                     return@forEach
                                 }

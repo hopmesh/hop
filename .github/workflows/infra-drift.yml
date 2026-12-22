@@ -55,6 +55,7 @@ jobs:
       CLOUD_RUN_INGRESS: ${{ vars.CLOUD_RUN_INGRESS }}
       MAX_INSTANCES_PER_REGION: ${{ vars.MAX_INSTANCES_PER_REGION }}
       RELAY_REGION_ALLOWLIST: ${{ vars.RELAY_REGION_ALLOWLIST }}
+      ALERT_EMAIL: ${{ vars.ALERT_EMAIL }}
       EXPECTED_SHA: ${{ github.sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -99,7 +100,7 @@ jobs:
             exit 1
           }
           python3 - "$RUNNER_TEMP/drift-inputs.json" "$GITHUB_ENV" <<'PY'
-          import json, pathlib, sys
+          import json, os, pathlib, sys
           values = json.load(open(sys.argv[1], encoding="utf-8"))
           expected = {
               "relay_image", "example_image", "accountd_image", "console_image",
@@ -108,26 +109,34 @@ jobs:
           }
           if set(values) != expected:
               raise SystemExit("runtime state drift input contract is incomplete")
+          inputs = {
+              "project_id": "PROJECT_ID", "deployment_environment": "DEPLOYMENT_ENVIRONMENT",
+              "relay_identity_version": "RELAY_IDENTITY_VERSION", "example_identity_version": "EXAMPLE_IDENTITY_VERSION",
+              "relays_enabled": "RELAYS_ENABLED", "cloud_run_ingress": "CLOUD_RUN_INGRESS",
+              "max_instances_per_region": "MAX_INSTANCES_PER_REGION", "region_allowlist": "RELAY_REGION_ALLOWLIST",
+              "alert_email": "ALERT_EMAIL",
+          }
+          values = {key: value if isinstance(value, str) else json.dumps(value, separators=(",", ":"))
+                    for key, value in values.items()}
+          configured = {key: os.environ[source] for key, source in inputs.items()}
+          if any("\n" in value or "\r" in value for value in (*values.values(), *configured.values())):
+              raise SystemExit("drift input contains a newline")
+          values.update(configured)
+          regions = json.loads(values["region_allowlist"])
+          if not isinstance(regions, list) or not all(isinstance(item, str) for item in regions):
+              raise SystemExit("region allowlist must be a JSON array of strings")
+          values["region_allowlist"] = json.dumps(regions, separators=(",", ":"))
           output = pathlib.Path(sys.argv[2])
           with output.open("a", encoding="utf-8") as handle:
-              for key in sorted(values):
-                  handle.write(f"TF_VAR_{key}={json.dumps(values[key], separators=(',', ':'))}\n")
+              for key, value in sorted(values.items()):
+                  handle.write(f"TF_VAR_{key}={value}\n")
           PY
-          {
-            echo "TF_VAR_project_id=$PROJECT_ID"
-            echo "TF_VAR_deployment_environment=$DEPLOYMENT_ENVIRONMENT"
-            echo "TF_VAR_relay_identity_version=$RELAY_IDENTITY_VERSION"
-            echo "TF_VAR_example_identity_version=$EXAMPLE_IDENTITY_VERSION"
-            echo "TF_VAR_relays_enabled=$RELAYS_ENABLED"
-            echo "TF_VAR_cloud_run_ingress=$CLOUD_RUN_INGRESS"
-            echo "TF_VAR_max_instances_per_region=$MAX_INSTANCES_PER_REGION"
-            echo "TF_VAR_region_allowlist=$RELAY_REGION_ALLOWLIST"
-          } >> "$GITHUB_ENV"
 
       - name: Fail on runtime drift without disclosing private build detail
         working-directory: infra
         run: |
           set -uo pipefail
+          set +e
           tofu plan -input=false -no-color -detailed-exitcode -lock=false -out=drift.tfplan \
             >"$RUNNER_TEMP/runtime-drift.log" 2>&1
           rc=$?

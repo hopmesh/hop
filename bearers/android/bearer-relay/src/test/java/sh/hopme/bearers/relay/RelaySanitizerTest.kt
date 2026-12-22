@@ -8,7 +8,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.shadows.ShadowLog
-import sh.hop.TAG
+import sh.hopme.TAG
 
 @RunWith(RobolectricTestRunner::class)
 class RelaySanitizerTest {

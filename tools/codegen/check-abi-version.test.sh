@@ -25,7 +25,7 @@ fail=0
 lay_down() {
   local d="$1"
   mkdir -p "$d/tools/codegen" "$d/core/hop/src" "$d/core/hop/include" "$d/sdk" \
-           "$d/sdk/apple/Sources/Hop" "$d/sdk/android/src/main/kotlin/sh/hop" \
+           "$d/sdk/apple/Sources/Hop" "$d/sdk/android/src/main/kotlin/sh/hopme" \
            "$d/sdk/embedded/src" "$d/sdk/go/cmd/hop-install" "$d/sdk/node/lib" \
            "$d/sdk/python/hop_endpoint" "$d/sdk/ruby/lib/hop" "$d/sdk/crystal/src/hop" \
            "$d/sdk/flutter/lib/src"
@@ -51,7 +51,7 @@ lay_down() {
   printf 'public static let expectedABIVersion: UInt32 = %s\nhop_relay_next(raw, &buf, 0)\n' "$ABI" \
     > "$d/sdk/apple/Sources/Hop/Hop.swift"
   printf 'const val HOP_ABI_VERSION = %s\nfun hop_relay_next(node: Pointer?, out: Pointer?, cap: Long)\n' "$ABI" \
-    > "$d/sdk/android/src/main/kotlin/sh/hop/Hop.kt"
+    > "$d/sdk/android/src/main/kotlin/sh/hopme/Hop.kt"
   printf '#define HOP_EMBEDDED_ABI_VERSION %s\nuintptr_t hop_relay_next(const struct HopNode *node, char *out, uintptr_t out_cap);\n' "$ABI" \
     > "$d/sdk/embedded/src/Hop.h"
   printf 'const abiExpected = %s\nC.hop_relay_next(n.node, outBuf, outCap)\n' "$ABI" > "$d/sdk/go/hop.go"

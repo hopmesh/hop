@@ -8,7 +8,7 @@ bearers/apple/HopBearerBle         BLE (GATT for the PSM handshake + L2CAP for d
 bearers/apple/HopBearerLan         LAN (mDNS _hoplan._tcp + TCP)
 bearers/apple/HopBearerRelay       relay TCP/WS
 bearers/apple/HopBearerMeshtastic  Meshtastic/LoRa (relay through a connected Meshtastic radio's mesh)
-bearers/android/bearer-{ble,lan,relay,meshtastic}   the Android equivalents (+ hop-sdk, the shared sh.hop source)
+bearers/android/bearer-{ble,lan,relay,meshtastic}   the Android equivalents (+ hop-sdk, the shared sh.hopme source)
 ```
 
 ## The Meshtastic bearer is a datagram/tiny-MTU/lossy transport, not a byte stream
@@ -52,14 +52,10 @@ rather than deleted, because it is the shape a future release would take.
   aggregate ROOT `Package.swift` (which resolves the PUBLISHED `hop-sdk-apple` by URL, the exact consumer
   path) and then compiles a throwaway consumer package against all five products, so a NEW bearer needs a
   product/target line in the root manifest but no workflow change to be validated and released.
-- **Android** would ship to Maven Central as `sh.hop.bearers:bearer-<transport>`, one AAR per bearer.
+- **Android** would ship to Maven Central as `sh.hopme.bearers:bearer-<transport>`, one AAR per bearer.
   The publishing convention lives in `bearers/android/build.gradle.kts` and applies to every `bearer-*`
-  module, so a new bearer is covered the moment it is in `settings.gradle.kts`. `sh.hop.bearers` is a
-  SUBGROUP of the `sh.hop` namespace `sdk/android` already verified with Central, and Central's
-  verification covers a verified root's subgroups, so it needs no separate ownership proof. That is
-  precisely what ruled out the READMEs' old `sh.hopme.bearers`: hopme.sh is a different root domain and
-  would have needed its own verification. The Kotlin package names (`sh.hopme.bearers.*`) are unrelated
-  to Maven coordinates and are unchanged.
+  module, so a new bearer is covered the moment it is in `settings.gradle.kts`. The Maven group
+  is `sh.hopme.bearers`, and the Kotlin packages use the same prefix.
 
 Two Android-specific traps, both already paid for:
 
@@ -68,7 +64,7 @@ Two Android-specific traps, both already paid for:
   `sdk/android`'s source and never publishes. A generated POM names that shim as a coordinate no
   consumer can resolve, and the generated `.module` did exactly that (`hop-sdk:unspecified`) while
   Gradle consumers PREFER `.module` over the POM. So the dependency list is derived from each module's
-  real `implementation` configuration with the shim rewritten to `sh.hop:hop`, and `.module` is off.
+  real `implementation` configuration with the shim rewritten to `sh.hopme:hop`, and `.module` is off.
 - **Reaching outside `bearers/android` is no longer conditional.** The shim's shared source and the
   `:hop-driver` include both point outside this subtree, and both used to detect which tree they were
   in, because the subtree was exported to a mirror where those paths did not exist. With that mirror

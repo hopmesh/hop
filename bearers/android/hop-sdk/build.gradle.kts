@@ -2,9 +2,9 @@ plugins {
     id("org.jetbrains.kotlin.jvm")
     `java-library`
 }
-// The Kotlin SDK (sh.hop) compiled as a plain JVM library so Android bearer modules can depend on it.
+// The Kotlin SDK (sh.hopme) compiled as a plain JVM library so Android bearer modules can depend on it.
 // It is a BUILD-TIME shim with no sources of its own; it never publishes (the bearers' POMs name the
-// published `sh.hop:hop` AAR instead, see the publishing convention in the root build).
+// published `sh.hopme:hop` AAR instead, see the publishing convention in the root build).
 //
 // SHARED SOURCE. It compiles the SHARED source under sdk/android (one source of truth, no copy). That
 // path is OUTSIDE `bearers/android`, so the shim used to detect which tree it was in and fall back to

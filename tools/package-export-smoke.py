@@ -1047,7 +1047,7 @@ def write_android_application(project, dependency, source, repository=None, reso
             f"                    url = uri({json.dumps(str(Path(repository).resolve()))})\n"
             "                }\n"
             "            }\n"
-            '            filter { includeGroup("sh.hop") }\n'
+            '            filter { includeGroup("sh.hopme") }\n'
             "        }\n"
             + repositories
         )
@@ -1089,9 +1089,9 @@ def write_android_application(project, dependency, source, repository=None, reso
             '        val artifacts = configurations.getByName("debugRuntimeClasspath")\n'
             "            .incoming.artifacts.resolvedArtifacts.get().filter { artifact ->\n"
             "                val component = artifact.id.componentIdentifier as? ModuleComponentIdentifier\n"
-            f'                component?.group == "sh.hop" && component.module == "hop" && component.version == "{resolved_hop_version}"\n'
+            f'                component?.group == "sh.hopme" && component.module == "hop" && component.version == "{resolved_hop_version}"\n'
             "            }\n"
-            '        require(artifacts.size == 1) { "expected one resolved sh.hop:hop AAR, found $artifacts" }\n'
+            '        require(artifacts.size == 1) { "expected one resolved sh.hopme:hop AAR, found $artifacts" }\n'
             "        val artifact = artifacts.single().file\n"
             '        require(artifact.extension == "aar") { "resolved Hop artifact is not an AAR: $artifact" }\n'
             "        val output = resolvedHopAar.get().asFile\n"
@@ -1208,7 +1208,7 @@ def validate_android(export, work, bundle):
     shutil.rmtree(warmup)
 
     run(["bash", "build-aar.sh", "--bundle", bundle, "--repository", repository], export, env)
-    version_dir = repository / "sh/hop/hop" / version
+    version_dir = repository / "sh/hopme/hop" / version
     aar = version_dir / f"hop-{version}.aar"
     require(aar.is_file(), "Android local Maven publication omitted the AAR")
     with zipfile.ZipFile(aar) as source:
@@ -1225,7 +1225,7 @@ def validate_android(export, work, bundle):
         required.update(f"prefab/modules/libhop/libs/android.{abi}/abi.json" for abi in ANDROID_ABIS)
         require(required <= names, f"AAR contents are incomplete: {sorted(required - names)}")
         aar_manifest = source.read("AndroidManifest.xml").decode("utf-8")
-        require('package="sh.hop"' in aar_manifest, "AAR manifest does not declare the sh.hop package")
+        require('package="sh.hopme"' in aar_manifest, "AAR manifest does not declare the sh.hopme package")
         require('android:minSdkVersion="23"' in aar_manifest, "AAR manifest does not declare minSdk 23")
         prefab = json.loads(source.read("prefab/prefab.json"))
         require(prefab == {"name": "hop", "schema_version": 2, "version": version}, "AAR Prefab package metadata differs")
@@ -1259,11 +1259,11 @@ def validate_android(export, work, bundle):
     consumer = work / "android-consumer"
     write_android_application(
         consumer,
-        f'implementation("sh.hop:hop:{version}")',
+        f'implementation("sh.hopme:hop:{version}")',
         "package example.clean\n"
         "import android.app.Activity\n"
         "import android.os.Bundle\n"
-        "import sh.hop.HopAddress\n"
+        "import sh.hopme.HopAddress\n"
         "class MainActivity : Activity() {\n"
         "    override fun onCreate(state: Bundle?) {\n"
         "        super.onCreate(state)\n"
@@ -1275,7 +1275,7 @@ def validate_android(export, work, bundle):
     )
     consumer_text = "\n".join(path.read_text(encoding="utf-8") for path in sorted(consumer.rglob("*")) if path.is_file())
     require(consumer_text.count("implementation(") == 1, "clean Android consumer must declare exactly one dependency")
-    require(f'implementation("sh.hop:hop:{version}")' in consumer_text, "clean Android consumer lacks the Maven coordinate")
+    require(f'implementation("sh.hopme:hop:{version}")' in consumer_text, "clean Android consumer lacks the Maven coordinate")
     for marker in ("zipTree(", "implementation(files(", "@aar", "includeBuild(", "project(", str(export)):
         require(marker not in consumer_text, f"clean Android consumer contains forbidden source or archive wiring: {marker}")
 
@@ -1292,7 +1292,7 @@ def validate_android(export, work, bundle):
                 "gradle",
                 ":app:dependencyInsight",
                 "--dependency",
-                "sh.hop:hop",
+                "sh.hopme:hop",
                 "--configuration",
                 "debugRuntimeClasspath",
                 "--offline",
@@ -1302,7 +1302,7 @@ def validate_android(export, work, bundle):
             env,
             capture=True,
         )
-        require(f"sh.hop:hop:{version}" in dependency_report, "Android dependency report omitted the Hop Maven coordinate")
+        require(f"sh.hopme:hop:{version}" in dependency_report, "Android dependency report omitted the Hop Maven coordinate")
         run(
             [
                 "gradle",
@@ -1328,7 +1328,7 @@ def validate_android(export, work, bundle):
     require(resolved_aar.is_file() and resolved_aar.read_bytes() == aar.read_bytes(), "Android consumer resolved a different Hop AAR")
 
     merger_logs = list((consumer / "app/build").rglob("manifest-merger-*-report.txt"))
-    merge_marker = f"MERGED from [sh.hop:hop:{version}]"
+    merge_marker = f"MERGED from [sh.hopme:hop:{version}]"
     require(merger_logs and any(merge_marker in path.read_text(encoding="utf-8") for path in merger_logs), "Android manifest merger did not consume the Hop AAR")
     merged_manifests = []
     for path in (consumer / "app/build/intermediates").rglob("AndroidManifest.xml"):
@@ -1617,10 +1617,10 @@ def validate_apple_surface(root):
 
     return {"status": "ok", "xcframework": "libhop.xcframework", "slices": sorted(list(found_slices)), "abi": cabi_abi}
 
-def validate_gradle_consumers(root, family_parent="sh.hop", family_subgroups=None):
+def validate_gradle_consumers(root, family_parent="sh.hopme", family_subgroups=None):
     root = Path(root).resolve()
     if family_subgroups is None:
-        family_subgroups = ["sh.hop.bearers"]
+        family_subgroups = ["sh.hopme.bearers"]
     exact_parent = f'"{family_parent}"'
     exact_parent_call = f'("{family_parent}")'
     for path in sorted(root.rglob("*")):
@@ -1651,16 +1651,16 @@ def validate_android_surface(root):
     android_gradle = root / "sdk/android/build.gradle.kts"
     require(android_gradle.is_file(), "sdk/android/build.gradle.kts is missing")
     content = android_gradle.read_text(encoding="utf-8")
-    require('group = "sh.hop"' in content, "sdk/android/build.gradle.kts must set group = 'sh.hop'")
-    sdk_group = "sh.hop"
+    require('group = "sh.hopme"' in content, "sdk/android/build.gradle.kts must set group = 'sh.hopme'")
+    sdk_group = "sh.hopme"
     require('net.java.dev.jna:jna' in content, "sdk/android POM customization must declare net.java.dev.jna:jna dependency")
     require('from(aarMetadataDir) { into("prefab") }' in content, "sdk/android must stage prefab metadata into prefab directory")
     require('into("prefab/modules/libhop/include")' in content, "sdk/android must stage C headers into prefab modules include directory")
     bearer_gradle = root / "bearers/android/build.gradle.kts"
     require(bearer_gradle.is_file(), "bearers/android/build.gradle.kts is missing")
     b_content = bearer_gradle.read_text(encoding="utf-8")
-    require('group = "sh.hop.bearers"' in b_content, "bearers/android/build.gradle.kts must set group = 'sh.hop.bearers'")
-    b_group = "sh.hop.bearers"
+    require('group = "sh.hopme.bearers"' in b_content, "bearers/android/build.gradle.kts must set group = 'sh.hopme.bearers'")
+    b_group = "sh.hopme.bearers"
     require('create<MavenPublication>("bearer")' in b_content, "bearers/android must configure bearer MavenPublication")
     b_settings = (root / "bearers/android/settings.gradle.kts").read_text(encoding="utf-8")
     require(':bearer-ble' in b_settings and ':bearer-lan' in b_settings, "bearers/android settings must include bearer-ble and bearer-lan")
