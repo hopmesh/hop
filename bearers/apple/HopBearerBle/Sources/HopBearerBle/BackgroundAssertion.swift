@@ -13,7 +13,10 @@
 // (bleQueue / bleRunLoop) and serialized by an internal lock, so the UIKit token is never raced.
 
 import Foundation
+
+#if canImport(HopContract)
 import HopContract   // log(_:_:)
+#endif
 
 #if canImport(UIKit)
 import UIKit
@@ -41,7 +44,9 @@ final class BackgroundAssertion {
         onMain {
             self.lock.lock()
             if self.taskId == .invalid {
-                self.taskId = UIApplication.shared.beginBackgroundTask(withName: "hop.ble.\(reason)") {
+                    self.taskId = UIApplication.shared.beginBackgroundTask(
+                        withName: "hop.ble.\(reason)"
+                    ) {
                     // OS is about to reclaim the window: end cleanly so we don't get force-killed.
                     self.end("os-expiration")
                 }
@@ -63,7 +68,8 @@ final class BackgroundAssertion {
     func end(_ reason: String) {
         onMain {
             self.lock.lock()
-            self.expiry?.cancel(); self.expiry = nil
+                self.expiry?.cancel()
+                self.expiry = nil
             let id = self.taskId
             self.taskId = .invalid
             self.lock.unlock()

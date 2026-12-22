@@ -16,7 +16,10 @@
 
 import Foundation
 import Network
+
+#if canImport(HopContract)
 import HopContract   // the bearer contract (no libhop)
+#endif
 
 let LAN_SERVICE_TYPE = "_hoplan._tcp"
 
@@ -66,10 +69,12 @@ final class LanAdmission {
     private var held = [UUID: (bytes: Int, isPreauth: Bool)]()
     private var bytes = 0
 
-    init(maxLinks: Int = LAN_MAX_PENDING_LINKS,
+    init(
+        maxLinks: Int = LAN_MAX_PENDING_LINKS,
          maxPreauthLinks: Int? = nil,
          maxBytesPerLink: Int = LAN_MAX_PREAUTH_BYTES_PER_LINK,
-         maxBytesTotal: Int = LAN_MAX_PREAUTH_BYTES_TOTAL) {
+        maxBytesTotal: Int = LAN_MAX_PREAUTH_BYTES_TOTAL
+    ) {
         self.maxLinks = maxLinks
         self.maxPreauthLinks = maxPreauthLinks ?? maxLinks
         self.maxBytesPerLink = maxBytesPerLink
@@ -77,7 +82,8 @@ final class LanAdmission {
     }
 
     func tryAcquire(preauth: Bool = true) -> Lease? {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
+        defer { lock.unlock() }
         guard held.count < maxLinks else { return nil }
         if preauth {
             let currentPreauth = held.values.filter { $0.isPreauth }.count
@@ -89,23 +95,27 @@ final class LanAdmission {
     }
 
     fileprivate func promote(_ lease: Lease) {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
+        defer { lock.unlock() }
         guard let current = held[lease.id], current.isPreauth else { return }
         held[lease.id] = (bytes: current.bytes, isPreauth: false)
         lease.isPreauth = false
     }
 
     private func reserve(_ lease: Lease, _ amount: Int) -> Bool {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
+        defer { lock.unlock() }
         guard amount >= 0, let current = held[lease.id],
-              current.bytes + amount <= maxBytesPerLink, bytes + amount <= maxBytesTotal else { return false }
+            current.bytes + amount <= maxBytesPerLink, bytes + amount <= maxBytesTotal
+        else { return false }
         held[lease.id] = (bytes: current.bytes + amount, isPreauth: current.isPreauth)
         bytes += amount
         return true
     }
 
     private func release(_ lease: Lease, _ amount: Int) {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
+        defer { lock.unlock() }
         guard let current = held[lease.id] else { return }
         let released = min(max(amount, 0), current.bytes)
         held[lease.id] = (bytes: current.bytes - released, isPreauth: current.isPreauth)
@@ -113,19 +123,33 @@ final class LanAdmission {
     }
 
     private func close(_ lease: Lease) {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
+        defer { lock.unlock() }
         guard let current = held.removeValue(forKey: lease.id) else { return }
         bytes -= current.bytes
     }
 
     private func retained(_ lease: Lease) -> Int {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
+        defer { lock.unlock() }
         return held[lease.id]?.bytes ?? 0
     }
 
-    var linkCount: Int { lock.lock(); defer { lock.unlock() }; return held.count }
-    var preauthLinkCount: Int { lock.lock(); defer { lock.unlock() }; return held.values.filter { $0.isPreauth }.count }
-    var retainedBytes: Int { lock.lock(); defer { lock.unlock() }; return bytes }
+    var linkCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return held.count
+    }
+    var preauthLinkCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return held.values.filter { $0.isPreauth }.count
+    }
+    var retainedBytes: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return bytes
+    }
 }
 
 let LAN_ADMISSION = LanAdmission()
@@ -169,15 +193,23 @@ struct LanDeframer {
 
     /// Append `bytes`, then pop every complete frame body. Sets `overLimit` and stops if a length is out
     /// of range (the caller closes the link on that). Bodies are returned in arrival order.
-    mutating func feed(_ bytes: [UInt8], overLimit: inout Bool,
-                       maxBufferedBytes: Int = LAN_MAX_PREAUTH_BYTES_PER_LINK) -> [[UInt8]] {
+    mutating func feed(
+        _ bytes: [UInt8], overLimit: inout Bool,
+        maxBufferedBytes: Int = LAN_MAX_PREAUTH_BYTES_PER_LINK
+    ) -> [[UInt8]] {
         overLimit = false
-        guard bytes.count <= maxBufferedBytes - inBuf.count else { overLimit = true; return [] }
+        guard bytes.count <= maxBufferedBytes - inBuf.count else {
+            overLimit = true
+            return []
+        }
         inBuf.append(contentsOf: bytes)
         var out = [[UInt8]]()
         while inBuf.count >= 4 {
             let len = Int(inBuf[0]) << 24 | Int(inBuf[1]) << 16 | Int(inBuf[2]) << 8 | Int(inBuf[3])
-            guard len >= 1, len <= LAN_MAX_FRAME else { overLimit = true; return out }
+            guard len >= 1, len <= LAN_MAX_FRAME else {
+                overLimit = true
+                return out
+            }
             let total = 4 + len
             guard inBuf.count >= total else { break }   // partial frame, wait for more bytes
             out.append(Array(inBuf[4..<total]))
@@ -204,7 +236,9 @@ func lanShouldDial(myId: Data, peerId: Data, alreadyLinked: Bool) -> Bool {
 /// test can round-trip frame -> deframe without reaching into LanLink's socket send.
 func lanFrame(_ body: [UInt8]) -> [UInt8] {
     let len = UInt32(body.count)
-    return [UInt8(len >> 24 & 0xff), UInt8(len >> 16 & 0xff), UInt8(len >> 8 & 0xff), UInt8(len & 0xff)] + body
+    return [
+        UInt8(len >> 24 & 0xff), UInt8(len >> 16 & 0xff), UInt8(len >> 8 & 0xff), UInt8(len & 0xff),
+    ] + body
 }
 
 // MARK: - LanLink: one TCP NWConnection, same framing/keepalive/HELLO grammar as the BLE link --------
@@ -246,13 +280,21 @@ final class LanLink {
 
     var peerShort: String { shortHex(peerId) }
 
-    init(conn: NWConnection, linkId: LinkId, isDialer: Bool, myId: Data, queue: DispatchQueue,
+    init(
+        conn: NWConnection, linkId: LinkId, isDialer: Bool, myId: Data, queue: DispatchQueue,
          admission: LanAdmission.Lease,
          onUp: @escaping (LanLink) -> Void, onData: @escaping (LanLink, Data) -> Void,
-         onClose: @escaping (LanLink) -> Void) {
-        self.conn = conn; self.linkId = linkId; self.isDialer = isDialer; self.myId = myId
-        self.queue = queue; self.admission = admission
-        self.onUp = onUp; self.onData = onData; self.onClose = onClose
+        onClose: @escaping (LanLink) -> Void
+    ) {
+        self.conn = conn
+        self.linkId = linkId
+        self.isDialer = isDialer
+        self.myId = myId
+        self.queue = queue
+        self.admission = admission
+        self.onUp = onUp
+        self.onData = onData
+        self.onClose = onClose
     }
 
     func start() {
@@ -274,17 +316,32 @@ final class LanLink {
         ready = true
         log("STATE", "lan channel-ready isDialer=\(isDialer)")
         // HELLO first: [0x01][16B nodeId][1B role][1B flags]
-        var hello = Data([L_HELLO]); hello.append(myId); hello.append(isDialer ? 1 : 0); hello.append(0)
+        var hello = Data([L_HELLO])
+        hello.append(myId)
+        hello.append(isDialer ? 1 : 0)
+        hello.append(0)
         sendFrame(hello)
         receiveLoop()
     }
 
     func maintenance(_ now: UInt64) {
         guard !closed else { return }
-        if !ready && Double(now - openedMs) / 1000 > LAN_CONNECT_S { close("connect timeout"); return }
-        if ready && !up && Double(now - openedMs) / 1000 > LAN_REAP_S { close("no-HELLO reap"); return }
-        if up && !authenticated && Double(now - upMs) / 1000 > PREAUTH_DEADLINE_S { close("preauth deadline"); return }
-        if up && Double(now - lastRxMs) / 1000 > LAN_DEAD_S { close("liveness DEAD"); return }
+        if !ready && Double(now - openedMs) / 1000 > LAN_CONNECT_S {
+            close("connect timeout")
+            return
+        }
+        if ready && !up && Double(now - openedMs) / 1000 > LAN_REAP_S {
+            close("no-HELLO reap")
+            return
+        }
+        if up && !authenticated && Double(now - upMs) / 1000 > PREAUTH_DEADLINE_S {
+            close("preauth deadline")
+            return
+        }
+        if up && Double(now - lastRxMs) / 1000 > LAN_DEAD_S {
+            close("liveness DEAD")
+            return
+        }
         if ready && Double(now - lastPingMs) / 1000 >= LAN_PING_S {
             lastPingMs = now
             sendPing()
@@ -294,7 +351,9 @@ final class LanLink {
     private func sendPing() {
         guard !closed else { return }
         txSeq += 1
-        var b = Data([L_PING]); appU64(&b, txSeq); appU64(&b, nowMs())
+        var b = Data([L_PING])
+        appU64(&b, txSeq)
+        appU64(&b, nowMs())
         sendFrame(b)
     }
 
@@ -306,29 +365,48 @@ final class LanLink {
 
     func sendData(_ bytes: Data) {
         guard !closed else { return }
-        var body = Data([L_DATA]); body.append(bytes); sendFrame(body)
+        var body = Data([L_DATA])
+        body.append(bytes)
+        sendFrame(body)
     }
 
     private func sendFrame(_ body: Data) {
         guard !closed else { return }
-        guard body.count >= 1, body.count <= LAN_MAX_FRAME else { close("outbound len \(body.count)"); return }
+        guard body.count >= 1, body.count <= LAN_MAX_FRAME else {
+            close("outbound len \(body.count)")
+            return
+        }
         var len = UInt32(body.count).bigEndian
-        var frame = Data(); withUnsafeBytes(of: &len) { frame.append(contentsOf: $0) }; frame.append(body)
-        conn.send(content: frame, completion: .contentProcessed { [weak self] err in
+        var frame = Data()
+        withUnsafeBytes(of: &len) { frame.append(contentsOf: $0) }
+        frame.append(body)
+        conn.send(
+            content: frame,
+            completion: .contentProcessed { [weak self] err in
             if let err { self?.close("send \(err)") }
         })
     }
 
     private func receiveLoop() {
-        conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) {
+            [weak self] data, _, isComplete, error in
             guard let self else { return }
             if let data, !data.isEmpty {
                 self.lastRxMs = nowMs()
-                guard self.admission.reserve(data.count) else { self.close("preauth byte budget"); return }
+                guard self.admission.reserve(data.count) else {
+                    self.close("preauth byte budget")
+                    return
+                }
                 self.deframe([UInt8](data), admittedBytes: data.count)
             }
-            if let error { self.close("recv \(error)"); return }
-            if isComplete { self.close("recv EOF"); return }
+            if let error {
+                self.close("recv \(error)")
+                return
+            }
+            if isComplete {
+                self.close("recv EOF")
+                return
+            }
             if !self.closed { self.receiveLoop() }
         }
     }
@@ -348,7 +426,8 @@ final class LanLink {
         switch type {
         case L_HELLO:
             if b.count >= 17, !up {
-                peerId = Data(b[1..<17]); up = true
+                peerId = Data(b[1..<17])
+                up = true
                 upMs = nowMs()
                 log("STATE", "lan hello-recv peer=\(peerShort)")
                 onUp(self)
@@ -356,7 +435,9 @@ final class LanLink {
         case L_PING:
             guard b.count >= 9 else { return }
             rxSeq = u64(b, 1)
-            var pong = Data([L_PONG]); pong.append(contentsOf: b[1..<min(17, b.count)]); sendFrame(pong)
+            var pong = Data([L_PONG])
+            pong.append(contentsOf: b[1..<min(17, b.count)])
+            sendFrame(pong)
         case L_PONG: break
         case L_DATA: onData(self, Data(b.dropFirst()))
         default: break
@@ -373,13 +454,29 @@ final class LanLink {
         selfRetain = nil           // release self, safe to dealloc now
     }
 
-    private func appU64(_ d: inout Data, _ v: UInt64) { var be = v.bigEndian; withUnsafeBytes(of: &be) { d.append(contentsOf: $0) } }
-    private func u64(_ b: [UInt8], _ o: Int) -> UInt64 { var v: UInt64 = 0; for i in 0..<8 { v = v << 8 | UInt64(b[o + i]) }; return v }
+    private func appU64(_ d: inout Data, _ v: UInt64) {
+        var be = v.bigEndian
+        withUnsafeBytes(of: &be) { d.append(contentsOf: $0) }
+    }
+    private func u64(_ b: [UInt8], _ o: Int) -> UInt64 {
+        var v: UInt64 = 0
+        for i in 0..<8 { v = v << 8 | UInt64(b[o + i]) }
+        return v
+    }
 }
 
 // MARK: - LanBearer: Bonjour listen + browse, one-pipe-per-peer dedup, monotonic LinkId ---------------
 
 public final class LanBearer: Bearer {
+    public static func missingHostKey(_ info: [String: Any]) -> String? {
+        guard let services = info["NSBonjourServices"] as? [String],
+            services.contains(LAN_SERVICE_TYPE)
+        else {
+            return "NSBonjourServices"
+        }
+        return nil
+    }
+
     private let myId: Data
     public weak var sink: LinkSink?
     /// Short transport tag for the consumer's UI (Bearer contract). LAN (mDNS+TCP) links surface as "LAN".
@@ -416,9 +513,12 @@ public final class LanBearer: Bearer {
         // can otherwise deallocate the bearer first and strand every global admission lease.
         lanQueue.async {
             self.stopped = true
-            self.maintenanceTimer?.cancel(); self.maintenanceTimer = nil
-            self.listener?.cancel(); self.listener = nil
-            self.browser?.cancel(); self.browser = nil
+            self.maintenanceTimer?.cancel()
+            self.maintenanceTimer = nil
+            self.listener?.cancel()
+            self.listener = nil
+            self.browser?.cancel()
+            self.browser = nil
             for l in Array(self.allLinksByLinkId.values) { l.close("stop") }
         }
     }
@@ -442,7 +542,8 @@ public final class LanBearer: Bearer {
     private func restartListener() {
         guard !stopped, !listenerRestartPending else { return }
         listenerRestartPending = true
-        listener?.cancel(); listener = nil
+        listener?.cancel()
+        listener = nil
         lanQueue.asyncAfter(deadline: .now() + LAN_RESTART_S) { [weak self] in
             guard let self else { return }
             self.listenerRestartPending = false
@@ -453,7 +554,8 @@ public final class LanBearer: Bearer {
     private func restartBrowser() {
         guard !stopped, !browserRestartPending else { return }
         browserRestartPending = true
-        browser?.cancel(); browser = nil
+        browser?.cancel()
+        browser = nil
         lanQueue.asyncAfter(deadline: .now() + LAN_RESTART_S) { [weak self] in
             guard let self else { return }
             self.browserRestartPending = false
@@ -465,19 +567,26 @@ public final class LanBearer: Bearer {
         lanQueue.async { [weak self] in self?.linksByLinkId[link]?.sendData(bytes) }
     }
 
-    private func mint() -> LinkId { let id = nextLinkId; nextLinkId += 1; return id }
+    private func mint() -> LinkId {
+        let id = nextLinkId
+        nextLinkId += 1
+        return id
+    }
 
     @discardableResult
-    private func startLink(_ conn: NWConnection, isDialer: Bool,
+    private func startLink(
+        _ conn: NWConnection, isDialer: Bool,
                            admission: LanAdmission.Lease? = LAN_ADMISSION.tryAcquire(),
-                           onClose: ((LanLink) -> Void)? = nil) -> Bool {
+        onClose: ((LanLink) -> Void)? = nil
+    ) -> Bool {
         guard !stopped, let admission else {
             admission?.close()
             conn.cancel()
             return false
         }
         let closeHandler: (LanLink) -> Void = onClose ?? { [weak self] link in self?.onClose(link) }
-        let link = LanLink(conn: conn, linkId: mint(), isDialer: isDialer, myId: myId, queue: lanQueue,
+        let link = LanLink(
+            conn: conn, linkId: mint(), isDialer: isDialer, myId: myId, queue: lanQueue,
                            admission: admission,
                            onUp: { [weak self] in self?.onUp($0) },
                            onData: { [weak self] in self?.onData($0, $1) },
@@ -514,12 +623,15 @@ public final class LanBearer: Bearer {
         b.browseResultsChangedHandler = { [weak self] results, _ in
             guard let self else { return }
             for r in results {
-                guard case let .service(name, _, _, _) = r.endpoint else { continue }
+                guard case .service(let name, _, _, _) = r.endpoint else { continue }
                 guard let peerId = peerIdFromName(name) else { continue }
                 // Skip self / already-linked / not-our-turn (the shared pure gate); then the stateful
                 // one-in-flight-dial-per-peer dedup.
-                guard lanShouldDial(myId: self.myId, peerId: peerId,
-                                    alreadyLinked: self.linksByPeerId[peerId] != nil) else { continue }
+                guard
+                    lanShouldDial(
+                        myId: self.myId, peerId: peerId,
+                        alreadyLinked: self.linksByPeerId[peerId] != nil)
+                else { continue }
                 if !self.dialing.insert(hex(peerId)).inserted { continue }   // already dialing this peer
                 log("STATE", "lan discovered peer=\(shortHex(peerId)) -> DIAL")
                 self.dial(r.endpoint, peerId)
@@ -541,8 +653,10 @@ public final class LanBearer: Bearer {
             return
         }
         let conn = NWConnection(to: endpoint, using: .tcp)
-        if !startLink(conn, isDialer: true, admission: admission,
-                      onClose: { [weak self] link in self?.onDialClosed(link, peerId) }) {
+        if !startLink(
+            conn, isDialer: true, admission: admission,
+            onClose: { [weak self] link in self?.onDialClosed(link, peerId) })
+        {
             dialing.remove(hex(peerId))
         }
     }
@@ -568,10 +682,13 @@ public final class LanBearer: Bearer {
     private func rescanForDials() {
         guard !stopped, let results = browser?.browseResults else { return }
         for r in results {
-            guard case let .service(name, _, _, _) = r.endpoint else { continue }
+            guard case .service(let name, _, _, _) = r.endpoint else { continue }
             guard let peerId = peerIdFromName(name) else { continue }
-            guard lanShouldDial(myId: myId, peerId: peerId,
-                                alreadyLinked: linksByPeerId[peerId] != nil) else { continue }
+            guard
+                lanShouldDial(
+                    myId: myId, peerId: peerId,
+                    alreadyLinked: linksByPeerId[peerId] != nil)
+            else { continue }
             if !dialing.insert(hex(peerId)).inserted { continue }
             log("STATE", "lan rescan re-dial peer=\(shortHex(peerId))")
             dial(r.endpoint, peerId)
@@ -594,7 +711,8 @@ public final class LanBearer: Bearer {
                 link.close("unauthenticated shadow rejected")
                 return
             }
-            let newSurvives = lanNewLegSurvives(myId: myId, peer: peer,
+            let newSurvives = lanNewLegSurvives(
+                myId: myId, peer: peer,
                                                 existingIsDialer: existing.isDialer, newIsDialer: link.isDialer)
             let keep = newSurvives ? link : existing
             let drop = newSurvives ? existing : link
@@ -616,7 +734,9 @@ public final class LanBearer: Bearer {
     private func onClose(_ link: LanLink) {
         allLinksByLinkId.removeValue(forKey: link.linkId)
         let wasUp = linksByLinkId.removeValue(forKey: link.linkId) != nil        // true iff registered in onUp
-        if let peer = link.peerId, linksByPeerId[peer] === link { linksByPeerId.removeValue(forKey: peer) }
+        if let peer = link.peerId, linksByPeerId[peer] === link {
+            linksByPeerId.removeValue(forKey: peer)
+        }
         // apple-12: a deduped loser never reached sink.linkUp, so it must not emit a linkDown either.
         // `link.wasSurfaced` records whether onUp announced this exact leg to the sink, so every linkDown
         // pairs with a prior linkUp (mirrors the BLE bearer).
@@ -687,8 +807,11 @@ extension LanBearer {
         let ep = NWEndpoint.hostPort(host: NWEndpoint.Host(host), port: p)
         lanQueue.async { [weak self] in
             guard let self else { return }
-            guard lanShouldDial(myId: self.myId, peerId: peerId,
-                                alreadyLinked: self.linksByPeerId[peerId] != nil) else { return }
+                guard
+                    lanShouldDial(
+                        myId: self.myId, peerId: peerId,
+                        alreadyLinked: self.linksByPeerId[peerId] != nil)
+                else { return }
             if !self.dialing.insert(hex(peerId)).inserted { return }
             self.dial(ep, peerId)
         }
@@ -696,7 +819,9 @@ extension LanBearer {
 
     /// Force the listener/browser rebuild-on-failure paths (F-11) that a Wi-Fi transition would otherwise
     /// trigger, so the restart backoff is exercised without provoking a real transport failure.
-    func testForceRestartListener() { lanQueue.async { [weak self] in self?.restartListener() } }
+        func testForceRestartListener() {
+            lanQueue.async { [weak self] in self?.restartListener() }
+        }
     func testForceRestartBrowser()  { lanQueue.async { [weak self] in self?.restartBrowser() } }
 }
 #endif
@@ -705,11 +830,13 @@ extension LanBearer {
 /// (not private) so the pure-logic tests can exercise the hex round-trip without a live browser.
 func peerIdFromName(_ name: String) -> Data? {
     guard name.count == 32 else { return nil }
-    var d = Data(capacity: 16); var i = name.startIndex
+    var d = Data(capacity: 16)
+    var i = name.startIndex
     while i < name.endIndex {
         let j = name.index(i, offsetBy: 2)
         guard let byte = UInt8(name[i..<j], radix: 16) else { return nil }
-        d.append(byte); i = j
+        d.append(byte)
+        i = j
     }
     return d.count == 16 ? d : nil
 }

@@ -21,7 +21,24 @@
 
 import Foundation
 import Security       // SecRandomCopyBytes (randomNodeId)
+
+#if canImport(HopContract)
 import HopContract   // the bearer contract (no libhop)
+#endif
+
+struct BleHostConfiguration {
+    let centralRestoreIdentifier: String?
+    let peripheralRestoreIdentifier: String?
+    let beaconWakeEnabled: Bool
+
+    init(info: [String: Any]) {
+        let modes = info["UIBackgroundModes"] as? [String] ?? []
+        centralRestoreIdentifier = modes.contains("bluetooth-central") ? "hoplab.ble.central" : nil
+        peripheralRestoreIdentifier =
+            modes.contains("bluetooth-peripheral") ? "hoplab.ble.peripheral" : nil
+        beaconWakeEnabled = info["NSLocationAlwaysAndWhenInUseUsageDescription"] != nil
+    }
+}
 
 // MARK: - Platform config (SPEC §8 / §8.1). Overridable by the iOS app BEFORE BleBearer.start() ---
 //
@@ -115,8 +132,13 @@ struct BleDeframer {
         inBuf.append(contentsOf: bytes)
         var out = [[UInt8]]()
         while inBuf.count >= 4 {
-            let len = Int(UInt32(inBuf[0]) << 24 | UInt32(inBuf[1]) << 16 | UInt32(inBuf[2]) << 8 | UInt32(inBuf[3]))
-            guard len >= 1, len <= MAX_FRAME else { overLimit = true; return out }
+            let len = Int(
+                UInt32(inBuf[0]) << 24 | UInt32(inBuf[1]) << 16 | UInt32(inBuf[2]) << 8
+                    | UInt32(inBuf[3]))
+            guard len >= 1, len <= MAX_FRAME else {
+                overLimit = true
+                return out
+            }
             let total = 4 + len
             guard inBuf.count >= total else { break }   // partial frame, wait for more bytes
             out.append(Array(inBuf[4..<total]))
@@ -132,7 +154,9 @@ struct BleDeframer {
 /// a test can round-trip frame -> deframe without reaching into Link's L2CAP output stream.
 func bleFrame(_ body: [UInt8]) -> [UInt8] {
     let len = UInt32(body.count)
-    return [UInt8(len >> 24 & 0xff), UInt8(len >> 16 & 0xff), UInt8(len >> 8 & 0xff), UInt8(len & 0xff)] + body
+    return [
+        UInt8(len >> 24 & 0xff), UInt8(len >> 16 & 0xff), UInt8(len >> 8 & 0xff), UInt8(len & 0xff),
+    ] + body
 }
 
 // MARK: - Liveness verdict (apple-02(b), pure + testable) ----------------------------------------
@@ -150,7 +174,9 @@ enum LivenessVerdict: Equatable {
 /// far larger than the 1 s tick cadence means the process was suspended (iOS froze our timers), so a
 /// stale RX clock reflects our sleep, not a dead peer. In that case we grant one grace window instead of
 /// reaping. Pure: no globals, no clock reads, the caller passes every input.
-func livenessVerdict(up: Bool, openedGapS: Double, rxGapS: Double, tickGapS: Double, deadLimitS: Double) -> LivenessVerdict {
+func livenessVerdict(
+    up: Bool, openedGapS: Double, rxGapS: Double, tickGapS: Double, deadLimitS: Double
+) -> LivenessVerdict {
     // A large tick gap means we just resumed from suspension. The RX clock was frozen with us, so it
     // cannot distinguish "peer went quiet" from "we were asleep", grant grace and probe (both when
     // still handshaking and when up), so a suspended receiver never self-reaps a live inbound path.
@@ -205,8 +231,11 @@ func shouldDialNow(appInBackground: Bool, haveKnownPrefix: Bool, tiebreakSaysDia
 /// `.deferThenFallbackDial`, NOT to a "never dial" state: it is acceptor-biased, not a pure never-dialer.
 enum DiscoverAction: Equatable { case dialNow, deferThenFallbackDial }
 
-func discoverAction(appInBackground: Bool, haveKnownPrefix: Bool, tiebreakSaysDial: Bool) -> DiscoverAction {
-    shouldDialNow(appInBackground: appInBackground,
+func discoverAction(appInBackground: Bool, haveKnownPrefix: Bool, tiebreakSaysDial: Bool)
+    -> DiscoverAction
+{
+    shouldDialNow(
+        appInBackground: appInBackground,
                   haveKnownPrefix: haveKnownPrefix,
                   tiebreakSaysDial: tiebreakSaysDial) ? .dialNow : .deferThenFallbackDial
 }
@@ -262,6 +291,16 @@ protocol DedupLink: AnyObject {
 /// linkUp / linkBytes / linkDown and calls `send`. The CoreBluetooth planes (`Central`/`Peripheral`) and
 /// start/stop/wake live in BleBearer+Radio.swift; this class is the radio-free dedup/routing owner.
 public final class BleBearer: Bearer {
+    public static func missingHostKey(_ info: [String: Any]) -> String? {
+        guard let description = info["NSBluetoothAlwaysUsageDescription"] as? String,
+            !description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else {
+            return "NSBluetoothAlwaysUsageDescription"
+        }
+        return nil
+    }
+
+    let hostConfiguration = BleHostConfiguration(info: Bundle.main.infoDictionary ?? [:])
     let myId: Data                                   // SPEC R11: stable for the whole process lifetime
     /// Where links surface. Set by the consumer (or a BearerManager) before `start()`. Weak: the
     /// sink/manager owns the bearer, so a strong ref back would cycle (see `Bearer.sink`).
@@ -314,7 +353,9 @@ public final class BleBearer: Bearer {
     /// Convenience: a fresh random 16-byte nodeId (SPEC R11) for callers that don't supply one.
     public static func randomNodeId() -> Data {
         var d = Data(count: 16)
-        let rc = d.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, 16, $0.baseAddress!) }
+        let rc = d.withUnsafeMutableBytes {
+            SecRandomCopyBytes(kSecRandomDefault, 16, $0.baseAddress!)
+        }
         if rc != errSecSuccess {                       // defensive fallback; SystemRandom is CSPRNG-grade
             d = Data((0..<16).map { _ in UInt8.random(in: .min ... .max) })
         }
@@ -324,14 +365,19 @@ public final class BleBearer: Bearer {
     public func send(_ bytes: Data, on link: LinkId) {
         bleRunLoop.perform { [weak self] in
             guard let self else { return }
-            mapLock.lock(); let l = linksByLinkId[link]; mapLock.unlock()        // no-op if link closed/unknown
+            mapLock.lock()
+            let l = linksByLinkId[link]
+            mapLock.unlock()  // no-op if link closed/unknown
             l?.sendData(bytes)
         }
     }
 
     func mint() -> LinkId {
-        mapLock.lock(); defer { mapLock.unlock() }
-        let id = nextLinkId; nextLinkId += 1; return id
+        mapLock.lock()
+        defer { mapLock.unlock() }
+        let id = nextLinkId
+        nextLinkId += 1
+        return id
     }
 
     // MARK: - PLAT-001 lifecycle: adopt every link at CONSTRUCTION, not at HELLO
@@ -374,29 +420,48 @@ public final class BleBearer: Bearer {
     /// stop(): from here on no link may be adopted or surfaced. Set synchronously by the bearer's
     /// `stop()` before any radio teardown, so the guarantee holds the moment stop() returns even
     /// though the teardown itself is dispatched (see BleBearer+Radio.swift).
-    func markStopped() { mapLock.lock(); stopped = true; mapLock.unlock() }
+    func markStopped() {
+        mapLock.lock()
+        stopped = true
+        mapLock.unlock()
+    }
     /// start(): the bearer is meant to be running again.
-    func markStarted() { mapLock.lock(); stopped = false; mapLock.unlock() }
-    var isStopped: Bool { mapLock.lock(); defer { mapLock.unlock() }; return stopped }
+    func markStarted() {
+        mapLock.lock()
+        stopped = false
+        mapLock.unlock()
+    }
+    var isStopped: Bool {
+        mapLock.lock()
+        defer { mapLock.unlock() }
+        return stopped
+    }
 
     /// dial gate (Central, on bleQueue): read the peer map under the lock.
     func haveLinkTo(_ peer: Data) -> Bool {
-        mapLock.lock(); defer { mapLock.unlock() }
+        mapLock.lock()
+        defer { mapLock.unlock() }
         return linksByPeerId[peer] != nil
     }
     func haveLinkToPrefix(_ pre: Data) -> Bool {
-        mapLock.lock(); defer { mapLock.unlock() }
+        mapLock.lock()
+        defer { mapLock.unlock() }
         return linksByPeerId.keys.contains { $0.prefix(6) == pre }
     }
 
     func printStatus() {
-        mapLock.lock(); let links = Array(linksByPeerId.values); mapLock.unlock()
+        mapLock.lock()
+        let links = Array(linksByPeerId.values)
+        mapLock.unlock()
         if links.isEmpty {
             log("STATUS", "links=0")
             return
         }
-        let detail = links
-            .map { "peer=\($0.peerShort)/rx=\($0.rx)/tx=\($0.tx)/rtt=\($0.rttMs)ms/\($0.isDialer ? "dialer" : "acceptor")" }
+        let detail =
+            links
+            .map {
+                "peer=\($0.peerShort)/rx=\($0.rx)/tx=\($0.tx)/rtt=\($0.rttMs)ms/\($0.isDialer ? "dialer" : "acceptor")"
+            }
             .joined(separator: " ")
         log("STATUS", "links=\(links.count) \(detail)")
     }
@@ -407,7 +472,10 @@ public final class BleBearer: Bearer {
         // off while this channel was mid-handshake). Surfacing it here would hand the consumer a link
         // on a transport that is supposed to be down, so close it instead of announcing it. It was
         // never in linksByLinkId, so this close emits no linkDown.
-        guard !isStopped else { link.close("bearer-stopped"); return }
+        guard !isStopped else {
+            link.close("bearer-stopped")
+            return
+        }
         // apple-12: dedup BEFORE surfacing. The clean room surfaced both legs of a duplicate pair and
         // let dedup close the loser afterwards, which handed the node a doomed handshake start + teardown
         // per simultaneous mutual dial (handshake churn, plausible securing-stuck / link-id-churn cause).
@@ -420,7 +488,8 @@ public final class BleBearer: Bearer {
         if let existing, existing !== link {        // SPEC §2.3 dedup
             // Survivor pick via the pure, unit-tested keep-rule (was inlined here; now shared with the
             // BleBearerDedupTests that drive this exact path). `newSurvives` == "the just-arrived leg wins".
-            let newSurvives = bleNewLegSurvives(myId: myId, peer: peer,
+            let newSurvives = bleNewLegSurvives(
+                myId: myId, peer: peer,
                                                 existingIsDialer: existing.isDialer, newIsDialer: link.isDialer)
             let keep: DedupLink = newSurvives ? link : existing
             drop = newSurvives ? existing : link
@@ -461,7 +530,9 @@ public final class BleBearer: Bearer {
         bleAppInBackground = background
         appInBackground = background
         if background {
-            mapLock.lock(); let haveLinks = !linksByPeerId.isEmpty; mapLock.unlock()
+            mapLock.lock()
+            let haveLinks = !linksByPeerId.isEmpty
+            mapLock.unlock()
             if haveLinks { bgAssertion.begin("bg-with-links") }
         } else {
             bgAssertion.end("foreground")
@@ -473,7 +544,9 @@ public final class BleBearer: Bearer {
         if allLinks[link.linkId] === link { allLinks.removeValue(forKey: link.linkId) }   // PLAT-001
         authenticatedLinks.remove(link.linkId)
         let wasUp = linksByLinkId.removeValue(forKey: link.linkId) != nil        // true iff registered in onUp
-        if let peer = link.peerId, linksByPeerId[peer] === link { linksByPeerId.removeValue(forKey: peer) }
+        if let peer = link.peerId, linksByPeerId[peer] === link {
+            linksByPeerId.removeValue(forKey: peer)
+        }
         let noLinksLeft = linksByPeerId.isEmpty
         mapLock.unlock()
         // apple-02(a): nothing left to protect once the last link drops, release the assertion so a
@@ -492,7 +565,9 @@ public final class BleBearer: Bearer {
         // completed HELLO, so closing it alone left every mid-handshake channel running with its own
         // ping/watchdog timers and its selfRetain keeping it alive: exactly the link that then came up
         // on a "disabled" transport.
-        mapLock.lock(); let links = Array(allLinks.values); mapLock.unlock()
+        mapLock.lock()
+        let links = Array(allLinks.values)
+        mapLock.unlock()
         bleRunLoop.perform { for l in links { l.close("power-off") } }
     }
 }
@@ -503,13 +578,29 @@ public final class BleBearer: Bearer {
 // with a fake DedupLink (no CBL2CAPChannel). They add NO behavior.
 extension BleBearer {
     /// The current survivor count (one entry per peer).
-    var debugPeerLinkCount: Int { mapLock.lock(); defer { mapLock.unlock() }; return linksByPeerId.count }
+        var debugPeerLinkCount: Int {
+            mapLock.lock()
+            defer { mapLock.unlock() }
+            return linksByPeerId.count
+        }
     /// The registered survivor Link for a peer (nil if none / deduped-out).
-    func debugLink(forPeer peer: Data) -> DedupLink? { mapLock.lock(); defer { mapLock.unlock() }; return linksByPeerId[peer] }
+        func debugLink(forPeer peer: Data) -> DedupLink? {
+            mapLock.lock()
+            defer { mapLock.unlock() }
+            return linksByPeerId[peer]
+        }
     /// Whether a linkId is currently registered for send-routing / linkDown pairing.
-    func debugHasLinkId(_ id: LinkId) -> Bool { mapLock.lock(); defer { mapLock.unlock() }; return linksByLinkId[id] != nil }
+        func debugHasLinkId(_ id: LinkId) -> Bool {
+            mapLock.lock()
+            defer { mapLock.unlock() }
+            return linksByLinkId[id] != nil
+        }
     /// PLAT-001: every link the bearer is tracking, INCLUDING ones that have not completed HELLO.
-    var debugTrackedLinkCount: Int { mapLock.lock(); defer { mapLock.unlock() }; return allLinks.count }
+        var debugTrackedLinkCount: Int {
+            mapLock.lock()
+            defer { mapLock.unlock() }
+            return allLinks.count
+        }
     /// The application-background bookkeeping flag (mirrors bleAppInBackground).
     var debugAppInBackground: Bool { appInBackground }
 }

@@ -15,9 +15,12 @@
 // Flow: connect, discover the three characteristics, subscribe to FromNum, then WRITE want_config and
 // DRAIN FromRadio (read until empty) on every FromNum notification.
 
-import Foundation
 import CoreBluetooth
+import Foundation
+
+#if canImport(HopContract)
 import HopContract
+#endif
 final class CoreBluetoothMeshtasticRadio: NSObject, MeshtasticRadio {
     var onConnect: (() -> Void)?
     var onDisconnect: (() -> Void)?
@@ -53,7 +56,9 @@ final class CoreBluetoothMeshtasticRadio: NSObject, MeshtasticRadio {
             self.central?.stopScan()
             self.consecutiveReads = 0
             if let p = self.peripheral { self.central?.cancelPeripheralConnection(p) }
-            self.peripheral = nil; self.toRadio = nil; self.fromRadio = nil
+            self.peripheral = nil
+            self.toRadio = nil
+            self.fromRadio = nil
         }
     }
     func send(toRadio bytes: [UInt8]) {
@@ -74,7 +79,10 @@ final class CoreBluetoothMeshtasticRadio: NSObject, MeshtasticRadio {
         guard let p = peripheral, let ch = fromRadio else { return }
         consecutiveReads += 1
         guard consecutiveReads <= maxConsecutiveReads else {
-            log("WARN", "mesh fromRadio drain exceeded \(maxConsecutiveReads) consecutive reads, disconnecting")
+            log(
+                "WARN",
+                "mesh fromRadio drain exceeded \(maxConsecutiveReads) consecutive reads, disconnecting"
+            )
             central?.cancelPeripheralConnection(p)
             return
         }
@@ -84,11 +92,17 @@ final class CoreBluetoothMeshtasticRadio: NSObject, MeshtasticRadio {
 extension CoreBluetoothMeshtasticRadio: CBCentralManagerDelegate, CBPeripheralDelegate {
     func centralManagerDidUpdateState(_ central: CBCentralManager) { scanIfPowered() }
 
-    func centralManager(_ central: CBCentralManager, didDiscover peripheral: CBPeripheral,
-                        advertisementData: [String: Any], rssi RSSI: NSNumber) {
+    func centralManager(
+        _ central: CBCentralManager, didDiscover peripheral: CBPeripheral,
+        advertisementData: [String: Any], rssi RSSI: NSNumber
+    ) {
         guard self.peripheral == nil else { return }
         // PLAT-006: require explicitly authorized peripheral
-        guard meshShouldConnectAccessory(discoveredIdentifier: peripheral.identifier, trustedIdentifier: trustedPeripheralIdentifier) else { return }
+        guard
+            meshShouldConnectAccessory(
+                discoveredIdentifier: peripheral.identifier,
+                trustedIdentifier: trustedPeripheralIdentifier)
+        else { return }
         self.peripheral = peripheral
         peripheral.delegate = self
         central.stopScan()
@@ -99,28 +113,38 @@ extension CoreBluetoothMeshtasticRadio: CBCentralManagerDelegate, CBPeripheralDe
         peripheral.discoverServices([Self.serviceUUID])
     }
 
-    func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral,
-                        error: Error?) {
+    func centralManager(
+        _ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral,
+        error: Error?
+    ) {
         self.consecutiveReads = 0
-        self.peripheral = nil; self.toRadio = nil; self.fromRadio = nil
+        self.peripheral = nil
+        self.toRadio = nil
+        self.fromRadio = nil
         onDisconnect?()
         scanIfPowered()   // reconnect: scan again while we are still running
     }
 
-    func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral,
-                        error: Error?) {
+    func centralManager(
+        _ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral,
+        error: Error?
+    ) {
         self.peripheral = nil
         scanIfPowered()
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
-        guard let svc = peripheral.services?.first(where: { $0.uuid == Self.serviceUUID }) else { return }
+        guard let svc = peripheral.services?.first(where: { $0.uuid == Self.serviceUUID }) else {
+            return
+        }
         peripheral.discoverCharacteristics(
             [Self.toRadioUUID, Self.fromRadioUUID, Self.fromNumUUID], for: svc)
     }
 
-    func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService,
-                    error: Error?) {
+    func peripheral(
+        _ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService,
+        error: Error?
+    ) {
         for ch in service.characteristics ?? [] {
             switch ch.uuid {
             case Self.toRadioUUID: toRadio = ch
@@ -134,8 +158,10 @@ extension CoreBluetoothMeshtasticRadio: CBCentralManagerDelegate, CBPeripheralDe
         drainFromRadio()      // pull whatever is already queued
     }
 
-    func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic,
-                    error: Error?) {
+    func peripheral(
+        _ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic,
+        error: Error?
+    ) {
         if characteristic.uuid == Self.fromNumUUID {
             drainFromRadio()   // radio signalled new frames are queued
             return
