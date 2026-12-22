@@ -1,7 +1,7 @@
 #include "hop.h"
 #include <arpa/inet.h>
 #include <errno.h>
-#include <poll.h>
+#include <netinet/tcp.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -132,6 +132,9 @@ int main(int argc, char **argv) {
   }
   if (fd < 0)
     return 2;
+  int nodelay = 1;
+  if (setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay)) != 0)
+    return 2;
   const uint8_t secret[32] = {0x60};
   node = hop_node_open(":memory:", NULL, 0, secret, sizeof(secret));
   uint8_t address[32], peer[32], msg_id[32] = {0};
@@ -155,6 +158,9 @@ int main(int argc, char **argv) {
     return 2;
 #endif
   for (int step = 0; step < 600 && !io_error; step++) {
+    if (step % 100 == 0)
+      fprintf(stderr, "peer %s: step %d\n", sender ? "sender" : "receiver",
+              step);
     hop_drain_outgoing(node, forward, NULL);
     // A zero-length record ends each step, so both peers tick in lockstep.
     uint32_t barrier = 0;

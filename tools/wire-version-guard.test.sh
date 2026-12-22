@@ -452,6 +452,7 @@ check_live_manifest_coverage() {
     ["core/hop-core/src/node.rs"]="retired byte-layout split into wire_emit.rs (link framing, identify body, and carrier chunking moved; node.rs is state machine and node storage)"
     ["core/hop-core/src/reach.rs"]="retired byte-layout split into wire_reach.rs (ReachClaim and ReachRecord postcard layouts moved; reach.rs is verification and bounds checks)"
     ["core/hop-core/src/wire_emit_tests.rs"]="unit test module for wire_emit.rs"
+    ["core/hop-core/src/wire_overlap_tests.rs"]="unit tests decoding the previous stable wire corpus"
     ["core/hop-core/src/wire_stamp_tests.rs"]="unit test module for wire_stamp.rs"
   )
 

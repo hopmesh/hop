@@ -72,8 +72,9 @@ with tempfile.TemporaryDirectory(prefix="hop-interop-") as temp:
             recv_out, recv_err = recv.communicate(timeout=90)
         except subprocess.TimeoutExpired:
             send.kill(); recv.kill()
-            send.communicate(); recv.communicate()
-            raise SystemExit(f"FAIL {direction}: peer timeout")
+            send_out, send_err = send.communicate()
+            recv_out, recv_err = recv.communicate()
+            raise SystemExit(f"FAIL {direction}: peer timeout\nsender:\n{send_err}{send_out}\nreceiver:\n{recv_err}{recv_out}")
         if send.returncode or recv.returncode:
             raise SystemExit(f"FAIL {direction}: peer error sender={send.returncode} receiver={recv.returncode}\n{send_err}{recv_err}\n{send_out}{recv_out}")
         try:
