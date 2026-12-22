@@ -13,12 +13,19 @@ git-cliff. Do not edit by hand.
 - repoint the build identity and published metadata at hopmesh/hop (b2e6203)
 - pass-5 audit remediation - DNSSEC name-hijack (CRITICAL) + Node reply UAF (HIGH) (#138) (ace223b)
 
+### CI
+- preserve release build permission boundary (76e94d6)
+- pin stoop v0.17.1 (8f8d646)
+- wrap additional Rust and SDK checks (bde90a7)
+- run Crystal formatting through stoop (d12982c)
+
 ### Chore
 - bump version to 0.0.3 across workspace and SDKs (ABI-008) (e01ecbb)
 - bind the v6 hps surface in the Node and Crystal wrappers (ea6f186)
 - drop the root license, license per-component (FSL-1.1-ALv2) (#146) (570c680)
 
 ### Documentation
+- regenerate from conventional commits (c2df742)
 - regenerate from conventional commits (1678044)
 - regenerate from conventional commits (22aa130)
 - regenerate from conventional commits (82ae13e)

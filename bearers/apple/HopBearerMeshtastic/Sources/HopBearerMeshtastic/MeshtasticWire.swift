@@ -30,7 +30,10 @@
 // two in lockstep; the guard fails CI if Apple and Android drift.
 
 import Foundation
+
+#if canImport(HopContract)
 import HopContract   // the bearer contract (no libhop): log/hex/nodeIdGreater helpers
+#endif
 
 // MARK: - Pinned cross-platform constants (see bearers/meshtastic-vectors.json) --------------------------
 

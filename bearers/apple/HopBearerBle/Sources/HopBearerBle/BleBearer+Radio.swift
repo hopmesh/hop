@@ -14,7 +14,10 @@
 
 import Foundation
 import CoreBluetooth
+
+#if canImport(HopContract)
 import HopContract
+#endif
 #if os(iOS)
 import CoreLocation   // CLBeaconRegion, the iBeacon EMISSION payload (iOS-only)
 #endif
@@ -24,9 +27,6 @@ import CoreLocation   // CLBeaconRegion, the iBeacon EMISSION payload (iOS-only)
 let SERVICE_UUID  = CBUUID(string: "7ED70001-3C2A-4F19-9B8E-1A2B3C4D5E6F")   // advertised + GATT service
 let ENDPOINT_CHAR = CBUUID(string: "7ED70002-3C2A-4F19-9B8E-1A2B3C4D5E6F")   // GATT READ -> [2B PSM BE][16B nodeId]
 let MFG_COMPANY_ID: UInt16 = 0xFFFF                                          // "reserved for testing" company id
-
-let RESTORE_ID_PERIPHERAL = "hoplab.ble.peripheral"
-let RESTORE_ID_CENTRAL    = "hoplab.ble.central"
 
 // MARK: - Link: one L2CAP channel, 4-byte BE framing, 1 Hz PING (keepalive), adaptive watchdog -----
 // SPEC §4 framing, §3.3 HELLO, §5 keepalive/liveness. Conforms to DedupLink so the bearer's dedup +
@@ -281,7 +281,9 @@ final class Peripheral: NSObject, CBPeripheralManagerDelegate {
     private var advTimer: DispatchSourceTimer?
     #endif
 
-    init(myId: Data, suppressAdvertising: Bool, mintLinkId: @escaping () -> LinkId,
+    init(
+        myId: Data, suppressAdvertising: Bool, restoreIdentifier: String?,
+        mintLinkId: @escaping () -> LinkId,
          onAdopt: @escaping (Link) -> Void,
          onLink: @escaping (Link) -> Void, onData: @escaping (Link, Data) -> Void,
          onClose: @escaping (Link) -> Void, onPowerOff: @escaping () -> Void) {
@@ -290,7 +292,7 @@ final class Peripheral: NSObject, CBPeripheralManagerDelegate {
         self.onLink = onLink; self.onData = onData; self.onClose = onClose; self.onPowerOff = onPowerOff
         super.init()
         pm = CBPeripheralManager(delegate: self, queue: bleQueue,
-                                 options: [CBPeripheralManagerOptionRestoreIdentifierKey: RESTORE_ID_PERIPHERAL])
+                                 options: restoreIdentifier.map { [CBPeripheralManagerOptionRestoreIdentifierKey: $0] })
         scheduleSelfHeal()   // F-12: keep the advertiser/L2CAP re-armed
     }
 
@@ -459,7 +461,8 @@ final class Central: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     private let onClose: (Link) -> Void
     private let onPowerOff: () -> Void
 
-    init(myId: Data, mintLinkId: @escaping () -> LinkId,
+    init(
+        myId: Data, restoreIdentifier: String?, mintLinkId: @escaping () -> LinkId,
          onAdopt: @escaping (Link) -> Void,
          onLink: @escaping (Link) -> Void, onData: @escaping (Link, Data) -> Void,
          onClose: @escaping (Link) -> Void, onPowerOff: @escaping () -> Void,
@@ -469,7 +472,7 @@ final class Central: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         self.onLink = onLink; self.onData = onData; self.onClose = onClose; self.onPowerOff = onPowerOff
         super.init()
         cm = CBCentralManager(delegate: self, queue: bleQueue,
-                              options: [CBCentralManagerOptionRestoreIdentifierKey: RESTORE_ID_CENTRAL])
+                              options: restoreIdentifier.map { [CBCentralManagerOptionRestoreIdentifierKey: $0] })
     }
 
     func stop() {
@@ -699,13 +702,15 @@ extension BleBearer {
         bleQueue.async { [weak self] in
             guard let self else { return }
             self.peripheral = Peripheral(myId: self.myId, suppressAdvertising: self.suppressAdvertising,
+                restoreIdentifier: self.hostConfiguration.peripheralRestoreIdentifier,
                 mintLinkId: { [weak self] in self?.mint() ?? 0 },
                 onAdopt:    { [weak self] in self?.adopt($0) },
                 onLink:     { [weak self] in self?.onUp($0) },
                 onData:     { [weak self] in self?.onData($0, $1) },
                 onClose:    { [weak self] in self?.onClose($0) },
                 onPowerOff: { [weak self] in self?.closeAllLinks() })
-            self.central = Central(myId: self.myId,
+            self.central = Central(
+                myId: self.myId, restoreIdentifier: self.hostConfiguration.centralRestoreIdentifier,
                 mintLinkId: { [weak self] in self?.mint() ?? 0 },
                 onAdopt:    { [weak self] in self?.adopt($0) },
                 onLink:     { [weak self] in self?.onUp($0) },
@@ -725,9 +730,11 @@ extension BleBearer {
         // it is therefore outside the single-homing problem the rest of this extension fixes. The path is
         // device-verified killed-iOS wake (see the beacon-UUID byte-match history in BeaconWake.swift), so
         // it does not get re-queued as a side effect of a threading fix aimed at somewhere else.
-        let bw = BeaconWake { [weak self] reason in self?.wake(reason) }
-        bw.start()
-        beaconWake = bw
+        if hostConfiguration.beaconWakeEnabled {
+            let bw = BeaconWake { [weak self] reason in self?.wake(reason) }
+            bw.start()
+            beaconWake = bw
+        }
         #endif
         // The STATUS timer belongs to bleRunLoop, so schedule (and later invalidate) it there: a Timer
         // must be invalidated on the thread whose run loop it was added to.

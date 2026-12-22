@@ -18,7 +18,10 @@
 // The radio delivers inbound frames onto this queue.
 
 import Foundation
+
+#if canImport(HopContract)
 import HopContract
+#endif
 
 /// The seam between the link state machine and the physical Meshtastic device. It moves opaque protobuf
 /// frames: `send(toRadio:)` writes one `ToRadio`, and `onFromRadio` fires once per decoded `FromRadio`.

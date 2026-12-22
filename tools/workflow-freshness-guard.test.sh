@@ -67,10 +67,22 @@ expect "job only ever skipped is REJECTED" 1 "$tmp/only-skipped.json"
 
 # --- 2. ran, but outside the window: runtime-deploy's nine days ---------------------------------------
 build_fixture "$tmp/stale.json" '{
-  "runs/1/jobs": {"jobs": [{"name": "Sign and attest native release bundle", "conclusion": "success",
+  "runs/3/jobs": {"jobs": [{"name": "Auto-export changed components", "conclusion": "success",
                              "completed_at": "2026-07-01T12:00:00Z"}]}
 }'
 expect "last real run outside window is REJECTED" 1 "$tmp/stale.json"
+
+build_fixture "$tmp/path-filtered-old-success.json" '{
+  "runs/1/jobs": {"jobs": [{"name": "Sign and attest native release bundle", "conclusion": "success",
+                             "completed_at": "2026-07-01T12:00:00Z"}]}
+}'
+expect "old path-filtered success is ACCEPTED" 0 "$tmp/path-filtered-old-success.json"
+
+build_fixture "$tmp/path-filtered-old-failure.json" '{
+  "runs/1/jobs": {"jobs": [{"name": "Sign and attest native release bundle", "conclusion": "failure",
+                             "completed_at": "2026-07-01T12:00:00Z"}]}
+}'
+expect "old path-filtered failure is REJECTED" 1 "$tmp/path-filtered-old-failure.json"
 
 # --- 3. the API is unreachable: must FAIL, not pass -------------------------------------------------
 build_fixture "$tmp/api-down.json" '{"workflows/native-artifacts.yml/runs": "__ERROR__"}'
@@ -135,9 +147,9 @@ for e in d["workflows"]:
     assert len(e["why"]) > 40, f"{e['file']}: 'why' must say why, not just restate the name"
     # The first version of this manifest carried windows wider than the outages they were written for
     # (14d for a 9d outage, 120d for a 25d drift), which would have stayed green throughout. Every job
-    # listed here fires on every merge to main, and this repo merges at least daily, so a window above
-    # a few missed merges cannot detect anything and must not be added back.
-    assert e["max_age_days"] <= 7, (
+    # with a window fires on every merge to main, so a window above a few missed merges cannot
+    # detect anything. Path-filtered workflows have no fixed cadence and use null.
+    assert e["max_age_days"] is None or e["max_age_days"] <= 7, (
         f"{e['file']}: max_age_days={e['max_age_days']} is wider than the cadence it claims to police; "
         "a window bigger than the outage is decoration"
     )

@@ -1,0 +1,16 @@
+{
+  "repository": "hopmesh/hop-sdk-go",
+  "tag": "v0.0.2",
+  "assets": {
+    "aarch64-apple-darwin": {"name": "libhop-aarch64-apple-darwin.tar.gz", "sha256": "951a6a33b9163f0ca777000ca3ec9d38af933f0995f0b8c2c77c74926bd3987d"},
+    "x86_64-apple-darwin": {"name": "libhop-x86_64-apple-darwin.tar.gz", "sha256": "739af51a437a86759e1164fa7aa0dbefffdff85be744157f5acde721a75ea6d3"},
+    "aarch64-unknown-linux-gnu": {"name": "libhop-aarch64-unknown-linux-gnu.tar.gz", "sha256": "81a256f999445e4d69f5682b59a63bf8735ad25497db82d039dc61c1e842f73c"},
+    "x86_64-unknown-linux-gnu": {"name": "libhop-x86_64-unknown-linux-gnu.tar.gz", "sha256": "496d6ded204278018a17dcd624478ce73884ec3f1ee4c77241e062da9d05030a"}
+  },
+  "legs": {"message": true, "ack": true, "service": true, "channel": false},
+  "expect": {
+    "previous_to_head": {"message": true, "ack": false, "service": false, "channel": false},
+    "head_to_previous": {"message": false, "ack": false, "service": false, "channel": false}
+  },
+  "channel_skip_reason": "The previous native ABI does not expose channel operations"
+}

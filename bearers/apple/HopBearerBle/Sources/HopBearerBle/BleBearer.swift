@@ -21,7 +21,24 @@
 
 import Foundation
 import Security       // SecRandomCopyBytes (randomNodeId)
+
+#if canImport(HopContract)
 import HopContract   // the bearer contract (no libhop)
+#endif
+
+struct BleHostConfiguration {
+    let centralRestoreIdentifier: String?
+    let peripheralRestoreIdentifier: String?
+    let beaconWakeEnabled: Bool
+
+    init(info: [String: Any]) {
+        let modes = info["UIBackgroundModes"] as? [String] ?? []
+        centralRestoreIdentifier = modes.contains("bluetooth-central") ? "hoplab.ble.central" : nil
+        peripheralRestoreIdentifier =
+            modes.contains("bluetooth-peripheral") ? "hoplab.ble.peripheral" : nil
+        beaconWakeEnabled = info["NSLocationAlwaysAndWhenInUseUsageDescription"] != nil
+    }
+}
 
 // MARK: - Platform config (SPEC §8 / §8.1). Overridable by the iOS app BEFORE BleBearer.start() ---
 //
@@ -132,7 +149,9 @@ struct BleDeframer {
 /// a test can round-trip frame -> deframe without reaching into Link's L2CAP output stream.
 func bleFrame(_ body: [UInt8]) -> [UInt8] {
     let len = UInt32(body.count)
-    return [UInt8(len >> 24 & 0xff), UInt8(len >> 16 & 0xff), UInt8(len >> 8 & 0xff), UInt8(len & 0xff)] + body
+    return [
+        UInt8(len >> 24 & 0xff), UInt8(len >> 16 & 0xff), UInt8(len >> 8 & 0xff), UInt8(len & 0xff),
+    ] + body
 }
 
 // MARK: - Liveness verdict (apple-02(b), pure + testable) ----------------------------------------
@@ -262,6 +281,16 @@ protocol DedupLink: AnyObject {
 /// linkUp / linkBytes / linkDown and calls `send`. The CoreBluetooth planes (`Central`/`Peripheral`) and
 /// start/stop/wake live in BleBearer+Radio.swift; this class is the radio-free dedup/routing owner.
 public final class BleBearer: Bearer {
+    public static func missingHostKey(_ info: [String: Any]) -> String? {
+        guard let description = info["NSBluetoothAlwaysUsageDescription"] as? String,
+            !description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else {
+            return "NSBluetoothAlwaysUsageDescription"
+        }
+        return nil
+    }
+
+    let hostConfiguration = BleHostConfiguration(info: Bundle.main.infoDictionary ?? [:])
     let myId: Data                                   // SPEC R11: stable for the whole process lifetime
     /// Where links surface. Set by the consumer (or a BearerManager) before `start()`. Weak: the
     /// sink/manager owns the bearer, so a strong ref back would cycle (see `Bearer.sink`).

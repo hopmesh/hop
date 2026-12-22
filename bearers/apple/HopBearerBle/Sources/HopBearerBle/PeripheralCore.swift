@@ -11,7 +11,10 @@
 // live here and are unit-tested.
 
 import Foundation
+
+#if canImport(HopContract)
 import HopContract   // log
+#endif
 
 /// One CoreBluetooth action the `Peripheral` shell performs. Equatable so tests assert the list directly.
 enum PeripheralEffect: Equatable {
