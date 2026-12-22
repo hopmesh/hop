@@ -78,7 +78,7 @@
     "react-native": ">=0.77.3"
   },
   "devDependencies": {
-    "@types/node": "^26.4.1",
+    "@types/node": "^26.6.12",
     "typescript": "^7.0.2"
   },
   "engines": {
