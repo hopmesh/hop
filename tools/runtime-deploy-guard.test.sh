@@ -109,7 +109,8 @@ expect("descendant refusal cannot be warning", '::error::deploy superseded:', ':
 expect("private staging output remains withheld", 'private-stage.log" 2>&1', 'private-stage.log"')
 expect("runtime readback spans every region", "locations/-/services", "locations/us-central1/services", last=True)
 expect("switch exemptions reject replacement", 'actions == ("delete",) and address in deletes', 'address in deletes')
-expect("switch must match the plan", 'data.get("variables", {}).get("relays_enabled", {}).get("value") is not (target == "true")', 'False')
+expect("switch must match the plan", 'not (planned is (target == "true") or planned == target)', 'False')
+expect("switch reads the planned variable", 'planned = data.get("variables", {}).get("relays_enabled", {}).get("value")', 'planned = target')
 expect("alert address is forwarded", '"alert_email": "ALERT_EMAIL"', '"alert_email": ""')
 
 # Execute the actual shell steps against a clone and a bare local origin.
@@ -304,8 +305,9 @@ def policy_case(label, before, target, address, actions, accepted):
     if before == "relay":
         prior.append({"address": 'google_cloud_run_v2_service.relay["us-central1"]',
                       "type": "google_cloud_run_v2_service", "name": "relay", "index": "us-central1"})
+    # The deploy sets the switch through TF_VAR_relays_enabled, which OpenTofu records as text.
     plan = {"prior_state": {"values": {"root_module": {"resources": prior}}},
-            "variables": {"relays_enabled": {"value": target == "true"}},
+            "variables": {"relays_enabled": {"value": target}},
             "resource_changes": [{"address": address, "change": {"actions": actions}}]}
     with tempfile.TemporaryDirectory() as directory:
         path = pathlib.Path(directory) / "plan.json"
@@ -343,7 +345,7 @@ def custom_plan_case(label, plan, target, accepted):
     print(f"ok   [{label}]")
 
 def make_plan(target, prior, changes):
-    return {"variables": {"relays_enabled": {"value": target == "true"}},
+    return {"variables": {"relays_enabled": {"value": target}},
             "prior_state": {"values": {"root_module": {"resources": prior}}},
             "resource_changes": changes}
 
@@ -366,6 +368,46 @@ plan = make_plan("true", [], [])
 plan["variables"]["relays_enabled"]["value"] = False
 custom_plan_case("plan switch mismatch rejected", plan, "true", False)
 custom_plan_case("noncanonical switch rejected", make_plan("false", [], []), "1", False)
+# A variable set through TF_VAR_ is recorded as the text it was given; a default or tfvars value is
+# a JSON boolean. Exactly those two spellings of the validated setting pass.
+for target in ("true", "false"):
+    other = "false" if target == "true" else "true"
+    for label, value, accepted in (
+        ("text", target, True), ("boolean", target == "true", True),
+        ("opposite text", other, False), ("opposite boolean", other == "true", False),
+        ("upper case text", target.upper(), False), ("number", int(target == "true"), False),
+        ("missing", None, False),
+    ):
+        plan = make_plan(target, [], [])
+        if value is None:
+            del plan["variables"]["relays_enabled"]
+        else:
+            plan["variables"]["relays_enabled"]["value"] = value
+        custom_plan_case(f"plan switch {label} for {target}", plan, target, accepted)
+# Ask OpenTofu itself how it records the switch, so the fixtures cannot drift from the tool. Both
+# CI jobs that run this file install OpenTofu first; elsewhere the case is reported as skipped.
+tofu = shutil.which("tofu")
+if tofu is None:
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        raise AssertionError("OpenTofu is required in CI for the live plan shape case")
+    print("skip [live plan records the switch: OpenTofu is not installed]")
+else:
+    declaration = re.search(r'(?ms)^variable "relays_enabled" \{.*?^\}\n', (root / "infra/variables.tf").read_text())
+    assert declaration, "relays_enabled declaration missing"
+    for target in ("true", "false"):
+        other = "false" if target == "true" else "true"
+        with tempfile.TemporaryDirectory() as directory:
+            (pathlib.Path(directory) / "main.tf").write_text(
+                declaration.group(0) + 'output "relays_enabled" {\n  value = var.relays_enabled\n}\n')
+            env = dict(os.environ, TF_VAR_relays_enabled=target, TF_IN_AUTOMATION="1")
+            for arguments in (["init", "-input=false"], ["plan", "-input=false", "-no-color", "-out=tfplan"],
+                              ["show", "-json", "tfplan"]):
+                shown = subprocess.run([tofu, f"-chdir={directory}", *arguments], env=env,
+                                       check=True, capture_output=True, text=True)
+        plan = make_plan(target, [], [])
+        plan["variables"] = json.loads(shown.stdout)["variables"]
+        custom_plan_case(f"live plan records the switch for {target}", plan, target, True)
+        custom_plan_case(f"live plan for {target} rejects the opposite setting", plan, other, False)
 custom_plan_case("persistent log bucket delete rejected", make_plan("false", [], [
     {"address": "google_logging_project_bucket_config.relay_short[0]", "change": {"actions": ["delete"]}}
 ]), "false", False)
