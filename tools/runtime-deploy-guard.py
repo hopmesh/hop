@@ -17,7 +17,8 @@ STAGE = "Verify and stage pinned commercial source"
 PRIVATE_BUILD = "Build and push pinned account and console images"
 PLAN = "Create saved runtime plan"
 POLICY = "Refuse runtime deletion or replacement"
-STALE = "Refuse a superseded apply"
+LIVE = "Read live runtime commits"
+ORDER = "Refuse an out-of-order apply"
 APPLY = "Apply the saved runtime plan"
 READBACK = "Prove every live runtime came from these commits"
 
@@ -124,13 +125,27 @@ def check(root: Path) -> list[str]:
     try:
         order = [names.index(name) for name in (
             PUBLIC_BUILD, TOKEN_GATE, PRIVATE_CHECKOUT, STAGE, PRIVATE_BUILD,
-            PLAN, POLICY, STALE, APPLY, READBACK,
+            PLAN, POLICY, LIVE, ORDER, APPLY, READBACK,
         )]
         if order != sorted(order):
             errors.append("runtime steps violate public-build-first and plan-before-apply order")
-    except ValueError as error:
-        errors.append(f"runtime required step missing: {error}")
+    except ValueError:
+        missing = [name for name in (
+            PUBLIC_BUILD, TOKEN_GATE, PRIVATE_CHECKOUT, STAGE, PRIVATE_BUILD,
+            PLAN, POLICY, LIVE, ORDER, APPLY, READBACK,
+        ) if name not in names]
+        errors.append(f"runtime required steps missing: {', '.join(missing)}")
         return errors
+    canonical = named(deploy_steps, "Verify exact canonical source").get("run", "")
+    for required in (
+        'git fetch --no-tags --quiet origin refs/heads/main',
+        'git merge-base --is-ancestor "$DEPLOY_SHA" FETCH_HEAD',
+        'test "$(git rev-parse HEAD)" = "$DEPLOY_SHA"',
+        'test -z "$(git status --porcelain --untracked-files=all)"',
+        'python3 tools/private-source-pin.py verify-lock --lock infra/private-source.lock',
+    ):
+        if required not in canonical:
+            errors.append(f"canonical source verification missing: {required}")
     trusted = named(deploy_steps, "Prove trusted event and required configuration").get("run", "")
     if 'test "$UPSTREAM_WORKFLOW_PATH" = .github/workflows/ci.yml' not in trusted or deploy.get("env", {}).get("UPSTREAM_WORKFLOW_PATH") != "${{ github.event.workflow_run.path }}":
         errors.append("runtime job does not recheck the canonical upstream workflow path")
@@ -196,7 +211,12 @@ def check(root: Path) -> list[str]:
         errors.append("private source staging can disclose private paths or status")
     plan = named(deploy_steps, PLAN).get("run", "")
     policy = named(deploy_steps, POLICY).get("run", "")
-    stale = named(deploy_steps, STALE)
+    try:
+        live = named(deploy_steps, LIVE)
+        ordering = named(deploy_steps, ORDER)
+    except ValueError as error:
+        errors.append(str(error))
+        return errors
     apply = named(deploy_steps, APPLY)
     if "tofu plan" not in plan or "-out=tfplan" not in plan or "tofu show -json tfplan" not in plan:
         errors.append("runtime workflow does not create and inspect one saved plan")
@@ -216,9 +236,32 @@ def check(root: Path) -> list[str]:
         errors.append("runtime does not read the alert email variable")
     if '"alert_email": "ALERT_EMAIL"' not in named(deploy_steps, "Assemble immutable OpenTofu inputs").get("run", ""):
         errors.append("runtime does not forward the alert email")
-    stale_text = stale.get("run", "")
-    if stale.get("if") != "env.DEPLOY_OPERATION == 'apply'" or stale.get("working-directory") != "public" or 'tip="$(git ls-remote origin refs/heads/main | cut -f1)"' not in stale_text or 'test "$tip" = "$DEPLOY_SHA"' not in stale_text:
-        errors.append("runtime apply is not rejected when hop main is superseded")
+    for step in (live, ordering):
+        if step.get("if") != "env.DEPLOY_OPERATION == 'apply'":
+            errors.append(f"runtime order step has wrong condition: {step.get('name')}")
+        if step.get("continue-on-error", "false") not in (None, "false"):
+            errors.append(f"runtime order step tolerates failure: {step.get('name')}")
+        if "curl " in step.get("run", "") or "gcloud " in step.get("run", ""):
+            errors.append(f"runtime order step uses an unexpected client: {step.get('name')}")
+    if live.get("env") != {"ACCESS_TOKEN": "${{ steps.auth.outputs.access_token }}"}:
+        errors.append("live runtime commits step must use the authenticated access token")
+    for required in ("locations/-/services", "nextPageToken", "urllib.request.Request("):
+        if required not in live.get("run", ""):
+            errors.append(f"live runtime commits step missing: {required}")
+    if ordering.get("working-directory") != "public":
+        errors.append("runtime order check must run in the public checkout")
+    if names.index(ORDER) != names.index(APPLY) - 1:
+        errors.append("runtime order check must immediately precede apply")
+    for required in (
+        'git fetch --no-tags --quiet origin refs/heads/main',
+        'git", "merge-base", "--is-ancestor"',
+        'git", "cat-file", "-e"',
+        '::error::deploy superseded:',
+        'a descendant of',
+        'live runtime order verified:',
+    ):
+        if required not in ordering.get("run", ""):
+            errors.append(f"runtime order check missing: {required}")
     if "tofu apply" not in apply.get("run", "") or "tfplan" not in apply.get("run", ""):
         errors.append("runtime apply does not consume the saved plan")
     if apply.get("if") != "env.DEPLOY_OPERATION == 'apply'":
