@@ -76,8 +76,11 @@ EXPECTED_DRIFT_PERMISSIONS = {
     "compute.backendServices.list",
     "compute.forwardingRules.get",
     "compute.forwardingRules.list",
+    "compute.globalAddresses.get",
+    "compute.globalForwardingRules.get",
     "compute.networkEndpointGroups.get",
     "compute.networkEndpointGroups.list",
+    "compute.regionNetworkEndpointGroups.get",
     "compute.regions.get",
     "compute.regions.list",
     "compute.sslCertificates.get",
@@ -108,6 +111,38 @@ EXPECTED_DRIFT_PERMISSIONS = {
     "run.services.get",
     "run.services.list",
     "serviceusage.services.use",
+}
+# The permission the drift identity needs to read one resource of each type the runtime root
+# manages. None means the type makes no Google API call. A type that is missing here fails the
+# guard, so a new resource type cannot land without its read permission in the drift role. The
+# role once carried the regional and zonal names (compute.addresses.get and friends) while the
+# root managed global addresses, global forwarding rules, and regional endpoint groups, and the
+# daily drift check failed on 403 for that reason.
+RUNTIME_TYPE_READ_PERMISSION = {
+    "google_bigquery_dataset": "bigquery.datasets.get",
+    "google_bigquery_table": "bigquery.tables.get",
+    "google_certificate_manager_certificate": "certificatemanager.certs.get",
+    "google_certificate_manager_certificate_map": "certificatemanager.certmaps.get",
+    "google_certificate_manager_certificate_map_entry": "certificatemanager.certmapentries.get",
+    "google_certificate_manager_dns_authorization": "certificatemanager.dnsauthorizations.get",
+    "google_cloud_run_v2_service": "run.services.get",
+    "google_compute_backend_service": "compute.backendServices.get",
+    "google_compute_global_address": "compute.globalAddresses.get",
+    "google_compute_global_forwarding_rule": "compute.globalForwardingRules.get",
+    "google_compute_managed_ssl_certificate": "compute.sslCertificates.get",
+    "google_compute_region_network_endpoint_group": "compute.regionNetworkEndpointGroups.get",
+    "google_compute_target_http_proxy": "compute.targetHttpProxies.get",
+    "google_compute_target_https_proxy": "compute.targetHttpsProxies.get",
+    "google_compute_url_map": "compute.urlMaps.get",
+    "google_dns_managed_zone": "dns.managedZones.get",
+    "google_dns_record_set": "dns.resourceRecordSets.list",
+    "google_logging_metric": "logging.logMetrics.get",
+    "google_logging_project_bucket_config": "logging.buckets.get",
+    "google_logging_project_exclusion": "logging.exclusions.get",
+    "google_logging_project_sink": "logging.sinks.get",
+    "google_monitoring_alert_policy": "monitoring.alertPolicies.get",
+    "google_monitoring_notification_channel": "monitoring.notificationChannels.get",
+    "time_sleep": None,
 }
 LEGACY_CLEANUP_SHA256 = "5a0d2bb3ce619a904f32f0d347e0c9763c033b8197ff7f3e6ec969c0a95391b7"
 
@@ -913,6 +948,13 @@ def check(root):
     drift_condition = top_level_block(drift_state, "condition") or ""
     if not has_exact_top_level_assignment(drift_sa, "account_id", '"hop-infra-drift"') or not has_exact_top_level_assignment(drift_role, "role_id", '"hopInfraDriftViewer"') or drift_permissions != EXPECTED_DRIFT_PERMISSIONS or not has_exact_top_level_assignment(drift_project, "role", "google_project_iam_custom_role.infra_drift.id") or not has_exact_top_level_assignment(drift_project, "member", '"serviceAccount:${google_service_account.infra_drift.email}"'):
         errors.append("read-only drift service account, custom role, or project grant drifted")
+    for resource_type in sorted(set(parsed_resources)):
+        if resource_type not in RUNTIME_TYPE_READ_PERMISSION:
+            errors.append(f"runtime resource type {resource_type} has no drift read permission mapped")
+            continue
+        read_permission = RUNTIME_TYPE_READ_PERMISSION[resource_type]
+        if read_permission and read_permission not in drift_permissions:
+            errors.append(f"drift role cannot read {resource_type}: missing {read_permission}")
     if not has_exact_top_level_assignment(drift_state, "bucket", "var.runtime_state_bucket") or not has_exact_top_level_assignment(drift_state, "role", '"roles/storage.objectViewer"') or not has_exact_top_level_assignment(drift_state, "member", '"serviceAccount:${google_service_account.infra_drift.email}"') or not has_exact_top_level_assignment(drift_condition, "title", '"runtime-drift-state-read-only"') or not has_exact_top_level_assignment(drift_condition, "expression", '"resource.name == \\\"projects/_/buckets/${var.runtime_state_bucket}\\\" || resource.name.startsWith(\\\"projects/_/buckets/${var.runtime_state_bucket}/objects/${var.runtime_state_prefix}/\\\")"'):
         errors.append("read-only drift state access drifted")
     drift_project_grants = []
