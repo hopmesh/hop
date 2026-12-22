@@ -76,9 +76,8 @@ base_v8_fixture() {
   printf '%s\n' "$repo"
 }
 
-# The fixture repos hold no Rust, so stub the live-corpus regeneration the guard runs on a
-# retirement. Default: the regenerated corpus matches (`true`). Set CORPUS_VERIFY=false for the
-# case where live code no longer produces the committed bytes.
+# The fixture repos hold no Rust, so stub live-corpus regeneration. Default: it matches (`true`).
+# Set CORPUS_VERIFY=false where live code no longer produces the committed bytes.
 CORPUS_VERIFY=true
 
 expect_pass() {
@@ -116,7 +115,7 @@ canonical_v10_with_v9_fork() {
   commit_fixture "$repo" canonical-v10
   canonical="$(git -C "$repo" rev-parse HEAD)"
   git -C "$repo" branch canonical-main "$canonical"
-  git -C "$repo" checkout -q --detach "$fork"
+  git -C "$repo" checkout -q --detach "$fork" || return 1
   write_version "$repo" 9
   printf 'schema-v9\n' > "$repo/core/hop-core/src/wire_schema.rs"
   write_corpus "$repo" 9 stale-fork
@@ -131,11 +130,18 @@ printf 'unrelated\n' > "$repo/README.md"
 commit_fixture "$repo" unrelated
 expect_pass "unchanged wire inputs" "$repo" "$base"
 
+repo="$(base_v8_fixture comment-only)"
+base="$(git -C "$repo" rev-parse HEAD)"
+printf '// comment only\n' >> "$repo/core/hop-core/src/bundle.rs"
+commit_fixture "$repo" comment-only
+expect_pass "comment edit with identical regenerated corpus" "$repo" "$base"
+
 repo="$(base_v8_fixture source-only)"
 base="$(git -C "$repo" rev-parse HEAD)"
 printf 'schema-v8-drift\n' > "$repo/core/hop-core/src/wire_schema.rs"
 commit_fixture "$repo" source-drift
-expect_fail "source-only drift without bump" "$repo" "$base"
+CORPUS_VERIFY=false
+expect_fail "layout edit without bump changes regenerated corpus" "$repo" "$base"
 
 repo="$(base_v8_fixture node-source-only)"
 base="$(git -C "$repo" rev-parse HEAD)"
@@ -148,6 +154,7 @@ base="$(git -C "$repo" rev-parse HEAD)"
 printf 'store-wire-drift\n' > "$repo/core/hop-core/src/store.rs"
 commit_fixture "$repo" store-source-drift
 expect_fail "store wire source drift without bump" "$repo" "$base"
+CORPUS_VERIFY=true
 
 repo="$(base_v8_fixture corpus-only)"
 base="$(git -C "$repo" rev-parse HEAD)"
@@ -209,12 +216,18 @@ printf '9\n' > "$repo/sim/pkg/.wire-version"
 commit_fixture "$repo" v9
 expect_fail "wire version downgrade" "$repo" "$base"
 
-fixture="$(canonical_v10_with_v9_fork divergent-history)"
+fixture="$(canonical_v10_with_v9_fork divergent-history)" || {
+  echo "FAIL: could not create divergent-history fixture" >&2
+  exit 1
+}
 repo="${fixture%%$'\n'*}"
 base="${fixture##*$'\n'}"
 expect_fail "divergent v9 fork cannot replace exact canonical v10 commit" "$repo" "$base"
 
-fixture="$(canonical_v10_with_v9_fork stale-symbolic-base)"
+fixture="$(canonical_v10_with_v9_fork stale-symbolic-base)" || {
+  echo "FAIL: could not create stale-symbolic-base fixture" >&2
+  exit 1
+}
 repo="${fixture%%$'\n'*}"
 expect_fail "stale v9 fork cannot substitute the merge base of canonical-main" "$repo" canonical-main
 
@@ -249,7 +262,9 @@ commit_fixture "$repo" narrowed
 base="$(git -C "$repo" rev-parse HEAD)"
 printf 'wire-emit-v8-reordered-variants\n' > "$repo/core/hop-core/src/wire_emit.rs"
 commit_fixture "$repo" wire-emit-drift
+CORPUS_VERIFY=false
 expect_fail "declared wire_emit.rs drift without bump is still caught" "$repo" "$base"
+CORPUS_VERIFY=true
 
 repo="$(base_v8_fixture narrowed-bundle-drift)"
 printf 'wire-emit-v8\n' > "$repo/core/hop-core/src/wire_emit.rs"
@@ -260,7 +275,9 @@ write_version "$repo" 8
 printf 'pub const BUNDLE_VERSION: u8 = 8;\nstruct Inner { b: u8, a: u8 }\n' \
   > "$repo/core/hop-core/src/bundle.rs"
 commit_fixture "$repo" bundle-field-reorder
+CORPUS_VERIFY=false
 expect_fail "field reorder in declared bundle.rs is still caught" "$repo" "$base"
+CORPUS_VERIFY=true
 
 # The retirement escape hatch cannot be used to smuggle a wire change through.
 repo="$(base_v8_fixture retire-without-record)"
@@ -343,7 +360,9 @@ commit_fixture "$repo" widen
 base="$(git -C "$repo" rev-parse HEAD)"
 printf 'another-wire-drift\n' > "$repo/core/hop-core/src/wire_extra.rs"
 commit_fixture "$repo" drift
+CORPUS_VERIFY=false
 expect_fail "a newly declared path is watched from then on" "$repo" "$base"
+CORPUS_VERIFY=true
 
 # --- a SECOND narrowing, on top of one already in the manifest ------------------------------
 # The access.rs -> wire_stamp.rs split made the manifest carry two retirement records at once, and
@@ -439,6 +458,7 @@ check_live_manifest_coverage() {
     ["core/hop-core/src/node.rs"]="retired byte-layout split into wire_emit.rs (link framing, identify body, and carrier chunking moved; node.rs is state machine and node storage)"
     ["core/hop-core/src/reach.rs"]="retired byte-layout split into wire_reach.rs (ReachClaim and ReachRecord postcard layouts moved; reach.rs is verification and bounds checks)"
     ["core/hop-core/src/wire_emit_tests.rs"]="unit test module for wire_emit.rs"
+    ["core/hop-core/src/wire_overlap_tests.rs"]="unit tests decoding the previous stable wire corpus"
     ["core/hop-core/src/wire_stamp_tests.rs"]="unit test module for wire_stamp.rs"
   )
 
@@ -493,5 +513,5 @@ else
   exit 1
 fi
 
-[ "$PASSED" -eq 28 ] || { echo "FAIL: expected 28 fixtures, ran $PASSED" >&2; exit 1; }
+[ "$PASSED" -eq 29 ] || { echo "FAIL: expected 29 fixtures, ran $PASSED" >&2; exit 1; }
 echo "wire version guard self-test passed: $PASSED fixtures"
