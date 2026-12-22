@@ -128,15 +128,19 @@ def check(entries: list[dict], now: datetime.datetime, fetch=_get) -> list[str]:
             print(f"  FAIL  {label}: no real execution in {examined} runs, {skipped} skipped")
             continue
         age = (now - when).days
+        limit = entry["max_age_days"]
         if conclusion == "failure":
             problems.append(
                 f"{label}: last real run FAILED ({age}d ago). Deploy-critical automation must conclude with success. {entry['why']}"
             )
-            print(f"  FAIL  {label}: last real run FAILED ({age}d ago, limit {entry['max_age_days']}d)")
+            print(f"  FAIL  {label}: last real run FAILED ({age}d ago)")
             continue
-        state = "ok" if age <= entry["max_age_days"] else "FAIL"
-        print(f"  {state:<4}  {label}: last real run {age}d ago (limit {entry['max_age_days']}d)")
-        if age > entry["max_age_days"]:
+        if limit is None:
+            print(f"  ok    {label}: last real run succeeded {age}d ago (no age limit)")
+            continue
+        state = "ok" if age <= limit else "FAIL"
+        print(f"  {state:<4}  {label}: last real run {age}d ago (limit {limit}d)")
+        if age > limit:
             problems.append(
                 f"{label}: last real run was {age} days ago, limit is {entry['max_age_days']}. {entry['why']}"
             )
@@ -180,7 +184,7 @@ def main() -> int:
             print(f"::error::{problem}", file=sys.stderr)
         print(f"\n{len(problems)} deploy-critical job(s) are not demonstrably running.", file=sys.stderr)
         return 1
-    print("all deploy-critical jobs have really run inside their window")
+    print("all deploy-critical jobs last succeeded within their configured window, if any")
     return 0
 
 
