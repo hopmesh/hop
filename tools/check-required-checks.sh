@@ -71,6 +71,17 @@ def parse_needs(block):
 
 blocks = job_blocks(ci_lines)
 errors = []
+on_index = next((i for i, line in enumerate(ci_lines) if re.fullmatch(r"""['"]?on['"]?:\s*""", line)), None)
+if on_index is None:
+    errors.append("ci.yml must define an on block with a merge_group trigger")
+else:
+    on_lines = []
+    for line in ci_lines[on_index + 1:]:
+        if line and not line[0].isspace() and not line.startswith("#"):
+            break
+        on_lines.append(line)
+    if not any(re.match(r"^  merge_group:\s*(?:\{\s*types:\s*\[\s*checks_requested\s*\]\s*\})?\s*(?:#.*)?$", line) for line in on_lines):
+        errors.append("ci.yml must trigger on merge_group")
 if not blocks:
     errors.append(f"could not parse any jobs from {ci_path}")
 

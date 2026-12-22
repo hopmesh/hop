@@ -18,7 +18,7 @@ run_case() {
 
   {
     printf 'name: CI\n'
-    printf "'on': [push]\n"
+    printf "on:\n  push:\n  merge_group:\n    types: [checks_requested]\n"
     printf 'jobs:\n'
     printf '%s' "$ci_body"
   } > "$dir/ci.yml"
@@ -53,6 +53,16 @@ gate() {
 GATE_OK="$(gate $'      - rust\n      - web\n      - automation\n      - changes\n')"
 
 run_case "gate_and_automation_ok" pass "$CHANGES$RUST$WEB$AUTOMATION$GATE_OK"
+
+# An absent trigger must not leave the queue waiting for an unreported required check.
+sed '/  merge_group:/,+1d' "$TMP"/case.*/ci.yml > "$TMP/no-merge-group.yml"
+if CI_FILE="$TMP/no-merge-group.yml" REQUIRED_CHECKS_FILE="$TMP"/case.*/required-checks.json bash "$GUARD" >/dev/null 2>&1; then
+  fail=$((fail + 1))
+  echo "FAIL [missing_merge_group]: guard passed"
+else
+  pass=$((pass + 1))
+  echo "ok   [missing_merge_group]: guard fails as expected"
+fi
 
 GATE_NO_WEB="$(gate $'      - rust\n      - automation\n      - changes\n')"
 run_case "internal_job_missing_from_gate" fail "$CHANGES$RUST$WEB$AUTOMATION$GATE_NO_WEB"
@@ -102,6 +112,59 @@ run_case "required_checks_config_drift" fail "$CHANGES$RUST$WEB$AUTOMATION$GATE_
   '{"required_checks":["Detect changed areas","Rust checks","Automation authority guards","CI gate"]}'
 run_case "required_checks_config_reordered" fail "$CHANGES$RUST$WEB$AUTOMATION$GATE_OK" \
   '{"required_checks":["Rust checks","Detect changed areas","Web build","Automation authority guards","CI gate"]}'
+
+# Exercise the workflow's actual cleanup script against paginated API fixtures.
+if python3 - "$HERE/../.github/workflows/changelog.yml" "$TMP" <<'PY'
+import json, os, pathlib, re, subprocess, sys
+
+workflow = pathlib.Path(sys.argv[1]).read_text()
+match = re.search(r"(?ms)^      - name: Close superseded changelog PRs\n.*?^        run: \|\n((?:          .*\n| *\n)+)", workflow)
+if not match:
+    raise SystemExit("cleanup step not found")
+script = "\n".join(line[10:] for line in match.group(1).splitlines())
+tmp = pathlib.Path(sys.argv[2])
+bindir = tmp / "mock-bin"
+bindir.mkdir()
+gh = bindir / "gh"
+gh.write_text("""#!/usr/bin/env bash
+set -eu
+if [ "$1" = api ] && [ "$2" = --paginate ]; then
+  cat "$FIXTURE"
+else
+  printf '%s\\n' "$*" >> "$CALLS"
+fi
+""")
+gh.chmod(0o755)
+def pr(number, author, branch, repo="hopmesh/hop"):
+    return {"number": number, "user": {"login": author},
+            "head": {"ref": branch, "repo": {"full_name": repo}}}
+fixture = tmp / "pulls.json"
+fixture.write_text(json.dumps([
+    [pr(1, "hop-component-sync[bot]", "chore/changelog-old"),
+     pr(2, "somebody", "chore/changelog-human"),
+     pr(3, "hop-component-sync[bot]", "feature/other"),
+     pr(4, "hop-component-sync[bot]", "chore/changelog-new")],
+    [pr(5, "hop-component-sync[bot]", "chore/changelog-fork", "other/fork"),
+     pr(6, "hop-component-sync[bot]", "chore/changelog-shared"),
+     pr(7, "somebody", "chore/changelog-shared")]
+]))
+calls = tmp / "calls"
+env = dict(os.environ, PATH=str(bindir) + os.pathsep + os.environ["PATH"],
+           FIXTURE=str(fixture), CALLS=str(calls), GITHUB_REPOSITORY="hopmesh/hop",
+           KEEP_NUMBER="4", KEEP_BRANCH="chore/changelog-new")
+subprocess.run(["bash", "-c", script], env=env, check=True)
+actual = calls.read_text().splitlines()
+expected = ["pr close 1 --repo hopmesh/hop",
+            "api --method DELETE repos/hopmesh/hop/git/refs/heads/chore/changelog-old"]
+if actual != expected:
+    raise SystemExit(f"unsafe cleanup calls: {actual!r}")
+print("ok   [changelog_cleanup]: only the superseded App PR and its branch were touched")
+PY
+then
+  pass=$((pass + 1))
+else
+  fail=$((fail + 1))
+fi
 
 printf '\n'
 if [ "$fail" -eq 0 ]; then

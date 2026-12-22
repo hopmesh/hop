@@ -78,15 +78,47 @@ if [ "$code" != "200" ]; then
   echo "::error:: unexpected HTTP $code from $api"; echo "$body" | head -5; exit 1
 fi
 
+# The branch rules endpoint returns only active rules effective on main, including organization rules.
+# Query it only when strict is explicitly false, and fail closed if any page cannot be read.
+strict="$(printf '%s' "$body" | python3 -c 'import json,sys; v=(json.load(sys.stdin).get("required_status_checks") or {}).get("strict"); print(str(v) if type(v) is bool else "invalid")')"
+if [ "$strict" = "False" ]; then
+  page=1
+  queue_found=false
+  while :; do
+    rules_api="https://api.github.com/repos/${REPO}/rules/branches/main?per_page=100&page=${page}"
+    rules_resp="$(curl -sSL -w '\n%{http_code}' \
+      -H "Authorization: Bearer $GH_TOKEN" \
+      -H "Accept: application/vnd.github+json" \
+      -H "X-GitHub-Api-Version: 2022-11-28" "$rules_api")"
+    rules_code="$(printf '%s' "$rules_resp" | tail -n1)"
+    rules_body="$(printf '%s' "$rules_resp" | sed '$d')"
+    if [ "$rules_code" != "200" ]; then
+      echo "::error:: HTTP $rules_code reading active rules for main"; exit 1
+    fi
+    rule_summary="$(printf '%s' "$rules_body" | python3 -c '
+import json, sys
+rules = json.load(sys.stdin)
+if not isinstance(rules, list) or any(not isinstance(rule, dict) for rule in rules):
+    raise SystemExit("invalid active rules response")
+print(len(rules), any(rule.get("type") == "merge_queue" for rule in rules))
+')"
+    read -r rule_count has_queue <<< "$rule_summary"
+    [ "$has_queue" = "True" ] && queue_found=true
+    [ "$rule_count" -lt 100 ] && break
+    page=$((page + 1))
+  done
+  if [ "$queue_found" != true ]; then
+    echo "::error:: strict is false and main has no active merge_queue rule"; exit 1
+  fi
+elif [ "$strict" != "True" ]; then
+  echo "::error:: required_status_checks.strict must be a boolean"; exit 1
+fi
+
 # Live required contexts (support both the modern checks[].context and legacy contexts[]).
 actual="$(printf '%s' "$body" | python3 -c '
 import sys, json
 d = json.load(sys.stdin)
 rsc = d.get("required_status_checks") or {}
-strict = rsc.get("strict")
-if strict is not True:
-    print(f"::error:: required_status_checks.strict must be True (got {strict!r})", file=sys.stderr)
-    sys.exit(1)
 enforce_admins = d.get("enforce_admins", {}).get("enabled")
 if enforce_admins is not True:
     print(f"::error:: enforce_admins must be enabled (got {enforce_admins!r})", file=sys.stderr)
@@ -230,4 +262,4 @@ elif [ "$pages_code" != "404" ]; then
   exit 1
 fi
 
-echo "branch protection on main requires CI gate, strict is true, auto-merge is enabled, direct pushes are prevented, environments are protected, and Pages custom domain is verified"
+echo "branch protection on main requires CI gate and strict or an active merge queue; auto-merge is enabled, direct pushes are prevented, environments are protected, and Pages custom domain is verified"

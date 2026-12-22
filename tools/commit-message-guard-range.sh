@@ -19,6 +19,9 @@
 #     generated message never contains banned dashes, but any introduced merge
 #     commit in the PR or the synthetic merge commit itself is checked.
 #
+#   merge_group:
+#     .merge_group.base_sha..HEAD, with the same invalid-base fallback.
+#
 #   push:
 #     ${BEFORE_SHA}..HEAD unless before is the 40-zero SHA or unreachable,
 #     in which case scan HEAD only.
@@ -57,6 +60,27 @@ try:
     with open(sys.argv[1], 'r', encoding='utf-8') as f:
         data = json.load(f)
     print(data.get('pull_request', {}).get('base', {}).get('sha', '') or '')
+except Exception:
+    pass" "$GITHUB_EVENT_PATH" 2>/dev/null || true)"
+    fi
+
+    if [ -n "$base_sha" ] && [ "$base_sha" != "$ZERO_SHA" ] && is_reachable_commit "$base_sha"; then
+      echo "${base_sha}..HEAD"
+    else
+      echo "HEAD"
+    fi
+    ;;
+
+  merge_group)
+    base_sha=""
+    if [ -n "$EVENT_ARG" ]; then
+      base_sha="$EVENT_ARG"
+    elif [ -n "${GITHUB_EVENT_PATH:-}" ] && [ -f "$GITHUB_EVENT_PATH" ]; then
+      base_sha="$(python3 -c "import json, sys
+try:
+    with open(sys.argv[1], 'r', encoding='utf-8') as f:
+        data = json.load(f)
+    print(data.get('merge_group', {}).get('base_sha', '') or '')
 except Exception:
     pass" "$GITHUB_EVENT_PATH" 2>/dev/null || true)"
     fi

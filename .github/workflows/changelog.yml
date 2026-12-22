@@ -95,6 +95,45 @@ jobs:
           done <<< "$staged"
           git commit -m "docs(changelog): regenerate from conventional commits"
           git push "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" "$BRANCH"
-          gh pr create --base main --head "$BRANCH" \
+          pr_url="$(gh pr create --base main --head "$BRANCH" \
             --title "docs(changelog): regenerate from conventional commits" \
-            --body "Automated changelog refresh from conventional commits (git-cliff, see cliff.toml and tools/gen-changelogs.sh). Opened by the scheduled Changelog workflow; auto-merges once CI is green."
+            --body "Automated changelog refresh from conventional commits (git-cliff, see cliff.toml and tools/gen-changelogs.sh).")"
+          pr_number="${pr_url##*/}"
+          [[ "$pr_number" =~ ^[0-9]+$ ]] || { echo "::error:: invalid created PR URL"; exit 1; }
+          echo "number=$pr_number" >> "$GITHUB_OUTPUT"
+        id: create
+      - name: Close superseded changelog PRs
+        if: steps.create.outputs.number != ''
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          KEEP_NUMBER: ${{ steps.create.outputs.number }}
+          KEEP_BRANCH: chore/changelog-${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          candidates="$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/pulls?state=open&per_page=100" |
+            python3 -c '
+          import json, os, sys
+          pages = json.load(sys.stdin)
+          prs = [pr for page in pages for pr in page]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          keep_number = int(os.environ["KEEP_NUMBER"])
+          keep_branch = os.environ["KEEP_BRANCH"]
+          for pr in prs:
+              head = pr["head"]
+              branch = head["ref"]
+              if (pr["user"]["login"] != "hop-component-sync[bot]"
+                      or not branch.startswith("chore/changelog-")
+                      or head["repo"] is None or head["repo"]["full_name"] != repo
+                      or pr["number"] == keep_number or branch == keep_branch):
+                  continue
+              if any(other["number"] != pr["number"] and other["head"]["repo"]
+                     and other["head"]["repo"]["full_name"] == repo
+                     and other["head"]["ref"] == branch for other in prs):
+                  continue
+              print(pr["number"], branch, sep="\t")
+          ')"
+          while IFS=$'\t' read -r number branch; do
+            [ -n "$number" ] || continue
+            gh pr close "$number" --repo "$GITHUB_REPOSITORY"
+            gh api --method DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$branch"
+          done <<< "$candidates"
