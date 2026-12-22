@@ -41,6 +41,51 @@ private final class FakeSink: LinkSink {
 
 final class BleBearerDedupTests: XCTestCase {
 
+    func testHostConfigurationWithoutBackgroundCapabilities() {
+        let info: [String: Any] = ["NSBluetoothAlwaysUsageDescription": "Bluetooth"]
+        let config = BleHostConfiguration(info: info)
+        XCTAssertNil(BleBearer.missingHostKey(info))
+        XCTAssertNil(config.centralRestoreIdentifier)
+        XCTAssertNil(config.peripheralRestoreIdentifier)
+        XCTAssertFalse(config.beaconWakeEnabled)
+    }
+
+    func testHostConfigurationWithDemoCapabilities() {
+        let info: [String: Any] = [
+            "NSBluetoothAlwaysUsageDescription": "Bluetooth",
+            "UIBackgroundModes": [
+                "bluetooth-central", "bluetooth-peripheral", "location", "fetch", "processing",
+            ],
+            "NSLocationAlwaysAndWhenInUseUsageDescription": "Location",
+        ]
+        let config = BleHostConfiguration(info: info)
+        XCTAssertNil(BleBearer.missingHostKey(info))
+        XCTAssertEqual(config.centralRestoreIdentifier, "hoplab.ble.central")
+        XCTAssertEqual(config.peripheralRestoreIdentifier, "hoplab.ble.peripheral")
+        XCTAssertTrue(config.beaconWakeEnabled)
+    }
+
+    func testHostConfigurationRequiresEachMatchingMode() {
+        let central = BleHostConfiguration(info: ["UIBackgroundModes": ["bluetooth-central"]])
+        XCTAssertNotNil(central.centralRestoreIdentifier)
+        XCTAssertNil(central.peripheralRestoreIdentifier)
+        let peripheral = BleHostConfiguration(info: ["UIBackgroundModes": ["bluetooth-peripheral"]])
+        XCTAssertNil(peripheral.centralRestoreIdentifier)
+        XCTAssertNotNil(peripheral.peripheralRestoreIdentifier)
+        XCTAssertNil(
+            BleHostConfiguration(info: ["UIBackgroundModes": "bluetooth-central"])
+                .centralRestoreIdentifier)
+    }
+
+    func testBluetoothUsageDescriptionMustBeNonempty() {
+        let key = "NSBluetoothAlwaysUsageDescription"
+        XCTAssertEqual(BleBearer.missingHostKey([:]), key)
+        XCTAssertEqual(BleBearer.missingHostKey([key: ""]), key)
+        XCTAssertEqual(BleBearer.missingHostKey([key: "  "]), key)
+        XCTAssertEqual(BleBearer.missingHostKey([key: 1]), key)
+        XCTAssertNil(BleBearer.missingHostKey([key: "Bluetooth"]))
+    }
+
     private func d(_ v: [UInt8]) -> Data { Data(v) }
     /// A 16-byte nodeId whose first byte is `first` (so the greater-id tiebreak is easy to control).
     private func nodeId(_ first: UInt8) -> Data { Data([first] + [UInt8](repeating: 0, count: 15)) }
@@ -174,6 +219,40 @@ final class BleBearerDedupTests: XCTestCase {
         b.send(d([0xFF]), on: 999)
         RunLoop.current.run(until: Date().addingTimeInterval(0.05))
         XCTAssertEqual(link.sent.count, 1)
+    }
+
+    func testSingleCloseRunsOnBleRunLoop() {
+        let (b, _) = makeBearer(myId: nodeId(0x02))
+        let first = FakeLink(1, peer: nodeId(0x01), isDialer: true)
+        let second = FakeLink(2, peer: nodeId(0x03), isDialer: false)
+        b.onUp(first); b.onUp(second)
+        let submitted = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async { b.close(1); submitted.signal() }
+        XCTAssertEqual(submitted.wait(timeout: .now() + 2), .success)
+        XCTAssertNil(first.closedWhy, "closing must be scheduled on the BLE run loop")
+        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(first.closedWhy, "core-down")
+        XCTAssertNil(second.closedWhy)
+    }
+
+    func testLateAuthenticationCannotReduceAdmissionCount() {
+        let (b, _) = makeBearer(myId: nodeId(0x02))
+        let old = FakeLink(1, peer: nil, isDialer: true)
+        b.adopt(old)
+        b.onClose(old)
+        b.authenticated(1)
+        for id in 2..<(2 + BLE_MAX_PREAUTH_LINKS) {
+            b.adopt(FakeLink(LinkId(id), peer: nil, isDialer: true))
+        }
+        let rejected = FakeLink(100, peer: nil, isDialer: true)
+        b.adopt(rejected)
+        XCTAssertEqual(rejected.closedWhy, "preauth-limit")
+        XCTAssertEqual(b.debugTrackedLinkCount, BLE_MAX_PREAUTH_LINKS)
+        b.authenticated(2)
+        let accepted = FakeLink(101, peer: nil, isDialer: true)
+        b.adopt(accepted)
+        XCTAssertNil(accepted.closedWhy)
+        XCTAssertEqual(b.debugTrackedLinkCount, BLE_MAX_PREAUTH_LINKS + 1)
     }
 
     func testCloseAllLinksClosesEverySurvivor() {

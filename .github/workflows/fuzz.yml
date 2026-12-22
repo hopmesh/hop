@@ -58,3 +58,11 @@ jobs:
           FUZZ_RUNS: ${{ inputs.runs || '100000' }}
         shell: stoop sh {0}
         run: bash tools/fuzz-smoke.sh
+      - name: Upload fuzz artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: fuzz-artifacts-${{ github.run_id }}-${{ github.run_attempt }}
+          path: fuzz/artifacts/**
+          if-no-files-found: ignore
+          retention-days: 30

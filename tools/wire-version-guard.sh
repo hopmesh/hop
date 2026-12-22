@@ -5,9 +5,8 @@ VERSION_FILE="core/hop-core/src/bundle.rs"
 MANIFEST_FILE="core/hop-core/vectors/wire-source-manifest.txt"
 CORPUS_DIR="core/hop-core/vectors"
 STAMP_FILE="sim/pkg/.wire-version"
-# Regenerates the deterministic corpus from LIVE code and exits non-zero if it drifts from the
-# committed copy. Only invoked for a manifest retirement (see below). Injectable so the self-test
-# can stub it in a fixture repo that has no Rust toolchain.
+# Regenerates the deterministic corpus from live code and fails if it differs from the committed
+# copy. Injectable so the self-test can exercise both results without a Rust toolchain.
 CORPUS_VERIFY_CMD="${WIRE_CORPUS_VERIFY_CMD:-cargo run -q -p hop-core --example wire-vectors --features wire-vectors}"
 BASE_REF="${WIRE_BASE_REF:-${1:-}}"
 HEAD_REF="${WIRE_HEAD_REF:-HEAD}"
@@ -188,6 +187,14 @@ fi
 STAMP_CHANGED=false
 [ "$BASE_STAMP" = "$HEAD_STAMP" ] || STAMP_CHANGED=true
 
+# Regeneration must test the requested head, not a different checkout or a dirty worktree.
+if [ "$RETIRED_COUNT" -gt 0 ] || { [ "$BASE_VERSION" = "$HEAD_VERSION" ] && [ "$SOURCE_CHANGED" = true ]; }; then
+  [ "$(git rev-parse HEAD)" = "$HEAD_COMMIT" ] ||
+    fail "cannot regenerate corpus: checked-out HEAD differs from requested head"
+  [ -z "$(git status --porcelain)" ] ||
+    fail "cannot regenerate corpus from a dirty worktree"
+fi
+
 # A retirement is only ever a wire-NEUTRAL refactor: the watched code moved to another file. If
 # any wire byte actually moved, the regenerated corpus differs (CI rebuilds it from live code and
 # byte-compares), so demanding an unchanged corpus makes "I moved it" checkable rather than
@@ -213,10 +220,13 @@ if [ "$RETIRED_COUNT" -gt 0 ]; then
 fi
 
 if [ "$BASE_VERSION" = "$HEAD_VERSION" ]; then
-  [ "$SOURCE_CHANGED" = false ] ||
-    fail "declared wire source changed without a BUNDLE_VERSION bump (still $HEAD_VERSION)"
   [ "$CORPUS_CHANGED" = false ] ||
     fail "committed wire corpus changed without a BUNDLE_VERSION bump (still $HEAD_VERSION)"
+  if [ "$SOURCE_CHANGED" = true ] && [ "$RETIRED_COUNT" -eq 0 ]; then
+    echo "wire version guard: source changed, regenerating the wire corpus from live code" >&2
+    $CORPUS_VERIFY_CMD >/dev/null 2>&1 ||
+      fail "declared wire source changed the regenerated corpus without a BUNDLE_VERSION bump (still $HEAD_VERSION)"
+  fi
 else
   ((10#$HEAD_VERSION > 10#$BASE_VERSION)) ||
     fail "BUNDLE_VERSION must increase, not change $BASE_VERSION -> $HEAD_VERSION"

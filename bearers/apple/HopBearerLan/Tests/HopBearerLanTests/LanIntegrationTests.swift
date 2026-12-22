@@ -153,6 +153,35 @@ final class LanIntegrationTests: XCTestCase {
         XCTAssertTrue(spinWait { sink.downs.contains(linkId) }, "closing the socket must surface a linkDown")
     }
 
+    func testCoreCloseClosesOnlyTheSelectedConnectionAndAllowsReconnect() {
+        let bearer = LanBearer(myId: randId())
+        let sink = RecSink(); bearer.sink = sink
+        bearer.testStartListenerOnly()
+        defer { bearer.stop() }
+        XCTAssertTrue(spinWait { bearer.testListenerPort != nil })
+        guard let port = bearer.testListenerPort else { return XCTFail("listener did not start") }
+        let firstId = randId(), secondId = randId()
+        let first = RawPeer(host: "127.0.0.1", port: port,
+                            onReady: { $0.send(helloBody(firstId, dialer: true)) }, onBody: { _ in })
+        let second = RawPeer(host: "127.0.0.1", port: port,
+                             onReady: { $0.send(helloBody(secondId, dialer: true)) }, onBody: { _ in })
+        first.start(); second.start()
+        defer { first.cancel(); second.cancel() }
+        XCTAssertTrue(spinWait { sink.ups.count == 2 })
+        guard let firstLink = sink.ups.first(where: { $0.2 == firstId })?.0 else { return XCTFail("missing first link") }
+        bearer.close(firstLink)
+        XCTAssertTrue(spinWait { first.isClosed && sink.downs.contains(firstLink) })
+        XCTAssertEqual(sink.downs.filter { $0 == firstLink }.count, 1)
+        XCTAssertFalse(second.isClosed)
+
+        let replacement = RawPeer(host: "127.0.0.1", port: port,
+                                  onReady: { $0.send(helloBody(firstId, dialer: true)) }, onBody: { _ in })
+        replacement.start()
+        defer { replacement.cancel() }
+        XCTAssertTrue(spinWait { sink.ups.filter { $0.2 == firstId }.count == 2 },
+                      "closing the old link must remove its peer mapping")
+    }
+
     func testPendingSlowPeersStopAtCapAndCleanupAdmitsAValidPeer() {
         XCTAssertTrue(spinWait { LAN_ADMISSION.linkCount == 0 })
         // The peers below deliberately never send HELLO, so the no-HELLO reaper (LAN_REAP_S, 5s) would

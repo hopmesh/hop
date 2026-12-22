@@ -130,6 +130,7 @@ internal interface CHop : Library {
     fun hop_node_tick(node: Pointer?, nowMs: Long)
     fun hop_publish_prekey(node: Pointer?): Byte
     fun hop_link_up(node: Pointer?, link: Long, role: Int)
+    fun hop_link_is_up(node: Pointer?, link: Long): Byte
     fun hop_bytes_received(node: Pointer?, link: Long, data: ByteArray?, len: NativeLong)
     fun hop_link_down(node: Pointer?, link: Long)
     fun hop_drain_outgoing(node: Pointer?, sink: DrainSink, ctx: Pointer?)
@@ -578,6 +579,7 @@ class HopNode private constructor(rawPtr: Pointer) : AutoCloseable {
 
     fun linkUp(link: Long, role: HopRole) = native { handle -> C.hop_link_up(handle, link, role.c) }
     fun linkDown(link: Long) = native { handle -> C.hop_link_down(handle, link) }
+    fun isLinkUp(link: Long): Boolean = native { handle -> C.hop_link_is_up(handle, link).toBool() }
     fun bytesReceived(link: Long, bytes: ByteArray) = native { handle ->
         C.hop_bytes_received(handle, link, bytes, NativeLong(bytes.size.toLong()))
     }

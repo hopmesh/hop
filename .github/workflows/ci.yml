@@ -527,7 +527,7 @@ jobs:
       # commonTest folded into the desktop JVM target: the reactive client, the pure state reducer, and
       # the value types verified against the in-memory FakeHopEngine. Depends only on public artifacts
       # (Compose Multiplatform + coroutines); the engine bindings stay behind the app-supplied seam, so
-      # there is no unpublished sh.hop:hop dependency and no native build here.
+      # this job does not build or fetch native Hop artifacts.
       - name: Test Compose SDK (desktop JVM target)
         working-directory: sdk/compose
         shell: stoop sh {0}
@@ -1194,6 +1194,12 @@ jobs:
       - name: Committed wire vectors through native C ABI
         run: bash core/hop/examples/wire_vectors.sh
 
+      - name: Interoperability with previous release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: stoop sh --allow-network {0}
+        run: bash core/hop/examples/interop.sh
+
       # quality-net-r2-06: the "libhop is a first-class client from embedded C" claim (apps/esp32/
       # hop-sensor/main.c) had NO compile check at all. The on-device ESP-IDF build needs hardware, but
       # the host-runnable example binds ONLY sdk/hop.h, so compile + run it here against the generated
@@ -1367,10 +1373,9 @@ jobs:
         run: bash tools/native-artifacts.test.sh
       - name: Self-test exact crates.io publication payloads
         run: bash tools/crates-publish.test.sh
-      # The Apple pods reach CocoaPods trunk from the mirror's release workflow, which nothing in this
-      # repository can execute, so the publisher's behaviour is pinned here instead: an absent token
-      # fails rather than skips, a failed registry read never passes for "not published", and only an
-      # already-published version is tolerated as success.
+      # Exercise the Apple pod publisher with a stubbed registry: an absent token fails rather than
+      # skips, a failed registry read never passes for "not published", and only an already-published
+      # version is tolerated as success.
       - name: Self-test the Apple pod trunk publisher
         run: bash sdk/apple/.github/trunk-publish.test.sh
       # The published Apple manifest pins an xcframework by url and checksum, and nothing in this
@@ -1645,6 +1650,14 @@ jobs:
           test -z "$(gofmt -l . | grep -v _test || true)"
           go vet ./...
           go test -race ./...
+      - name: Go SDK acceptance against in-tree relay
+        env:
+          HOP_LIBDIR: ${{ github.workspace }}/target/debug
+          LD_LIBRARY_PATH: ${{ github.workspace }}/target/debug
+        shell: stoop sh --allow-network {0}
+        run: |
+          cargo build -p hop-relayd --locked
+          bash sdk/go/acceptance/run.sh --in-tree
       # INFRA-013: Report resolved dependency graph
       - name: Report resolved dependency graph (INFRA-013)
         working-directory: sdk/go

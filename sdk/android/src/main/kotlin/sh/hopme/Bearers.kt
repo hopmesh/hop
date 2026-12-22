@@ -21,6 +21,7 @@ interface LinkSink {
 interface Bearer {
     var sink: LinkSink?
     val transportName: String      // short UI tag ("BT"/"LAN"/"P2P"/"Relay")
+    val preauthDeadlineMs: Long get() = 10_000L
     fun start()
     fun stop()
     fun send(bytes: ByteArray, link: Long)
@@ -30,11 +31,12 @@ interface Bearer {
 
 /** Registry + multiplexer. Mints a process-global LinkId per link and translates each bearer's local
  *  id into it, so the consumer keys all state on ONE id space regardless of radio. */
-class BearerManager(baseLinkId: Long = 1) : Bearer {
+class BearerManager(baseLinkId: Long = 1, private val clockMs: () -> Long = System::currentTimeMillis) : Bearer {
     override var sink: LinkSink? = null
     override val transportName = "Mesh"
 
     private val lock = Any()
+    private val reconcileLock = Any()
     private val bearers = ArrayList<Bearer>()
     private val lanes = ArrayList<Lane>()
     private var nextGlobal = baseLinkId
@@ -42,6 +44,7 @@ class BearerManager(baseLinkId: Long = 1) : Bearer {
     private val fromGlobal = HashMap<Long, Pair<Bearer, Long>>()
     private val pendingLinks = HashMap<Long, Pair<Bearer, Long>>()
     private val pendingOpenedMs = HashMap<Long, Long>()
+    private val securedLinks = HashSet<Long>()
     /** Enablement keyed by [Bearer.transportName], NOT by bearer object. ABSENT MEANS ENABLED.
      *
      *  The name is the key because the guarantee is stated per name ("no bearer carrying that
@@ -136,7 +139,12 @@ class BearerManager(baseLinkId: Long = 1) : Bearer {
         doStop(bearer)
         val orphans = synchronized(lock) {
             val gs = toGlobal.remove(bearer)?.values?.sorted() ?: emptyList()
-            gs.forEach { fromGlobal.remove(it) }
+            gs.forEach {
+                fromGlobal.remove(it)
+                pendingLinks.remove(it)
+                pendingOpenedMs.remove(it)
+                securedLinks.remove(it)
+            }
             gs
         }
         orphans.forEach { sink?.linkDown(it) }
@@ -193,38 +201,77 @@ class BearerManager(baseLinkId: Long = 1) : Bearer {
         out
     }
 
+    /** Counts links confirmed up as of the last tick (reconciliation). */
+    fun securedTransports(): Map<String, Int> {
+        val routes = synchronized(lock) { fromGlobal.filterKeys { securedLinks.contains(it) }.values.toList() }
+        val out = HashMap<String, Int>()
+        for ((bearer, _) in routes) {
+            val name = bearer.transportName
+            out[name] = (out[name] ?: 0) + 1
+        }
+        return out
+    }
+
     fun markSecured(globalLinkId: Long) {
         val route = synchronized(lock) {
             pendingOpenedMs.remove(globalLinkId)
-            val r = pendingLinks.remove(globalLinkId) ?: fromGlobal[globalLinkId]
-            r
+            pendingLinks.remove(globalLinkId)
         }
         route?.let { (bearer, local) -> bearer.authenticated(local) }
     }
 
-    fun checkPreauthDeadlines(nowMs: Long = System.currentTimeMillis(), deadlineMs: Long = PREAUTH_DEADLINE_MS) {
-        val expired = ArrayList<Pair<Bearer, Long>>()
-        synchronized(lock) {
-            val it = pendingLinks.entries.iterator()
-            while (it.hasNext()) {
-                val entry = it.next()
-                val g = entry.key
-                val opened = pendingOpenedMs[g] ?: continue
-                if (nowMs - opened > deadlineMs) {
-                    it.remove()
-                    pendingOpenedMs.remove(g)
-                    expired.add(entry.value)
+    /** Serialize passes; secured state reflects the last tick (reconciliation). The node runs outside the manager lock. */
+    fun reconcile(isUp: (Long) -> Boolean) = synchronized(reconcileLock) {
+        val links = synchronized(lock) { fromGlobal.keys.toList() }
+        for (id in links) {
+            val up = isUp(id)
+            var authenticated: Pair<Bearer, Long>? = null
+            var closed: Pair<Bearer, Long>? = null
+            synchronized(lock) {
+                val route = fromGlobal[id]
+                if (route != null) {
+                    if (up && securedLinks.add(id)) {
+                        authenticated = pendingLinks.remove(id)
+                        pendingOpenedMs.remove(id)
+                    } else if (!up && securedLinks.contains(id)) {
+                        closed = removeLinkLocked(id)
+                    }
                 }
             }
+            authenticated?.let { (bearer, local) -> bearer.authenticated(local) }
+            closed?.let { (bearer, local) -> bearer.close(local); sink?.linkDown(id) }
         }
-        for ((bearer, local) in expired) {
-            bearer.close(local)
-            down(bearer, local)
+    }
+
+    private fun removeLinkLocked(id: Long): Pair<Bearer, Long>? {
+        val route = fromGlobal.remove(id) ?: return null
+        toGlobal[route.first]?.remove(route.second)
+        pendingLinks.remove(id)
+        pendingOpenedMs.remove(id)
+        securedLinks.remove(id)
+        return route
+    }
+
+    fun checkPreauthDeadlines(nowMs: Long = System.currentTimeMillis(), deadlineMs: Long? = null) {
+        val pending = synchronized(lock) {
+            pendingOpenedMs.mapNotNull { (id, opened) -> pendingLinks[id]?.first?.let { Triple(id, opened, it) } }
+        }
+        for ((id, opened, bearer) in pending) {
+            val limit = deadlineMs ?: bearer.preauthDeadlineMs
+            if (nowMs < opened || nowMs - opened < limit) continue
+            val route = synchronized(lock) {
+                if (pendingOpenedMs[id] == opened && pendingLinks[id]?.first === bearer) removeLinkLocked(id) else null
+            } ?: continue
+            try { route.first.close(route.second) }
+            catch (e: Throwable) { System.err.println("bearer close failed: ${e.message}") }
+            try { sink?.linkDown(id) }
+            catch (e: Throwable) { System.err.println("link down failed: ${e.message}") }
         }
     }
 
     internal fun up(bearer: Bearer, local: Long, role: HopRole, peerId: ByteArray) {
         val g: Long
+        val opened = clockMs()
         synchronized(lock) {
             // PLAT-001: a bearer that is disabled or stopped may still surface a link it had in
             // flight when the toggle landed (a BLE L2CAP channel that was open but had not yet
@@ -237,7 +284,7 @@ class BearerManager(baseLinkId: Long = 1) : Bearer {
             toGlobal.getOrPut(bearer) { HashMap() }[local] = g
             fromGlobal[g] = bearer to local
             pendingLinks[g] = bearer to local
-            pendingOpenedMs[g] = System.currentTimeMillis()
+            pendingOpenedMs[g] = opened
         }
         sink?.linkUp(g, role, peerId)
     }
@@ -255,6 +302,7 @@ class BearerManager(baseLinkId: Long = 1) : Bearer {
                 fromGlobal.remove(g)
                 pendingLinks.remove(g)
                 pendingOpenedMs.remove(g)
+                securedLinks.remove(g)
             }
             g
         } ?: return
@@ -274,8 +322,8 @@ private class Lane(private val manager: BearerManager, private val bearer: Beare
 
 /** Ties a HopNode (C ABI) to a BearerManager: bearer links drive the node's seam; pump() drains the
  *  node's outbound packets back to the owning bearer. */
-class HopRuntime(val node: HopNode, baseLinkId: Long = 1_000_000) {
-    val bearers = BearerManager(baseLinkId)
+class HopRuntime(val node: HopNode, baseLinkId: Long = 1_000_000, clockMs: () -> Long = System::currentTimeMillis) {
+    val bearers = BearerManager(baseLinkId, clockMs)
 
     init {
         bearers.sink = object : LinkSink {
@@ -289,5 +337,9 @@ class HopRuntime(val node: HopNode, baseLinkId: Long = 1_000_000) {
     fun start() = bearers.start()
     fun stop() = bearers.stop()
     fun pump() = node.drainOutgoing { link, bytes -> bearers.send(bytes, link) }
-    fun tick(nowMs: Long) = node.tick(nowMs)
+    fun tick(nowMs: Long) {
+        node.tick(nowMs)
+        bearers.reconcile { node.isLinkUp(it) }
+        bearers.checkPreauthDeadlines(nowMs)
+    }
 }

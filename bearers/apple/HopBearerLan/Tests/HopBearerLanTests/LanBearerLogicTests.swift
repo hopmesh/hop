@@ -12,6 +12,16 @@ import Foundation
 
 final class LanBearerLogicTests: XCTestCase {
 
+    func testBonjourServiceMustIncludeHopLAN() {
+        let key = "NSBonjourServices"
+        XCTAssertEqual(LanBearer.missingHostKey([:]), key)
+        XCTAssertEqual(LanBearer.missingHostKey([key: []]), key)
+        XCTAssertEqual(LanBearer.missingHostKey([key: ["_other._tcp"]]), key)
+        XCTAssertEqual(LanBearer.missingHostKey([key: "_hoplan._tcp"]), key)
+        XCTAssertNil(
+            LanBearer.missingHostKey([key: ["_hop-mesh._tcp", "_hop-mesh._udp", "_hoplan._tcp"]]))
+    }
+
     private func bytes(_ vals: [UInt8]) -> Data { Data(vals) }
 
     // MARK: dedup tiebreaker (apple-12), the "greater id dials, keeps its dialer" keep-rule.

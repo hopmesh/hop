@@ -588,7 +588,7 @@ class LanBearer(private val ctx: Context, private val myId: ByteArray) : Bearer 
 
     internal val pendingLinkCount: Int get() = LAN_ADMISSION.linkCount
     internal val retainedPreauthBytes: Int get() = LAN_ADMISSION.retainedBytes
-    internal var preauthDeadlineMs = 10_000L
+    override var preauthDeadlineMs = 10_000L
 
     override fun authenticated(link: Long) {
         synchronized(lock) { allLinksByLinkId[link] }?.secured = true

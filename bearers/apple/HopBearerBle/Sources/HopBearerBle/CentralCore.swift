@@ -16,7 +16,10 @@
 // so the core needs no locking (the same discipline the original `Central` relied on).
 
 import Foundation
+
+#if canImport(HopContract)
 import HopContract   // log / hex
+#endif
 
 /// One CoreBluetooth action the shell must perform. The core returns these in execution order; the shell
 /// resolves each `UUID` to its retained `CBPeripheral` and performs the call. Nothing here names a CB type
