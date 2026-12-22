@@ -135,7 +135,23 @@ echo '{}'
     finally:
         sys.argv = old_argv
     assert (tempdir / "calls").read_text().count("api ") == 3
+    try:
+        publish.github_write(["api", "--method", "POST", "/repos/hopmesh/hop/releases"], "token")
+    except publish.ReleaseError as error:
+        assert "writes are disabled" in str(error)
+    else:
+        raise AssertionError("dry-run write guard allowed a GitHub write")
     assert not (tempdir / "writes").exists(), "dry-run attempted a GitHub write"
+    publish.WRITES_ALLOWED = True
+    try:
+        publish.github_write(["api", "--method", "POST", "/repos/hopmesh/hop/releases"], "token")
+    except publish.ReleaseError:
+        pass
+    else:
+        raise AssertionError("GitHub stub accepted a write")
+    finally:
+        publish.WRITES_ALLOWED = False
+    assert (tempdir / "writes").read_text(), "write-enabled control did not reach the stub"
 
 # The mutating path only runs for a successful canonical main push completion.
 with tempfile.TemporaryDirectory() as temp:

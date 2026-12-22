@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[2]
 REPOSITORY = "hopmesh/hop"
 SHA = re.compile(r"^[0-9a-f]{40}$")
 VERSION = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
+WRITES_ALLOWED = False
 
 
 class ReleaseError(RuntimeError):
@@ -187,17 +188,25 @@ def exports(source, token):
     return found
 
 
-def mutate(path, method, body, token):
+def github_write(arguments, token, input_data=None):
+    """The only GitHub write path, closed throughout dry runs and preparation."""
+    if not WRITES_ALLOWED:
+        raise ReleaseError("GitHub writes are disabled")
     if not token:
         raise ReleaseError("a release App token is required")
     env = os.environ.copy()
     env["GH_TOKEN"] = token
-    result = subprocess.run(["gh", "api", "--method", method, path, "--input", "-"],
-                            input=json.dumps(body).encode(), stdout=subprocess.PIPE,
+    result = subprocess.run(["gh", *arguments], input=input_data, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, cwd=ROOT, env=env, check=False)
     if result.returncode:
-        raise ReleaseError(f"GitHub {method} failed: {result.stderr.decode('utf-8', 'replace').strip()}")
-    return json.loads(result.stdout) if result.stdout else {}
+        raise ReleaseError(f"GitHub write failed: {result.stderr.decode('utf-8', 'replace').strip()}")
+    return result.stdout
+
+
+def mutate(path, method, body, token):
+    response = github_write(["api", "--method", method, path, "--input", "-"], token,
+                            json.dumps(body).encode())
+    return json.loads(response) if response else {}
 
 
 def lookup(path, token):
@@ -292,8 +301,6 @@ def publish_release(repo, tag, target, assets, token):
         raise ReleaseError(f"{repo}: release contains unexpected assets")
     if not release.get("draft") and ref is None:
         raise ReleaseError(f"{repo}: published release has no tag")
-    env = os.environ.copy()
-    env["GH_TOKEN"] = token
     for asset in assets:
         if asset.name in existing:
             expected = "sha256:" + hashlib.sha256(asset.read_bytes()).hexdigest()
@@ -302,7 +309,7 @@ def publish_release(repo, tag, target, assets, token):
         else:
             if not release.get("draft"):
                 raise ReleaseError(f"{repo}: published release is missing {asset.name}")
-            run("gh", "release", "upload", tag, str(asset), "--repo", repo, env=env)
+            github_write(["release", "upload", tag, str(asset), "--repo", repo], token)
     if not release.get("draft"):
         return
     ref = lookup(ref_path, token)
@@ -316,6 +323,8 @@ def publish_release(repo, tag, target, assets, token):
 
 
 def main():
+    global WRITES_ALLOWED
+    WRITES_ALLOWED = False
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", required=True)
     parser.add_argument("--source")
@@ -344,6 +353,7 @@ def main():
             current = github(f"/repos/{REPOSITORY}/git/ref/heads/main", token)["object"]["sha"]
             if current != git("rev-parse", "origin/main^{commit}"):
                 raise ReleaseError("canonical main moved while the release was prepared")
+            WRITES_ALLOWED = True
             tag = "v" + args.version
             for component, commit in mirrors.items():
                 assets = []
