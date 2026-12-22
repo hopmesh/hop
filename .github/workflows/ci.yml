@@ -2009,6 +2009,14 @@ jobs:
         with:
           distribution: temurin
           java-version: 17.0.19+10
+      # Restore the Gradle user home so this job stops fetching every plugin and dependency from
+      # Maven Central on every run; Central rate limits the shared runner addresses (HTTP 429).
+      # Runs on main write the cache, every other run only reads it. Cleanup stays off because
+      # Stoop skips Gradle steps whose inputs are unchanged.
+      - name: Restore Gradle dependencies
+        uses: gradle/actions/setup-gradle@9c971963bec38e04b3d30dcc455b5382be2fdbfb # v6.3.0
+        with:
+          cache-cleanup: never
       - name: Stage Android native sources
         env:
           STOOP_FULL: "1"
