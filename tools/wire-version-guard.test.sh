@@ -76,9 +76,8 @@ base_v8_fixture() {
   printf '%s\n' "$repo"
 }
 
-# The fixture repos hold no Rust, so stub the live-corpus regeneration the guard runs on a
-# retirement. Default: the regenerated corpus matches (`true`). Set CORPUS_VERIFY=false for the
-# case where live code no longer produces the committed bytes.
+# The fixture repos hold no Rust, so stub live-corpus regeneration. Default: it matches (`true`).
+# Set CORPUS_VERIFY=false where live code no longer produces the committed bytes.
 CORPUS_VERIFY=true
 
 expect_pass() {
@@ -131,11 +130,18 @@ printf 'unrelated\n' > "$repo/README.md"
 commit_fixture "$repo" unrelated
 expect_pass "unchanged wire inputs" "$repo" "$base"
 
+repo="$(base_v8_fixture comment-only)"
+base="$(git -C "$repo" rev-parse HEAD)"
+printf '// comment only\n' >> "$repo/core/hop-core/src/bundle.rs"
+commit_fixture "$repo" comment-only
+expect_pass "comment edit with identical regenerated corpus" "$repo" "$base"
+
 repo="$(base_v8_fixture source-only)"
 base="$(git -C "$repo" rev-parse HEAD)"
 printf 'schema-v8-drift\n' > "$repo/core/hop-core/src/wire_schema.rs"
 commit_fixture "$repo" source-drift
-expect_fail "source-only drift without bump" "$repo" "$base"
+CORPUS_VERIFY=false
+expect_fail "layout edit without bump changes regenerated corpus" "$repo" "$base"
 
 repo="$(base_v8_fixture node-source-only)"
 base="$(git -C "$repo" rev-parse HEAD)"
@@ -148,6 +154,7 @@ base="$(git -C "$repo" rev-parse HEAD)"
 printf 'store-wire-drift\n' > "$repo/core/hop-core/src/store.rs"
 commit_fixture "$repo" store-source-drift
 expect_fail "store wire source drift without bump" "$repo" "$base"
+CORPUS_VERIFY=true
 
 repo="$(base_v8_fixture corpus-only)"
 base="$(git -C "$repo" rev-parse HEAD)"
@@ -493,5 +500,5 @@ else
   exit 1
 fi
 
-[ "$PASSED" -eq 28 ] || { echo "FAIL: expected 28 fixtures, ran $PASSED" >&2; exit 1; }
+[ "$PASSED" -eq 29 ] || { echo "FAIL: expected 29 fixtures, ran $PASSED" >&2; exit 1; }
 echo "wire version guard self-test passed: $PASSED fixtures"
