@@ -6,7 +6,12 @@ protocol MeshRadioPort: AnyObject {
     func read() -> Bool
     func schedule(delayMs: Int, action: @escaping () -> Void)
     func received(_ bytes: [UInt8])
+    func configured()
     func failed()
+}
+
+extension MeshRadioPort {
+    func configured() {}
 }
 
 final class MeshRadioSession {
@@ -19,6 +24,7 @@ final class MeshRadioSession {
     private var operation: String?
     private var pendingRead = false
     private var configWritten = false
+    private var writingConfig = false
     private var configured = false
     private var configNonce: UInt32 = 0
     private var reads = 0
@@ -30,8 +36,12 @@ final class MeshRadioSession {
 
     func send(_ bytes: [UInt8], nonce: UInt32? = nil) {
         guard active else { return }
-        if let nonce { configNonce = nonce }
-        writes.append(Write(bytes: bytes, config: nonce != nil))
+        if let nonce {
+            configNonce = nonce
+            writes.insert(Write(bytes: bytes, config: true), at: 0)
+        } else {
+            writes.append(Write(bytes: bytes, config: false))
+        }
         pump()
     }
 
@@ -48,7 +58,7 @@ final class MeshRadioSession {
             fail()
             return
         }
-        configWritten = true
+        if writingConfig { configWritten = true }
         pendingRead = true
         pump()
     }
@@ -72,6 +82,7 @@ final class MeshRadioSession {
             case .configComplete(let nonce) where nonce == configNonce:
                 configured = true
                 reads = 0
+                port.configured()
             case .queueStatus(let free):
                 queueFree = free > 0
                 backpressureGeneration += 1
@@ -113,8 +124,9 @@ final class MeshRadioSession {
             if !port.read() { fail() }
             return
         }
-        guard let first = writes.first, first.config || queueFree else { return }
+        guard let first = writes.first, first.config || (configWritten && queueFree) else { return }
         writes.removeFirst()
+        writingConfig = first.config
         operation = "write"
         if !port.write(first.bytes) { fail() }
     }

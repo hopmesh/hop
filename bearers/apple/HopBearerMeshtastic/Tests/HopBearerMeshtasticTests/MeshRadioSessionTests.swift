@@ -39,6 +39,19 @@ final class MeshRadioSessionTests: XCTestCase {
         }
     }
 
+    func testConfigurationPrecedesEarlyPackets() {
+        let p = Port()
+        let s = MeshRadioSession(port: p)
+        s.send([42])
+        XCTAssertNil(p.outstanding)
+        let config = MeshtasticProto.encodeWantConfig(9)
+        s.send(config, nonce: 9)
+        XCTAssertEqual(p.writes, [config])
+        p.wrote(s)
+        p.read(s, [])
+        XCTAssertEqual(p.writes.last, [42])
+    }
+
     func testFiveWritesAreSerializedAndDrained() {
         let p = Port()
         let s = MeshRadioSession(port: p)

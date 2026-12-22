@@ -123,10 +123,8 @@ final class CoreBluetoothMeshtasticRadio: NSObject, MeshtasticRadio, MeshRadioPo
     func schedule(delayMs: Int, action: @escaping () -> Void) {
         cbQueue.asyncAfter(deadline: .now() + .milliseconds(delayMs), execute: action)
     }
-    func received(_ bytes: [UInt8]) {
-        if case .configComplete = MeshtasticProto.decodeFromRadio(bytes) { retryMs = 1000 }
-        onFromRadio?(bytes)
-    }
+    func received(_ bytes: [UInt8]) { onFromRadio?(bytes) }
+    func configured() { retryMs = 1000 }
     func failed() { retry() }
 
     private func scanIfPowered() {

@@ -6,6 +6,7 @@ internal interface MeshRadioPort {
     fun read(): Boolean
     fun schedule(delayMs: Long, action: () -> Unit)
     fun received(bytes: ByteArray)
+    fun configured() {}
     fun failed()
 }
 
@@ -16,6 +17,7 @@ internal class MeshRadioSession(private val port: MeshRadioPort) {
     private var pendingRead = false
     private var configured = false
     private var configWritten = false
+    private var writingConfig = false
     private var configNonce = 0L
     private var reads = 0
     private var queueFree = true
@@ -24,8 +26,12 @@ internal class MeshRadioSession(private val port: MeshRadioPort) {
 
     fun send(bytes: ByteArray, nonce: Long? = null) {
         if (!active) return
-        if (nonce != null) configNonce = nonce
-        writes.addLast(Write(bytes, nonce != null))
+        if (nonce != null) {
+            configNonce = nonce
+            writes.addFirst(Write(bytes, true))
+        } else {
+            writes.addLast(Write(bytes, false))
+        }
         pump()
     }
 
@@ -39,7 +45,7 @@ internal class MeshRadioSession(private val port: MeshRadioPort) {
         if (!active || operation != "write") return
         operation = null
         if (!success) return fail()
-        configWritten = true
+        if (writingConfig) configWritten = true
         pendingRead = true
         pump()
     }
@@ -56,6 +62,7 @@ internal class MeshRadioSession(private val port: MeshRadioPort) {
                 is MeshInbound.ConfigComplete -> if (value.nonce == configNonce) {
                     configured = true
                     reads = 0
+                    port.configured()
                 }
                 is MeshInbound.QueueStatus -> {
                     queueFree = value.free > 0
@@ -97,8 +104,9 @@ internal class MeshRadioSession(private val port: MeshRadioPort) {
             return
         }
         val next = writes.firstOrNull() ?: return
-        if (!next.config && !queueFree) return
+        if (!next.config && (!configWritten || !queueFree)) return
         writes.removeFirst()
+        writingConfig = next.config
         operation = "write"
         if (!port.write(next.bytes)) fail()
     }

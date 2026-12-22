@@ -28,6 +28,17 @@ class MeshRadioSessionTest {
         fun read(s: MeshRadioSession, bytes: ByteArray) { assertEquals("read", outstanding); outstanding = null; s.readComplete(bytes, true) }
     }
 
+    @Test fun configurationPrecedesEarlyPackets() {
+        val p = Port(); val s = MeshRadioSession(p)
+        s.send(byteArrayOf(42))
+        assertNull(p.outstanding)
+        val config = MeshtasticProto.encodeWantConfig(9)
+        s.send(config, 9)
+        assertArrayEquals(config, p.writes.single())
+        p.wrote(s); p.read(s, byteArrayOf())
+        assertArrayEquals(byteArrayOf(42), p.writes.last())
+    }
+
     @Test fun fiveWritesWaitForCompletionAndDrain() {
         val p = Port(); val s = MeshRadioSession(p)
         s.send(MeshtasticProto.encodeWantConfig(9), 9)

@@ -185,10 +185,8 @@ internal class AndroidMeshtasticRadio(private val context: Context) : Meshtastic
                 return try { g.readCharacteristic(ch) } catch (_: SecurityException) { safe { throw SecurityException() }; false }
             }
             override fun schedule(delayMs: Long, action: () -> Unit) { handler.postDelayed(action, delayMs) }
-            override fun received(bytes: ByteArray) {
-                if (MeshtasticProto.decodeFromRadio(bytes) is MeshInbound.ConfigComplete) retryMs = 1000
-                onFromRadio?.invoke(bytes)
-            }
+            override fun received(bytes: ByteArray) { onFromRadio?.invoke(bytes) }
+            override fun configured() { retryMs = 1000 }
             override fun failed() { retry() }
         })
         onConnect?.invoke()
