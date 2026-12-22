@@ -2056,8 +2056,11 @@ jobs:
           ./gradlew :hop-mesh_react-native:compileDebugKotlin --no-daemon --stacktrace --info 2>&1 | tee "$RUNNER_TEMP/hop-rn-kotlin.log"
           node -e '
             const s = require("fs").readFileSync(process.argv[1], "utf8");
-            const versions = [...s.matchAll(/starting the daemon as:.*kotlin-compiler-embeddable\/([0-9.]+)\//g)].map(m => m[1]);
-            if (!versions.length || versions.some(v => v !== "2.2.10") || !s.includes("Finished executing kotlin compiler")) {
+            const start = s.indexOf("> Task :hop-mesh_react-native:compileDebugKotlin");
+            const end = start < 0 ? -1 : s.indexOf("Finished executing kotlin compiler", start);
+            const trace = end < 0 ? "" : s.slice(start, end);
+            const versions = [...trace.matchAll(/starting the daemon as:.*kotlin-compiler-embeddable\/([0-9.]+)\//g)].map(m => m[1]);
+            if (!versions.length || versions.some(v => v !== "2.2.10")) {
               throw new Error(`Kotlin compiler execution did not establish 2.2.10: ${versions.join(", ") || "unobserved"}`);
             }
             console.log("Kotlin compiler executed: 2.2.10");
