@@ -25,9 +25,19 @@ ORDER = "Refuse an out-of-order apply"
 APPLY = "Apply the saved runtime plan"
 READBACK = "Prove every live runtime came from these commits"
 CANONICAL = "Verify exact canonical source"
+# The two steps that read live Cloud Run services take their locations from the saved plan. Cloud
+# Run v2 does not support one list across every location: the "-" wildcard answers in part and
+# names what it skipped under "unreachable", which is how the first deploy on this rail stopped.
+PLAN_LOCATIONS = (
+    "/tmp/runtime-plan.json",
+    'resource.get("type") == "google_cloud_run_v2_service"',
+    'plan.get("prior_state")',
+    'plan.get("planned_values")',
+    "/locations/{location}/services",
+)
 RUN_PINS = {
     CANONICAL: "5d145e6cea6718dd057e167a593e359d81354ec9931b9660f47e89b1ad65f909",
-    LIVE: "c20b516a6b9edd67ccd5a764747b7e28bd3cffbd8a27f28b0a2ae7a02b7b350d",
+    LIVE: "98c5ca5ba8b035acb41a86ed78cdeed09861284dac08234fc9638caf80f226aa",
     ORDER: "2a4b24cc9cce83ce1158cd4e86f4f7c0c023c455eb398ac393134dab78607187",
 }
 
@@ -254,9 +264,11 @@ def check(root: Path) -> list[str]:
             errors.append(f"runtime order step uses an unexpected client: {step.get('name')}")
     if live.get("env") != {"ACCESS_TOKEN": "${{ steps.auth.outputs.access_token }}"}:
         errors.append("live runtime commits step must use the authenticated access token")
-    for required in ("locations/-/services", "nextPageToken", "urllib.request.Request("):
+    for required in (*PLAN_LOCATIONS, "nextPageToken", "urllib.request.Request("):
         if required not in live.get("run", ""):
             errors.append(f"live runtime commits step missing: {required}")
+    if "locations/-" in live.get("run", ""):
+        errors.append("live runtime commits step lists every location at once, which Cloud Run v2 answers only in part")
     if ordering.get("working-directory") != "public" or ordering.get("env") != {"EVENT_NAME": "${{ github.event_name }}"}:
         errors.append("runtime order check must run in the public checkout with the event name")
     if names.index(ORDER) != names.index(APPLY) - 1:
@@ -287,10 +299,14 @@ def check(root: Path) -> list[str]:
         'labels.get("hop-private-source-sha") != private_sha',
         'required = {"hop-example", "hop-accountd", "hop-console"}',
         "urllib.request.Request(",
-        "locations/-/services",
+        *PLAN_LOCATIONS,
+        'data.get("unreachable")',
+        "nextPageToken",
     ):
         if readback.count(required) != 1:
             errors.append(f"runtime provenance readback missing exact check: {required}")
+    if "locations/-" in readback:
+        errors.append("runtime provenance readback lists every location at once, which Cloud Run v2 answers only in part")
     price = named(deploy_steps, "Resolve the highest enabled billing price id version").get("run", "")
     if "gcloud secrets versions list hop-billing-price-ids" not in price or "curl " in price:
         errors.append("runtime billing price version lookup bypasses the non-executable gcloud path")

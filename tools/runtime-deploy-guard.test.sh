@@ -94,8 +94,9 @@ expect("order check must use public checkout", "      - name: Refuse an out-of-o
 expect("order check requires strict shell", "      - name: Refuse an out-of-order apply\n        if: env.DEPLOY_OPERATION == 'apply'\n        working-directory: public\n        env:\n          EVENT_NAME: ${{ github.event_name }}\n        run: |\n          set -euo pipefail", "      - name: Refuse an out-of-order apply\n        if: env.DEPLOY_OPERATION == 'apply'\n        working-directory: public\n        env:\n          EVENT_NAME: ${{ github.event_name }}\n        run: |\n          true")
 expect("live reader requires authentication", "      - name: Read live runtime commits\n        if: env.DEPLOY_OPERATION == 'apply'\n        env:\n          ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}\n", "      - name: Read live runtime commits\n        if: env.DEPLOY_OPERATION == 'apply'\n")
 expect("live reader requires urllib request", "urllib.request.Request(", "make_request(", first=True)
-expect("live reader spans all regions", "locations/-/services", "locations/us-central1/services", first=True)
-expect("live reader rejects curl", 'import json, os, re, urllib.parse, urllib.request', 'import json, os, re, urllib.parse, urllib.request\n          # curl forbidden')
+expect("live reader reads the planned locations", "/locations/{location}/services", "/locations/us-central1/services", first=True)
+expect("live reader cannot list every location at once", "/locations/{location}/services", "/locations/-/services", first=True)
+expect("live reader rejects curl", 'import json, os, re, sys, urllib.parse, urllib.request', 'import json, os, re, sys, urllib.parse, urllib.request\n          # curl forbidden', first=True)
 expect("order check rejects gcloud", "          import json, re, subprocess, sys\n", "          import json, re, subprocess, sys\n          # gcloud forbidden\n")
 expect("runtime order immediately precedes apply", "      - id: apply\n", "      - name: Inserted step\n        run: true\n\n      - id: apply\n")
 order_start = source.index("      - name: Refuse an out-of-order apply\n")
@@ -104,10 +105,15 @@ apply_end = source.index("      - name: Report plan-only result\n", apply_start)
 expect("order check cannot run after apply", source[order_start:apply_end],
        source[apply_start:apply_end] + source[order_start:apply_start])
 expect("order check requires apply condition", "      - name: Refuse an out-of-order apply\n        if: env.DEPLOY_OPERATION == 'apply'\n", "      - name: Refuse an out-of-order apply\n")
-expect("live service pagination required", 'page = data.get("nextPageToken")', 'page = None')
+expect("live service pagination required", 'page = data.get("nextPageToken")', 'page = None', first=True)
 expect("descendant refusal cannot be warning", '::error::deploy superseded:', '::warning::deploy superseded:')
 expect("private staging output remains withheld", 'private-stage.log" 2>&1', 'private-stage.log"')
-expect("runtime readback spans every region", "locations/-/services", "locations/us-central1/services", last=True)
+expect("runtime readback reads the planned locations", "/locations/{location}/services", "/locations/us-central1/services", last=True)
+expect("runtime readback cannot list every location at once", "/locations/{location}/services", "/locations/-/services", last=True)
+expect("runtime readback reads prior locations", 'collect(((plan.get("prior_state") or {}).get("values") or {}).get("root_module") or {})', 'pass', last=True)
+expect("runtime readback reads planned locations", 'collect((plan.get("planned_values") or {}).get("root_module") or {})', 'pass', last=True)
+expect("runtime readback refuses a partial list", ' or data.get("unreachable"):', ':')
+expect("runtime readback pagination required", 'page = data.get("nextPageToken")', 'page = None', last=True)
 expect("switch exemptions reject replacement", 'actions == ("delete",) and address in deletes', 'address in deletes')
 expect("switch must match the plan", 'not (planned is (target == "true") or planned == target)', 'False')
 expect("switch reads the planned variable", 'planned = data.get("variables", {}).get("relays_enabled", {}).get("value")', 'planned = target')
@@ -224,54 +230,187 @@ with tempfile.TemporaryDirectory(prefix="runtime-order-") as directory:
     shell_case("canonical fetch failure refused", canonical_run, b, False)
     order_case("order fetch failure refused", b, {}, False)
 
-# Replace urlopen through sitecustomize while running the entire reader shell.
+# Run the two steps that read live Cloud Run services as whole shells, against a saved plan fixture
+# and a urlopen replaced through sitecustomize. The fake answers one location at a time, the way
+# Cloud Run v2 does, and records every URL so a case can prove which locations were read.
+def service_plan(prior, planned, nested=()):
+    def resources(locations):
+        return [{"type": "google_cloud_run_v2_service", "name": f"s{index}", "values": {"location": location}}
+                for index, location in enumerate(locations)]
+    return {
+        "prior_state": {"values": {"root_module": {"resources": resources(prior) + [
+            # A location on another resource type is not a Cloud Run location to read.
+            {"type": "google_compute_region_network_endpoint_group", "name": "relay", "values": {"location": "europe-west1"}},
+        ]}}},
+        "planned_values": {"root_module": {"resources": resources(planned),
+                                           "child_modules": [{"resources": resources(nested)}]}},
+    }
+
+PLAN_PATH = "/tmp/runtime-plan.json"
 live_run = guard.named(deploy_steps, "Read live runtime commits")["run"]
+assert live_run.count(PLAN_PATH) == 1, "live reader must name the saved plan once"
 sitecustomize = '''
 import io, json, os, urllib.error, urllib.request
 class Response:
-    def __init__(self, value): self.value = value
+    def __init__(self, value): self.value = json.dumps(value)
     def __enter__(self): return io.BytesIO(self.value.encode())
     def __exit__(self, *args): pass
 def fake(request):
     mode = os.environ["TEST_MODE"]
+    url = request.full_url
+    with open(os.environ["CALLS_LOG"], "a", encoding="utf-8") as log:
+        log.write(url + "\\n")
+    location = url.split("/locations/", 1)[1].split("/", 1)[0]
     if mode == "error":
-        raise urllib.error.HTTPError(request.full_url, 500, "failed", {}, io.BytesIO(b"secret-response-body"))
-    if mode == "malformed": return Response(json.dumps({"services": {}}))
-    if mode == "unreachable": return Response(json.dumps({"unreachable": ["r"]}))
-    one = {"name": "projects/p/locations/a/services/one", "labels": {"hop-source-sha": "a" * 40, "hop-private-source-sha": "b" * 40}}
-    two = {"name": "projects/p/locations/b/services/one"}
-    pages = [{"services": [one], "nextPageToken": "next"},
-             {"services": [one if mode == "duplicate" else two]}]
-    calls.append(request.full_url)
-    if len(calls) == 2 and "pageToken=next" not in request.full_url:
-        raise RuntimeError("pagination missing")
-    return Response(json.dumps(pages[len(calls) - 1]))
-calls = []
+        raise urllib.error.HTTPError(url, 500, "failed", {}, io.BytesIO(b"secret-response-body"))
+    if mode == "malformed": return Response({"services": {}})
+    one = {"name": "projects/p/locations/us-central1/services/one",
+           "labels": {"hop-source-sha": "a" * 40, "hop-private-source-sha": "b" * 40}}
+    two = {"name": "projects/p/locations/us-central1/services/two"}
+    if location == "us-central1":
+        if "pageToken=next" in url: return Response({"services": [one if mode == "duplicate" else two]})
+        return Response({"services": [one], "nextPageToken": "next"})
+    if location == "us-east1":
+        if mode == "unreachable": return Response({"unreachable": ["projects/p/locations/us-east1"]})
+        if mode == "foreign": return Response({"services": [{"name": "projects/p/locations/us-west1/services/one"}]})
+        # The same service id in a second location is a different service.
+        return Response({"services": [{"name": "projects/p/locations/us-east1/services/one"}]})
+    raise RuntimeError("a location outside the saved plan was read")
 urllib.request.urlopen = fake
 '''
+two_locations = service_plan(["us-central1"], ["us-central1"], nested=["us-east1"])
 with tempfile.TemporaryDirectory(prefix="runtime-live-") as directory:
-    path = pathlib.Path(directory) / "live-runtime-commits.json"
-    (pathlib.Path(directory) / "sitecustomize.py").write_text(sitecustomize)
-    for mode, token, accepted in (("pages", "fake-bearer-secret", True), ("error", "fake-bearer-secret", False),
-                                  ("malformed", "fake-bearer-secret", False), ("unreachable", "fake-bearer-secret", False),
-                                  ("duplicate", "fake-bearer-secret", False), ("empty", "", False)):
+    directory = pathlib.Path(directory)
+    path = directory / "live-runtime-commits.json"
+    plan_path = directory / "runtime-plan.json"
+    calls_log = directory / "calls.log"
+    (directory / "sitecustomize.py").write_text(sitecustomize)
+    script = live_run.replace(PLAN_PATH, str(plan_path))
+    for mode, token, plan, accepted in (
+        ("pages", "fake-bearer-secret", two_locations, True),
+        ("error", "fake-bearer-secret", two_locations, False),
+        ("malformed", "fake-bearer-secret", two_locations, False),
+        ("unreachable", "fake-bearer-secret", two_locations, False),
+        ("duplicate", "fake-bearer-secret", two_locations, False),
+        ("foreign", "fake-bearer-secret", two_locations, False),
+        ("empty", "", two_locations, False),
+        ("no plan", "fake-bearer-secret", None, False),
+        ("no locations", "fake-bearer-secret", service_plan([], []), False),
+        ("wildcard location", "fake-bearer-secret", service_plan(["-"], ["us-central1"]), False),
+        ("path in location", "fake-bearer-secret", service_plan([], ["us-central1/../x"]), False),
+    ):
+        for leftover in (path, plan_path, calls_log):
+            leftover.unlink(missing_ok=True)
+        if plan is not None:
+            plan_path.write_text(json.dumps(plan))
+        calls_log.write_text("")
         env = dict(os.environ, TEST_MODE=mode, ACCESS_TOKEN=token, PROJECT_ID="test",
-                   RUNNER_TEMP=directory, PYTHONPATH=directory)
-        result = subprocess.run(["bash", "-c", live_run], env=env, capture_output=True, text=True)
+                   RUNNER_TEMP=str(directory), PYTHONPATH=str(directory), CALLS_LOG=str(calls_log))
+        result = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True)
         output = result.stdout + result.stderr
+        calls = calls_log.read_text().split()
         if (result.returncode == 0) != accepted or "secret-response-body" in output or "fake-bearer-secret" in output:
             raise AssertionError(f"live reader {mode}: exit {result.returncode}: {output}")
-        if mode == "pages" and json.loads(path.read_text()) != {
-            "locations/a/services/one": {"source": "a" * 40, "private": "b" * 40},
-            "locations/b/services/one": {"source": None, "private": None},
-        }:
-            raise AssertionError("live reader lost pages, regions, or labels")
-        if mode == "unreachable" and "live runtime inventory is incomplete" not in output:
+        if any("/locations/-/" in url or "europe-west1" in url for url in calls):
+            raise AssertionError(f"live reader {mode}: read a location the plan does not manage: {calls}")
+        if mode == "pages":
+            if json.loads(path.read_text()) != {
+                "locations/us-central1/services/one": {"source": "a" * 40, "private": "b" * 40},
+                "locations/us-central1/services/two": {"source": None, "private": None},
+                "locations/us-east1/services/one": {"source": None, "private": None},
+            }:
+                raise AssertionError("live reader lost pages, locations, or labels")
+            base = "https://run.googleapis.com/v2/projects/test/locations/"
+            if calls != [base + "us-central1/services", base + "us-central1/services?pageToken=next", base + "us-east1/services"]:
+                raise AssertionError(f"live reader made unexpected calls: {calls}")
+        if mode == "unreachable" and "live runtime inventory is incomplete: us-east1" not in output:
             raise AssertionError("partial inventory did not fail closed")
         if not accepted and mode != "unreachable" and "live runtime commits could not be read" not in output:
             raise AssertionError(f"live reader {mode}: missing fixed error")
+        if mode in ("no plan", "no locations", "wildcard location", "path in location", "empty") and calls:
+            raise AssertionError(f"live reader {mode}: called the API without a valid plan: {calls}")
+        if not accepted and path.exists():
+            raise AssertionError(f"live reader {mode}: wrote an inventory after refusing")
         passed += 1
         print(f"ok   [live reader {mode}]")
+
+readback_run = guard.named(deploy_steps, guard.READBACK)["run"]
+assert readback_run.count(PLAN_PATH) == 1, "readback must name the saved plan once"
+readback_fake = '''
+import io, json, os, urllib.error, urllib.request
+class Response:
+    def __init__(self, value): self.value = json.dumps(value)
+    def __enter__(self): return io.BytesIO(self.value.encode())
+    def __exit__(self, *args): pass
+def service(location, name, source="a" * 40, private="b" * 40):
+    return {"name": f"projects/p/locations/{location}/services/{name}",
+            "labels": {"hop-source-sha": source, "hop-private-source-sha": private}}
+def fake(request):
+    mode = os.environ["TEST_MODE"]
+    url = request.full_url
+    with open(os.environ["CALLS_LOG"], "a", encoding="utf-8") as log:
+        log.write(url + "\\n")
+    location = url.split("/locations/", 1)[1].split("/", 1)[0]
+    if mode == "error":
+        raise urllib.error.HTTPError(url, 500, "failed", {}, io.BytesIO(b"secret-response-body"))
+    if location == "us-central1":
+        if "pageToken=next" in url:
+            return Response({"services": [] if mode == "missing" else [service(location, "hop-console")]})
+        # An unmanaged neighbour carries no labels and must not fail the proof.
+        return Response({"services": [service(location, "hop-example"), service(location, "hop-accountd"),
+                                      {"name": "projects/p/locations/us-central1/services/other"}],
+                         "nextPageToken": "next"})
+    if location == "us-east1":
+        if mode == "unreachable": return Response({"unreachable": ["projects/p/locations/us-east1"]})
+        if mode == "no relay": return Response({"services": []})
+        if mode == "stale relay": return Response({"services": [service(location, "hop-relay-us-east1", source="c" * 40)]})
+        if mode == "stale private": return Response({"services": [service(location, "hop-relay-us-east1", private="c" * 40)]})
+        return Response({"services": [service(location, "hop-relay-us-east1")]})
+    raise RuntimeError("a location outside the saved plan was read")
+urllib.request.urlopen = fake
+'''
+with tempfile.TemporaryDirectory(prefix="runtime-readback-") as directory:
+    directory = pathlib.Path(directory)
+    plan_path = directory / "runtime-plan.json"
+    calls_log = directory / "calls.log"
+    (directory / "sitecustomize.py").write_text(readback_fake)
+    script = readback_run.replace(PLAN_PATH, str(plan_path))
+    for mode, relays, plan, accepted, message in (
+        ("relays on", "true", two_locations, True, "verified 5 live services at hop=aaaaaaaa private=bbbbbbbb"),
+        ("relays off", "false", service_plan(["us-central1"], ["us-central1"]), True, "verified 4 live services"),
+        ("missing", "true", two_locations, False, "missing runtime services: ['hop-console']"),
+        ("no relay", "true", two_locations, False, "relay fleet enabled but no regional relay service is live"),
+        ("stale relay", "true", two_locations, False, "hop-relay-us-east1 carries wrong hop-source-sha"),
+        ("stale private", "true", two_locations, False, "hop-relay-us-east1 carries wrong hop-private-source-sha"),
+        ("unreachable", "true", two_locations, False, "live runtime services could not be read back"),
+        ("error", "true", two_locations, False, "live runtime services could not be read back"),
+        ("no plan", "true", None, False, "live runtime services could not be read back"),
+        ("wildcard location", "true", service_plan(["-"], ["us-central1"]), False, "live runtime services could not be read back"),
+    ):
+        plan_path.unlink(missing_ok=True)
+        if plan is not None:
+            plan_path.write_text(json.dumps(plan))
+        calls_log.write_text("")
+        env = dict(os.environ, TEST_MODE=mode, ACCESS_TOKEN="fake-bearer-secret", PROJECT_ID="test",
+                   DEPLOY_SHA="a" * 40, PRIVATE_SOURCE_SHA="b" * 40, RELAYS_ENABLED=relays,
+                   PYTHONPATH=str(directory), CALLS_LOG=str(calls_log))
+        result = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True)
+        output = result.stdout + result.stderr
+        calls = calls_log.read_text().split()
+        if (result.returncode == 0) != accepted or message not in output:
+            raise AssertionError(f"readback {mode}: exit {result.returncode}: {output}")
+        if "secret-response-body" in output or "fake-bearer-secret" in output:
+            raise AssertionError(f"readback {mode}: leaked a secret: {output}")
+        if any("/locations/-/" in url or "europe-west1" in url for url in calls):
+            raise AssertionError(f"readback {mode}: read a location the plan does not manage: {calls}")
+        if mode == "relays on":
+            base = "https://run.googleapis.com/v2/projects/test/locations/"
+            if calls != [base + "us-central1/services", base + "us-central1/services?pageToken=next", base + "us-east1/services"]:
+                raise AssertionError(f"readback made unexpected calls: {calls}")
+        if mode in ("no plan", "wildcard location") and calls:
+            raise AssertionError(f"readback {mode}: called the API without a valid plan: {calls}")
+        passed += 1
+        print(f"ok   [readback {mode}]")
 
 # Run the actual saved-plan policy with prior state and a proposed change.
 workflow = guard.load(root / ".github/workflows/runtime-deploy.yml")
