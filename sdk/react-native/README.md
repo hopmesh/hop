@@ -30,8 +30,11 @@ Add a nonempty `NSBluetoothAlwaysUsageDescription` to the app's Info.plist for B
 
 ### Android
 
-The module requires minSdk 29 and Kotlin 2.2.0 or newer. It packages `libhop.so` for four ABIs and
+The module requires minSdk 29 and Kotlin 2.2.10 or newer. It packages `libhop.so` for four ABIs and
 uses JNA from Maven Central.
+
+For an AGP 9 host using this module, set `android.builtInKotlin=false` and `android.newDsl=false`
+in `android/gradle.properties`, as HopDemo does.
 
 Request Bluetooth scan, connect, and advertise permissions at runtime on API 31 and newer. On API 29
 and 30, the host app declares and requests `ACCESS_FINE_LOCATION`. When both device and target are

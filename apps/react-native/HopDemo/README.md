@@ -115,5 +115,5 @@ alone on an emulator would be worse than no test at all.
 
 ## Notes
 
-The app declares Kotlin 2.2.0 and minSdk 29. The host must request Bluetooth permissions before
+The app declares Kotlin 2.2.10 and minSdk 29. The host must request Bluetooth permissions before
 enabling BLE. On API 29 and 30, the app declares location permission, which must also be granted.

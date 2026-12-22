@@ -42,15 +42,17 @@ ddiServicesAvailable: true
 BushidoPhone remains passcode-locked and refuses DDI mounting and process launch with `CoreDeviceError 12040`. Test iPhone XR is unlocked, paired over wired USB, and has developer mode enabled. Test iPhone XR is the unlocked handset used for the Apple-side hardware bearer evaluation.
 ## Build the native consumer
 
-From the repository root:
+Install the Android NDK version declared by HopDemo's `android/build.gradle`, and set
+`ANDROID_NDK_HOME` to that NDK directory before running the builder. From the repository root:
 
 ```sh
+export ANDROID_HOME=/opt/homebrew/share/android-commandlinetools
+export ANDROID_SDK_ROOT="$ANDROID_HOME"
+export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$(sed -n 's/^[[:space:]]*ndkVersion[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' apps/react-native/HopDemo/android/build.gradle)"
 bash tools/build-aar.sh
 node sdk/react-native/scripts/stage-native.mjs --platform android
 cd apps/react-native/HopDemo
 npm ci
-export ANDROID_HOME=/opt/homebrew/share/android-commandlinetools
-export ANDROID_SDK_ROOT="$ANDROID_HOME"
 export JAVA_HOME=/opt/homebrew/opt/openjdk@17
 export PATH="$JAVA_HOME/bin:$HOME/.cargo/bin:$PATH"
 ./android/gradlew -p android :app:assembleDebug --stacktrace --no-daemon

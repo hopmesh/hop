@@ -2,7 +2,7 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { createHash } = require('node:crypto');
 const { execFileSync, spawnSync } = require('node:child_process');
-const { copyFileSync, cpSync, existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, symlinkSync, truncateSync } = require('node:fs');
+const { copyFileSync, cpSync, existsSync, mkdtempSync, mkdirSync, readFileSync, renameSync, writeFileSync, rmSync, symlinkSync, truncateSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { dirname, join, resolve } = require('node:path');
 const { pathToFileURL } = require('node:url');
@@ -51,8 +51,18 @@ function runStage(args, pkg, root, env = {}) {
     }
   });
 }
+test('missing and flag-shaped operands leave the staged tree untouched', async () => {
+  const dir = fixture();
+  try {
+    const before = readFileSync(join(dir, 'vendor.json'), 'utf8');
+    for (const flag of ['--bundle', '--xcframework', '--jni-libs']) {
+      await assert.rejects(() => runStage([flag], dir), new RegExp(`${flag} requires a value`));
+      await assert.rejects(() => runStage([flag, '--sources-only'], dir), new RegExp(`${flag} requires a value`));
+    }
+    assert.equal(readFileSync(join(dir, 'vendor.json'), 'utf8'), before);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
 test('argument and source validation refuses invalid invocations', async () => {
-  await assert.rejects(() => runStage(['--bundle']), /--bundle requires a value/);
   await assert.rejects(() => runStage(['--platform', 'web']), /invalid platform/);
   await assert.rejects(() => runStage(['--release']), /--release requires --check/);
   await assert.rejects(() => runStage(['--bundle', '/tmp', '--sources-only']), /cannot be combined/);
@@ -147,22 +157,32 @@ test('an extra library is rejected even if its hash is listed', async () => {
     await assert.rejects(() => runStage(['--check', dir]), /disallowed vendor file/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
-test('a missing required file, package version mismatch, and source-only mode are refused', async () => {
+test('a required file removed with its record is refused', async () => {
   const dir = fixture();
   try {
-    const recordPath = join(dir, 'vendor.json');
-    const original = JSON.parse(readFileSync(recordPath, 'utf8'));
-    const record = JSON.parse(JSON.stringify(original));
+    const path = join(dir, 'vendor.json');
+    const record = JSON.parse(readFileSync(path, 'utf8'));
     delete record.platforms.android.files['android/vendor/jniLibs/x86/libhop.so'];
     rmSync(join(dir, 'android/vendor/jniLibs/x86/libhop.so'));
-    writeFileSync(recordPath, JSON.stringify(record));
-    await assert.rejects(() => runStage(['--check', dir]), /required file missing/);
+    writeFileSync(path, JSON.stringify(record));
+    await assert.rejects(() => runStage(['--check', dir]), /required regular file missing/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+test('a version mismatch is refused', async () => {
+  const dir = fixture();
+  try {
     writeFileSync(join(dir, 'package.json'), JSON.stringify({ version: '0.0.4' }));
     await assert.rejects(() => runStage(['--check', dir]), /schema or version/);
-    writeFileSync(join(dir, 'package.json'), JSON.stringify({ version: '0.0.3' }));
-    original.platforms.ios.mode = 'sources-only';
-    writeFileSync(recordPath, JSON.stringify(original));
-    await assert.rejects(() => runStage(['--check', dir]), /sources only/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+test('source-only staging is refused at pack time', async () => {
+  const dir = fixture();
+  try {
+    const path = join(dir, 'vendor.json');
+    const record = JSON.parse(readFileSync(path, 'utf8'));
+    record.platforms.ios.mode = 'sources-only';
+    writeFileSync(path, JSON.stringify(record));
+    await assert.rejects(() => runStage(['--prepack'], dir), /sources only/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 test('release staging rejects a source SHA different from HEAD', async () => {
@@ -175,10 +195,24 @@ test('release staging rejects a source SHA different from HEAD', async () => {
     await assert.rejects(() => runStage(['--check', dir, '--release']), /signed bundle from HEAD/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+test('platform directories, vendor directories and the manifest cannot be symlinks', async () => {
+  for (const path of ['ios', 'android', 'ios/vendor', 'android/vendor', 'vendor.json']) {
+    const dir = fixture();
+    try {
+      const target = join(dir, path);
+      const saved = `${target}.real`;
+      renameSync(target, saved);
+      symlinkSync(saved, target);
+      await assert.rejects(() => runStage(['--check', dir]), /symlink/);
+      const args = path === 'vendor.json' ? ['--sources-only'] : ['--platform', path.startsWith('ios') ? 'ios' : 'android', '--sources-only'];
+      await assert.rejects(() => runStage(args, dir), /symlink/);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  }
+});
 test('bundle extraction fails closed and staged symlinks are refused', async () => {
   const dir = fixture();
   try {
-    await assert.rejects(() => runStage(['--bundle', join(dir, 'missing')]));
+    await assert.rejects(() => runStage(['--bundle', join(dir, 'missing')]), /signature is missing/);
     symlinkSync(join(dir, 'package.json'), join(dir, 'android/vendor/link'));
     await assert.rejects(() => runStage(['--check', dir]), /symlink is not allowed/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -200,6 +234,8 @@ test('tree staging, restaging cleanup, and signed bundle checks pass', async () 
       mkdirSync(dirname(join(dir, path)), { recursive: true });
       cpSync(join(repo, path), join(dir, path), { recursive: true });
     }
+    mkdirSync(join(pkg, 'ios'), { recursive: true });
+    mkdirSync(join(pkg, 'android'), { recursive: true });
     await runStage(['--sources-only'], pkg, dir);
     const stale = join(pkg, 'android/vendor/kotlin/stale.kt');
     writeFileSync(stale, 'stale');
@@ -211,7 +247,7 @@ test('tree staging, restaging cleanup, and signed bundle checks pass', async () 
     for (const slice of ['ios-arm64', 'ios-arm64_x86_64-simulator', 'macos-arm64_x86_64']) {
       mkdirSync(join(xcf, slice, 'Headers'), { recursive: true });
       writeFileSync(join(xcf, slice, 'libhop.a'), slice);
-      writeFileSync(join(xcf, slice, 'Headers/hop.h'), '#define HOP_ABI_VERSION 7\n');
+      writeFileSync(join(xcf, slice, 'Headers/hop.h'), '/* synthetic header */\n');
       writeFileSync(join(xcf, slice, 'Headers/module.modulemap'), 'module CHop {}\n');
     }
     writeFileSync(join(xcf, 'ios-arm64/extra.a'), 'unlisted');
@@ -224,6 +260,9 @@ test('tree staging, restaging cleanup, and signed bundle checks pass', async () 
       mkdirSync(join(jni, abi), { recursive: true });
       writeFileSync(join(jni, abi, 'libhop.so'), abi);
     }
+    writeFileSync(join(xcf, 'Info.plist'), plist.replace('ios-arm64_x86_64-simulator', 'ios-arm64'));
+    await assert.rejects(() => runStage(['--xcframework', xcf, '--jni-libs', jni], pkg, dir), /framework must contain each iOS slice exactly once/);
+    writeFileSync(join(xcf, 'Info.plist'), plist);
     await runStage(['--xcframework', xcf, '--jni-libs', jni], pkg, dir);
     await runStage(['--check', pkg], pkg, dir);
     assert.equal(existsSync(join(pkg, 'ios/vendor/libhop.xcframework/macos-arm64_x86_64')), false);
@@ -284,6 +323,8 @@ test('tree staging, restaging cleanup, and signed bundle checks pass', async () 
     writeFileSync(extra, 'untracked');
     await assert.rejects(() => runStage(['--check', pkg, '--release'], pkg, dir), /native module inventory differs/);
     rmSync(extra);
+    writeFileSync(`${manifest}.sig`, 'invalid signature');
+    await assert.rejects(() => runStage(['--bundle', bundle], pkg, dir), /manifest signature is invalid/);
     const signed = JSON.parse(readFileSync(manifest, 'utf8'));
     signed.source_sha = head === '0'.repeat(40) ? '1'.repeat(40) : '0'.repeat(40);
     writeFileSync(manifest, JSON.stringify(signed));

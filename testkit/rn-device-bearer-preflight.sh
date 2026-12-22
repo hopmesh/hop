@@ -140,6 +140,22 @@ capture apple-devices xcrun devicectl list devices
 capture iphone-lock xcrun devicectl device info lockState --device "$IPHONE"
 printf '%s\n' "$?" > "$OUT/iphone-lock.exit"
 
+export ANDROID_HOME="${ANDROID_HOME:-/opt/homebrew/share/android-commandlinetools}"
+export ANDROID_SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+export JAVA_HOME="${JAVA_HOME:-/opt/homebrew/opt/openjdk@17}"
+export PATH="$JAVA_HOME/bin:$HOME/.cargo/bin:$PATH"
+ndk_version="$(sed -n 's/^[[:space:]]*ndkVersion[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$APP/android/build.gradle")"
+if [[ -z "${ANDROID_NDK_HOME:-}" && -n "$ndk_version" ]]; then
+  export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$ndk_version"
+fi
+if [[ -z "${ANDROID_NDK_HOME:-}" || ! -f "$ANDROID_NDK_HOME/source.properties" ]]; then
+  reason="Android NDK is unavailable; install the HopDemo NDK and set ANDROID_NDK_HOME"
+  printf '%s\n' "$reason" >&2
+  printf '1\n' > "$OUT/stage-native.exit"
+  write_summary bootstrap blocked 1 "$reason"
+  exit 1
+fi
+
 capture stage-native bash -lc "cd '$ROOT' && mise exec -- bash tools/build-aar.sh && node sdk/react-native/scripts/stage-native.mjs --platform android"
 build_rc=$?
 printf '%s\n' "$build_rc" > "$OUT/stage-native.exit"
@@ -158,10 +174,6 @@ if [[ "$npm_rc" -ne 0 ]]; then
   exit "$npm_rc"
 fi
 
-export ANDROID_HOME="${ANDROID_HOME:-/opt/homebrew/share/android-commandlinetools}"
-export ANDROID_SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
-export JAVA_HOME="${JAVA_HOME:-/opt/homebrew/opt/openjdk@17}"
-export PATH="$JAVA_HOME/bin:$HOME/.cargo/bin:$PATH"
 capture assemble-debug bash -lc "cd '$APP' && ./android/gradlew -p android :app:assembleDebug --stacktrace --no-daemon"
 assemble_rc=$?
 printf '%s\n' "$assemble_rc" > "$OUT/assemble-debug.exit"

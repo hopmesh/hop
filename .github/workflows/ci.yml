@@ -2017,9 +2017,37 @@ jobs:
       # Compile the staged Kotlin sources using the host application's Kotlin version.
       - name: Build React Native Android native consumer
         working-directory: apps/react-native/HopDemo/android
+        env:
+          STOOP_FULL: "1"
         shell: stoop sh {0}
         run: |
-          ./gradlew :hop-mesh_react-native:compileDebugKotlin --no-daemon --stacktrace
+          set -euo pipefail
+          ./gradlew :hop-mesh_react-native:compileDebugKotlin --no-daemon --stacktrace --info 2>&1 | tee "$RUNNER_TEMP/hop-rn-kotlin.log"
+          node -e '
+            const s = require("fs").readFileSync(process.argv[1], "utf8");
+            const versions = [...s.matchAll(/starting the daemon as:.*kotlin-compiler-embeddable\/([0-9.]+)\//g)].map(m => m[1]);
+            if (!versions.length || versions.some(v => v !== "2.2.10") || !s.includes("Finished executing kotlin compiler")) {
+              throw new Error(`Kotlin compiler execution did not establish 2.2.10: ${versions.join(", ") || "unobserved"}`);
+            }
+            console.log("Kotlin compiler executed: 2.2.10");
+          ' "$RUNNER_TEMP/hop-rn-kotlin.log"
+
+      - name: Check Android module configuration cache
+        working-directory: apps/react-native/HopDemo/android
+        env:
+          STOOP_FULL: "1"
+        shell: stoop sh {0}
+        run: |
+          set -euo pipefail
+          # These local test inputs exercise Gradle packaging only; they are not runtime libraries.
+          for abi in arm64-v8a armeabi-v7a x86 x86_64; do
+            dir="../../../../sdk/react-native/android/vendor/jniLibs/$abi"
+            mkdir -p "$dir"
+            printf 'configuration-cache fixture\n' > "$dir/libhop.so"
+          done
+          ./gradlew :hop-mesh_react-native:assembleDebug --configuration-cache --no-daemon
+          ./gradlew :hop-mesh_react-native:assembleDebug --configuration-cache --no-daemon | tee "$RUNNER_TEMP/hop-rn-config-cache.log"
+          grep -q 'Configuration cache entry reused' "$RUNNER_TEMP/hop-rn-config-cache.log"
 
   infrastructure:
     name: Infrastructure validation

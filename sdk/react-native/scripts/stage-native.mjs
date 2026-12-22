@@ -80,12 +80,21 @@ function copySources(source, dest, suffix) {
   for (const p of found) copyFile(p, join(dest, relative(source, p)));
 }
 function extract(dir, target, dest) {
-  execFileSync('python3', [join(root, 'tools/native-artifacts.py'), 'extract',
-    '--manifest', join(dir, 'native-artifacts.json'), '--signature', join(dir, 'native-artifacts.json.sig'),
-    '--public-key', join(root, 'tools/native-artifacts-public.pem'), '--directory', dir,
-    '--target', target, '--destination', dest], { stdio: 'inherit' });
+  try {
+    execFileSync('python3', [join(root, 'tools/native-artifacts.py'), 'extract',
+      '--manifest', join(dir, 'native-artifacts.json'), '--signature', join(dir, 'native-artifacts.json.sig'),
+      '--public-key', join(root, 'tools/native-artifacts-public.pem'), '--directory', dir,
+      '--target', target, '--destination', dest], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  } catch (error) {
+    throw new Error(`native artifact extraction failed: ${error.stderr || error.message}`);
+  }
 }
-function requireFile(p) { if (!existsSync(p) || !lstatSync(p).isFile()) throw new Error(`required file missing: ${p}`); }
+function requireFile(p) {
+  if (!existsSync(p) || lstatSync(p).isSymbolicLink() || !lstatSync(p).isFile()) throw new Error(`required regular file missing or symlink: ${p}`);
+}
+function requireDirectory(p) {
+  if (!existsSync(p) || lstatSync(p).isSymbolicLink() || !lstatSync(p).isDirectory()) throw new Error(`required directory missing or symlink: ${p}`);
+}
 function verifySigned(dir, name, entry) {
   const signed = join(dir, name, 'vendor', 'signed-native');
   const manifestPath = join(signed, 'native-artifacts.json');
@@ -111,7 +120,7 @@ function verifySigned(dir, name, entry) {
     const original = join(signed, 'Info.plist');
     verifyMember('apple-xcframework', 'libhop.xcframework/Info.plist', original);
     execFileSync('python3', ['-c',
-      'import plistlib,sys; a=plistlib.load(open(sys.argv[1],\"rb\")); b=plistlib.load(open(sys.argv[2],\"rb\")); a[\"AvailableLibraries\"]=[x for x in a[\"AvailableLibraries\"] if x[\"LibraryIdentifier\"] in (\"ios-arm64\",\"ios-arm64_x86_64-simulator\")]; assert len(a[\"AvailableLibraries\"])==2 and a==b',
+      'import plistlib,sys; a=plistlib.load(open(sys.argv[1],"rb")); b=plistlib.load(open(sys.argv[2],"rb")); a["AvailableLibraries"]=[x for x in a["AvailableLibraries"] if x["LibraryIdentifier"] in ("ios-arm64","ios-arm64_x86_64-simulator")]; ids=sorted(x["LibraryIdentifier"] for x in a["AvailableLibraries"]); ids==["ios-arm64","ios-arm64_x86_64-simulator"] and a==b or sys.exit("framework slice metadata differs")',
       original, join(framework, 'Info.plist')]);
     verifyMember('apple-xcframework', 'libhop.xcframework/THIRD-PARTY-NOTICES.md', join(dir, 'THIRD-PARTY-NOTICES.md'));
   } else {
@@ -170,6 +179,12 @@ function verifyNativeModule(dir, name) {
   if (relativeFiles.length !== expected.size || relativeFiles.some(p => !expected.has(p))) throw new Error(`${name} native module inventory differs from HEAD`);
 }
 function checkTree(dir) {
+  requireDirectory(dir);
+  requireFile(join(dir, 'vendor.json'));
+  for (const name of ['ios', 'android']) {
+    requireDirectory(join(dir, name));
+    requireDirectory(join(dir, name, 'vendor'));
+  }
   const record = JSON.parse(readFileSync(join(dir, 'vendor.json'), 'utf8'));
   if (record.schema !== 1 || record.version !== version(dir)) throw new Error('vendor record schema or version does not match package');
   for (const name of ['ios', 'android']) {
@@ -222,7 +237,14 @@ function checkTree(dir) {
 if (check) {
   checkTree(check);
 } else {
+  requireDirectory(pkg);
   const recordPath = join(pkg, 'vendor.json');
+  if (existsSync(recordPath) || (() => { try { return lstatSync(recordPath).isSymbolicLink(); } catch (error) { if (error.code === 'ENOENT') return false; throw error; } })()) requireFile(recordPath);
+  for (const name of (platform === 'both' ? ['ios', 'android'] : [platform])) {
+    requireDirectory(join(pkg, name));
+    const vendor = join(pkg, name, 'vendor');
+    try { if (lstatSync(vendor).isSymbolicLink()) throw new Error(`required directory missing or symlink: ${vendor}`); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  }
   const currentVersion = version(pkg);
   let record = { schema: 1, version: currentVersion, platforms: {} };
   if (existsSync(recordPath)) {
@@ -263,7 +285,7 @@ if (check) {
             }
           }
           for (const file of ['Info.plist', 'LICENSE.md', 'THIRD-PARTY-NOTICES.md']) copyFile(join(source, file), join(framework, file));
-          execFileSync('python3', ['-c', 'import plistlib,sys; p=sys.argv[1]; d=plistlib.load(open(p,"rb")); d["AvailableLibraries"]=[x for x in d["AvailableLibraries"] if x["LibraryIdentifier"] in ("ios-arm64","ios-arm64_x86_64-simulator")]; assert len(d["AvailableLibraries"])==2; plistlib.dump(d,open(p,"wb"),sort_keys=True)', join(framework, 'Info.plist')]);
+          execFileSync('python3', ['-c', 'import plistlib,sys; p=sys.argv[1]; d=plistlib.load(open(p,"rb")); d["AvailableLibraries"]=[x for x in d["AvailableLibraries"] if x["LibraryIdentifier"] in ("ios-arm64","ios-arm64_x86_64-simulator")]; ids=sorted(x["LibraryIdentifier"] for x in d["AvailableLibraries"]); ids==["ios-arm64","ios-arm64_x86_64-simulator"] or sys.exit("framework must contain each iOS slice exactly once"); plistlib.dump(d,open(p,"wb"),sort_keys=True)', join(framework, 'Info.plist')]);
         }
       } else {
         const kotlin = join(dest, 'kotlin/sh/hopme');

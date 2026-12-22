@@ -87,8 +87,10 @@ runs:
         fi
         floor="$(sed -n "s/.*getExtOr('reactNativeVersion', '\([^']*\)').*/\1/p" "$gradle_file" | head -1)"
         [ -n "$floor" ] || { echo "::error::React Native floor missing"; exit 1; }
+        jna="$(sed -n 's/.*implementation "net\.java\.dev\.jna:jna:\([^"@]*\)@aar".*/\1/p' "$gradle_file" | head -1)"
+        [ -n "$jna" ] || { echo "::error::JNA version missing"; exit 1; }
         for url in \
           "https://repo1.maven.org/maven2/com/facebook/react/react-android/${floor}/react-android-${floor}.pom" \
-          "https://repo1.maven.org/maven2/net/java/dev/jna/jna/5.19.1/jna-5.19.1.pom"; do
+          "https://repo1.maven.org/maven2/net/java/dev/jna/jna/${jna}/jna-${jna}.aar"; do
           curl -sSf --head --retry 3 --retry-delay 2 "$url" >/dev/null
         done

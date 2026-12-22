@@ -8,7 +8,7 @@ buildscript {
   }
   dependencies {
     classpath "com.android.tools.build:gradle:8.5.2"
-    classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:${getExtOr('kotlinVersion', '2.2.0')}"
+    classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:${getExtOr('kotlinVersion', '2.2.10')}"
   }
 }
 
@@ -41,12 +41,15 @@ android {
   }
 }
 
+def requiredNativeLibraries = ["arm64-v8a", "armeabi-v7a", "x86", "x86_64"].collect { abi ->
+  new File(projectDir, "vendor/jniLibs/${abi}/libhop.so")
+}
 tasks.configureEach { task ->
   if (task.name.startsWith("merge") && task.name.endsWith("JniLibFolders")) {
     task.doFirst {
-      ["arm64-v8a", "armeabi-v7a", "x86", "x86_64"].each { abi ->
-        if (!file("vendor/jniLibs/${abi}/libhop.so").isFile()) {
-          throw new GradleException("@hop-mesh/react-native: missing native library for ${abi}")
+      requiredNativeLibraries.each { library ->
+        if (!library.isFile()) {
+          throw new GradleException("@hop-mesh/react-native: missing native library ${library}")
         }
       }
     }
