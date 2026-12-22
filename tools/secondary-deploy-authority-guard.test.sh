@@ -92,7 +92,7 @@ expect("drift restores applied inputs", "infra-drift.yml", "tofu output -json dr
 expect("drift failure output remains withheld", "infra-drift.yml", "detailed output withheld", 'cat "$RUNNER_TEMP/runtime-drift.log"')
 expect("drift restores raw strings", "infra-drift.yml", "value if isinstance(value, str) else json.dumps(value", "json.dumps(value")
 expect("drift captures plan exit code", "infra-drift.yml", "set +e\n          tofu plan", "tofu plan")
-expect("drift forwards alert address", "infra-drift.yml", "TF_VAR_alert_email=$ALERT_EMAIL", "TF_VAR_alert_email=")
+expect("drift forwards alert address", "infra-drift.yml", '"alert_email": "ALERT_EMAIL"', '"alert_email": ""')
 
 drift_doc = guard.load(root / ".github/workflows/infra-drift.yml")
 restore_run = guard.step_by_name(drift_doc["jobs"]["runtime"], "Restore non-secret applied runtime inputs")[1]["run"]
@@ -106,8 +106,30 @@ with tempfile.TemporaryDirectory() as directory:
     inputs = temp / "inputs.json"
     output = temp / "env"
     inputs.write_text(json.dumps({key: "raw-string" for key in keys}))
-    subprocess.run([sys.executable, "-c", restore_match.group(1), str(inputs), str(output)], check=True)
-    assert all(line.endswith("=raw-string") for line in output.read_text().splitlines())
+    import os
+    names = ("PROJECT_ID DEPLOYMENT_ENVIRONMENT RELAY_IDENTITY_VERSION EXAMPLE_IDENTITY_VERSION "
+             "RELAYS_ENABLED CLOUD_RUN_INGRESS MAX_INSTANCES_PER_REGION RELAY_REGION_ALLOWLIST ALERT_EMAIL").split()
+    env = dict(os.environ, **{name: "raw-string" for name in names})
+    env["RELAY_REGION_ALLOWLIST"] = '[ "us-central1" ]'
+    subprocess.run([sys.executable, "-c", restore_match.group(1), str(inputs), str(output)], env=env, check=True)
+    rows = output.read_text().splitlines()
+    assert 'TF_VAR_region_allowlist=["us-central1"]' in rows
+    assert all(row.endswith("=raw-string") for row in rows if not row.startswith("TF_VAR_region_allowlist="))
+    for name in names:
+        for char in ("\n", "\r"):
+            output.unlink(missing_ok=True)
+            result = subprocess.run([sys.executable, "-c", restore_match.group(1), str(inputs), str(output)],
+                                    env=dict(env, **{name: "bad" + char + "INJECTED=value"}), capture_output=True)
+            assert result.returncode != 0 and not output.exists(), name
+    for key in keys:
+        for char in ("\n", "\r"):
+            output.unlink(missing_ok=True)
+            values = {name: "raw-string" for name in keys}
+            values[key] = "bad" + char + "INJECTED=value"
+            inputs.write_text(json.dumps(values))
+            result = subprocess.run([sys.executable, "-c", restore_match.group(1), str(inputs), str(output)],
+                                    env=env, capture_output=True)
+            assert result.returncode != 0 and not output.exists(), key
 passed += 1
 print("ok   [drift input strings are written without quotes]")
 

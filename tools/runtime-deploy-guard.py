@@ -196,15 +196,18 @@ def check(root: Path) -> list[str]:
     if 'allowed = {(), ("no-op",), ("read",), ("create",), ("update",)}' not in policy:
         errors.append("runtime plan policy does not reject deletion and replacement")
     for required in (
-        'off and not on and target == "true"',
-        'on and not off and target == "false"',
-        'actions == ("delete",) and change.get("address") in deletes',
+        'target not in ("true", "false")',
+        'data.get("variables", {}).get("relays_enabled", {}).get("value") is not (target == "true")',
+        'actions == ("delete",) and address in deletes',
+        '"previous_address" not in change and "deposed" not in change',
+        '"importing" in detail or "importing" in change',
+        'alert_addresses.issubset(addresses)',
     ):
         if required not in policy:
             errors.append(f"runtime switch deletion restriction missing: {required}")
     if job_env.get("ALERT_EMAIL") != "${{ vars.ALERT_EMAIL }}":
         errors.append("runtime does not read the alert email variable")
-    if 'TF_VAR_alert_email=$ALERT_EMAIL' not in named(deploy_steps, "Assemble immutable OpenTofu inputs").get("run", ""):
+    if '"alert_email": "ALERT_EMAIL"' not in named(deploy_steps, "Assemble immutable OpenTofu inputs").get("run", ""):
         errors.append("runtime does not forward the alert email")
     stale_text = stale.get("run", "")
     if stale.get("if") != "env.DEPLOY_OPERATION == 'apply'" or stale.get("working-directory") != "public" or 'tip="$(git ls-remote origin refs/heads/main | cut -f1)"' not in stale_text or 'test "$tip" = "$DEPLOY_SHA"' not in stale_text:

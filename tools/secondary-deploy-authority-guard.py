@@ -261,7 +261,7 @@ def check_drift(root: Path) -> list[str]:
             errors.append("drift does not restore the applied non-secret runtime inputs")
         if "value if isinstance(value, str) else json.dumps(value" not in restore_text:
             errors.append("drift does not restore string inputs without JSON quoting")
-        if drift_env.get("ALERT_EMAIL") != "${{ vars.ALERT_EMAIL }}" or "TF_VAR_alert_email=$ALERT_EMAIL" not in restore_text:
+        if drift_env.get("ALERT_EMAIL") != "${{ vars.ALERT_EMAIL }}" or '"alert_email": "ALERT_EMAIL"' not in restore_text:
             errors.append("drift does not forward the alert email")
         plan_text = plan.get("run", "")
         if not re.search(r"(?m)^set \+e\n(?:.*\n)*?tofu plan .*?\n(?:.*\n)*?rc=\$\?\nset -e$", plan_text):

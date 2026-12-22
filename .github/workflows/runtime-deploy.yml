@@ -130,6 +130,10 @@ jobs:
             CLOUD_RUN_INGRESS MAX_INSTANCES_PER_REGION RELAY_REGION_ALLOWLIST; do
             test -n "${!name}" || { echo "::error::$name is not configured"; exit 1; }
           done
+          case "$RELAYS_ENABLED" in
+            true|false) ;;
+            *) echo "::error::RELAYS_ENABLED must be exactly true or false"; exit 1 ;;
+          esac
           if [ "$RELAYS_ENABLED" = true ]; then
             test -n "${ALERT_EMAIL//[[:space:]]/}" || { echo "::error::ALERT_EMAIL is required when relays are enabled"; exit 1; }
             python3 -c 'import json, os; v=json.loads(os.environ["RELAY_REGION_ALLOWLIST"]); assert isinstance(v, list) and v and all(isinstance(x, str) and x.strip() for x in v), "relay region allowlist must be a nonempty array of region names"'
@@ -343,24 +347,29 @@ jobs:
             value="${!name}"
             [[ "$value" =~ @sha256:[0-9a-f]{64}$ ]] || { echo "::error::$name is not an immutable digest"; exit 1; }
           done
-          {
-            echo "TF_VAR_project_id=$PROJECT_ID"
-            echo "TF_VAR_relay_image=$RELAY_IMAGE"
-            echo "TF_VAR_example_image=$EXAMPLE_IMAGE"
-            echo "TF_VAR_accountd_image=$ACCOUNTD_IMAGE"
-            echo "TF_VAR_console_image=$CONSOLE_IMAGE"
-            echo "TF_VAR_deployment_source_sha=$DEPLOY_SHA"
-            echo "TF_VAR_private_source_sha=$PRIVATE_SOURCE_SHA"
-            echo "TF_VAR_billing_price_ids_version=$BILLING_PRICE_IDS_VERSION"
-            echo "TF_VAR_deployment_environment=$DEPLOYMENT_ENVIRONMENT"
-            echo "TF_VAR_relay_identity_version=$RELAY_IDENTITY_VERSION"
-            echo "TF_VAR_example_identity_version=$EXAMPLE_IDENTITY_VERSION"
-            echo "TF_VAR_relays_enabled=$RELAYS_ENABLED"
-            echo "TF_VAR_cloud_run_ingress=$CLOUD_RUN_INGRESS"
-            echo "TF_VAR_max_instances_per_region=$MAX_INSTANCES_PER_REGION"
-            echo "TF_VAR_region_allowlist=$RELAY_REGION_ALLOWLIST"
-            echo "TF_VAR_alert_email=$ALERT_EMAIL"
-          } >> "$GITHUB_ENV"
+          python3 - <<'PY'
+          import json, os
+          inputs = {
+              "project_id": "PROJECT_ID", "relay_image": "RELAY_IMAGE",
+              "example_image": "EXAMPLE_IMAGE", "accountd_image": "ACCOUNTD_IMAGE",
+              "console_image": "CONSOLE_IMAGE", "deployment_source_sha": "DEPLOY_SHA",
+              "private_source_sha": "PRIVATE_SOURCE_SHA", "billing_price_ids_version": "BILLING_PRICE_IDS_VERSION",
+              "deployment_environment": "DEPLOYMENT_ENVIRONMENT", "relay_identity_version": "RELAY_IDENTITY_VERSION",
+              "example_identity_version": "EXAMPLE_IDENTITY_VERSION", "relays_enabled": "RELAYS_ENABLED",
+              "cloud_run_ingress": "CLOUD_RUN_INGRESS", "max_instances_per_region": "MAX_INSTANCES_PER_REGION",
+              "region_allowlist": "RELAY_REGION_ALLOWLIST", "alert_email": "ALERT_EMAIL",
+          }
+          values = {key: os.environ[source] for key, source in inputs.items()}
+          if any("\n" in value or "\r" in value for value in values.values()):
+              raise SystemExit("runtime input contains a newline")
+          regions = json.loads(values["region_allowlist"])
+          if not isinstance(regions, list) or not all(isinstance(item, str) for item in regions):
+              raise SystemExit("region allowlist must be a JSON array of strings")
+          values["region_allowlist"] = json.dumps(regions, separators=(",", ":"))
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as handle:
+              for key, value in values.items():
+                  handle.write(f"TF_VAR_{key}={value}\n")
+          PY
 
       - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
         with:
@@ -383,18 +392,18 @@ jobs:
           allowed = {(), ("no-op",), ("read",), ("create",), ("update",)}
           prior = data.get("prior_state", {}).get("values", {}).get("root_module", {}).get("resources", [])
           addresses = {resource.get("address") for resource in prior}
-          off = "google_compute_url_map.off[0]" in addresses
-          on = "google_compute_url_map.relay[0]" in addresses
           target = os.environ["RELAYS_ENABLED"]
+          if target not in ("true", "false") or data.get("variables", {}).get("relays_enabled", {}).get("value") is not (target == "true"):
+              raise SystemExit("runtime plan relay switch does not match the validated setting")
           deletes = set()
-          if off and not on and target == "true":
+          if target == "true":
               deletes = {
                   "google_compute_url_map.off[0]",
                   "google_compute_target_https_proxy.off[0]",
                   "google_compute_global_forwarding_rule.off_https[0]",
                   "google_compute_global_forwarding_rule.off_https_v6[0]",
               }
-          elif on and not off and target == "false":
+          else:
               deletes = {
                   f"{name}[0]" for name in (
                       "google_compute_backend_service.relay",
@@ -402,22 +411,19 @@ jobs:
                       "google_compute_target_https_proxy.relay",
                       "google_compute_global_forwarding_rule.https",
                       "google_compute_global_forwarding_rule.https_v6",
-                      "google_logging_project_bucket_config.relay_short",
                       "google_logging_project_sink.relay",
                       "google_logging_project_exclusion.relay_from_default",
-                      "google_monitoring_notification_channel.email",
                       "google_logging_metric.relay_failed",
-                      "google_monitoring_alert_policy.relay_failed",
-                      "google_monitoring_alert_policy.relay_5xx",
                       "google_logging_metric.relay_restart",
-                      "google_monitoring_alert_policy.relay_restart_loop",
                   )
               }
               regions = {
                   resource["index"] for resource in prior
-                  if resource.get("type") == "google_cloud_run_v2_service"
-                  and resource.get("name") == "relay"
-                  and isinstance(resource.get("index"), str)
+                  if (resource.get("type"), resource.get("name")) in {
+                      ("google_cloud_run_v2_service", "relay"),
+                      ("google_compute_region_network_endpoint_group", "relay"),
+                      ("google_compute_backend_service", "relay_region"),
+                  } and isinstance(resource.get("index"), str)
               }
               for region in regions:
                   key = json.dumps(region, ensure_ascii=False)
@@ -427,11 +433,40 @@ jobs:
                       "google_compute_backend_service.relay_region",
                   ):
                       deletes.add(f"{name}[{key}]")
+          changes = data.get("resource_changes", [])
+          alert_addresses = {
+              "google_monitoring_notification_channel.email[0]",
+              "google_monitoring_alert_policy.relay_failed[0]",
+              "google_monitoring_alert_policy.relay_5xx[0]",
+              "google_monitoring_alert_policy.relay_restart_loop[0]",
+          }
+          frontend = {
+              "google_compute_global_forwarding_rule.https[0]",
+              "google_compute_global_forwarding_rule.https_v6[0]",
+          }
+          if target == "true" and any(
+              item.get("address") in frontend and "create" in item.get("change", {}).get("actions", [])
+              for item in changes
+          ):
+              alerts_unready = not alert_addresses.issubset(addresses) or any(
+                  item.get("address") in alert_addresses and
+                  any(action in item.get("change", {}).get("actions", []) for action in ("create", "delete"))
+                  for item in changes
+              )
+              if alerts_unready:
+                  raise SystemExit("deploy with alerting configured and relays off before creating relay frontends")
           bad = []
-          for change in data.get("resource_changes", []):
-              actions = tuple(change.get("change", {}).get("actions", []))
-              if actions not in allowed and not (actions == ("delete",) and change.get("address") in deletes):
-                  bad.append((change.get("address"), actions))
+          for change in changes:
+              address = change.get("address")
+              detail = change.get("change", {})
+              actions = tuple(detail.get("actions", []))
+              if address in deletes and ("importing" in detail or "importing" in change):
+                  bad.append((address, actions))
+              elif actions not in allowed and not (
+                  actions == ("delete",) and address in deletes
+                  and "previous_address" not in change and "deposed" not in change
+              ):
+                  bad.append((address, actions))
           if bad:
               raise SystemExit(f"runtime plan contains forbidden actions: {bad}")
           PY
@@ -503,15 +538,23 @@ jobs:
         if: steps.apply.outputs.applied == 'true'
         run: |
           set -euo pipefail
-          curl -fsS --retry 5 --retry-all-errors --connect-timeout 10 --max-time 30 https://example.hopme.sh/.well-known/hop >/dev/null
-          curl -fsS --retry 5 --retry-all-errors --connect-timeout 10 --max-time 30 https://dashboard.hopme.sh/ >/dev/null
+          curl -fsS --retry 5 --retry-all-errors --retry-max-time 90 --connect-timeout 10 --max-time 30 https://example.hopme.sh/.well-known/hop >/dev/null
+          curl -fsS --retry 5 --retry-all-errors --retry-max-time 90 --connect-timeout 10 --max-time 30 https://dashboard.hopme.sh/ >/dev/null
           if [ "$RELAYS_ENABLED" = true ]; then
             for attempt in 1 2 3 4 5; do
-              status="$(curl -sS --http1.1 --connect-timeout 10 --max-time 10 -o /dev/null -w '%{http_code}' \
+              headers="$RUNNER_TEMP/relay-upgrade-headers"
+              status="$(curl -sS --http1.1 --connect-timeout 10 --max-time 10 -D "$headers" -o /dev/null -w '%{http_code}' \
                 -H 'Connection: Upgrade' -H 'Upgrade: websocket' \
                 -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' \
                 https://relay.hopme.sh/ || true)"
-              [ "$status" = 101 ] && break
+              if [ "$status" = 101 ] && python3 - "$headers" <<'PY'
+          import sys
+          headers = open(sys.argv[1], encoding="iso-8859-1").read().splitlines()
+          values = [line.split(":", 1)[1].strip() for line in headers
+                    if ":" in line and line.split(":", 1)[0].lower() == "sec-websocket-accept"]
+          raise SystemExit(0 if values == ["s3pPLMBiTxaQ9kYGzzhZRbK+xOo="] else 1)
+          PY
+              then break; fi
               [ "$attempt" -lt 5 ] || { echo "::error::relay WebSocket upgrade failed"; exit 1; }
               sleep 5
             done

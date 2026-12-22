@@ -1,10 +1,7 @@
 # Observability + log retention for the relay fleet (docs/audits/GAP-ANALYSIS.md F-16, F-24).
 #
-# Monitoring and Logging API enablement is a bootstrap invariant. Set TF_VAR_alert_email to receive
-# alerts; leave empty to skip the notification channel and alerts.
-#
-# ALL of this is gated on var.relays_enabled: with the fleet off there are no relay logs to route
-# or alert on. The deploy identity has only the logging configuration role required for these resources.
+# Monitoring and Logging API enablement is a bootstrap invariant. Set TF_VAR_alert_email to provision
+# alerting before enabling the fleet. The log bucket persists when the fleet is disabled.
 
 # ---- F-16: stop the relay netlog metadata from persisting 30 days in _Default ---------------------
 #
@@ -15,7 +12,7 @@
 # short-retention bucket instead of the 30-day _Default, so at-rest persistence is minimized without
 # killing the live debugging stream (serve_log_stream is a separate, in-memory ring).
 resource "google_logging_project_bucket_config" "relay_short" {
-  count          = var.relays_enabled ? 1 : 0
+  count          = 1
   project        = var.project_id
   location       = "global"
   bucket_id      = "relay-short-retention"
@@ -52,7 +49,7 @@ variable "alert_email" {
 }
 
 resource "google_monitoring_notification_channel" "email" {
-  count        = (var.relays_enabled && var.alert_email != "") ? 1 : 0
+  count        = var.alert_email != "" ? 1 : 0
   project      = var.project_id
   display_name = "Hop relay alerts"
   type         = "email"
@@ -63,7 +60,7 @@ resource "google_monitoring_notification_channel" "email" {
 
 # Log-based metric counting the relay's own "FAILED" lines (handoff FAILED / spool FAILED / etc).
 resource "google_logging_metric" "relay_failed" {
-  count   = var.relays_enabled ? 1 : 0
+  count   = (var.relays_enabled || var.alert_email != "") ? 1 : 0
   project = var.project_id
   name    = "relay_failed_ops"
   filter  = "resource.type=\"cloud_run_revision\" AND resource.labels.service_name:\"relay\" AND textPayload:\"FAILED\""
@@ -75,7 +72,7 @@ resource "google_logging_metric" "relay_failed" {
 }
 
 resource "google_monitoring_alert_policy" "relay_failed" {
-  count        = (var.relays_enabled && var.alert_email != "") ? 1 : 0
+  count        = var.alert_email != "" ? 1 : 0
   project      = var.project_id
   display_name = "Relay FAILED ops (handoff/spool/presence)"
   combiner     = "OR"
@@ -97,7 +94,7 @@ resource "google_monitoring_alert_policy" "relay_failed" {
 
 # Cloud Run 5xx responses across relay services.
 resource "google_monitoring_alert_policy" "relay_5xx" {
-  count        = (var.relays_enabled && var.alert_email != "") ? 1 : 0
+  count        = var.alert_email != "" ? 1 : 0
   project      = var.project_id
   display_name = "Relay Cloud Run 5xx"
   combiner     = "OR"
@@ -107,10 +104,12 @@ resource "google_monitoring_alert_policy" "relay_5xx" {
       filter          = "resource.type=\"cloud_run_revision\" AND resource.labels.service_name=monitoring.regex.full_match(\"hop-relay-.*\") AND metric.type=\"run.googleapis.com/request_count\" AND metric.labels.response_code_class=\"5xx\""
       comparison      = "COMPARISON_GT"
       threshold_value = 20
-      duration        = "300s"
+      duration        = "0s"
       aggregations {
-        alignment_period   = "300s"
-        per_series_aligner = "ALIGN_DELTA"
+        alignment_period     = "300s"
+        per_series_aligner   = "ALIGN_DELTA"
+        cross_series_reducer = "REDUCE_SUM"
+        group_by_fields      = ["resource.labels.service_name"]
       }
     }
   }
@@ -135,7 +134,7 @@ resource "google_monitoring_alert_policy" "relay_5xx" {
 # panics. Under normal operation a region prints the banner once; several in a short window means the
 # container keeps exiting and restarting (crash loop).
 resource "google_logging_metric" "relay_restart" {
-  count   = var.relays_enabled ? 1 : 0
+  count   = (var.relays_enabled || var.alert_email != "") ? 1 : 0
   project = var.project_id
   name    = "relay_restarts"
   filter  = "resource.type=\"cloud_run_revision\" AND resource.labels.service_name:\"relay\" AND (textPayload:\"hop-relayd: address\" OR textPayload:\"panicked at\")"
@@ -148,7 +147,7 @@ resource "google_logging_metric" "relay_restart" {
 
 # Crash/restart-loop alert: more than a couple of process starts in 10 min is not normal steady state.
 resource "google_monitoring_alert_policy" "relay_restart_loop" {
-  count        = (var.relays_enabled && var.alert_email != "") ? 1 : 0
+  count        = var.alert_email != "" ? 1 : 0
   project      = var.project_id
   display_name = "Relay crash/restart loop"
   combiner     = "OR"

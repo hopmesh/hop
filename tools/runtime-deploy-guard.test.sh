@@ -77,9 +77,9 @@ expect("price version lookup uses gcloud", "gcloud secrets versions list hop-bil
 expect("runtime apply refuses superseded main immediately", 'test "$tip" = "$DEPLOY_SHA"', 'test "$tip" != ""', last=True)
 expect("private staging output remains withheld", 'private-stage.log" 2>&1', 'private-stage.log"')
 expect("runtime readback spans every region", "locations/-/services", "locations/us-central1/services")
-expect("switch exemptions reject replacement", 'actions == ("delete",) and change.get("address") in deletes', 'change.get("address") in deletes')
-expect("switch direction must be known", 'off and not on and target == "true"', 'target == "true"')
-expect("alert address is forwarded", "TF_VAR_alert_email=$ALERT_EMAIL", "TF_VAR_alert_email=")
+expect("switch exemptions reject replacement", 'actions == ("delete",) and address in deletes', 'address in deletes')
+expect("switch must match the plan", 'data.get("variables", {}).get("relays_enabled", {}).get("value") is not (target == "true")', 'False')
+expect("alert address is forwarded", '"alert_email": "ALERT_EMAIL"', '"alert_email": ""')
 
 # Run the actual saved-plan policy with prior state and a proposed change.
 workflow = guard.load(root / ".github/workflows/runtime-deploy.yml")
@@ -96,11 +96,9 @@ off_deletes = [
     f"{name}[0]" for name in (
         "google_compute_backend_service.relay", "google_compute_url_map.relay",
         "google_compute_target_https_proxy.relay", "google_compute_global_forwarding_rule.https",
-        "google_compute_global_forwarding_rule.https_v6", "google_logging_project_bucket_config.relay_short",
+        "google_compute_global_forwarding_rule.https_v6",
         "google_logging_project_sink.relay", "google_logging_project_exclusion.relay_from_default",
-        "google_monitoring_notification_channel.email", "google_logging_metric.relay_failed",
-        "google_monitoring_alert_policy.relay_failed", "google_monitoring_alert_policy.relay_5xx",
-        "google_logging_metric.relay_restart", "google_monitoring_alert_policy.relay_restart_loop",
+        "google_logging_metric.relay_failed", "google_logging_metric.relay_restart",
     )
 ] + [
     f'{name}["us-central1"]' for name in (
@@ -116,6 +114,7 @@ def policy_case(label, before, target, address, actions, accepted):
         prior.append({"address": 'google_cloud_run_v2_service.relay["us-central1"]',
                       "type": "google_cloud_run_v2_service", "name": "relay", "index": "us-central1"})
     plan = {"prior_state": {"values": {"root_module": {"resources": prior}}},
+            "variables": {"relays_enabled": {"value": target == "true"}},
             "resource_changes": [{"address": address, "change": {"actions": actions}}]}
     with tempfile.TemporaryDirectory() as directory:
         path = pathlib.Path(directory) / "plan.json"
@@ -129,16 +128,110 @@ def policy_case(label, before, target, address, actions, accepted):
 
 for address in on_deletes:
     policy_case(f"enable permits exact delete {address}", "off", "true", address, ["delete"], True)
-    policy_case(f"unchanged off rejects {address}", "off", "false", address, ["delete"], False)
+    policy_case(f"opposite direction rejects {address}", "off", "false", address, ["delete"], False)
     policy_case(f"enable rejects replacement {address}", "off", "true", address, ["delete", "create"], False)
 for address in off_deletes:
     policy_case(f"disable permits exact delete {address}", "relay", "false", address, ["delete"], True)
-    policy_case(f"unchanged on rejects {address}", "relay", "true", address, ["delete"], False)
+    policy_case(f"opposite direction rejects {address}", "relay", "true", address, ["delete"], False)
     policy_case(f"disable rejects replacement {address}", "relay", "false", address, ["create", "delete"], False)
 for before, target in (("off", "true"), ("relay", "false")):
     for address in ("google_cloud_run_v2_service.accountd", "google_compute_backend_service.console",
                     "google_firestore_database.default", 'google_cloud_run_v2_service.relay["europe-west1"]'):
         policy_case(f"{before} rejects unrelated delete {address}", before, target, address, ["delete"], False)
+
+def custom_plan_case(label, plan, target, accepted):
+    global passed
+    with tempfile.TemporaryDirectory() as directory:
+        path = pathlib.Path(directory) / "plan.json"
+        path.write_text(json.dumps(plan))
+        result = subprocess.run([sys.executable, "-c", match.group(1), str(path)],
+                                env=dict(os.environ, RELAYS_ENABLED=target), capture_output=True, text=True)
+    if (result.returncode == 0) != accepted:
+        raise AssertionError(f"{label}: {result.stderr}")
+    passed += 1
+    print(f"ok   [{label}]")
+
+def make_plan(target, prior, changes):
+    return {"variables": {"relays_enabled": {"value": target == "true"}},
+            "prior_state": {"values": {"root_module": {"resources": prior}}},
+            "resource_changes": changes}
+
+off_delete = {"address": on_deletes[0], "change": {"actions": ["delete"]}}
+relay_delete = {"address": off_deletes[0], "change": {"actions": ["delete"]}}
+for prior in ([], [{"address": "google_compute_url_map.off[0]"}, {"address": "google_compute_url_map.relay[0]"}]):
+    custom_plan_case("partial switch on remains recoverable", make_plan("true", prior, [off_delete]), "true", True)
+    custom_plan_case("partial switch off remains recoverable", make_plan("false", prior, [relay_delete]), "false", True)
+for field in ("previous_address", "deposed"):
+    change = dict(off_delete, **{field: "other"})
+    custom_plan_case(f"{field} delete rejected", make_plan("true", [], [change]), "true", False)
+imported = {"address": on_deletes[0], "change": {"actions": ["create"], "importing": {"id": "other"}}}
+custom_plan_case("import into exempt address rejected", make_plan("true", [], [imported]), "true", False)
+plan = make_plan("true", [], [])
+plan["variables"]["relays_enabled"]["value"] = False
+custom_plan_case("plan switch mismatch rejected", plan, "true", False)
+custom_plan_case("noncanonical switch rejected", make_plan("false", [], []), "1", False)
+custom_plan_case("persistent log bucket delete rejected", make_plan("false", [], [
+    {"address": "google_logging_project_bucket_config.relay_short[0]", "change": {"actions": ["delete"]}}
+]), "false", False)
+frontend = {"address": "google_compute_global_forwarding_rule.https[0]", "change": {"actions": ["create"]}}
+alerts = [{"address": name} for name in (
+    "google_monitoring_notification_channel.email[0]", "google_monitoring_alert_policy.relay_failed[0]",
+    "google_monitoring_alert_policy.relay_5xx[0]", "google_monitoring_alert_policy.relay_restart_loop[0]",
+)]
+custom_plan_case("frontend without prior alerts rejected", make_plan("true", [], [frontend]), "true", False)
+custom_plan_case("frontend with prior alerts accepted", make_plan("true", alerts, [frontend]), "true", True)
+custom_plan_case("frontend and alert creation rejected", make_plan("true", alerts, [
+    frontend, {"address": alerts[0]["address"], "change": {"actions": ["create"]}}
+]), "true", False)
+
+assemble = guard.named(guard.steps(workflow["jobs"]["deploy"]), "Assemble immutable OpenTofu inputs")["run"]
+env_match = re.search(r"(?ms)<<'PY'\n(.*?)\n\s*PY", assemble)
+assert env_match
+keys = ("PROJECT_ID RELAY_IMAGE EXAMPLE_IMAGE ACCOUNTD_IMAGE CONSOLE_IMAGE DEPLOY_SHA PRIVATE_SOURCE_SHA "
+        "BILLING_PRICE_IDS_VERSION DEPLOYMENT_ENVIRONMENT RELAY_IDENTITY_VERSION EXAMPLE_IDENTITY_VERSION "
+        "RELAYS_ENABLED CLOUD_RUN_INGRESS MAX_INSTANCES_PER_REGION RELAY_REGION_ALLOWLIST ALERT_EMAIL").split()
+with tempfile.TemporaryDirectory() as directory:
+    output = pathlib.Path(directory) / "env"
+    env = dict(os.environ, **{key: "value" for key in keys}, GITHUB_ENV=str(output))
+    env["RELAY_REGION_ALLOWLIST"] = '[ "us-central1" ]'
+    result = subprocess.run([sys.executable, "-c", env_match.group(1)], env=env, capture_output=True, text=True)
+    assert result.returncode == 0 and 'TF_VAR_region_allowlist=["us-central1"]' in output.read_text()
+    for key in keys:
+        for char in ("\r", "\n"):
+            output.unlink(missing_ok=True)
+            bad = dict(env, **{key: "bad" + char + "INJECTED=value"})
+            result = subprocess.run([sys.executable, "-c", env_match.group(1)], env=bad, capture_output=True, text=True)
+            assert result.returncode != 0 and not output.exists(), key
+passed += 1
+print("ok   [runtime rejects CR and LF in every input before export]")
+
+trusted = guard.named(guard.steps(workflow["jobs"]["deploy"]), "Prove trusted event and required configuration")["run"]
+with tempfile.TemporaryDirectory() as directory:
+    commands = pathlib.Path(directory) / "inputs"
+    for switch in ("true", "false", "1", "TRUE", ""):
+        values = dict(os.environ, REPOSITORY="hopmesh/hop", REF_NAME="refs/heads/main",
+                      DEPLOY_SHA="a", DEPLOY_OPERATION="plan", EVENT_NAME="dispatch",
+                      PROJECT_ID="a", RUNTIME_WIF_PROVIDER="a", RUNTIME_SERVICE_ACCOUNT="a",
+                      RELAYS_ENABLED=switch, RELAY_IDENTITY_VERSION="1", EXAMPLE_IDENTITY_VERSION="1",
+                      DEPLOYMENT_ENVIRONMENT="test", CLOUD_RUN_INGRESS="a", MAX_INSTANCES_PER_REGION="1",
+                      RELAY_REGION_ALLOWLIST='["us-central1"]', ALERT_EMAIL="ops@example.test")
+        result = subprocess.run(["bash", "-c", trusted], env=values, capture_output=True, text=True)
+        assert (result.returncode == 0) == (switch in ("true", "false")), switch
+passed += 1
+print("ok   [only canonical relay switch values pass preflight]")
+
+probe = guard.named(guard.steps(workflow["jobs"]["deploy"]), "Probe public runtime entry points")["run"]
+assert probe.count("--retry-max-time 90") == 2
+probe_match = re.search(r"(?ms)<<'PY'\n(.*?)\n\s*PY", probe)
+assert probe_match
+with tempfile.TemporaryDirectory() as directory:
+    headers = pathlib.Path(directory) / "headers"
+    for value, accepted in (("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", True), ("wrong", False), ("", False)):
+        headers.write_text(f"HTTP/1.1 101 Switching Protocols\nSec-WebSocket-Accept: {value}\n")
+        result = subprocess.run([sys.executable, "-c", probe_match.group(1), str(headers)])
+        assert (result.returncode == 0) == accepted
+passed += 1
+print("ok   [websocket accept header checked and retries bounded]")
 
 # Execute the inline parser against gcloud's real JSON array shape and a stale REST envelope.
 workflow = guard.load(root / ".github/workflows/runtime-deploy.yml")
