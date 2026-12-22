@@ -179,6 +179,17 @@ class MeshtasticBearerTest {
         assertEquals(1, bearer.linkCountForTest())
     }
 
+    @Test fun peerDropClosesWithoutReply() {
+        val (bearer, radio, sink) = makeBearer()
+        bringLinkUp(bearer, radio)
+        val old = sink.ups.single().link
+        radio.clearSent()
+        deliverFrame(bearer, radio, MeshFrame.hello(peerId, false, 0))
+        assertEquals(listOf(old), sink.downs)
+        assertTrue(radio.sent.isEmpty())
+        assertEquals(0, bearer.linkCountForTest())
+    }
+
     @Test fun restartedPeerGetsNewLinkId() {
         val (bearer, radio, sink) = makeBearer()
         bringLinkUp(bearer, radio)

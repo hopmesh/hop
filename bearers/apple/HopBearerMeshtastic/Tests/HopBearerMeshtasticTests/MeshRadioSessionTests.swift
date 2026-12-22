@@ -141,6 +141,15 @@ final class MeshRadioSessionTests: XCTestCase {
         XCTAssertNil(acknowledgement(MESH_BROADCAST_ADDR))
     }
 
+    func testHostBluetoothKeyMustBeNonempty() {
+        XCTAssertEqual(MeshtasticBearer.missingHostKey([:]), "NSBluetoothAlwaysUsageDescription")
+        XCTAssertEqual(
+            MeshtasticBearer.missingHostKey(["NSBluetoothAlwaysUsageDescription": " "]),
+            "NSBluetoothAlwaysUsageDescription")
+        XCTAssertNil(
+            MeshtasticBearer.missingHostKey(["NSBluetoothAlwaysUsageDescription": "Find radios"]))
+    }
+
     func testRestartedPeerGetsNewLink() {
         let local = Data([0x80] + [UInt8](repeating: 0, count: 15))
         let peer = Data([1] + [UInt8](repeating: 0, count: 15))

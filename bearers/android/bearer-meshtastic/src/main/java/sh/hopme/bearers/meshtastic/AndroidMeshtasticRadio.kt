@@ -111,7 +111,7 @@ internal class AndroidMeshtasticRadio(private val context: Context) : Meshtastic
     }
 
     private fun beginScan(): Unit = safe {
-        if (scanning || gatt != null || (scanFuture == null && (!running || trustedAddress == null))) return@safe
+        if (scanning || (scanFuture == null && (gatt != null || !running || trustedAddress == null))) return@safe
         val scanner = adapter?.bluetoothLeScanner
         if (scanner == null) {
             if (running || scanFuture != null) {
