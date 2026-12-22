@@ -1,6 +1,7 @@
 // The React Native module compiles the staged Hop Kotlin sources and packages their native libraries.
 buildscript {
   ext.getExtOr = { name, fallback -> rootProject.ext.has(name) ? rootProject.ext.get(name) : fallback }
+
   repositories {
     google()
     mavenCentral()
@@ -34,7 +35,10 @@ android {
     sourceCompatibility JavaVersion.VERSION_17
     targetCompatibility JavaVersion.VERSION_17
   }
-  kotlinOptions { jvmTarget = "17" }
+
+  kotlinOptions {
+    jvmTarget = "17"
+  }
 }
 
 tasks.configureEach { task ->

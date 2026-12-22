@@ -6,22 +6,27 @@ import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const pkg = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const root = resolve(pkg, '../..');
+export function stageNative(argv = process.argv.slice(2), options = {}) {
+const pkg = options.pkg ? resolve(options.pkg) : resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const root = options.root ? resolve(options.root) : resolve(pkg, '../..');
 const targets = {
   'arm64-v8a': 'aarch64-linux-android',
   'armeabi-v7a': 'armv7-linux-androideabi',
   x86: 'i686-linux-android',
   x86_64: 'x86_64-linux-android',
 };
-const argv = process.argv.slice(2);
 let platform = 'both', bundle, xcframework, jniLibs, check, release = false, sourcesOnly = false;
 for (let i = 0; i < argv.length; i++) {
   const arg = argv[i];
-  if (arg === '--platform') platform = argv[++i];
-  else if (arg === '--bundle') bundle = argv[++i];
-  else if (arg === '--xcframework') xcframework = argv[++i];
-  else if (arg === '--jni-libs') jniLibs = argv[++i];
+  const value = () => {
+    const next = argv[++i];
+    if (!next || next.startsWith('--')) throw new Error(`${arg} requires a value`);
+    return next;
+  };
+  if (arg === '--platform') platform = value();
+  else if (arg === '--bundle') bundle = value();
+  else if (arg === '--xcframework') xcframework = value();
+  else if (arg === '--jni-libs') jniLibs = value();
   else if (arg === '--sources-only') sourcesOnly = true;
   else if (arg === '--release') release = true;
   else if (arg === '--check') check = argv[i + 1] && !argv[i + 1].startsWith('--') ? resolve(argv[++i]) : pkg;
@@ -31,9 +36,10 @@ if (!['both', 'ios', 'android'].includes(platform)) throw new Error('invalid pla
 if (release && !check) throw new Error('--release requires --check');
 if (bundle && (sourcesOnly || xcframework || jniLibs)) throw new Error('--bundle cannot be combined with other source options');
 const sha = () => execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim();
+const hashBuffer = Buffer.allocUnsafe(1024 * 1024);
 function hash(path) {
   const digest = createHash('sha256');
-  const buffer = Buffer.allocUnsafe(1024 * 1024);
+  const buffer = hashBuffer;
   const fd = openSync(path, 'r');
   try {
     let bytes;
@@ -129,6 +135,31 @@ function verifySources(dir, name) {
   const actual = files(sourceRoot).map(p => relative(dir, p).split(sep).join('/'));
   if (actual.length !== expected.size || actual.some(p => !expected.has(p))) throw new Error(`${name} staged source inventory differs from HEAD`);
 }
+function verifyNativeModule(dir, name) {
+  const prefix = `sdk/react-native/${name}/`;
+  const tracked = execFileSync('git', ['ls-tree', '-r', '--name-only', 'HEAD', '--', prefix], { cwd: root, encoding: 'utf8' })
+    .trim().split('\n').filter(Boolean);
+  const expected = new Set();
+  for (const path of tracked) {
+    const staged = `${name}/${path.slice(prefix.length)}`;
+    const bytes = execFileSync('git', ['show', `HEAD:${path}`], { cwd: root });
+    const digest = createHash('sha256').update(bytes).digest('hex');
+    if (!existsSync(join(dir, staged)) || hash(join(dir, staged)) !== digest) throw new Error(`native module differs from HEAD: ${staged}`);
+    expected.add(staged);
+  }
+  const actual = [];
+  const base = join(dir, name);
+  for (const entry of readdirSync(base, { withFileTypes: true })) {
+    if (entry.isDirectory() && ['vendor', 'build', '.gradle', '.hop-maven'].includes(entry.name)) continue;
+    const path = join(base, entry.name);
+    if (entry.isSymbolicLink()) throw new Error(`symlink is not allowed: ${path}`);
+    if (entry.isDirectory()) actual.push(...files(path));
+    else if (entry.isFile()) actual.push(path);
+    else throw new Error(`unexpected file type: ${path}`);
+  }
+  const relativeFiles = actual.map(p => relative(dir, p).split(sep).join('/'));
+  if (relativeFiles.length !== expected.size || relativeFiles.some(p => !expected.has(p))) throw new Error(`${name} native module inventory differs from HEAD`);
+}
 function checkTree(dir) {
   const record = JSON.parse(readFileSync(join(dir, 'vendor.json'), 'utf8'));
   if (record.schema !== 1 || record.version !== version(dir)) throw new Error('vendor record schema or version does not match package');
@@ -137,7 +168,8 @@ function checkTree(dir) {
     if (!entry || !['tree', 'bundle', 'sources-only'].includes(entry.mode)) throw new Error(`${name} staging is missing or invalid`);
     if (entry.mode === 'sources-only') throw new Error(`${name} has sources only and cannot be packed`);
     if (process.env.npm_command === 'publish' && entry.mode !== 'bundle') throw new Error(`${name} was staged from the local tree, not a signed bundle`);
-    if (release && (entry.mode !== 'bundle' || entry.sourceSha !== sha())) throw new Error(`${name} must use a signed bundle from HEAD`);
+    const mustRelease = release || process.env.npm_command === 'publish';
+    if (mustRelease && (entry.mode !== 'bundle' || entry.sourceSha !== sha())) throw new Error(`${name} must use a signed bundle from HEAD`);
     const base = join(dir, name, 'vendor');
     const actual = files(base).map(p => relative(dir, p).split(sep).join('/')).sort();
     const expected = Object.keys(entry.files || {}).sort();
@@ -158,7 +190,10 @@ function checkTree(dir) {
       if (hash(join(dir, path)) !== entry.files[path]) throw new Error(`vendor hash differs: ${path}`);
     }
     if (entry.mode === 'bundle') verifySigned(dir, name, entry);
-    if (release) verifySources(dir, name);
+    if (mustRelease) {
+      verifySources(dir, name);
+      verifyNativeModule(dir, name);
+    }
     if (name === 'ios') {
       for (const source of ['Hop/Hop.swift', 'Hop/Runtime.swift', 'HopContract/Bearers.swift', 'HopBearerBle/BleBearer.swift', 'HopBearerLan/LanBearer.swift', 'HopBearerMeshtastic/MeshtasticBearer.swift']) requireFile(join(base, 'Sources', source));
       for (const part of ['ios-arm64', 'ios-arm64_x86_64-simulator']) {
@@ -244,3 +279,6 @@ if (check) {
     console.log(`staged ${selected.join(', ')} native ${sourcesOnly ? 'sources' : 'artifacts'}`);
   } finally { rmSync(temp, { recursive: true, force: true }); }
 }
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) stageNative();
