@@ -27,6 +27,9 @@ def check(workflow):
         assert f"tools/release/registry.py {registry} " in job
     assert set(("npm", "pypi", "rubygems", "hex", "pubdev", "crates")) <= authority.needs_of(jobs["verify"])
     assert "tools/native-artifacts.py verify-provenance" in jobs["verify"]
+    assert "sdk/go/acceptance/run.sh" in jobs["verify"]
+    assert '--bundle "$RUNNER_TEMP/native-bundle"' in jobs["verify"]
+    assert '--source-sha "$SOURCE_SHA"' in jobs["verify"]
 
 check(text)
 for original, broken in (
