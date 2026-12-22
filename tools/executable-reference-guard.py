@@ -427,6 +427,56 @@ def workflow_jobs(text):
     return jobs
 
 
+def workflow_steps(body):
+    """Split ordinary job steps, ignoring comments rather than treating them as execution."""
+    starts = list(re.finditer(r"(?m)^      - (?:name|uses|run|id):", body))
+    return [body[item.start():(starts[index + 1].start() if index + 1 < len(starts) else len(body))]
+            for index, item in enumerate(starts)]
+
+
+def executable_step(body, command, allowed_if=None):
+    """Return the unique active step executing a command, or None if it can skip or fail open."""
+    found = []
+    for index, step in enumerate(workflow_steps(body)):
+        lines = active_lines(step)
+        for line in lines:
+            code = line.strip()
+            if code.startswith("run:"):
+                code = code[4:].strip()
+            if not code.startswith(command):
+                continue
+            if len(code) > len(command) and code[len(command)] not in " \t":
+                continue
+            if any(operator in code for operator in ("||", "&&", ";", "#")):
+                continue
+            conditions = re.findall(r"(?m)^        if:\s*(.+)$", step)
+            if conditions != ([] if allowed_if is None else [allowed_if]):
+                continue
+            if re.search(r"(?m)^\s*continue-on-error:\s*(?!false\s*$)", step):
+                continue
+            found.append(index)
+    return found[0] if len(found) == 1 else None
+
+
+def active_action(body, action):
+    found = []
+    for index, step in enumerate(workflow_steps(body)):
+        if not any(re.match(rf"^\s*-\s*uses:\s*{re.escape(action)}@", line)
+                   for line in active_lines(step)):
+            continue
+        if re.search(r"(?m)^        if:", step) or re.search(r"(?m)^\s*continue-on-error:", step):
+            continue
+        found.append(index)
+    return found[0] if len(found) == 1 else None
+
+
+def success_only_job(body, eligible=True):
+    conditions = re.findall(r"(?m)^    if:\s*(.+)$", body)
+    expected = "${{ needs.authorize-ci.outputs.eligible == 'true' }}"
+    return (conditions == ([expected] if eligible else [])
+            and not re.search(r"(?m)^    continue-on-error:", body))
+
+
 def scan_release_authority(path, text, errors):
     active_text = "\n".join(active_lines(text))
     if not is_workflow(path) or not PUBLISH_RE.search(active_text) or path.name == "crates-publish.yml":
@@ -443,24 +493,36 @@ def scan_release_authority(path, text, errors):
         if len(registry_jobs) != len(publish_jobs):
             errors.append(f"{path}: registry workflow mixes helper and other publication paths")
         authorizer = jobs.get("authorize-ci", "")
-        if "tools/release/authorize-registry.py" not in authorizer or "tools/native-artifacts.py authorize-ci --source-sha" not in authorizer:
-            errors.append(f"{path}: registry workflow lacks canonical tag and CI authorization")
+        tag_step = executable_step(authorizer, "python3 tools/release/authorize-registry.py")
+        ci_step = executable_step(
+            authorizer, "python3 tools/native-artifacts.py authorize-ci --source-sha",
+            "${{ steps.tag.outputs.eligible == 'true' }}",
+        )
+        if (not success_only_job(authorizer, eligible=False) or tag_step is None or ci_step is None
+            or tag_step >= ci_step):
+            errors.append(f"{path}: registry workflow lacks active canonical tag and CI authorization")
         for name, block in registry_jobs:
             builder = jobs.get(f"build-{name}", "")
             helper = f"tools/release/registry.py {name} "
-            if name not in {"npm", "pypi", "rubygems", "hex", "pubdev", "crates"} or block.count(helper) != 1:
+            publish_step = executable_step(block, f"python3 {helper.strip()}")
+            if name not in {"npm", "pypi", "rubygems", "hex", "pubdev", "crates"} or publish_step is None:
                 errors.append(f"{path}: registry publication identity does not match its job: {name}")
             if PUBLISH_RE.search("\n".join(active_lines(block.replace(helper, "", 1)))):
                 errors.append(f"{path}: registry job {name} contains another publication path")
-            if "environment: registry" not in block or not re.search(r"needs:.*authorize-ci", block) or not re.search(rf"needs:.*build-{re.escape(name)}", block):
+            if ("environment: registry" not in block or not success_only_job(block)
+                or not re.search(r"needs:.*authorize-ci", block)
+                or not re.search(rf"needs:.*build-{re.escape(name)}", block)):
                 errors.append(f"{path}: registry job {name} lacks its authorized build or registry environment")
-            if ("actions/download-artifact@" not in block or "release-artifact.py verify" not in block
-                or block.find("actions/download-artifact@") > block.find("release-artifact.py verify")
-                or block.find("release-artifact.py verify") > block.find(helper)):
+            download_step = active_action(block, "actions/download-artifact")
+            verify_step = executable_step(block, "python3 tools/release-artifact.py verify")
+            if (download_step is None or verify_step is None or publish_step is None
+                or not download_step < verify_step < publish_step):
                 errors.append(f"{path}: registry job {name} does not verify the immutable build artifact before publication")
             if BUILD_RE.search("\n".join(active_lines(block))):
                 errors.append(f"{path}: registry job {name} also builds or tests")
-            if ("release-artifact.py create" not in builder or "actions/upload-artifact@" not in builder
+            if (executable_step(builder, "python3 tools/release-artifact.py create") is None
+                or active_action(builder, "actions/upload-artifact") is None
+                or not success_only_job(builder)
                 or "secrets." in builder or "environment:" in builder
                 or re.search(r"\b(?:id-token|attestations|packages|pages):\s*write", builder)
                 or PUBLISH_RE.search("\n".join(active_lines(builder)))):

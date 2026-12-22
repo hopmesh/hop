@@ -2,6 +2,7 @@
 set -euo pipefail
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 python3 - "$root" <<'PY'
+import hashlib
 import importlib.util
 import io
 import json
@@ -73,6 +74,82 @@ finally:
     reg.exists, reg.check_context, reg.publish_pending = old_exists, old_context, old_pending
 assert picked == ["hop-mesh-store-sqlite", "hop-mesh-store-firestore"], picked
 
+# PyPI resumes only missing files and rejects a conflicting digest.
+with tempfile.TemporaryDirectory() as temp:
+    wheel, sdist = Path(temp) / "hop_endpoint-1.2.3-py3-none-any.whl", Path(temp) / "hop_endpoint-1.2.3.tar.gz"
+    wheel.write_bytes(b"wheel")
+    sdist.write_bytes(b"source")
+    saved_request = reg.request
+    def listing(files):
+        return json.dumps({"info": {"version": version}, "urls": files}).encode()
+    wheel_record = {"filename": wheel.name, "digests": {"sha256": hashlib.sha256(b"wheel").hexdigest()}}
+    source_record = {"filename": sdist.name, "digests": {"sha256": hashlib.sha256(b"source").hexdigest()}}
+    try:
+        reg.request = lambda *args, **kwargs: None
+        assert reg.pypi_pending(version, temp) == [wheel, sdist]
+        reg.request = lambda *args, **kwargs: listing([wheel_record])
+        assert reg.pypi_pending(version, temp) == [sdist]
+        saved_context, saved_exchange, saved_invoke = reg.check_context, reg.exchange, reg.invoke
+        uploads = []
+        reg.check_context = lambda value: None
+        reg.exchange = lambda value: "synthetic-token"
+        reg.invoke = lambda command, environment=None, cwd=None: uploads.append(command)
+        try:
+            reg.publish("pypi", version, temp)
+        finally:
+            reg.check_context, reg.exchange, reg.invoke = saved_context, saved_exchange, saved_invoke
+        assert len(uploads) == 1 and str(sdist) in uploads[0] and str(wheel) not in uploads[0], uploads
+        reg.request = lambda *args, **kwargs: listing([wheel_record, source_record])
+        assert reg.pypi_pending(version, temp) == []
+        bad = {"filename": wheel.name, "digests": {"sha256": "0" * 64}}
+        reg.request = lambda *args, **kwargs: listing([bad])
+        try:
+            reg.pypi_pending(version, temp)
+        except reg.RegistryError as error:
+            assert "digest differs" in str(error)
+        else:
+            raise AssertionError("conflicting PyPI file was accepted")
+    finally:
+        reg.request = saved_request
+
+# Only an exact published Hex response succeeds; staged releases must not report success.
+with tempfile.TemporaryDirectory() as temp:
+    (Path(temp) / f"hop_endpoint-{version}.tar").write_bytes(b"fixture")
+    saved_request, saved_exchange = reg.request, reg.exchange
+    reg.exchange = lambda registry: "synthetic-token"
+    try:
+        for response in ({"status": "staged"}, {"version": "9.9.9"}):
+            reg.request = lambda *args, **kwargs: json.dumps(response).encode()
+            try:
+                reg.publish_pending("hex", version, temp, ["hex"])
+            except reg.RegistryError as error:
+                if response.get("status") == "staged":
+                    assert "staged" in str(error)
+            else:
+                raise AssertionError("unpublished Hex response was accepted")
+        reg.request = lambda *args, **kwargs: json.dumps({"version": version}).encode()
+        reg.publish_pending("hex", version, temp, ["hex"])
+    finally:
+        reg.request, reg.exchange = saved_request, saved_exchange
+
+# Waiting retries only version absence; lookup failures stop immediately.
+saved_exists, saved_sleep = reg.exists, reg.time.sleep
+attempts = []
+reg.exists = lambda *args: attempts.append(args) or len(attempts) == 2
+reg.time.sleep = lambda delay: None
+try:
+    reg.wait_visible("npm", version, attempts=3, delay=0)
+    assert len(attempts) == 2
+    reg.exists = lambda *args: (_ for _ in ()).throw(reg.RegistryError("lookup failed"))
+    try:
+        reg.wait_visible("npm", version, attempts=3, delay=0)
+    except reg.RegistryError as error:
+        assert "lookup failed" in str(error)
+    else:
+        raise AssertionError("registry lookup failure was retried or ignored")
+finally:
+    reg.exists, reg.time.sleep = saved_exists, saved_sleep
+
 # The crates exchange sends its OIDC assertion on stdin, never in argv.
 original_run = reg.subprocess.run
 original_oidc = reg.oidc
@@ -103,17 +180,42 @@ with tempfile.TemporaryDirectory() as temp:
     stub.chmod(0o755)
     os.environ.update({"PATH": temp + os.pathsep + os.environ["PATH"], "WRITE_LOG": str(Path(temp) / "writes"),
                        "GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": "hopmesh/hop", "GITHUB_EVENT_NAME": "push",
-                       "GITHUB_REF_PROTECTED": "true", "GITHUB_REF": "refs/tags/v1.2.3"})
+                       "GITHUB_REF_PROTECTED": "true", "GITHUB_REF": "refs/tags/v1.2.3",
+                       "GITHUB_SHA": "a" * 40})
     reg.urllib.request.urlopen = absent
     reg.publish("npm", version, temp, dry_run=True)
     assert not Path(os.environ["WRITE_LOG"]).exists(), "dry-run invoked npm"
+    actual_run = reg.subprocess.run
+    authorized = []
+    blocked = {"value": True}
+    def fake_authorization(command, **kwargs):
+        if command[0] == sys.executable:
+            authorized.append(command)
+            return type("Result", (), {"returncode": 1 if blocked["value"] else 0,
+                                      "stderr": b"CI failed" if blocked["value"] else b""})()
+        return actual_run(command, **kwargs)
+    reg.subprocess.run = fake_authorization
     try:
-        reg.publish("npm", version, temp)
-    except reg.RegistryError:
-        pass
-    else:
-        raise AssertionError("npm stub should fail")
-    assert "publish" in Path(os.environ["WRITE_LOG"]).read_text(), "write control did not reach npm stub"
-    assert not reg.WRITES_ALLOWED
+        try:
+            reg.publish("npm", version, temp)
+        except reg.RegistryError as error:
+            assert "reauthorization failed" in str(error)
+        else:
+            raise AssertionError("failed CI reauthorization was accepted")
+        assert not Path(os.environ["WRITE_LOG"]).exists(), "publish happened after failed reauthorization"
+        blocked["value"] = False
+        authorized.clear()
+        try:
+            reg.publish("npm", version, temp)
+        except reg.RegistryError:
+            pass
+        else:
+            raise AssertionError("npm stub should fail")
+        assert len(authorized) == 2 and authorized[0][-1] == "--dry-run"
+        assert authorized[1][-2:] == ["--source-sha", "a" * 40]
+        assert "publish" in Path(os.environ["WRITE_LOG"]).read_text(), "write control did not reach npm stub"
+        assert not reg.WRITES_ALLOWED
+    finally:
+        reg.subprocess.run = actual_run
 print("registry publication tests passed")
 PY

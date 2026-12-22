@@ -11,6 +11,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 SHA = re.compile(r"^[0-9a-f]{40}$")
 TAG = re.compile(r"^v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$")
+FIRST_RAIL_VERSION = (0, 0, 4)
 REPOSITORY = "hopmesh/hop"
 
 
@@ -47,11 +48,20 @@ def validate_event(env, event):
 def validate_environment(environment, policies):
     policy = environment.get("deployment_branch_policy") or {}
     entries = policies.get("branch_policies")
+    rules = environment.get("protection_rules", [])
     if (environment.get("name") != "registry" or not policy.get("custom_branch_policies")
         or policy.get("protected_branches") or not isinstance(entries, list)
-        or policies.get("total_count") != len(entries)
-        or not any(item.get("name") == "v*" and item.get("type") == "tag" for item in entries)):
-        raise AuthorizationError("registry environment is missing its v* tag policy")
+        or policies.get("total_count") != len(entries) or len(entries) != 1
+        or entries[0].get("name") != "v*" or entries[0].get("type") != "tag"
+        or not isinstance(rules, list)
+        or any(rule.get("type") in ("required_reviewers", "wait_timer") for rule in rules)):
+        raise AuthorizationError("registry environment must admit only v* tags without review or wait gates")
+
+
+def require_registry_ready(reader):
+    environment = reader(f"/repos/{REPOSITORY}/environments/registry")
+    policies = reader(f"/repos/{REPOSITORY}/environments/registry/deployment-branch-policies?per_page=100")
+    validate_environment(environment, policies)
 
 
 def select_native(response, sha):
@@ -74,9 +84,13 @@ def select_native(response, sha):
 def authorize(env):
     event = json.loads(Path(env["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
     tag, sha = validate_event(env, event)
-    environment = api(f"/repos/{REPOSITORY}/environments/registry")
-    policies = api(f"/repos/{REPOSITORY}/environments/registry/deployment-branch-policies?per_page=100")
-    validate_environment(environment, policies)
+    if tuple(map(int, tag[1:].split("."))) < FIRST_RAIL_VERSION:
+        print(f"{tag} predates the canonical release rail; skipping")
+        return {"eligible": "false", "source_sha": sha, "version": tag[1:]}
+    ref = api(f"/repos/{REPOSITORY}/git/ref/tags/{tag}").get("object", {})
+    if ref.get("type") != "commit" or ref.get("sha") != sha:
+        raise AuthorizationError("canonical tag no longer points directly to the event source")
+    require_registry_ready(api)
     comparison = api(f"/repos/{REPOSITORY}/compare/{sha}...main")
     if (comparison.get("status") not in ("ahead", "identical")
         or comparison.get("merge_base_commit", {}).get("sha") != sha):
@@ -88,7 +102,7 @@ def authorize(env):
         raise AuthorizationError("tag differs from workspace version")
     response = api(f"/repos/{REPOSITORY}/actions/workflows/native-artifacts.yml/runs?head_sha={sha}&branch=main&event=push&per_page=100")
     native = select_native(response, sha)
-    return {"source_sha": sha, "version": tag[1:], "native_run_id": native["id"],
+    return {"eligible": "true", "source_sha": sha, "version": tag[1:], "native_run_id": native["id"],
             "native_run_attempt": native["run_attempt"]}
 
 

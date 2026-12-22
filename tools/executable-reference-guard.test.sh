@@ -209,9 +209,18 @@ assert not errors, errors
 for label, before, after in (
     ("CI authorization", "tools/native-artifacts.py authorize-ci --source-sha", "missing-authorizer"),
     ("tag authorization", "tools/release/authorize-registry.py", "missing-tag-authorizer"),
+    ("commented CI command", 'run: python3 tools/native-artifacts.py authorize-ci --source-sha "$SOURCE_SHA"',
+     '# run: python3 tools/native-artifacts.py authorize-ci --source-sha "$SOURCE_SHA"'),
+    ("disabled authorization", "if: ${{ steps.tag.outputs.eligible == 'true' }}", "if: ${{ false }}"),
+    ("disabled tag authorizer", "      - name: Authorize canonical protected tag and native run\n",
+     "      - name: Authorize canonical protected tag and native run\n        if: ${{ false }}\n"),
+    ("publisher ignores failure", "  npm:\n    needs: [authorize-ci, build-npm]\n    if: ${{ needs.authorize-ci.outputs.eligible == 'true' }}",
+     "  npm:\n    needs: [authorize-ci, build-npm]\n    if: ${{ always() }}"),
     ("registry environment", "environment: registry", "environment: release"),
     ("build dependency", "needs: [authorize-ci, build-npm]", "needs: [authorize-ci]"),
     ("artifact verification", "tools/release-artifact.py verify", "tools/release-artifact.py missing"),
+    ("disabled artifact verification", '      - name: Verify immutable Node package\n',
+     '      - name: Verify immutable Node package\n        if: ${{ false }}\n'),
     ("extra publication path", "python3 tools/release/registry.py npm ", "npm publish something && python3 tools/release/registry.py npm "),
 ):
     changed = workflow.replace(before, after, 1)

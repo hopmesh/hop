@@ -18,6 +18,7 @@ jobs:
   authorize-ci:
     runs-on: ubuntu-latest
     outputs:
+      eligible: ${{ steps.tag.outputs.eligible }}
       version: ${{ steps.tag.outputs.version }}
       source_sha: ${{ steps.tag.outputs.source_sha }}
       native_run_id: ${{ steps.tag.outputs.native_run_id }}
@@ -34,6 +35,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 tools/release/authorize-registry.py
       - name: Authorize source CI gate
+        if: ${{ steps.tag.outputs.eligible == 'true' }}
         env:
           GH_TOKEN: ${{ github.token }}
           SOURCE_SHA: ${{ steps.tag.outputs.source_sha }}
@@ -41,6 +43,7 @@ jobs:
 
   build-npm:
     needs: authorize-ci
+    if: ${{ needs.authorize-ci.outputs.eligible == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -69,6 +72,7 @@ jobs:
 
   build-pypi:
     needs: authorize-ci
+    if: ${{ needs.authorize-ci.outputs.eligible == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -98,6 +102,7 @@ jobs:
 
   build-rubygems:
     needs: authorize-ci
+    if: ${{ needs.authorize-ci.outputs.eligible == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -126,6 +131,7 @@ jobs:
 
   build-hex:
     needs: authorize-ci
+    if: ${{ needs.authorize-ci.outputs.eligible == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -157,6 +163,7 @@ jobs:
 
   build-pubdev:
     needs: authorize-ci
+    if: ${{ needs.authorize-ci.outputs.eligible == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -191,6 +198,7 @@ jobs:
 
   build-crates:
     needs: authorize-ci
+    if: ${{ needs.authorize-ci.outputs.eligible == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -215,10 +223,13 @@ jobs:
 
   npm:
     needs: [authorize-ci, build-npm]
+    if: ${{ needs.authorize-ci.outputs.eligible == 'true' }}
     runs-on: ubuntu-latest
     environment: registry
     permissions:
       contents: read
+      actions: read
+      checks: read
       id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -244,14 +255,18 @@ jobs:
       - name: Publish Node package if absent
         env:
           VERSION: ${{ needs.authorize-ci.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
         run: python3 tools/release/registry.py npm --version "$VERSION" --directory "$RUNNER_TEMP/release"
 
   pypi:
     needs: [authorize-ci, build-pypi]
+    if: ${{ needs.authorize-ci.outputs.eligible == 'true' }}
     runs-on: macos-15
     environment: registry
     permissions:
       contents: read
+      actions: read
+      checks: read
       id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -276,14 +291,18 @@ jobs:
       - name: Publish Python package if absent
         env:
           VERSION: ${{ needs.authorize-ci.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
         run: python3 tools/release/registry.py pypi --version "$VERSION" --directory "$RUNNER_TEMP/release"
 
   rubygems:
     needs: [authorize-ci, build-rubygems]
+    if: ${{ needs.authorize-ci.outputs.eligible == 'true' }}
     runs-on: ubuntu-latest
     environment: registry
     permissions:
       contents: read
+      actions: read
+      checks: read
       id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -306,14 +325,18 @@ jobs:
       - name: Publish Ruby gem if absent
         env:
           VERSION: ${{ needs.authorize-ci.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
         run: python3 tools/release/registry.py rubygems --version "$VERSION" --directory "$RUNNER_TEMP/release"
 
   hex:
     needs: [authorize-ci, build-hex]
+    if: ${{ needs.authorize-ci.outputs.eligible == 'true' }}
     runs-on: ubuntu-latest
     environment: registry
     permissions:
       contents: read
+      actions: read
+      checks: read
       id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -333,14 +356,18 @@ jobs:
       - name: Publish Hex package if absent
         env:
           VERSION: ${{ needs.authorize-ci.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
         run: python3 tools/release/registry.py hex --version "$VERSION" --directory "$RUNNER_TEMP/release"
 
   pubdev:
     needs: [authorize-ci, build-pubdev]
+    if: ${{ needs.authorize-ci.outputs.eligible == 'true' }}
     runs-on: ubuntu-latest
     environment: registry
     permissions:
       contents: read
+      actions: read
+      checks: read
       id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -368,6 +395,7 @@ jobs:
       - name: Publish Dart package if absent
         env:
           VERSION: ${{ needs.authorize-ci.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           mkdir "$RUNNER_TEMP/dart-package"
@@ -376,10 +404,13 @@ jobs:
 
   crates:
     needs: [authorize-ci, build-crates]
+    if: ${{ needs.authorize-ci.outputs.eligible == 'true' }}
     runs-on: ubuntu-latest
     environment: registry
     permissions:
       contents: read
+      actions: read
+      checks: read
       id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -399,10 +430,12 @@ jobs:
       - name: Publish missing crates in dependency order
         env:
           VERSION: ${{ needs.authorize-ci.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
         run: python3 tools/release/registry.py crates --version "$VERSION" --directory "$RUNNER_TEMP/release"
 
   verify:
     needs: [authorize-ci, npm, pypi, rubygems, hex, pubdev, crates]
+    if: ${{ needs.authorize-ci.outputs.eligible == 'true' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -438,17 +471,14 @@ jobs:
           unzip -q "$archive" -d "$RUNNER_TEMP/dart"
           echo "$RUNNER_TEMP/dart/dart-sdk/bin" >> "$GITHUB_PATH"
           rustup toolchain install 1.97.0 --profile minimal
-      - name: Verify signed native bundle from the source run
+      - name: Verify signed native bundle from the public release
         env:
           GH_TOKEN: ${{ github.token }}
           SOURCE_SHA: ${{ needs.authorize-ci.outputs.source_sha }}
           VERSION: ${{ needs.authorize-ci.outputs.version }}
-          RUN_ID: ${{ needs.authorize-ci.outputs.native_run_id }}
-          RUN_ATTEMPT: ${{ needs.authorize-ci.outputs.native_run_attempt }}
         run: |
           set -euo pipefail
-          python3 tools/native-artifacts.py download-github --run-id "$RUN_ID" --run-attempt "$RUN_ATTEMPT" --source-sha "$SOURCE_SHA" --output "$RUNNER_TEMP/native-bundle"
-          python3 tools/native-artifacts.py verify-provenance --manifest "$RUNNER_TEMP/native-bundle/native-artifacts.json" --signature "$RUNNER_TEMP/native-bundle/native-artifacts.json.sig" --public-key tools/native-artifacts-public.pem --directory "$RUNNER_TEMP/native-bundle" --provenance-bundle "$RUNNER_TEMP/native-bundle/native-artifacts.provenance.sigstore.json" --source-sha "$SOURCE_SHA" --tag "v$VERSION" --run-id "$RUN_ID" --run-attempt "$RUN_ATTEMPT"
+          python3 tools/release/public-bundle.py --tag "v$VERSION" --source-sha "$SOURCE_SHA" --output "$RUNNER_TEMP/native-bundle"
           python3 tools/native-artifacts.py extract --manifest "$RUNNER_TEMP/native-bundle/native-artifacts.json" --signature "$RUNNER_TEMP/native-bundle/native-artifacts.json.sig" --public-key tools/native-artifacts-public.pem --directory "$RUNNER_TEMP/native-bundle" --target x86_64-unknown-linux-gnu --destination "$RUNNER_TEMP/native"
       - name: Install packages from registries
         env:

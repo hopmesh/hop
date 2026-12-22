@@ -21,6 +21,40 @@ plan = load("plan", "tools/release/plan.py")
 publish = load("publish", "tools/release/publish.py")
 components = json.loads((root / "tools/copybara/components.json").read_text())
 assert [entry["component"] for entry in plan.plan(root)] == sorted(components)
+for invalid in ("0.0.04", "00.0.4", "0.01.4"):
+    assert not publish.VERSION.fullmatch(invalid), f"tag rail accepted {invalid}"
+# Eligibility returns before mirror discovery or App issuance on old or pending sources.
+saved_lookup, saved_release = publish.lookup, publish.lookup_release
+saved_choose, saved_ready = publish.choose_source, publish.registry_ready
+events = []
+try:
+    publish.lookup = lambda *args: events.append("canonical-tag") or None
+    publish.choose_source = lambda *args: events.append("native") or None
+    publish.registry_ready = lambda *args: events.append("registry")
+    assert not publish.decide("0.0.3", "reader")
+    assert events == []
+    assert not publish.decide("0.0.4", "reader")
+    assert events == ["canonical-tag", "native"]
+    events.clear()
+    publish.choose_source = lambda *args: events.append("native") or {"id": 1}
+    assert publish.decide("0.0.4", "reader")
+    assert events == ["canonical-tag", "native", "registry"]
+    publish.lookup = lambda *args: {"object": {"sha": "a" * 40}}
+    publish.lookup_release = lambda *args: None
+    assert publish.decide("0.0.4", "reader"), "an unfinished canonical draft was skipped"
+finally:
+    publish.lookup, publish.lookup_release = saved_lookup, saved_release
+    publish.choose_source, publish.registry_ready = saved_choose, saved_ready
+
+workflow = (root / ".github/workflows/release-tags.yml").read_text()
+assert "\nconcurrency:\n" not in workflow
+decide_job = workflow.split("\n  decide:\n", 1)[1].split("\n  release:\n", 1)[0]
+release_job = workflow.split("\n  release:\n", 1)[1]
+assert "publish.py --decide" in decide_job
+assert "plan.py" not in decide_job and "create-github-app-token@" not in decide_job
+assert "needs: decide" in release_job and "needs.decide.outputs.eligible == 'true'" in release_job
+assert "    concurrency:\n" in release_job
+
 with tempfile.TemporaryDirectory() as temp:
     output = Path(temp) / "output"
     output.write_text("unchanged")
@@ -91,6 +125,40 @@ with tempfile.TemporaryDirectory() as temp:
     expected = git("mktree", input=f"040000 tree {child}\tdir\n100644 blob {blob}\tz\n".encode())
     assert publish.tree_id({"dir/child": ("100644", b"content\n"), "z": ("100644", b"content\n")}) == expected
 
+# The draft journal is unambiguous, App-owned and contains only the expected safe bundle names.
+record = {"schema": 1, "version": "0.0.4", "source_sha": "a" * 40, "native_run_id": 1,
+          "native_run_attempt": 1, "mirrors": {"hop-sdk-go": {"commit": "b" * 40, "tree": "c" * 40}},
+          "assets": {name: "0" * 64 for name in publish.expected_bundle_names()}}
+release = {"body": publish.record_body(record), "target_commitish": "a" * 40,
+           "author": {"login": "hop-component-sync[bot]"}}
+assert publish.read_record(release, "0.0.4", "hop-component-sync[bot]") == record
+bad_records = [
+    {**record, "schema": True},
+    {**record, "native_run_attempt": True},
+    {**record, "unexpected": "field"},
+    {**record, "assets": {**record["assets"], "../escape": "0" * 64}},
+]
+for bad in bad_records:
+    try:
+        publish.read_record({**release, "body": publish.record_body(bad)}, "0.0.4", "hop-component-sync[bot]")
+    except publish.ReleaseError:
+        pass
+    else:
+        raise AssertionError(f"invalid journal accepted: {bad}")
+duplicate = release["body"].replace('"schema":1', '"schema":1,"schema":1')
+try:
+    publish.read_record({**release, "body": duplicate}, "0.0.4", "hop-component-sync[bot]")
+except publish.ReleaseError:
+    pass
+else:
+    raise AssertionError("duplicate journal key was accepted")
+try:
+    publish.read_record({**release, "author": {"login": "other"}}, "0.0.4", "hop-component-sync[bot]")
+except publish.ReleaseError:
+    pass
+else:
+    raise AssertionError("foreign journal author was accepted")
+
 # A wrong ref is never replaced and an existing published tag cannot omit its asset.
 publish.lookup = lambda path, token: {"object": {"type": "commit", "sha": "a" * 40}}
 publish.lookup_release = lambda *args: None
@@ -120,7 +188,7 @@ def fake_lookup(path, token):
     return None
 def fake_mutate(path, method, body, token):
     calls.append((path, method, body))
-    return {"id": 42, "draft": True, "assets": []}
+    return {"id": 42, "draft": True, "assets": [], "target_commitish": "a" * 40}
 publish.lookup = fake_lookup
 publish.lookup_release = lambda *args: None
 publish.mutate = fake_mutate
@@ -228,3 +296,5 @@ bash "$root/tools/release/authorize-registry.test.sh"
 bash "$root/tools/release/registry.test.sh"
 bash "$root/tools/release/registry-workflow.test.sh"
 bash "$root/tools/release/verify-registries.test.sh"
+bash "$root/tools/release/public-bundle.test.sh"
+bash "$root/tools/release/publish-recovery.test.sh"

@@ -10,9 +10,15 @@ root = Path(sys.argv[1])
 spec = importlib.util.spec_from_file_location("authority", root / "tools/artifact-publication-guard.py")
 authority = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(authority)
+guard_spec = importlib.util.spec_from_file_location("execution_guard", root / "tools/executable-reference-guard.py")
+execution_guard = importlib.util.module_from_spec(guard_spec)
+guard_spec.loader.exec_module(execution_guard)
 text = (root / ".github/workflows/release.yml").read_text()
 
 def check(workflow):
+    errors = []
+    execution_guard.scan_release_authority(Path(".github/workflows/release.yml"), workflow, errors)
+    assert not errors, errors
     jobs = dict(authority.jobs(workflow))
     assert "authorize-ci" in jobs
     assert "tools/native-artifacts.py authorize-ci --source-sha" in jobs["authorize-ci"]
@@ -26,7 +32,8 @@ def check(workflow):
         assert "tools/release-artifact.py verify" in job
         assert f"tools/release/registry.py {registry} " in job
     assert set(("npm", "pypi", "rubygems", "hex", "pubdev", "crates")) <= authority.needs_of(jobs["verify"])
-    assert "tools/native-artifacts.py verify-provenance" in jobs["verify"]
+    assert "tools/release/public-bundle.py" in jobs["verify"]
+    assert "tools/native-artifacts.py download-github" not in jobs["verify"]
     commands = [line.strip() for line in jobs["verify"].splitlines()
                 if line.strip().startswith("bash sdk/go/acceptance/run.sh")]
     assert commands == [
@@ -38,6 +45,10 @@ for original, broken in (
     ("needs: [authorize-ci, build-npm]", "needs: [build-npm]"),
     ("environment: registry", "environment: release"),
     ("tools/release-artifact.py verify", "tools/release-artifact.py missing"),
+    ('run: python3 tools/native-artifacts.py authorize-ci --source-sha "$SOURCE_SHA"',
+     '# run: python3 tools/native-artifacts.py authorize-ci --source-sha "$SOURCE_SHA"'),
+    ("  npm:\n    needs: [authorize-ci, build-npm]\n    if: ${{ needs.authorize-ci.outputs.eligible == 'true' }}",
+     "  npm:\n    needs: [authorize-ci, build-npm]\n    if: ${{ always() }}"),
     ('--relay-bin "$PWD/target/debug/hop-relayd"', '--relay-bin "$PWD/target/debug/hop-relayd" --source-sha "$SOURCE_SHA"'),
     ('--relay-bin "$PWD/target/debug/hop-relayd"', '--relay-bin "$PWD/target/debug/hop-relayd" --in-tree'),
 ):

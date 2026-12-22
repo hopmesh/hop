@@ -73,7 +73,9 @@ def replacements(root, version):
         def update_package(match):
             block = match.group(0)
             name = re.search(r'(?m)^name = "([^"]+)"$', block)
-            if name and name.group(1) in LOCK_REQUIRED[filename] and not re.search(r"(?m)^source =", block):
+            local = name and (name.group(1) == "hop" or name.group(1).startswith("hop-")
+                              or name.group(1) == "hop_endpoint") and name.group(1) != "hop-fuzz"
+            if local and not re.search(r"(?m)^source =", block):
                 if name.group(1) in seen:
                     raise ValueError(f"{filename}: duplicate local package {name.group(1)}")
                 seen.add(name.group(1))

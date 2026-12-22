@@ -12,13 +12,33 @@ permissions:
   actions: read
   checks: read
 
-concurrency:
-  group: release-tags
-  cancel-in-progress: false
-
 jobs:
-  release:
+  decide:
     if: ${{ github.repository == 'hopmesh/hop' && github.ref == 'refs/heads/main' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' }}
+    runs-on: ubuntu-latest
+    outputs:
+      eligible: ${{ steps.decision.outputs.eligible }}
+      version: ${{ steps.decision.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Decide release eligibility without write credentials
+        id: decision
+        env:
+          SOURCE_TOKEN: ${{ github.token }}
+        run: |
+          version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+          python3 tools/release/publish.py --decide --version "$version"
+
+  release:
+    needs: decide
+    if: ${{ needs.decide.outputs.eligible == 'true' }}
+    concurrency:
+      group: release-tags
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     environment:
       name: component-sync
@@ -28,14 +48,11 @@ jobs:
           ref: main
           fetch-depth: 0
           persist-credentials: false
-      - name: Resolve component repositories and workspace version
+      - name: Resolve component repositories
         id: plan
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: |
-          python3 tools/release/plan.py
-          version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
+        run: python3 tools/release/plan.py
       - name: Require every component mirror
         env:
           MISSING: ${{ steps.plan.outputs.missing }}
@@ -53,9 +70,11 @@ jobs:
           owner: hopmesh
           repositories: hop,${{ steps.plan.outputs.repos }}
           permission-contents: write
+          permission-workflows: write
       - name: Verify and publish signed release
         env:
           GH_TOKEN: ${{ steps.token.outputs.token }}
           SOURCE_TOKEN: ${{ github.token }}
-          VERSION: ${{ steps.plan.outputs.version }}
+          VERSION: ${{ needs.decide.outputs.version }}
+          RELEASE_BOT: ${{ steps.token.outputs.app-slug }}[bot]
         run: python3 tools/release/publish.py --version "$VERSION"

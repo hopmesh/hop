@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Check registry versions and publish verified artifacts using workload identity."""
 import argparse
+import hashlib
 import json
 import os
 import re
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -68,6 +70,52 @@ def exists(registry, version, crate=None):
     return True
 
 
+def pypi_pending(version, directory):
+    directory = Path(directory)
+    wheels = sorted(directory.glob("*.whl"))
+    sources = sorted(directory.glob("*.tar.gz"))
+    if len(wheels) != 1 or len(sources) != 1:
+        raise RegistryError("expected one Python wheel and one source archive")
+    artifacts = wheels + sources
+    body = request(URLS["pypi"].format(version=version), missing_ok=True)
+    if body is None:
+        return artifacts
+    try:
+        value = json.loads(body)
+        if value["info"]["version"] != version or not isinstance(value["urls"], list):
+            raise ValueError("wrong version or missing files")
+        published = {}
+        for item in value["urls"]:
+            name = item["filename"]
+            digest = item["digests"]["sha256"]
+            if name in published or not re.fullmatch(r"[0-9a-f]{64}", digest):
+                raise ValueError("duplicate file or invalid digest")
+            published[name] = digest
+    except (ValueError, KeyError, TypeError) as error:
+        raise RegistryError("PyPI returned a malformed version or file record") from error
+    pending = []
+    for artifact in artifacts:
+        with artifact.open("rb") as handle:
+            digest = hashlib.file_digest(handle, "sha256").hexdigest()
+        if artifact.name not in published:
+            pending.append(artifact)
+        elif published[artifact.name] != digest:
+            raise RegistryError(f"PyPI digest differs for {artifact.name}")
+    return pending
+
+
+def wait_visible(registry, version, attempts=12, delay=5):
+    for attempt in range(attempts):
+        visible = all(exists("crates", version, name) for name in CRATES) if registry == "crates" else exists(registry, version)
+        if visible:
+            print(f"{registry}: exact version {version} is visible")
+            return
+        if attempt + 1 < attempts:
+            print(f"{registry}: version {version} is not indexed yet", file=sys.stderr)
+            time.sleep(delay)
+    raise RegistryError(f"{registry}: exact version {version} is not visible after {attempts} checks")
+
+
 def oidc(audience):
     url = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL", "")
     token = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "")
@@ -119,10 +167,23 @@ def exchange(registry):
 
 
 def check_context(version):
+    if tuple(map(int, version.split("."))) < (0, 0, 4):
+        raise RegistryError("version predates the canonical release rail")
     if (os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("GITHUB_REPOSITORY") != "hopmesh/hop"
         or os.environ.get("GITHUB_EVENT_NAME") != "push" or os.environ.get("GITHUB_REF_PROTECTED") != "true"
         or os.environ.get("GITHUB_REF") != f"refs/tags/v{version}"):
         raise RegistryError("publication requires a protected canonical release tag")
+    source = os.environ.get("GITHUB_SHA", "")
+    if not re.fullmatch(r"[0-9a-f]{40}", source):
+        raise RegistryError("release source SHA is invalid")
+    root = Path(__file__).resolve().parents[2]
+    for command in (
+        [sys.executable, str(root / "tools/release/authorize-registry.py"), "--dry-run"],
+        [sys.executable, str(root / "tools/native-artifacts.py"), "authorize-ci", "--source-sha", source],
+    ):
+        result = subprocess.run(command, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+        if result.returncode:
+            raise RegistryError(f"release source reauthorization failed: {result.stderr.decode('utf-8', 'replace').strip()}")
 
 
 def invoke(command, environment=None, cwd=None):
@@ -133,13 +194,17 @@ def invoke(command, environment=None, cwd=None):
 
 
 def publish(registry, version, directory, dry_run=False):
-    pending = [name for name in CRATES if not exists("crates", version, name)] if registry == "crates" else (
-        [] if exists(registry, version) else [registry])
+    if registry == "crates":
+        pending = [name for name in CRATES if not exists("crates", version, name)]
+    elif registry == "pypi":
+        pending = pypi_pending(version, directory)
+    else:
+        pending = [] if exists(registry, version) else [registry]
     if not pending:
         print(f"{registry}: {version} is already published")
         return
     if dry_run:
-        print(f"{registry}: would publish {version} ({', '.join(pending)})")
+        print(f"{registry}: would publish {version} ({', '.join(str(item) for item in pending)})")
         return
     check_context(version)
     global WRITES_ALLOWED
@@ -158,18 +223,25 @@ def publish_pending(registry, version, directory, pending):
     elif registry == "pypi":
         env["TWINE_USERNAME"] = "__token__"
         env["TWINE_PASSWORD"] = exchange("pypi")
-        artifacts = sorted(directory.glob("*.whl")) + sorted(directory.glob("*.tar.gz"))
-        if len(artifacts) != 2:
-            raise RegistryError("expected one Python wheel and one source archive")
-        invoke(["python3", "-m", "twine", "upload", *map(str, artifacts)], env)
+        invoke(["python3", "-m", "twine", "upload", *map(str, pending)], env)
     elif registry == "rubygems":
         env["GEM_HOST_API_KEY"] = exchange("rubygems")
         invoke(["gem", "push", str(directory / f"hop-endpoint-{version}.gem")], env)
     elif registry == "hex":
         token = exchange("hex")
         archive = directory / f"hop_endpoint-{version}.tar"
-        request("https://hex.pm/api/packages/hop_endpoint/releases?replace=false", data=archive.read_bytes(),
-                headers={"Authorization": "Bearer " + token, "Content-Type": "application/octet-stream"})
+        body = request("https://hex.pm/api/packages/hop_endpoint/releases?replace=false", data=archive.read_bytes(),
+                       headers={"Authorization": "Bearer " + token, "Content-Type": "application/octet-stream"})
+        try:
+            response = json.loads(body)
+        except (ValueError, TypeError) as error:
+            raise RegistryError("Hex returned a malformed publication response") from error
+        if not isinstance(response, dict):
+            raise RegistryError("Hex returned a malformed publication response")
+        if response.get("status") == "staged":
+            raise RegistryError("Hex staged the release for approval; it is not published")
+        if response.get("version") != version:
+            raise RegistryError("Hex did not confirm publication of the exact version")
     elif registry == "pubdev":
         invoke(["dart", "pub", "get"], env, cwd=directory)
         env["PUB_TOKEN"] = oidc("https://pub.dev")
@@ -190,10 +262,14 @@ def main():
     parser.add_argument("--version", required=True)
     parser.add_argument("--directory", required=True)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--wait", action="store_true", help="wait for the exact version to appear")
     args = parser.parse_args()
     if not VERSION.fullmatch(args.version):
         parser.error("version must be a bare X.Y.Z")
-    publish(args.registry, args.version, args.directory, args.dry_run)
+    if args.wait:
+        wait_visible(args.registry, args.version)
+    else:
+        publish(args.registry, args.version, args.directory, args.dry_run)
 
 
 if __name__ == "__main__":

@@ -118,9 +118,10 @@ It creates the mirror releases and tags, then publishes the canonical Hop releas
 Apple receives a tag-only child commit with its binary URL and checksum updated; the
 `apple-pin-guard.py` checks that manifest and asset before publication.
 
-Registry jobs use the verified artifact from the successful native workflow run because the tag event
-can arrive before the draft GitHub release becomes public. Native artifacts are retained for 90 days,
-which is the window for rerunning a failed registry job against that run.
+Registry publishers that need native files use the verified artifact from the successful native
+workflow run because the tag event can arrive before the draft GitHub release becomes public. The
+final consumer check waits for that public release and verifies its signed assets. Native workflow
+artifacts are retained for 90 days, which bounds recovery when a journal has not yet sealed its bundle.
 
 The mirror-side release and `sync-back.yml` workflows are retired. Contributions from mirrors
 use the canonical sync workflow's import dispatch path. Mirror branch protection must still

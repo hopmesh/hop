@@ -106,11 +106,13 @@ release/                    plan.py resolves every configured component version.
                             writing them. publish.py verifies canonical CI and the signed native bundle,
                             matches mirror trees, and publishes the mirrors before the canonical tag.
                             authorize-registry.py binds a protected version tag to main and a native run.
-                            registry.py checks version existence and publishes verified registry artifacts
-                            using workload identity; verify-registries.sh installs published packages.
+                            registry.py checks version and file existence, reauthorizes, and publishes
+                            verified artifacts using workload identity. public-bundle.py verifies the
+                            published canonical bundle; verify-registries.sh installs and loads packages.
                             Self-tests: release/release.test.sh, release/set-version.test.sh,
                             release/authorize-registry.test.sh, release/registry.test.sh,
-                            release/registry-workflow.test.sh, and release/verify-registries.test.sh.
+                            release/registry-workflow.test.sh, release/public-bundle.test.sh,
+                            release/publish-recovery.test.sh, and release/verify-registries.test.sh.
 release/check-mirror-secrets.py is the legacy mirror release audit; mirror-side release workflows
                             are retired and it is not used by the canonical release rail.
                             Self-test: release/check-mirror-secrets.test.sh.
