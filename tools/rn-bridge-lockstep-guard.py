@@ -50,6 +50,19 @@ def read(root, relative):
     return path.read_text(encoding="utf-8")
 
 
+def without_comments(text):
+    """Remove line and block comments without treating markers in string literals as comments."""
+    pattern = re.compile(r'''("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|//[^\n]*|/\*[\s\S]*?\*/)''')
+
+    def replace(match):
+        value = match.group(0)
+        if value.startswith("//") or value.startswith("/*"):
+            return re.sub(r"[^\n]", " ", value)
+        return value
+
+    return pattern.sub(replace, text)
+
+
 def contract_methods(text):
     """Method names declared on the HopNativeModule interface."""
     match = re.search(r"HopNativeModule\s*\{(.*?)\n\}", text, re.S)
@@ -125,16 +138,16 @@ def bearer_names(text, path):
 
 def check(root):
     root = Path(root)
-    contract = contract_methods(read(root, NATIVE_TS))
-    swift_text = read(root, SWIFT)
-    kotlin_text = read(root, KOTLIN)
+    contract = contract_methods(without_comments(read(root, NATIVE_TS)))
+    swift_text = without_comments(read(root, SWIFT))
+    kotlin_text = without_comments(read(root, KOTLIN))
     swift = swift_selectors(swift_text)
-    objc = objc_selectors(read(root, OBJC))
+    objc = objc_selectors(without_comments(read(root, OBJC)))
     kotlin = kotlin_methods(kotlin_text)
 
     problems = []
     expected = ["ble", "lan", "relay", "lora"]
-    for path, text in ((TYPES_TS, read(root, TYPES_TS)), (SWIFT, swift_text), (KOTLIN, kotlin_text)):
+    for path, text in ((TYPES_TS, without_comments(read(root, TYPES_TS))), (SWIFT, swift_text), (KOTLIN, kotlin_text)):
         names = bearer_names(text, path)
         if names != expected:
             problems.append(f"{path}: HOP_BEARERS mismatch: {names} != {expected}")

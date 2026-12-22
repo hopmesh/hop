@@ -51,6 +51,7 @@ export ANDROID_SDK_ROOT="$ANDROID_HOME"
 export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$(sed -n 's/^[[:space:]]*ndkVersion[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' apps/react-native/HopDemo/android/build.gradle)"
 bash tools/build-aar.sh
 node sdk/react-native/scripts/stage-native.mjs --platform android
+(cd sdk/react-native && npm ci)
 cd apps/react-native/HopDemo
 npm ci
 export JAVA_HOME=/opt/homebrew/opt/openjdk@17

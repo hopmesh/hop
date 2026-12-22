@@ -75,7 +75,7 @@ type Received = {
 type Peer = {
   address: string;
   label: string;
-  transport: 'ble' | 'lan' | 'relay' | 'unknown';
+  transport: 'ble' | 'lan' | 'relay' | 'lora' | 'unknown';
   kind: 'loopback' | 'relay';
 };
 

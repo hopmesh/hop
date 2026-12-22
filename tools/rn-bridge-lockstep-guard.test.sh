@@ -144,4 +144,40 @@ PY
 run_case missing-lora fail "HOP_BEARERS mismatch" "$work"
 echo "rn bridge lockstep missing-lora fixture rejected"
 
+work="$(sandbox inline-comment)"
+python3 - "$work/$objc" <<'PY'
+import sys
+p = sys.argv[1]
+t = open(p).read()
+old = 'RCT_EXTERN_METHOD(loraRadios:'
+assert old in t
+open(p, "w").write(t.replace(old, 'RCT_EXTERN_METHOD(/* ) */ loraRadios:', 1))
+PY
+run_case inline-comment pass "" "$work"
+echo "rn bridge lockstep inline-comment fixture passed"
+
+work="$(sandbox commented-lora)"
+python3 - "$work/$kotlin" <<'PY'
+import sys
+p = sys.argv[1]
+t = open(p).read()
+old = 'listOf("ble", "lan", "relay", "lora")'
+assert old in t
+open(p, "w").write(t.replace(old, 'listOf("ble", "lan", "relay" /*, "lora" */)', 1))
+PY
+run_case commented-lora fail "HOP_BEARERS mismatch" "$work"
+echo "rn bridge lockstep commented-lora fixture rejected"
+
+work="$(sandbox commented-constructor)"
+python3 - "$work/$swift" <<'PY'
+import sys
+p = sys.argv[1]
+t = open(p).read()
+old = 'self.lora = MeshtasticBearer(myId: transportId)'
+assert old in t
+open(p, "w").write(t.replace(old, '// ' + old, 1))
+PY
+run_case commented-constructor fail "MeshtasticBearer is not constructed" "$work"
+echo "rn bridge lockstep commented-constructor fixture rejected"
+
 echo "rn bridge lockstep guard tests passed"

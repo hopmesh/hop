@@ -11,13 +11,16 @@ private func proofLog(_ message: String) {
     print("\(stamp()) RNMAC \(message)")
 }
 
+private var cleanupHome: String?
 private func fail(_ message: String) -> Never {
+    if let home = cleanupHome { try? FileManager.default.removeItem(atPath: home) }
     proofLog("fatal \(message)")
     exit(2)
 }
 
 setvbuf(stdout, nil, _IONBF, 0)
 let scratchHome = NSTemporaryDirectory() + "rn-mac-peer-home-\(UUID().uuidString)"
+cleanupHome = scratchHome
 do {
     try FileManager.default.createDirectory(atPath: scratchHome, withIntermediateDirectories: true)
 } catch {
@@ -125,6 +128,7 @@ Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { timer in
         isolated =
             states["BT"] == false && states["P2P"] == false
             && states["LAN"] == false && states["LoRa"] == true
+            && active.allSatisfy { $0.key == "LoRa" || $0.value == 0 }
     } else {
         isolated =
             states["BT"] == false && states["P2P"] == false && states["LoRa"] == false

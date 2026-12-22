@@ -24,12 +24,13 @@ function log(message) {
 }
 
 async function startProof() {
+  let node;
   try {
     const bearer = global.__RN_PROOF_BEARER__;
     if (!['ble', 'lan', 'lora'].includes(bearer)) {
       throw new Error(`invalid injected bearer ${String(bearer)}`);
     }
-    const node = await Hop.open({dbPath: DB_PATH, appSecret: APP_SECRET});
+    node = await Hop.open({dbPath: DB_PATH, appSecret: APP_SECRET});
     if (node == null) {
       throw new Error(`could not open ${DB_PATH}`);
     }
@@ -48,6 +49,7 @@ async function startProof() {
       const bonded = radios.filter(radio => radio.bonded);
       if (bonded.length !== 1) {
         log(`lora-radios ${JSON.stringify(radios)}`);
+        await node.close();
         return;
       }
       await node.setLoraRadio(bonded[0].id);
@@ -71,6 +73,9 @@ async function startProof() {
     };
     setTimeout(reportSnapshot, 2000);
   } catch (error) {
+    if (node != null) {
+      try { await node.close(); } catch (closeError) { log(`close-error error=${String(closeError)}`); }
+    }
     displayLine = `fatal ${String(error)}`;
     log(`fatal error=${String(error)}`);
   }
