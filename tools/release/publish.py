@@ -7,6 +7,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import tarfile
 import tempfile
 import zipfile
@@ -33,6 +34,14 @@ WRITES_ALLOWED = False
 
 
 class ReleaseError(RuntimeError):
+    pass
+
+
+class NativeRunFailure(ReleaseError):
+    pass
+
+
+class NativeRunUnavailable(ReleaseError):
     pass
 
 
@@ -106,9 +115,9 @@ def choose_source(version, source, token):
             print(f"native artifacts for {candidate['head_sha']} are still in progress; waiting for completion")
             return None
         if candidate.get("conclusion") != "success":
-            raise ReleaseError(f"newest canonical native artifact run concluded {candidate.get('conclusion')}")
+            raise NativeRunFailure(f"newest canonical native artifact run concluded {candidate.get('conclusion')}")
         return candidate
-    raise ReleaseError("no canonical native artifact run declares the requested version")
+    raise NativeRunUnavailable("no canonical native artifact run declares the requested version")
 
 
 def object_id(kind, data):
@@ -250,6 +259,7 @@ def decide(version, token):
     if tuple(map(int, version.split("."))) < FIRST_RAIL_VERSION:
         print(f"v{version} predates the canonical release rail; skipping")
         return []
+    versions = pending_versions(version, token)
     tag = "v" + version
     ref = lookup(f"/repos/{REPOSITORY}/git/ref/tags/{tag}", token)
     current = True
@@ -259,10 +269,15 @@ def decide(version, token):
             print(f"{REPOSITORY}: {tag} is already public")
             current = False
     else:
-        if choose_source(version, None, token) is None:
-            return []
-        registry_ready(token)
-    versions = pending_versions(version, token)
+        try:
+            current = choose_source(version, None, token) is not None
+        except (NativeRunFailure, NativeRunUnavailable) as error:
+            if not versions:
+                raise
+            print(f"current version v{version} deferred: {error}", file=sys.stderr)
+            current = False
+        if current:
+            registry_ready(token)
     if current:
         versions.append(version)
     return versions
@@ -534,6 +549,16 @@ def sync_journal_assets(release, record, bundle, token, bot):
     return current
 
 
+def validate_apple_target(commit, target, token):
+    if not isinstance(commit, str) or not SHA.fullmatch(commit):
+        raise ReleaseError("Apple release target SHA is invalid")
+    stamped = github(f"/repos/hopmesh/hop-sdk-apple/git/commits/{commit}", token)
+    if ([parent.get("sha") for parent in stamped.get("parents", [])] != [target["commit"]]
+        or stamped.get("tree", {}).get("sha") != target["tree"]):
+        raise ReleaseError("Apple release target is not the recorded stamped export")
+    return commit
+
+
 def verify_recorded_mirrors(record, source, apple_text, token):
     helper = export_helper()
     components = helper.load_components(source / "tools/copybara/components.json")
@@ -562,10 +587,7 @@ def verify_recorded_mirrors(record, source, apple_text, token):
         if not isinstance(tagged, str) or not SHA.fullmatch(tagged):
             raise ReleaseError(f"{component}: existing tag SHA is invalid")
         if component == "hop-sdk-apple":
-            tagged_commit = github(f"/repos/hopmesh/{component}/git/commits/{tagged}", token)
-            if ([parent.get("sha") for parent in tagged_commit.get("parents", [])] != [target["commit"]]
-                or tagged_commit.get("tree", {}).get("sha") != target["tree"]):
-                raise ReleaseError("existing Apple tag is not the recorded stamped export")
+            validate_apple_target(tagged, target, token)
         elif tagged != target["commit"]:
             raise ReleaseError(f"{component}: existing tag differs from recorded target")
 
@@ -794,9 +816,21 @@ def execute_publication(version, token, app_token, bot, directory):
         assets = go_assets if component == "hop-sdk-go" else []
         if component == "hop-sdk-apple":
             apple_ref = lookup(f"/repos/hopmesh/{component}/git/ref/tags/{tag}", app_token)
-            commit = apple_ref["object"]["sha"] if apple_ref is not None else apple_commit(
-                commit, apple_text, version, app_token
-            )
+            if apple_ref is not None:
+                obj = apple_ref.get("object", {})
+                if obj.get("type") != "commit":
+                    raise ReleaseError("Apple tag is not a direct commit")
+                commit = obj.get("sha")
+            else:
+                apple_release = lookup_release(f"hopmesh/{component}", tag, app_token)
+                if apple_release is not None:
+                    if (apple_release.get("draft") is not True
+                        or apple_release.get("author", {}).get("login") != bot):
+                        raise ReleaseError("Apple release is not an App-owned unpublished release")
+                    commit = apple_release.get("target_commitish")
+                else:
+                    commit = apple_commit(commit, apple_text, version, app_token)
+            commit = validate_apple_target(commit, target, app_token)
             assets = [bundle / "libhop.xcframework.zip"]
         publish_release(f"hopmesh/{component}", tag, commit, assets, app_token, bot=bot)
     current = lookup_release(REPOSITORY, tag, app_token)
@@ -830,10 +864,10 @@ def main():
             handle.write(f"eligible={'true' if versions else 'false'}\nversions={' '.join(versions)}\n")
         return
     if not args.dry_run:
-        require_release_event()
         if tuple(map(int, args.version.split("."))) < FIRST_RAIL_VERSION:
             print(f"v{args.version} predates the canonical release rail; skipping")
             return
+        require_release_event()
         if args.source:
             raise ReleaseError("--source is permitted only for a dry run")
         if not app_token or not token:
