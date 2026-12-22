@@ -18,6 +18,7 @@ CRATES = ("hop-mesh-core", "hop-mesh-store-sqlite", "hop-mesh-store-firestore")
 WRITES_ALLOWED = False
 URLS = {
     "npm": "https://registry.npmjs.org/@hop-mesh%2Fendpoint/{version}",
+    "npm-react-native": "https://registry.npmjs.org/@hop-mesh%2Freact-native/{version}",
     "pypi": "https://pypi.org/pypi/hop-endpoint/{version}/json",
     "rubygems": "https://rubygems.org/api/v2/rubygems/hop-endpoint/versions/{version}.json",
     "hex": "https://hex.pm/api/packages/hop_endpoint/releases/{version}",
@@ -218,8 +219,9 @@ def publish(registry, version, directory, dry_run=False):
 def publish_pending(registry, version, directory, pending):
     directory = Path(directory).resolve()
     env = os.environ.copy()
-    if registry == "npm":
-        invoke(["npm", "publish", str(directory / f"hop-mesh-endpoint-{version}.tgz"), "--access", "public", "--provenance"], env)
+    if registry in ("npm", "npm-react-native"):
+        package = "endpoint" if registry == "npm" else "react-native"
+        invoke(["npm", "publish", str(directory / f"hop-mesh-{package}-{version}.tgz"), "--access", "public", "--provenance"], env)
     elif registry == "pypi":
         env["TWINE_USERNAME"] = "__token__"
         env["TWINE_PASSWORD"] = exchange("pypi")

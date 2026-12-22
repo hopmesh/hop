@@ -5,7 +5,7 @@ version="${1:-}"
 [ -n "$version" ] || { echo 'usage: verify-registries.sh VERSION [--dry-run]' >&2; exit 2; }
 [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || { echo 'invalid version' >&2; exit 2; }
 if [ "${2:-}" = --dry-run ] && [ "$#" -eq 2 ]; then
-  echo "would install npm, PyPI, RubyGems, Hex, pub.dev and crates.io packages at $version"
+  echo "would install npm, React Native, PyPI, RubyGems, Hex, pub.dev, crates.io and Crystal packages at $version"
   exit 0
 fi
 [ "$#" -eq 1 ] || { echo 'usage: verify-registries.sh VERSION [--dry-run]' >&2; exit 2; }
@@ -23,6 +23,14 @@ mkdir "$tmp/node"
 npm install --prefix "$tmp/node" "@hop-mesh/endpoint@$version"
 (cd "$tmp/node" && node --input-type=module -e 'import {HopEndpoint} from "@hop-mesh/endpoint"; if (!HopEndpoint) throw Error("missing endpoint")')
 echo 'PASS npm'
+
+wait_registry npm-react-native
+mkdir "$tmp/react-native"
+(cd "$tmp/react-native" && npm pack "@hop-mesh/react-native@$version" --silent)
+node "$root/sdk/react-native/scripts/stage-native.mjs" --check-archive "$tmp/react-native/hop-mesh-react-native-$version.tgz"
+python3 -m tarfile -e "$tmp/react-native/hop-mesh-react-native-$version.tgz" "$tmp/react-native"
+node "$root/sdk/react-native/scripts/stage-native.mjs" --check "$tmp/react-native/package" --release
+echo 'PASS React Native'
 
 wait_registry pypi
 python3 -m pip install --target "$tmp/python" "hop-endpoint==$version"
@@ -83,3 +91,21 @@ fn main() {
 EOF
 (cd "$tmp/crates" && cargo run --quiet)
 echo 'PASS crates.io'
+
+mkdir -p "$tmp/crystal/src"
+cat > "$tmp/crystal/shard.yml" <<EOF
+name: verify_hop
+version: 0.0.0
+dependencies:
+  hop-endpoint:
+    github: hopmesh/hop-sdk-crystal
+    version: $version
+EOF
+cat > "$tmp/crystal/src/main.cr" <<'EOF'
+require "hop"
+endpoint = Hop::Endpoint.new
+raise "missing endpoint address" if endpoint.address.empty?
+puts endpoint.address
+EOF
+(cd "$tmp/crystal" && shards install && CRYSTAL_LIBRARY_PATH="$HOP_LIBDIR${CRYSTAL_LIBRARY_PATH:+:$CRYSTAL_LIBRARY_PATH}" crystal run src/main.cr)
+echo 'PASS Crystal'

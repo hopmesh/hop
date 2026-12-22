@@ -39,6 +39,18 @@ for crate in reg.CRATES:
     assert reg.exists("crates", version, crate)
 reg.publish("npm", version, "/unused", dry_run=True)
 assert all(method == "GET" for method, _ in calls)
+assert any("@hop-mesh%2Freact-native/1.2.3" in url for _, url in calls)
+
+original_invoke = reg.invoke
+published = []
+reg.invoke = lambda command, environment=None, cwd=None: published.append(command)
+try:
+    reg.publish_pending("npm", version, "/release", ["npm"])
+    reg.publish_pending("npm-react-native", version, "/release", ["npm-react-native"])
+finally:
+    reg.invoke = original_invoke
+assert published[0] == ["npm", "publish", "/release/hop-mesh-endpoint-1.2.3.tgz", "--access", "public", "--provenance"]
+assert published[1] == ["npm", "publish", "/release/hop-mesh-react-native-1.2.3.tgz", "--access", "public", "--provenance"]
 
 def absent(req, timeout):
     raise urllib.error.HTTPError(req.full_url, 404, "not found", {}, io.BytesIO())

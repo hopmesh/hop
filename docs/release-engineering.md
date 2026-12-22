@@ -123,6 +123,11 @@ workflow run because the tag event can arrive before the draft GitHub release be
 final consumer check waits for that public release and verifies its signed assets. Native workflow
 artifacts are retained for 90 days, which bounds recovery when a journal has not yet sealed its bundle.
 
+The React Native npm package is packed once from that verified bundle. The registry job publishes
+the verified archive, and the consumer check validates the archive fetched from npm. The package
+name and npm trusted publisher must exist before the first OIDC publication. The same consumer
+check installs the Crystal mirror at the release version and links it to the verified native library.
+
 Never merge a version bump while the previous version has a mirror tag without a canonical tag and
 verified registries. An interrupted cut before its first mirror tag can leave a private canonical
 release and uploaded assets behind; automatic discovery does not resume it after a later version
