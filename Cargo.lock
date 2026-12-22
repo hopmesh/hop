@@ -713,7 +713,7 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
 name = "hop"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "bs58",
  "hop-core",
@@ -727,7 +727,7 @@ dependencies = [
 
 [[package]]
 name = "hop-core"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "blake3",
  "bs58",
@@ -750,7 +750,7 @@ dependencies = [
 
 [[package]]
 name = "hop-endpoint"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "base64 0.23.1",
  "bs58",
@@ -764,7 +764,7 @@ dependencies = [
 
 [[package]]
 name = "hop-endpoint-core"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "blake3",
  "hop-core",
@@ -775,11 +775,11 @@ dependencies = [
 
 [[package]]
 name = "hop-example-origin"
-version = "0.0.3"
+version = "0.0.4"
 
 [[package]]
 name = "hop-gateway"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "bs58",
  "hop-core",
@@ -790,7 +790,7 @@ dependencies = [
 
 [[package]]
 name = "hop-relayd"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "blake3",
  "bs58",
@@ -803,14 +803,14 @@ dependencies = [
 
 [[package]]
 name = "hop-sim"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "hop-core",
 ]
 
 [[package]]
 name = "hop-store-firestore"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "base64 0.23.1",
  "blake3",
@@ -823,7 +823,7 @@ dependencies = [
 
 [[package]]
 name = "hop-store-sqlite"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "hop-core",
  "libc",
@@ -833,7 +833,7 @@ dependencies = [
 
 [[package]]
 name = "hop-telemetryd"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "base64 0.23.1",
  "bs58",
@@ -849,7 +849,7 @@ dependencies = [
 
 [[package]]
 name = "hop-wasm"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "getrandom 0.2.17",
  "hop-core",
