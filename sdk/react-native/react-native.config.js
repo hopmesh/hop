@@ -9,7 +9,7 @@ module.exports = {
       },
       android: {
         sourceDir: "./android",
-        packageImportPath: "import sh.hop.reactnative.HopMeshPackage;",
+        packageImportPath: "import sh.hopme.reactnative.HopMeshPackage;",
         packageInstance: "new HopMeshPackage()",
       },
     },

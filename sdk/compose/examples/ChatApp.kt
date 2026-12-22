@@ -4,7 +4,7 @@
 //
 // This file is illustrative and not part of the compiled library.
 
-package sh.hop.compose.examples
+package sh.hopme.compose.examples
 
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
@@ -14,11 +14,11 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import sh.hop.compose.HopAddress
-import sh.hop.compose.HopConversationList
-import sh.hop.compose.HopConversationScreen
-import sh.hop.compose.HopEngine
-import sh.hop.compose.rememberHopClient
+import sh.hopme.compose.HopAddress
+import sh.hopme.compose.HopConversationList
+import sh.hopme.compose.HopConversationScreen
+import sh.hopme.compose.HopEngine
+import sh.hopme.compose.rememberHopClient
 
 @Composable
 fun ChatApp(engine: HopEngine) {

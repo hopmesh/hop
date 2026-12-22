@@ -61,11 +61,11 @@ The whole spine is proven end to end, **four languages against one generated hea
 |---|---|---|
 | C ABI | `core/hop/src/cabi.rs` → `sdk/hop.h` | `core/hop/examples/smoke.c`: real §39 send→deliver+ACK, base58, **hops:// round-trip** |
 | Swift SDK | `sdk/apple` (`Hop`) | `HopSmoke` (wrapper) + `RuntimeSmoke` (HopRuntime + a Bearer drive the node) |
-| Kotlin SDK | `sdk/android` (`sh.hop`, JNA) | `Smoke.kt`: §39 send→deliver+ACK + base58 on the JVM |
+| Kotlin SDK | `sdk/android` (`sh.hopme`, JNA) | `Smoke.kt`: §39 send→deliver+ACK + base58 on the JVM |
 | ESP32 client | `apps/esp32/hop-sensor` | pure-C full client POSTs weather to a `hops://` service, reads the ack |
 | Bearers (Apple) | `bearers/apple/HopBearer{Ble,Lan,Relay}` | each an independent SwiftPM package, `swift build` clean (Multipeer / Wi-Fi P2P stays in-driver, not a package) |
 | Driver (Apple) | `drivers/apple/HopDriver` | thin glue composing SDK + the three bearer packages + the in-driver Multipeer transport; whole stack `swift build`s together |
-| Bearers (Android) | `bearers/android/bearer-{ble,lan,relay}` | each an independent Gradle module on `sh.hop`; all `compileDebugKotlin` clean (AGP 8.5/Kotlin 1.9/gradle 8.9) |
+| Bearers (Android) | `bearers/android/bearer-{ble,lan,relay}` | each an independent Gradle module on `sh.hopme`; all `compileDebugKotlin` clean (AGP 8.5/Kotlin 1.9/gradle 8.9) |
 | Driver (Android) | `drivers/android/hop-driver` | thin glue composing the node + the three bearer packages; `compileDebugKotlin` clean |
 | Tree | `core/` `services/` `examples/` `sdk/` `bearers/` `drivers/` | north-star layout (`git mv` done), Cargo + Dockerfiles + Cloud Build updated, all green |
 
@@ -94,8 +94,8 @@ Both shipping apps now drive the node via UniFFI **through the new isolated bear
   `swift build` of HopDriver + hopmac + relaymac is clean; the app consumes it unchanged. The SDK was
   split into `HopContract` (libhop-free bearer kit) + `Hop` (libhop node) to enable this.
 - **Android**, `apps/android/HopDemo` consumes `bearers/android/bearer-{ble,lan,relay}` +
-  `:hop-sdk` (`sh.hop`) instead of the ble-lab modules; `:app` + `:hop-driver` `compileDebugKotlin`
-  clean. (No double-core: JNA loads libhop.so lazily and the app never makes a `sh.hop.HopNode`.)
+  `:hop-sdk` (`sh.hopme`) instead of the ble-lab modules; `:app` + `:hop-driver` `compileDebugKotlin`
+  clean. (No double-core: JNA loads libhop.so lazily and the app never makes a `sh.hopme.HopNode`.)
 
 Bounded-cutover cleanup is DONE (see `hopmesh/internal/docs/audits/index.html` F-40): the dormant legacy
 `!useSharedBearers` paths and the redundant iOS facade beacon monitor were deleted, and both apps

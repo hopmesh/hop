@@ -28,7 +28,7 @@ PKG = "sdk/react-native"
 NATIVE_TS = f"{PKG}/src/native.ts"
 SWIFT = f"{PKG}/ios/HopMesh.swift"
 OBJC = f"{PKG}/ios/HopMesh.m"
-KOTLIN = f"{PKG}/android/src/main/java/sh/hop/reactnative/HopMeshModule.kt"
+KOTLIN = f"{PKG}/android/src/main/java/sh/hopme/reactnative/HopMeshModule.kt"
 
 # addListener/removeListeners are the RCTEventEmitter event-subscription pair. On iOS they are
 # INHERITED from RCTEventEmitter, so declaring them in Swift or ObjC would override the base class;

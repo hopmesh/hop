@@ -1,8 +1,8 @@
 package sh.hopme.bearers.ble
 
-import sh.hop.TAG
-import sh.hop.appInBackground
-import sh.hop.toHex
+import sh.hopme.TAG
+import sh.hopme.appInBackground
+import sh.hopme.toHex
 import android.util.Log
 import java.io.IOException
 import java.io.InputStream

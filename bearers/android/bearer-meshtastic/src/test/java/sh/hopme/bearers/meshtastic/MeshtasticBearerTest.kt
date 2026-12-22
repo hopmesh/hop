@@ -8,8 +8,8 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
-import sh.hop.HopRole
-import sh.hop.LinkSink
+import sh.hopme.HopRole
+import sh.hopme.LinkSink
 
 // Drives the full MeshtasticBearer state machine against a fake radio: connect handshake, discovery via
 // HELLO, reassembly of inbound DATA, outbound fragmentation, keepalive PING/PONG, and the dead-link reap.

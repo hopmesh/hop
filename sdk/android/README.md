@@ -44,7 +44,7 @@ This source tree does not assert that a public Maven coordinate or GitHub releas
 ```kotlin
 // build.gradle.kts
 dependencies {
-    implementation("sh.hop:hop:0.0.1")
+    implementation("sh.hopme:hop:0.0.1")
 }
 ```
 
@@ -53,9 +53,9 @@ dependencies {
 `HopNode` is `AutoCloseable` (it owns the native handle), so drive it inside `use { }`:
 
 ```kotlin
-import sh.hop.HopNode
-import sh.hop.HopRole
-import sh.hop.HopAddress
+import sh.hopme.HopNode
+import sh.hopme.HopRole
+import sh.hopme.HopAddress
 
 // A device-local identity with storage encrypted at rest (SQLCipher, keyed from the Android Keystore).
 HopNode.openKeyed(dbPath, keystoreKey)!!.use { node ->

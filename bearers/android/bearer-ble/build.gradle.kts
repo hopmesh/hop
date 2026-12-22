@@ -5,7 +5,7 @@ plugins {
     id("org.jetbrains.kotlin.android")
     jacoco
 }
-// bearer-ble - an INDEPENDENT Android bearer library depending only on the Kotlin SDK (sh.hop).
+// bearer-ble - an INDEPENDENT Android bearer library depending only on the Kotlin SDK (sh.hopme).
 android {
     namespace = "sh.hopme.bearers.ble"
     compileSdk = 37 // aligned across both builds; core-ktx 1.19.0 requires >= 37 from every consumer

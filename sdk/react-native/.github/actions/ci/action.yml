@@ -8,7 +8,7 @@
 #
 # The JS layer is unit-tested against a FAKE native module, and this action only ran tsc plus that
 # suite. So nothing ever RESOLVED a native coordinate, and two dependencies rotted in plain sight:
-#   * `implementation "sh.hop:hop:0.0.2"` against Maven Central, where the sh.hop group does not exist
+#   * `implementation "sh.hopme:hop:0.0.2"` against Maven Central, where the sh.hopme group does not exist
 #     at all, and where 0.0.2 was stale anyway because sdk/android declares 0.0.5.
 #   * `implementation "com.facebook.react:react-native:+"`, a coordinate that stops at 0.71.0-rc.0;
 #     modern React Native publishes com.facebook.react:react-android.
@@ -107,7 +107,7 @@ runs:
           fail "hopSdkVersion is $declared but sdk/android declares $source_of_truth"
 
         # 4. The React floor must actually exist on Maven Central. A 404 here is the same class of
-        #    defect as sh.hop:hop, caught before anyone builds an app against it.
+        #    defect as sh.hopme:hop, caught before anyone builds an app against it.
         #
         #    A HEAD request, deliberately. Nothing is downloaded, so there is no artifact to checksum,
         #    and this must not look like one: tools/executable-reference-guard.py rightly demands
@@ -134,4 +134,4 @@ runs:
         grep -q 'configurations.matching.*kotlinCompilerClasspath' "$gradle_file" || \
           fail "kotlinCompilerClasspath pin is missing from $gradle_file"
 
-        echo "native coordinates OK: react-android floor ${floor} resolves, sh.hop:hop ${declared} matches sdk/android, bearers ${bearer_declared} match bearers/android"
+        echo "native coordinates OK: react-android floor ${floor} resolves, sh.hopme:hop ${declared} matches sdk/android, bearers ${bearer_declared} match bearers/android"

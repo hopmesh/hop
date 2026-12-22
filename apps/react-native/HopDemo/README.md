@@ -103,7 +103,7 @@ export PATH="$HOME/.cargo/bin:$PATH"   # rustup's cargo, not Homebrew's, which h
 ```
 
 Build and publish the Android SDK AAR to a local Maven repository first, because this app consumes
-`sh.hop:hop` as a real Maven artifact so the JNA dependency arrives with it:
+`sh.hopme:hop` as a real Maven artifact so the JNA dependency arrives with it:
 
 ```sh
 # from the repo root
@@ -157,5 +157,5 @@ alone on an emulator would be worse than no test at all.
   gone. The `kotlinVersion` in `android/build.gradle` matches the real compiler because third-party
   RN libraries read it to pick their `kotlin-stdlib`.
 - The app declares the local Maven repository itself, not only in the SDK module. Gradle resolves
-  transitive dependencies against the consumer's repository list, so without this `sh.hop:hop` is not
+  transitive dependencies against the consumer's repository list, so without this `sh.hopme:hop` is not
   found even when the module declares it.

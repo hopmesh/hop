@@ -1,6 +1,6 @@
 package sh.hopme.bearers.ble
 
-import sh.hop.toHex
+import sh.hopme.toHex
 
 // DialState - the Central's per-target dial bookkeeping + gating, lifted out of Central (BleBearer.kt)
 // into a pure, Android-free object so the historically defect-prone dial-slot / backoff / suppression

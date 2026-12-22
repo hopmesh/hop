@@ -36,7 +36,7 @@ and its own dedup; the core never sees a socket, and you pull in only the pipes 
 
 ## Install
 
-The bearers aren't published. Nothing under `sh.hop.bearers` is on Maven Central, so there is no
+The bearers aren't published. Nothing under `sh.hopme.bearers` is on Maven Central, so there is no
 coordinate to depend on: they're consumed as sibling Gradle modules inside the Hop monorepo, one module
 per transport, and you include only the ones you want (`minSdk` 29, the floor for L2CAP CoC). The `../`
 depth below is from `apps/android/HopDemo`, adjust for wherever yours sits:
@@ -64,9 +64,8 @@ dependencies {
 Every bearer declares `implementation(project(":hop-sdk"))`, the in-tree shim that compiles
 `sdk/android`'s shared source; that is what carries the `Bearer` / `LinkSink` / `HopRole` contract and
 the registry, which is why the snippet above maps it alongside the transports. The publishing convention
-in `bearers/android/build.gradle.kts` still names `sh.hop.bearers`, a subgroup of the SDK's own verified
-`sh.hop` namespace, for the day these do ship. Kotlin package names are unrelated to Maven coordinates
-and stay `sh.hopme.bearers.*`.
+in `bearers/android/build.gradle.kts` names `sh.hopme.bearers` for the day these do ship.
+Kotlin bearer packages also use `sh.hopme.bearers.*`.
 
 ## Usage
 
@@ -74,8 +73,8 @@ Register the bearers you want with a `BearerManager` (one `LinkId` space across 
 it a sink. That's the whole seam:
 
 ```kotlin
-import sh.hop.BearerManager
-import sh.hop.LinkSink
+import sh.hopme.BearerManager
+import sh.hopme.LinkSink
 import sh.hopme.bearers.ble.BleBearer
 import sh.hopme.bearers.lan.LanBearer
 import sh.hopme.bearers.relay.RelayBearer

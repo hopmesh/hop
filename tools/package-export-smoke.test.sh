@@ -758,10 +758,10 @@ with tempfile.TemporaryDirectory(prefix="hop-package-export-test-") as temporary
     # post-condition: after this, the fixture really does exclude the published subgroups.
     narrowed = re.sub(
         r"includeGroup(?:ByRegex)?\s+\"[^\"]*\"",
-        'includeGroup "sh.hop"',
+        'includeGroup "sh.hopme"',
         demo_gradle.read_text(),
     )
-    assert 'includeGroup "sh.hop"' in narrowed and "includeGroupByRegex" not in narrowed, (
+    assert 'includeGroup "sh.hopme"' in narrowed and "includeGroupByRegex" not in narrowed, (
         "broken-consumer fixture failed to produce an exact parent group filter; the repository "
         "block in apps/react-native/HopDemo/android/build.gradle no longer matches"
     )
@@ -952,7 +952,7 @@ with tempfile.TemporaryDirectory(prefix="hop-package-export-test-") as temporary
     shutil.copytree(root / "bearers/android", android_bad_coord / "bearers/android")
     shutil.copy2(root / "Cargo.toml", android_bad_coord / "Cargo.toml")
     dev_script = (android_bad_coord / "sdk/android/build-aar-dev.sh")
-    dev_script.write_text(dev_script.read_text().replace("sh.hop.bearers", "sh.hop.bearerz"))
+    dev_script.write_text(dev_script.read_text().replace("sh.hopme.bearers", "sh.hopme.bearerz"))
     rejected(lambda: exports.validate_android_surface(android_bad_coord), "android coordinate drift in build-aar-dev.sh")
 
     # 7. Crystal surface fail-closed checks
@@ -1015,14 +1015,14 @@ with tempfile.TemporaryDirectory(prefix="hop-package-export-test-") as temporary
     # 11. Consumer-side Gradle filter fail-closed checks
     consumer_bad_tree = temporary / "consumer-bad-tree"
     (consumer_bad_tree / "app").mkdir(parents=True)
-    (consumer_bad_tree / "app/build.gradle").write_text('repositories { maven { content { includeGroup "sh.hop" } } }')
+    (consumer_bad_tree / "app/build.gradle").write_text('repositories { maven { content { includeGroup "sh.hopme" } } }')
     rejected(
         lambda: exports.validate_gradle_consumers(consumer_bad_tree),
         "consumer exact match silently excluding subgroups",
     )
     (consumer_bad_tree / "app/build.gradle").write_text('repositories { maven { content { includeGroupByRegex "sh\\\\.hop(?:\\\\..*)?" } } }')
     exports.validate_gradle_consumers(consumer_bad_tree)
-    (consumer_bad_tree / "app/build.gradle").write_text('repositories { maven { content { includeGroup "sh.hop"; includeGroup "sh.hop.bearers" } } }')
+    (consumer_bad_tree / "app/build.gradle").write_text('repositories { maven { content { includeGroup "sh.hopme"; includeGroup "sh.hopme.bearers" } } }')
     exports.validate_gradle_consumers(consumer_bad_tree)
 
 # --- RETIRED WITH THE RUST CRATE MIRRORS (2026-08) ---------------------------------------------

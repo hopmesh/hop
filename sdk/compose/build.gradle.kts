@@ -14,7 +14,7 @@ plugins {
     `maven-publish`
 }
 
-group = "sh.hop"
+group = "sh.hopme"
 version = "0.0.1"
 
 kotlin {
@@ -60,7 +60,7 @@ kotlin {
 }
 
 android {
-    namespace = "sh.hop.compose"
+    namespace = "sh.hopme.compose"
     compileSdk = 36
     defaultConfig { minSdk = 24 }
     compileOptions {

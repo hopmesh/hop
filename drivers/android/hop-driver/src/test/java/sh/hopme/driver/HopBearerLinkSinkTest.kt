@@ -8,13 +8,13 @@ import org.junit.Test
  *  synthetic events so node.connected/received/disconnected + the per-link counters are exercised. */
 class HopBearerLinkSinkTest : DriverTestBase() {
 
-    private fun sink(): sh.hop.LinkSink =
-        HopBearer::class.java.getDeclaredField("bearerSink").apply { isAccessible = true }.get(bearer) as sh.hop.LinkSink
+    private fun sink(): sh.hopme.LinkSink =
+        HopBearer::class.java.getDeclaredField("bearerSink").apply { isAccessible = true }.get(bearer) as sh.hopme.LinkSink
 
     @Test fun linkUpBytesDownDriveTheNode() {
         val s = sink()
         val link = 1_000_000L
-        s.linkUp(link, sh.hop.HopRole.DIALER, ByteArray(16) { 1 })
+        s.linkUp(link, sh.hopme.HopRole.DIALER, ByteArray(16) { 1 })
         settle()
         assertTrue("node saw the connection", fake.connectedLinks.contains(link.toULong()))
 
@@ -29,14 +29,14 @@ class HopBearerLinkSinkTest : DriverTestBase() {
 
     @Test fun acceptorRoleIsNotADialer() {
         val s = sink()
-        s.linkUp(1_000_042L, sh.hop.HopRole.ACCEPTOR, ByteArray(16) { 2 })
+        s.linkUp(1_000_042L, sh.hopme.HopRole.ACCEPTOR, ByteArray(16) { 2 })
         settle()
         assertTrue(fake.connectedLinks.contains(1_000_042uL))
     }
 
 
-    private class DummyBearer(override val transportName: String = "Dummy") : sh.hop.Bearer {
-        override var sink: sh.hop.LinkSink? = null
+    private class DummyBearer(override val transportName: String = "Dummy") : sh.hopme.Bearer {
+        override var sink: sh.hopme.LinkSink? = null
         val closedLinks = mutableListOf<Long>()
         val authenticatedLinks = mutableListOf<Long>()
         override fun start() {}
@@ -55,8 +55,8 @@ class HopBearerLinkSinkTest : DriverTestBase() {
         val bob = ByteArray(32) { 0x42 }
 
         // Establish unauthenticated links on dummy bearer
-        dummy.sink?.linkUp(101L, sh.hop.HopRole.ACCEPTOR, alice)
-        dummy.sink?.linkUp(102L, sh.hop.HopRole.ACCEPTOR, bob)
+        dummy.sink?.linkUp(101L, sh.hopme.HopRole.ACCEPTOR, alice)
+        dummy.sink?.linkUp(102L, sh.hopme.HopRole.ACCEPTOR, bob)
         settle()
 
         // Simulate Noise XX completion for link 101 (global link 1_000_000):
@@ -85,7 +85,7 @@ class HopBearerLinkSinkTest : DriverTestBase() {
         val relayPeer = ByteArray(32) { 0x77 }
 
         // Establish relay link as dialer
-        relay.sink?.linkUp(201L, sh.hop.HopRole.DIALER, relayPeer)
+        relay.sink?.linkUp(201L, sh.hopme.HopRole.DIALER, relayPeer)
         settle()
 
         // Simulate Noise XX completion on relay link (global link 1_000_000):

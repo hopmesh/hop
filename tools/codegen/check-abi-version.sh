@@ -119,7 +119,7 @@ SITES=(
   "header-src|core/hop/include/hop.h|contract"
   "header-sdk|sdk/hop.h|contract"
   "swift|sdk/apple/Sources/Hop/Hop.swift|wrapper|sdk/apple/Sources"
-  "kotlin|sdk/android/src/main/kotlin/sh/hop/Hop.kt|wrapper|sdk/android/src/main"
+  "kotlin|sdk/android/src/main/kotlin/sh/hopme/Hop.kt|wrapper|sdk/android/src/main"
   "embedded|sdk/embedded/src/Hop.h|wrapper|sdk/embedded/src"
   "go|sdk/go/hop.go|wrapper|sdk/go"
   "node|sdk/node/lib/ffi.mjs|wrapper|sdk/node/lib"

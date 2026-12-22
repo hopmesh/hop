@@ -2,7 +2,7 @@
 # Build the Hop Android native libs (.so per ABI) + Kotlin bindings from hop-ffi.
 #
 # Output (gitignored): apps/android/HopDemo/generated/ (override with HOP_ANDROID_OUT)
-#   - jniLibs/<abi>/libhop.so      (the C ABI / sh.hop SDK AND UniFFI, the crate is now `hop`)
+#   - jniLibs/<abi>/libhop.so      (the C ABI / sh.hopme SDK AND UniFFI, the crate is now `hop`)
 #   - kotlin/uniffi/hop/hop.kt     (the UniFFI Kotlin bindings, namespace uniffi.hop)
 #
 # Prerequisites (one-time):
@@ -46,7 +46,7 @@ fi
 echo "▸ building libhop.so for each ABI"
 cargo ndk -t arm64-v8a -t x86_64 -t x86 -t armeabi-v7a -o "$OUT/jniLibs" \
   build -p "$CRATE" --release --locked "${FEAT[@]}"
-# ONE libhop.so per ABI now serves both the C ABI (sh.hop loads "hop") and UniFFI (component "hop").
+# ONE libhop.so per ABI now serves both the C ABI (sh.hopme loads "hop") and UniFFI (component "hop").
 
 echo "▸ generating Kotlin bindings"
 cargo build -p "$CRATE" --locked   # host lib for bindgen metadata

@@ -6,7 +6,7 @@ plugins {
     jacoco
 }
 // bearer-meshtastic - the Meshtastic/LoRa transport as a fully INDEPENDENT Android library depending only
-// on the Kotlin SDK (sh.hop). The Android mirror of bearers/apple/HopBearerMeshtastic.
+// on the Kotlin SDK (sh.hopme). The Android mirror of bearers/apple/HopBearerMeshtastic.
 android {
     namespace = "sh.hopme.bearers.meshtastic"
     compileSdk = 37 // aligned across both builds; core-ktx 1.19.0 requires >= 37 from every consumer
