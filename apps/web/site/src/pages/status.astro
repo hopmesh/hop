@@ -1,0 +1,167 @@
+---
+import Base from '../layouts/Base.astro';
+import notes from '../data/status-notes.js';
+
+// Notes are rendered at build time, so their times are in UTC and say so.
+const noteTime = (at) => new Date(at).toLocaleString('en-US', {
+  timeZone: 'UTC', month: 'short', day: 'numeric', year: 'numeric',
+  hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZoneName: 'short',
+});
+---
+<Base
+  title="Relay status, Hop"
+  description="This page checks the relay from your browser when you open it. It does not show whether a message was delivered."
+  path="/status"
+>
+  <section class="hero">
+    <div class="wrap" id="relay" data-state="checking">
+      {/* The protocol diagrams' own vocabulary: this browser, a link, the relay. Each state draws the
+          link and the far end differently, so the drawing reads without colour. The sentence carries
+          the meaning, so the drawing is hidden from assistive technology. */}
+      <svg class="link" viewBox="9 0 255 44" width="255" height="44" aria-hidden="true" data-live hidden>
+        <circle class="node" cx="22" cy="22" r="12" /><circle class="core" cx="22" cy="22" r="4" />
+
+        <g class="when" data-for="checking">
+          <line class="edge seek" x1="42" y1="22" x2="222" y2="22" />
+          <circle class="node" cx="242" cy="22" r="12" />
+        </g>
+        <g class="when good" data-for="answering">
+          <line class="edge" x1="42" y1="22" x2="216" y2="22" />
+          <circle class="ring" cx="242" cy="22" r="19" />
+          <circle class="node" cx="242" cy="22" r="12" /><circle class="core" cx="242" cy="22" r="5" />
+        </g>
+        <g class="when" data-for="not_ready">
+          <line class="edge" x1="42" y1="22" x2="222" y2="22" />
+          <circle class="node" cx="242" cy="22" r="12" />
+          <line class="edge" x1="238.5" y1="17.5" x2="238.5" y2="26.5" />
+          <line class="edge" x1="245.5" y1="17.5" x2="245.5" y2="26.5" />
+        </g>
+        <g class="when" data-for="not_relay">
+          <line class="edge" x1="42" y1="22" x2="222" y2="22" />
+          <rect class="node" x="230" y="10" width="24" height="24" rx="5" />
+        </g>
+        <g class="when" data-for="unreachable">
+          <line class="edge" x1="42" y1="22" x2="112" y2="22" />
+          <line class="edge" x1="126" y1="16" x2="138" y2="28" /><line class="edge" x1="138" y1="16" x2="126" y2="28" />
+          <circle class="node faint" cx="242" cy="22" r="12" />
+        </g>
+        <g class="when" data-for="old">
+          <line class="edge faint" x1="42" y1="22" x2="222" y2="22" />
+          <circle class="node" cx="242" cy="22" r="12" />
+          <polyline class="edge" points="242,15 242,22 247,25" />
+        </g>
+      </svg>
+
+      <noscript><h1>This check needs JavaScript.</h1></noscript>
+      <div role="status" data-live hidden><h1 id="relay-line"></h1></div>
+
+      <p class="lede">This page checks the relay from your browser when you open it. It does not show
+         whether a message was delivered.</p>
+
+      <div class="again" data-live hidden>
+        <button class="btn btn-ghost" type="button" id="relay-again">Check again</button>
+        <p id="relay-time"></p>
+      </div>
+    </div>
+  </section>
+
+  {notes.length > 0 && (
+    <section class="band notes">
+      <div class="wrap">
+        <h2>Incident notes</h2>
+        <ul>
+          {notes.map((note) => (
+            <li><time class="mono" datetime={note.at}>{noteTime(note.at)}</time><p>{note.text}</p></li>
+          ))}
+        </ul>
+      </div>
+    </section>
+  )}
+</Base>
+
+<style>
+  /* A full sentence, not a headline: the h2 step of the type scale, on a longer measure. */
+  .hero h1 { font-size: clamp(26px, 3.6vw, 40px); line-height: 1.2; max-width: 24ch; text-wrap: balance; }
+  .hero .lede { max-width: 52ch; }
+
+  .link { height: auto; margin-bottom: 30px; color: var(--ink-dim); }
+  .link[hidden] { display: none; } /* the site's svg rule would show it without scripts */
+  .link .node, .link .ring, .link .edge { fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+  .link .core { fill: currentColor; }
+  .link .faint { stroke-dasharray: 1 6; }
+  .link .seek { stroke-dasharray: 6 8; animation: seek 1s linear infinite; }
+  .link .good { color: var(--accent-2); }
+  .link .when { display: none; }
+  [data-state="checking"] .when[data-for="checking"],
+  [data-state="answering"] .when[data-for="answering"],
+  [data-state="not_ready"] .when[data-for="not_ready"],
+  [data-state="not_relay"] .when[data-for="not_relay"],
+  [data-state="unreachable"] .when[data-for="unreachable"],
+  [data-state="old"] .when[data-for="old"] { display: inline; }
+  @keyframes seek { to { stroke-dashoffset: -14; } }
+  @media (prefers-reduced-motion: reduce) { .link .seek { animation: none; } }
+
+  .again:not([hidden]) { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 18px; margin-top: 32px; }
+  .again p { font-size: 14.5px; }
+
+  .notes { padding-top: 24px; }
+  .notes h2 { font-size: 22px; }
+  .notes ul { list-style: none; margin-top: 16px; max-width: 72ch; }
+  .notes li { padding: 16px 0; border-top: 1px solid var(--line); }
+  .notes time { font-size: 13px; color: var(--ink-dim); }
+  .notes li p { margin-top: 4px; font-size: 15px; color: var(--ink); }
+</style>
+
+<script>
+  import {
+    DEFAULT_HEALTH_URL, OLD_AFTER_MS, checkRelay, formatTime, shownState, stateText,
+  } from '../lib/relay-status.js';
+
+  const root = document.getElementById('relay');
+  const line = document.getElementById('relay-line');
+  const time = document.getElementById('relay-time');
+  const again = document.getElementById('relay-again');
+
+  const env = {
+    url: import.meta.env.PUBLIC_RELAY_HEALTH_URL || DEFAULT_HEALTH_URL,
+    fetch: (url, init) => fetch(url, init),
+    now: () => Date.now(),
+    setTimeout: (fn, ms) => setTimeout(fn, ms),
+    clearTimeout: (id) => clearTimeout(id),
+  };
+
+  let result = null;
+  let oldTimer;
+
+  function render() {
+    const now = env.now();
+    const state = shownState(result, now);
+    const at = result ? formatTime(result.at, now) : '';
+    const text = stateText(state, at);
+    root.dataset.state = state;
+    // Writing the same text again would make a screen reader repeat it.
+    if (line.textContent !== text) line.textContent = text;
+    // Two of the sentences already carry the time.
+    time.textContent = at && !text.includes(at) ? `Checked at ${at}` : '';
+    again.setAttribute('aria-disabled', String(!result));
+  }
+
+  async function check() {
+    clearTimeout(oldTimer);
+    result = null;
+    render();
+    result = await checkRelay(env);
+    render();
+    // Redraws only: a result ages on screen, but nothing asks the relay again without a click.
+    oldTimer = setTimeout(render, OLD_AFTER_MS + 1000);
+  }
+
+  // aria-disabled keeps keyboard focus on the button while a check runs.
+  again.addEventListener('click', () => { if (result) check(); });
+  // Timers stop while a device sleeps, so look at the age again when the page comes back.
+  document.addEventListener('visibilitychange', render);
+  window.addEventListener('pageshow', render);
+
+  for (const el of root.querySelectorAll('[data-live]')) el.removeAttribute('hidden');
+  check();
+</script>
