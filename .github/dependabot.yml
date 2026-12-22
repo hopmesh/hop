@@ -85,33 +85,52 @@ updates:
       - dependency-name: "jvm"
       - dependency-name: "org.jetbrains.kotlin*"
 
-  # Android bearer modules (Gradle).
+  # Android bearer modules (Gradle). The Kotlin plugins share one compiler, so they are bumped
+  # in one pull request: a single plugin bumped alone fails the build.
   - package-ecosystem: gradle
     directory: "/bearers/android"
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    groups:
+      kotlin:
+        patterns:
+          - "org.jetbrains.kotlin*"
 
-  # Android demo app (Gradle).
+  # Android demo app (Gradle). Kotlin plugins are grouped for the same reason as above.
   - package-ecosystem: gradle
     directory: "/apps/android/HopDemo"
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    groups:
+      kotlin:
+        patterns:
+          - "org.jetbrains.kotlin*"
 
-  # Compose Multiplatform SDK (Gradle).
+  # Compose Multiplatform SDK (Gradle). Kotlin plugins are grouped for the same reason as above.
+  # Dependabot names the `kotlin("multiplatform")` plugin "multiplatform".
   - package-ecosystem: gradle
     directory: "/sdk/compose"
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    groups:
+      kotlin:
+        patterns:
+          - "org.jetbrains.kotlin*"
+          - "multiplatform"
 
-  # Android BLE Lab app (Gradle).
+  # Android BLE Lab app (Gradle). Kotlin plugins are grouped for the same reason as above.
   - package-ecosystem: gradle
     directory: "/apps/ble-lab/android"
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    groups:
+      kotlin:
+        patterns:
+          - "org.jetbrains.kotlin*"
 
   # Go endpoint SDK (Go modules).
   - package-ecosystem: gomod
