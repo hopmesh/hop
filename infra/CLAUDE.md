@@ -20,9 +20,12 @@ builds accountd and console. A platform commit cannot deploy until a reviewed ho
 
 A green `CI` run on a push to `main` triggers `.github/workflows/runtime-deploy.yml`. The workflow
 checks out the exact green commit, builds public images before private source enters the workspace,
-then builds commercial images. All image inputs are immutable Artifact Registry digests. The runtime
-apply records both `hop-source-sha` and `hop-private-source-sha` on every Cloud Run service and reads
-them back before reporting success.
+then builds commercial images. All image inputs are immutable Artifact Registry digests. Deploys run
+one at a time, and a green commit can deploy after `main` has moved on. Manual runs still require the
+tip of `main`. An apply that would move a live service to an older commit is refused; a service with
+unverifiable provenance can be replaced only by the tip. The runtime apply records both
+`hop-source-sha` and `hop-private-source-sha` on every Cloud Run service and reads them back before
+reporting success.
 
 The relay fleet remains OFF. `RELAYS_ENABLED` stays false until the alerting, status, region, and spend
 preconditions in `docs/runbooks/relay-enable-disable.md` are met and the owner flips the repository

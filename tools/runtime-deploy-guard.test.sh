@@ -66,7 +66,7 @@ expect("public build requires no-cache", "docker build --no-cache --pull", "dock
 expect("private build requires accountd", 'accountd="$(build_push hop-accountd services/hop-accountd/Dockerfile /tmp/accountd-push.log)"', 'accountd="$(build_push missing services/missing/Dockerfile /tmp/accountd-push.log)"')
 expect("plan policy rejects delete", 'allowed = {(), ("no-op",), ("read",), ("create",), ("update",)}', 'allowed = {(), ("no-op",), ("read",), ("create",), ("update",), ("delete",)}')
 expect("apply consumes saved plan", "tofu apply -input=false -auto-approve -no-color tfplan", "tofu apply -input=false -auto-approve -no-color")
-expect("readback requires private source label", 'labels.get("hop-private-source-sha")', 'labels.get("other-label")')
+expect("readback requires private source label", 'labels.get("hop-private-source-sha")', 'labels.get("other-label")', last=True)
 expect("public workflow rejects self-hosted", "runs-on: ubuntu-latest", "runs-on: [self-hosted, macOS]", first=True)
 expect("pull request target prohibited", "pull_request:", "pull_request_target:")
 
@@ -76,12 +76,201 @@ expect("private checkout uses minted App token", "token: ${{ steps.private-sourc
 expect("private build output remains withheld", 'docker push "$tagged" >"$log" 2>&1', 'docker push "$tagged" | tee "$log"')
 expect("price version lookup uses gcloud", "gcloud secrets versions list hop-billing-price-ids", "curl https://secretmanager.googleapis.com")
 
-expect("runtime apply refuses superseded main immediately", 'test "$tip" = "$DEPLOY_SHA"', 'test "$tip" != ""', last=True)
+expect("canonical ancestry required", 'git merge-base --is-ancestor "$DEPLOY_SHA" "$tip"', 'true', first=True)
+expect("canonical ancestry cannot ignore failure", 'not on canonical main"; exit 1; }', 'not on canonical main"; exit 1; } || true')
+expect("canonical step cannot skip", "      - name: Verify exact canonical source\n", "      - name: Verify exact canonical source\n        if: false\n")
+expect("canonical manual tip required", 'test "$tip" = "$DEPLOY_SHA" || { echo "::error::manual deploy superseded by $tip"; exit 1; }', 'true', first=True)
+expect("order manual tip required", 'test "$tip" = "$DEPLOY_SHA" || { echo "::error::manual deploy superseded by $tip"; exit 1; }', 'true', last=True)
+expect("order tip argument required", 'python3 - "$DEPLOY_SHA" "$tip" "$RUNNER_TEMP/live-runtime-commits.json"', 'python3 - "$DEPLOY_SHA" "$RUNNER_TEMP/live-runtime-commits.json"')
+expect("unreachable regions refused", 'if not isinstance(unreachable, list) or unreachable:', 'if False:')
+expect("managed service identities agree", 'required = {"hop-example", "hop-accountd", "hop-console"}', 'required = {"hop-example", "hop-accountd", "different"}', last=True)
+expect("canonical fetch required", 'git fetch --no-tags --quiet origin refs/heads/main', 'true', first=True)
+expect("live reader must occur once", "      - name: Read live runtime commits\n", "      - name: Read live runtime commits\n        run: true\n      - name: Read live runtime commits\n")
+expect("order check must occur once", "      - name: Refuse an out-of-order apply\n", "      - name: Refuse an out-of-order apply\n        run: true\n      - name: Refuse an out-of-order apply\n")
+expect("live reader requires apply condition", "      - name: Read live runtime commits\n        if: env.DEPLOY_OPERATION == 'apply'\n", "      - name: Read live runtime commits\n")
+expect("live reader cannot tolerate failure", "      - name: Read live runtime commits\n", "      - name: Read live runtime commits\n        continue-on-error: true\n")
+expect("order check cannot tolerate failure", "      - name: Refuse an out-of-order apply\n", "      - name: Refuse an out-of-order apply\n        continue-on-error: true\n")
+expect("order check must use public checkout", "      - name: Refuse an out-of-order apply\n        if: env.DEPLOY_OPERATION == 'apply'\n        working-directory: public\n", "      - name: Refuse an out-of-order apply\n        if: env.DEPLOY_OPERATION == 'apply'\n        working-directory: .\n")
+expect("order check requires strict shell", "      - name: Refuse an out-of-order apply\n        if: env.DEPLOY_OPERATION == 'apply'\n        working-directory: public\n        env:\n          EVENT_NAME: ${{ github.event_name }}\n        run: |\n          set -euo pipefail", "      - name: Refuse an out-of-order apply\n        if: env.DEPLOY_OPERATION == 'apply'\n        working-directory: public\n        env:\n          EVENT_NAME: ${{ github.event_name }}\n        run: |\n          true")
+expect("live reader requires authentication", "      - name: Read live runtime commits\n        if: env.DEPLOY_OPERATION == 'apply'\n        env:\n          ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}\n", "      - name: Read live runtime commits\n        if: env.DEPLOY_OPERATION == 'apply'\n")
+expect("live reader requires urllib request", "urllib.request.Request(", "make_request(", first=True)
+expect("live reader spans all regions", "locations/-/services", "locations/us-central1/services", first=True)
+expect("live reader rejects curl", 'import json, os, re, urllib.parse, urllib.request', 'import json, os, re, urllib.parse, urllib.request\n          # curl forbidden')
+expect("order check rejects gcloud", "          import json, re, subprocess, sys\n", "          import json, re, subprocess, sys\n          # gcloud forbidden\n")
+expect("runtime order immediately precedes apply", "      - id: apply\n", "      - name: Inserted step\n        run: true\n\n      - id: apply\n")
+order_start = source.index("      - name: Refuse an out-of-order apply\n")
+apply_start = source.index("      - id: apply\n", order_start)
+apply_end = source.index("      - name: Report plan-only result\n", apply_start)
+expect("order check cannot run after apply", source[order_start:apply_end],
+       source[apply_start:apply_end] + source[order_start:apply_start])
+expect("order check requires apply condition", "      - name: Refuse an out-of-order apply\n        if: env.DEPLOY_OPERATION == 'apply'\n", "      - name: Refuse an out-of-order apply\n")
+expect("live service pagination required", 'page = data.get("nextPageToken")', 'page = None')
+expect("descendant refusal cannot be warning", '::error::deploy superseded:', '::warning::deploy superseded:')
 expect("private staging output remains withheld", 'private-stage.log" 2>&1', 'private-stage.log"')
-expect("runtime readback spans every region", "locations/-/services", "locations/us-central1/services")
+expect("runtime readback spans every region", "locations/-/services", "locations/us-central1/services", last=True)
 expect("switch exemptions reject replacement", 'actions == ("delete",) and address in deletes', 'address in deletes')
 expect("switch must match the plan", 'data.get("variables", {}).get("relays_enabled", {}).get("value") is not (target == "true")', 'False')
 expect("alert address is forwarded", '"alert_email": "ALERT_EMAIL"', '"alert_email": ""')
+
+# Execute the actual shell steps against a clone and a bare local origin.
+workflow = guard.load(root / ".github/workflows/runtime-deploy.yml")
+deploy_steps = guard.steps(workflow["jobs"]["deploy"])
+canonical_run = guard.named(deploy_steps, "Verify exact canonical source")["run"]
+order_run = guard.named(deploy_steps, "Refuse an out-of-order apply")["run"]
+with tempfile.TemporaryDirectory(prefix="runtime-order-") as directory:
+    directory = pathlib.Path(directory)
+    bare, author, repo = (directory / name for name in ("origin.git", "author", "clone"))
+    def command(*args, cwd=directory):
+        return subprocess.run(args, cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+    command("git", "init", "--bare", "-q", str(bare))
+    command("git", "init", "-q", "-b", "main", str(author))
+    def git(*args):
+        return command("git", *args, cwd=author)
+    git("config", "user.name", "Runtime Test")
+    git("config", "user.email", "runtime@example.test")
+    git("config", "commit.gpgsign", "false")
+    (author / "tools").mkdir()
+    (author / "infra").mkdir()
+    (author / "tools/private-source-pin.py").write_text("pass\n")
+    (author / "infra/private-source.lock").write_text("fixture\n")
+    git("add", "tools", "infra")
+    git("commit", "-q", "-m", "A")
+    a = git("rev-parse", "HEAD")
+    git("checkout", "-q", "-b", "side")
+    git("commit", "-q", "--allow-empty", "-m", "S")
+    side = git("rev-parse", "HEAD")
+    git("checkout", "-q", "-b", "unmerged", a)
+    git("commit", "-q", "--allow-empty", "-m", "U")
+    unmerged = git("rev-parse", "HEAD")
+    git("checkout", "-q", "main")
+    git("commit", "-q", "--allow-empty", "-m", "B")
+    b = git("rev-parse", "HEAD")
+    git("commit", "-q", "--allow-empty", "-m", "C")
+    c = git("rev-parse", "HEAD")
+    git("merge", "-q", "--no-ff", "side", "-m", "M")
+    merge = git("rev-parse", "HEAD")
+    git("remote", "add", "origin", str(bare))
+    git("push", "-q", "origin", "main", "unmerged")
+    command("git", "clone", "-q", "-b", "main", str(bare), str(repo))
+    command("git", "fetch", "-q", "origin", "unmerged", cwd=repo)
+    env = dict(os.environ, RUNNER_TEMP=str(directory), EVENT_NAME="workflow_run")
+    def shell_case(label, script, deploy, accepted, contains=(), excludes=(), event="workflow_run", extra=None):
+        global passed
+        values = dict(env, DEPLOY_SHA=deploy, EVENT_NAME=event, **(extra or {}))
+        result = subprocess.run(["bash", "-c", script], cwd=repo, env=values, capture_output=True, text=True)
+        output = result.stdout + result.stderr
+        if (result.returncode == 0) != accepted or any(x not in output for x in contains) or any(x in output for x in excludes):
+            raise AssertionError(f"{label}: exit {result.returncode}: {output}")
+        passed += 1
+        print(f"ok   [{label}]")
+    def checkout(sha):
+        command("git", "checkout", "-q", "--detach", sha, cwd=repo)
+    def entries(**values):
+        return {f"locations/r/services/{name}": {"source": source, "private": None}
+                for name, source in values.items()}
+    def order_case(label, deploy, data, accepted, contains=(), excludes=(), **kwargs):
+        (directory / "live-runtime-commits.json").write_text(json.dumps(data))
+        shell_case(label, order_run, deploy, accepted, contains, excludes, **kwargs)
+
+    checkout(b)
+    shell_case("canonical ancestor accepted", canonical_run, b, True)
+    shell_case("canonical manual behind refused", canonical_run, b, False, ("manual deploy superseded",), event="workflow_dispatch")
+    checkout(merge)
+    shell_case("canonical manual tip accepted", canonical_run, merge, True, event="workflow_dispatch")
+    checkout(unmerged)
+    shell_case("canonical off main refused", canonical_run, unmerged, False, ("not on canonical main",))
+    checkout(b)
+    order_case("ancestor accepted", b, entries(old=a), True, ("1 services at or behind",))
+    order_case("equal accepted", b, entries(same=b), True, ("1 services at or behind",))
+    order_case("descendant refused", b, entries(new=c), False, ("deploy superseded: locations/r/services/new",))
+    order_case("only descendant named", b, entries(old=a, new=c), False,
+               ("deploy superseded: locations/r/services/new",), ("locations/r/services/old",))
+    order_case("two descendants refused", b, entries(new=c, newer=merge), False,
+               ("deploy superseded: locations/r/services/new ", "deploy superseded: locations/r/services/newer "))
+    order_case("merge accepts ancestor", merge, entries(old=b), True)
+    order_case("merge descendant refused", b, entries(new=merge), False, ("deploy superseded:",))
+    order_case("second parent accepted", merge, entries(old=side), True)
+    order_case("second parent descendant refused", side, entries(new=merge), False, ("deploy superseded:",))
+    order_case("empty services accepted", b, {}, True, ("0 services at or behind",))
+    order_case("list rejected", b, [], False, ("invalid live runtime commits",))
+    order_case("non-string label rejected", b, {"x": {"source": 1, "private": None}}, False, ("invalid live runtime commits",))
+    order_case("unmanaged unlabeled ignored", b, entries(unmanaged=None), True, ("1 not managed by this workflow",))
+    order_case("private label marks managed", b, {"locations/r/services/custom": {"source": None, "private": "private"}},
+               False, ("only a deploy of the tip",))
+    order_case("relay name marks managed", b, entries(**{"hop-relay-r": None}),
+               False, ("only a deploy of the tip",))
+    for label, value in (("missing", None), ("malformed", "bad"), ("unknown", "0" * 40), ("unrelated", unmerged)):
+        managed = entries(**{"hop-example": value})
+        order_case(f"{label} behind refused", b, managed, False, ("only a deploy of the tip",))
+        order_case(f"{label} at tip allowed", merge, managed, True, ("replaced because this deploy is the tip",))
+    order_case("manual order tip accepted", merge, {}, True, event="workflow_dispatch")
+    order_case("manual order behind refused", b, {}, False, ("manual deploy superseded",), event="workflow_dispatch")
+    order_case("off main refused at order", unmerged, {}, False, ("no longer on canonical main",))
+    checkout(b)
+    shell_case("canonical before rewrite accepted", canonical_run, b, True)
+    command("git", "--git-dir", str(bare), "update-ref", "refs/heads/main", a)
+    order_case("rewrite before apply refused", b, {}, False, ("no longer on canonical main",))
+    command("git", "--git-dir", str(bare), "update-ref", "refs/heads/main", merge)
+    bin_dir = directory / "bin"
+    bin_dir.mkdir()
+    real_git = shutil.which("git")
+    shim = bin_dir / "git"
+    shim.write_text(f'#!/bin/sh\nif [ "$1" = merge-base ] && [ "$3" = "$FAIL_LABEL" ]; then exit 2; fi\nexec "{real_git}" "$@"\n')
+    shim.chmod(0o755)
+    order_case("hard comparison error refused", b, entries(old=a), False, ("could not compare runtime commits",),
+               extra={"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "FAIL_LABEL": a})
+    command("git", "remote", "remove", "origin", cwd=repo)
+    shell_case("canonical fetch failure refused", canonical_run, b, False)
+    order_case("order fetch failure refused", b, {}, False)
+
+# Replace urlopen through sitecustomize while running the entire reader shell.
+live_run = guard.named(deploy_steps, "Read live runtime commits")["run"]
+sitecustomize = '''
+import io, json, os, urllib.error, urllib.request
+class Response:
+    def __init__(self, value): self.value = value
+    def __enter__(self): return io.BytesIO(self.value.encode())
+    def __exit__(self, *args): pass
+def fake(request):
+    mode = os.environ["TEST_MODE"]
+    if mode == "error":
+        raise urllib.error.HTTPError(request.full_url, 500, "failed", {}, io.BytesIO(b"secret-response-body"))
+    if mode == "malformed": return Response(json.dumps({"services": {}}))
+    if mode == "unreachable": return Response(json.dumps({"unreachable": ["r"]}))
+    one = {"name": "projects/p/locations/a/services/one", "labels": {"hop-source-sha": "a" * 40, "hop-private-source-sha": "b" * 40}}
+    two = {"name": "projects/p/locations/b/services/one"}
+    pages = [{"services": [one], "nextPageToken": "next"},
+             {"services": [one if mode == "duplicate" else two]}]
+    calls.append(request.full_url)
+    if len(calls) == 2 and "pageToken=next" not in request.full_url:
+        raise RuntimeError("pagination missing")
+    return Response(json.dumps(pages[len(calls) - 1]))
+calls = []
+urllib.request.urlopen = fake
+'''
+with tempfile.TemporaryDirectory(prefix="runtime-live-") as directory:
+    path = pathlib.Path(directory) / "live-runtime-commits.json"
+    (pathlib.Path(directory) / "sitecustomize.py").write_text(sitecustomize)
+    for mode, token, accepted in (("pages", "fake-bearer-secret", True), ("error", "fake-bearer-secret", False),
+                                  ("malformed", "fake-bearer-secret", False), ("unreachable", "fake-bearer-secret", False),
+                                  ("duplicate", "fake-bearer-secret", False), ("empty", "", False)):
+        env = dict(os.environ, TEST_MODE=mode, ACCESS_TOKEN=token, PROJECT_ID="test",
+                   RUNNER_TEMP=directory, PYTHONPATH=directory)
+        result = subprocess.run(["bash", "-c", live_run], env=env, capture_output=True, text=True)
+        output = result.stdout + result.stderr
+        if (result.returncode == 0) != accepted or "secret-response-body" in output or "fake-bearer-secret" in output:
+            raise AssertionError(f"live reader {mode}: exit {result.returncode}: {output}")
+        if mode == "pages" and json.loads(path.read_text()) != {
+            "locations/a/services/one": {"source": "a" * 40, "private": "b" * 40},
+            "locations/b/services/one": {"source": None, "private": None},
+        }:
+            raise AssertionError("live reader lost pages, regions, or labels")
+        if mode == "unreachable" and "live runtime inventory is incomplete" not in output:
+            raise AssertionError("partial inventory did not fail closed")
+        if not accepted and mode != "unreachable" and "live runtime commits could not be read" not in output:
+            raise AssertionError(f"live reader {mode}: missing fixed error")
+        passed += 1
+        print(f"ok   [live reader {mode}]")
 
 # Run the actual saved-plan policy with prior state and a proposed change.
 workflow = guard.load(root / ".github/workflows/runtime-deploy.yml")
