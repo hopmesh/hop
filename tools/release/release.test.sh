@@ -25,12 +25,13 @@ for invalid in ("0.0.04", "00.0.4", "0.01.4"):
     assert not publish.VERSION.fullmatch(invalid), f"tag rail accepted {invalid}"
 # Eligibility returns before mirror discovery or App issuance on old or pending sources.
 saved_lookup, saved_release = publish.lookup, publish.lookup_release
-saved_choose, saved_ready = publish.choose_source, publish.registry_ready
+saved_choose, saved_ready, saved_pending = publish.choose_source, publish.registry_ready, publish.pending_versions
 events = []
 try:
     publish.lookup = lambda *args: events.append("canonical-tag") or None
     publish.choose_source = lambda *args: events.append("native") or None
     publish.registry_ready = lambda *args: events.append("registry")
+    publish.pending_versions = lambda *args: []
     assert not publish.decide("0.0.3", "reader")
     assert events == []
     assert not publish.decide("0.0.4", "reader")
@@ -44,7 +45,16 @@ try:
     assert publish.decide("0.0.4", "reader"), "an unfinished canonical draft was skipped"
 finally:
     publish.lookup, publish.lookup_release = saved_lookup, saved_release
-    publish.choose_source, publish.registry_ready = saved_choose, saved_ready
+    publish.choose_source, publish.registry_ready, publish.pending_versions = saved_choose, saved_ready, saved_pending
+
+# An older public mirror tag with no canonical release is included before the current version.
+saved_github, saved_lookup, saved_release = publish.github, publish.lookup, publish.lookup_release
+try:
+    publish.github = lambda path, token: [{"name": "v0.0.4"}, {"name": "v0.0.3"}]
+    publish.lookup = lambda path, token: None
+    assert publish.pending_versions("0.0.5", "reader") == ["0.0.4"]
+finally:
+    publish.github, publish.lookup, publish.lookup_release = saved_github, saved_lookup, saved_release
 
 workflow = (root / ".github/workflows/release-tags.yml").read_text()
 assert "\nconcurrency:\n" not in workflow

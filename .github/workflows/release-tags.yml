@@ -18,7 +18,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       eligible: ${{ steps.decision.outputs.eligible }}
-      version: ${{ steps.decision.outputs.version }}
+      versions: ${{ steps.decision.outputs.versions }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -75,6 +75,10 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.token.outputs.token }}
           SOURCE_TOKEN: ${{ github.token }}
-          VERSION: ${{ needs.decide.outputs.version }}
+          VERSIONS: ${{ needs.decide.outputs.versions }}
           RELEASE_BOT: ${{ steps.token.outputs.app-slug }}[bot]
-        run: python3 tools/release/publish.py --version "$VERSION"
+        run: |
+          set -euf
+          for version in $VERSIONS; do
+            python3 tools/release/publish.py --version "$version"
+          done

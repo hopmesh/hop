@@ -213,23 +213,59 @@ def registry_ready(token):
         raise ReleaseError(str(error)) from error
 
 
+def pending_versions(version, token):
+    """Find older public mirror tags whose canonical release has not completed."""
+    components = json.loads((ROOT / "tools/copybara/components.json").read_text(encoding="utf-8"))
+    candidates = set()
+    for component in sorted(components):
+        page = 1
+        while True:
+            tags = github(f"/repos/hopmesh/{component}/tags?per_page=100&page={page}", token)
+            if not isinstance(tags, list):
+                raise ReleaseError(f"{component}: malformed mirror tag list")
+            for tag in tags:
+                if not isinstance(tag, dict):
+                    raise ReleaseError(f"{component}: malformed mirror tag")
+                name = tag.get("name", "")
+                if not isinstance(name, str) or not name.startswith("v") or not VERSION.fullmatch(name[1:]):
+                    continue
+                value = tuple(map(int, name[1:].split(".")))
+                if FIRST_RAIL_VERSION <= value < tuple(map(int, version.split("."))):
+                    candidates.add(name[1:])
+            if len(tags) < 100:
+                break
+            page += 1
+    pending = []
+    for item in sorted(candidates, key=lambda value: tuple(map(int, value.split(".")))):
+        tag = "v" + item
+        ref = lookup(f"/repos/{REPOSITORY}/git/ref/tags/{tag}", token)
+        release = lookup_release(REPOSITORY, tag, token) if ref is not None else None
+        if ref is None or release is None or release.get("draft") is not False:
+            pending.append(item)
+    return pending
+
+
 def decide(version, token):
     """Read-only eligibility, before mirror discovery and before minting an App token."""
     if tuple(map(int, version.split("."))) < FIRST_RAIL_VERSION:
         print(f"v{version} predates the canonical release rail; skipping")
-        return False
+        return []
     tag = "v" + version
     ref = lookup(f"/repos/{REPOSITORY}/git/ref/tags/{tag}", token)
+    current = True
     if ref is not None:
         release = lookup_release(REPOSITORY, tag, token)
         if release is not None and release.get("draft") is False:
             print(f"{REPOSITORY}: {tag} is already public")
-            return False
-        return True
-    if choose_source(version, None, token) is None:
-        return False
-    registry_ready(token)
-    return True
+            current = False
+    else:
+        if choose_source(version, None, token) is None:
+            return []
+        registry_ready(token)
+    versions = pending_versions(version, token)
+    if current:
+        versions.append(version)
+    return versions
 
 
 def exports(source, token):
@@ -786,12 +822,12 @@ def main():
         if args.source or args.dry_run:
             parser.error("--decide cannot be combined with --source or --dry-run")
         require_release_event()
-        eligible = decide(args.version, token)
+        versions = decide(args.version, token)
         output = os.environ.get("GITHUB_OUTPUT")
         if not output:
             raise ReleaseError("GITHUB_OUTPUT is required for eligibility")
         with open(output, "a", encoding="utf-8") as handle:
-            handle.write(f"eligible={'true' if eligible else 'false'}\nversion={args.version}\n")
+            handle.write(f"eligible={'true' if versions else 'false'}\nversions={' '.join(versions)}\n")
         return
     if not args.dry_run:
         require_release_event()

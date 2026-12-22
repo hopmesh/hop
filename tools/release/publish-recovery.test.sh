@@ -69,7 +69,8 @@ with tempfile.TemporaryDirectory() as temp:
     state = {"main": sha, "source": sha, "version": version, "commits": commits, "trees": trees,
              "apple_tree": apple_tree, "apple_commit": "d" * 40, "releases": {}, "refs": {},
              "next_id": 1, "fail_canonical_patch": False, "fail_mirror_patch": False,
-             "missing_registry_policy": False, "native_pending": False, "native_current_attempt": 1, "fail_upload_once": False,
+             "missing_registry_policy": False, "native_pending": False, "native_current_attempt": 1,
+             "current_version": version, "fail_upload_once": False,
              "native_archive": base64.b64encode(native_archive.getvalue()).decode(), "assets": {}}
     state_path, log = t / "state.json", t / "gh.log"
     state_path.write_text(json.dumps(state))
@@ -127,6 +128,7 @@ if method == "GET":
         if not value: missing()
         emit({{"object":{{"type":"commit","sha":value}}}})
     elif resource == "/releases": emit(list(s["releases"].get(repo,{{}}).values()))
+    elif resource == "/tags": emit([{{"name": tag}} for tag in s["refs"].get(repo,{{}})])
     elif repo == "hopmesh/hop" and resource.startswith("/releases/assets/"):
         sys.stdout.buffer.write(base64.b64decode(s["assets"][resource.rsplit("/",1)[-1]]))
     elif resource == "/commits":
@@ -172,7 +174,10 @@ from pathlib import Path
 s=json.loads(Path(os.environ["GH_STATE"]).read_text())
 a=sys.argv[1:]
 if a[0] == "archive": sys.stdout.buffer.write(Path(os.environ["SOURCE_TAR"]).read_bytes())
-elif a[0] == "show": print('[workspace.package]\\nversion = "0.0.4"')
+elif a[0] == "show":
+    target=a[1].split(":",1)[0]
+    value=s["current_version"] if target == s["main"] else "0.0.4"
+    print('[workspace.package]\\nversion = "' + value + '"')
 elif a[0] == "rev-parse": print(s["main"])
 elif a[0] == "rev-list": print(s["main"] + ("\\n" + s["source"] if s["main"] != s["source"] else ""))
 elif a[0] == "merge-base": pass
@@ -306,7 +311,15 @@ else: raise RuntimeError(a)
     recent = [json.loads(line) for line in log.read_text().splitlines()[log_before:]]
     assert all("--method" not in call and call[:2] != ["release", "upload"] for call in recent), recent
     partial["main"] = newer
+    partial["source"] = newer
+    partial["current_version"] = "0.0.5"
     state_path.write_text(json.dumps(partial))
+    decision_output.write_text("")
+    discovery = subprocess.run([sys.executable, str(root / "tools/release/publish.py"), "--decide",
+                                "--version", "0.0.5"], cwd=root, env=decision_env,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    assert discovery.returncode == 0, (discovery.stdout, discovery.stderr)
+    assert "versions=0.0.4 0.0.5" in decision_output.read_text(), decision_output.read_text()
     resumed = run()
     assert resumed.returncode == 0, (resumed.stdout, resumed.stderr)
     settled = json.loads(state_path.read_text())
