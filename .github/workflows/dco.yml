@@ -14,7 +14,7 @@ jobs:
     # owner's own PR #131 said CONTRIBUTOR while the REST API said MEMBER, so the association alone
     # cannot carry the maintainer exemption. The login list is the same allowlist pr-automerge.yml
     # trusts, so the two workflows agree on who the maintainers are.
-    if: ${{ !contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association) && !contains(fromJSON('["jwaldrip","dependabot[bot]","hop-sync"]'), github.actor) && !contains(fromJSON('["jwaldrip","dependabot[bot]","hop-sync"]'), github.event.pull_request.user.login) }}
+    if: ${{ !contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association) && !contains(fromJSON('["jwaldrip","dependabot[bot]","hop-sync","hop-component-sync[bot]"]'), github.actor) && !contains(fromJSON('["jwaldrip","dependabot[bot]","hop-sync","hop-component-sync[bot]"]'), github.event.pull_request.user.login) }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -38,13 +38,13 @@ jobs:
               ;;
           esac
           case "$ACTOR" in
-            "jwaldrip"|"dependabot[bot]"|"hop-sync")
+            "jwaldrip"|"dependabot[bot]"|"hop-sync"|"hop-component-sync[bot]")
               echo "Exempting maintainer or automated actor ($ACTOR) from DCO check."
               exit 0
               ;;
           esac
           case "$PR_USER" in
-            "jwaldrip"|"dependabot[bot]"|"hop-sync")
+            "jwaldrip"|"dependabot[bot]"|"hop-sync"|"hop-component-sync[bot]")
               echo "Exempting maintainer or automated PR author ($PR_USER) from DCO check."
               exit 0
               ;;
