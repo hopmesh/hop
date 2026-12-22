@@ -4,6 +4,9 @@
 from __future__ import annotations
 
 import argparse
+import ast
+import hashlib
+import re
 import sys
 from pathlib import Path
 
@@ -21,6 +24,12 @@ LIVE = "Read live runtime commits"
 ORDER = "Refuse an out-of-order apply"
 APPLY = "Apply the saved runtime plan"
 READBACK = "Prove every live runtime came from these commits"
+CANONICAL = "Verify exact canonical source"
+RUN_PINS = {
+    CANONICAL: "5d145e6cea6718dd057e167a593e359d81354ec9931b9660f47e89b1ad65f909",
+    LIVE: "c20b516a6b9edd67ccd5a764747b7e28bd3cffbd8a27f28b0a2ae7a02b7b350d",
+    ORDER: "2a4b24cc9cce83ce1158cd4e86f4f7c0c023c455eb398ac393134dab78607187",
+}
 
 
 def load(path: Path) -> dict:
@@ -136,16 +145,15 @@ def check(root: Path) -> list[str]:
         ) if name not in names]
         errors.append(f"runtime required steps missing: {', '.join(missing)}")
         return errors
-    canonical = named(deploy_steps, "Verify exact canonical source").get("run", "")
-    for required in (
-        'git fetch --no-tags --quiet origin refs/heads/main',
-        'git merge-base --is-ancestor "$DEPLOY_SHA" FETCH_HEAD',
-        'test "$(git rev-parse HEAD)" = "$DEPLOY_SHA"',
-        'test -z "$(git status --porcelain --untracked-files=all)"',
-        'python3 tools/private-source-pin.py verify-lock --lock infra/private-source.lock',
-    ):
-        if required not in canonical:
-            errors.append(f"canonical source verification missing: {required}")
+    try:
+        canonical = named(deploy_steps, CANONICAL)
+    except ValueError as error:
+        errors.append(str(error))
+        return errors
+    if "if" in canonical or canonical.get("continue-on-error", "false") not in (None, "false"):
+        errors.append("canonical source verification must run without tolerating failure")
+    if canonical.get("working-directory") != "public" or canonical.get("env") != {"EVENT_NAME": "${{ github.event_name }}"}:
+        errors.append("canonical source verification environment drifted")
     trusted = named(deploy_steps, "Prove trusted event and required configuration").get("run", "")
     if 'test "$UPSTREAM_WORKFLOW_PATH" = .github/workflows/ci.yml' not in trusted or deploy.get("env", {}).get("UPSTREAM_WORKFLOW_PATH") != "${{ github.event.workflow_run.path }}":
         errors.append("runtime job does not recheck the canonical upstream workflow path")
@@ -248,21 +256,26 @@ def check(root: Path) -> list[str]:
     for required in ("locations/-/services", "nextPageToken", "urllib.request.Request("):
         if required not in live.get("run", ""):
             errors.append(f"live runtime commits step missing: {required}")
-    if ordering.get("working-directory") != "public":
-        errors.append("runtime order check must run in the public checkout")
+    if ordering.get("working-directory") != "public" or ordering.get("env") != {"EVENT_NAME": "${{ github.event_name }}"}:
+        errors.append("runtime order check must run in the public checkout with the event name")
     if names.index(ORDER) != names.index(APPLY) - 1:
         errors.append("runtime order check must immediately precede apply")
-    for required in (
-        'set -euo pipefail',
-        'git fetch --no-tags --quiet origin refs/heads/main',
-        'git", "merge-base", "--is-ancestor"',
-        'git", "cat-file", "-e"',
-        '::error::deploy superseded:',
-        'a descendant of',
-        'live runtime order verified:',
-    ):
-        if required not in ordering.get("run", ""):
-            errors.append(f"runtime order check missing: {required}")
+    for step in (canonical, live, ordering):
+        text = step.get("run", "")
+        if hashlib.sha256(text.encode()).hexdigest() != RUN_PINS[step["name"]]:
+            errors.append(f"runtime step script changed: {step['name']}")
+    readback_text = named(deploy_steps, READBACK).get("run", "")
+    def managed_ids(text):
+        sets = re.findall(r'required = (\{[^\n]+\})', text)
+        prefixes = set(re.findall(r'\.startswith\("([^"]+)"\)', text))
+        if len(sets) != 1 or len(prefixes) != 1:
+            return None
+        try:
+            return ast.literal_eval(sets[0]), prefixes.pop()
+        except (ValueError, SyntaxError):
+            return None
+    if managed_ids(ordering.get("run", "")) is None or managed_ids(ordering.get("run", "")) != managed_ids(readback_text):
+        errors.append("runtime order and readback managed service identities differ")
     if "tofu apply" not in apply.get("run", "") or "tfplan" not in apply.get("run", ""):
         errors.append("runtime apply does not consume the saved plan")
     if apply.get("if") != "env.DEPLOY_OPERATION == 'apply'":
