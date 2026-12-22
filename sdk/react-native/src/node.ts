@@ -20,8 +20,10 @@ import {
   NativeHpsTopic,
   NativeHpsTopicInfo,
 } from "./native";
+import { HOP_BEARERS } from "./types";
 import {
   HopBearer,
+  HopLoraRadio,
   HopBearerSnapshot,
   HopBearerState,
   HopHpsInvite,
@@ -151,14 +153,9 @@ function decodeBearerSnapshot(snapshot: NativeBearerSnapshot): HopBearerSnapshot
     throw new TypeError(`HopMesh returned an invalid ${bearer} bearer state`);
   };
 
-  return {
-    revision: snapshot.revision,
-    states: {
-      ble: decodeState("ble"),
-      lan: decodeState("lan"),
-      relay: decodeState("relay"),
-    },
-  };
+  const decoded = {} as Record<HopBearer, HopBearerState>;
+  for (const bearer of HOP_BEARERS) decoded[bearer] = decodeState(bearer);
+  return { revision: snapshot.revision, states: decoded };
 }
 
 function assertSafeInteger(val: number, name: string): void {
@@ -382,6 +379,19 @@ export class HopNode {
     this.assertOpen();
     return decodeBearerSnapshot(await this.native.setBearerEnabled(this.handle, bearer, enabled));
   }
+  /** Discover nearby Meshtastic radios. */
+  async loraRadios(scanMs: number): Promise<HopLoraRadio[]> {
+    this.assertOpen();
+    assertSafeInteger(scanMs, "scanMs");
+    return this.native.loraRadios(this.handle, scanMs);
+  }
+
+  /** Select and enable a radio, or disable LoRa and forget the selected radio. */
+  async setLoraRadio(id: string | null): Promise<HopBearerSnapshot> {
+    this.assertOpen();
+    return decodeBearerSnapshot(await this.native.setLoraRadio(this.handle, id));
+  }
+
   // ---- bearer seam (drive a transport from JS) ----
 
   /** Bring a bearer link up. `link` is any app-chosen id; `role` is who dialed. */

@@ -8,6 +8,7 @@ const {AppRegistry, Text, View} = require(pathPrefix + 'react-native');
 const {
   Hop,
   bytesToUtf8,
+  HOP_BEARERS,
 } = require(pathPrefix + '@hop-mesh/react-native');
 
 const APP_SECRET = new Uint8Array(32).fill(0x48);
@@ -25,7 +26,7 @@ function log(message) {
 async function startProof() {
   try {
     const bearer = global.__RN_PROOF_BEARER__;
-    if (bearer !== 'ble' && bearer !== 'lan') {
+    if (!['ble', 'lan', 'lora'].includes(bearer)) {
       throw new Error(`invalid injected bearer ${String(bearer)}`);
     }
     const node = await Hop.open({dbPath: DB_PATH, appSecret: APP_SECRET});
@@ -39,8 +40,18 @@ async function startProof() {
       displayLine = `received ${body}`;
     });
     await node.setName(`RN Pixel ${bearer.toUpperCase()} proof`);
-    await node.setBearerEnabled('ble', bearer === 'ble');
-    await node.setBearerEnabled('lan', bearer === 'lan');
+    for (const name of HOP_BEARERS) {
+      await node.setBearerEnabled(name, name === bearer && name !== 'lora');
+    }
+    if (bearer === 'lora') {
+      const radios = await node.loraRadios(8000);
+      const bonded = radios.filter(radio => radio.bonded);
+      if (bonded.length !== 1) {
+        log(`lora-radios ${JSON.stringify(radios)}`);
+        return;
+      }
+      await node.setLoraRadio(bonded[0].id);
+    }
     await node.publishPrekey();
     await node.start(100);
     const address = await node.address();
@@ -53,7 +64,7 @@ async function startProof() {
         const current = await node.bearerSnapshot();
         const elapsedMs = Math.floor(performance.now() - started);
         log(`snapshot bearer=${bearer} elapsedMs=${elapsedMs} states=${JSON.stringify(current.states)}`);
-        if (elapsedMs < 120000) setTimeout(reportSnapshot, 2000);
+        if (elapsedMs < (bearer === 'lora' ? 660000 : 120000)) setTimeout(reportSnapshot, 2000);
       } catch (error) {
         log(`snapshot-error bearer=${bearer} error=${String(error)}`);
       }

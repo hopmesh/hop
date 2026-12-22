@@ -26,6 +26,7 @@ from pathlib import Path
 
 PKG = "sdk/react-native"
 NATIVE_TS = f"{PKG}/src/native.ts"
+TYPES_TS = f"{PKG}/src/types.ts"
 SWIFT = f"{PKG}/ios/HopMesh.swift"
 OBJC = f"{PKG}/ios/HopMesh.m"
 KOTLIN = f"{PKG}/android/src/main/java/sh/hopme/reactnative/HopMeshModule.kt"
@@ -82,7 +83,19 @@ def objc_selectors(text):
     so the labels in order, colon-joined, are the selector.
     """
     found = {}
-    for body in re.findall(r"RCT_EXTERN_METHOD\((.*?)\)\s*(?:$|\n)", text, re.S):
+    for match in re.finditer(r"RCT_EXTERN_METHOD\s*\(", text):
+        depth = 1
+        start = match.end()
+        end = start
+        while end < len(text) and depth:
+            if text[end] == "(":
+                depth += 1
+            elif text[end] == ")":
+                depth -= 1
+            end += 1
+        if depth:
+            raise BridgeLockstepError(f"{OBJC}: unterminated RCT_EXTERN_METHOD")
+        body = text[start:end - 1]
         labels = re.findall(r"([A-Za-z_][A-Za-z0-9_]*)\s*:\s*\(", body)
         if not labels:
             bare = body.strip().split(":")[0].strip()
@@ -103,14 +116,32 @@ def kotlin_methods(text):
     )
 
 
+def bearer_names(text, path):
+    match = re.search(r"HOP_BEARERS\s*=\s*(?:listOf\()?\[?([^\]\n)]*)", text)
+    if not match:
+        raise BridgeLockstepError(f"{path}: HOP_BEARERS list not found")
+    return re.findall(r'["\']([^"\']+)["\']', match.group(1))
+
+
 def check(root):
     root = Path(root)
     contract = contract_methods(read(root, NATIVE_TS))
-    swift = swift_selectors(read(root, SWIFT))
+    swift_text = read(root, SWIFT)
+    kotlin_text = read(root, KOTLIN)
+    swift = swift_selectors(swift_text)
     objc = objc_selectors(read(root, OBJC))
-    kotlin = kotlin_methods(read(root, KOTLIN))
+    kotlin = kotlin_methods(kotlin_text)
 
     problems = []
+    expected = ["ble", "lan", "relay", "lora"]
+    for path, text in ((TYPES_TS, read(root, TYPES_TS)), (SWIFT, swift_text), (KOTLIN, kotlin_text)):
+        names = bearer_names(text, path)
+        if names != expected:
+            problems.append(f"{path}: HOP_BEARERS mismatch: {names} != {expected}")
+    for path, text in ((SWIFT, swift_text), (KOTLIN, kotlin_text)):
+        for bearer in ("BleBearer", "LanBearer", "MeshtasticBearer"):
+            if not re.search(rf"\b{bearer}\s*\(", text):
+                problems.append(f"{path}: {bearer} is not constructed")
 
     for name in contract:
         if name in EVENT_EMITTER_PAIR:

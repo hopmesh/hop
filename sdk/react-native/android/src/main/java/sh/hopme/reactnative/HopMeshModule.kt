@@ -41,10 +41,14 @@ import sh.hopme.HopRuntime
 import sh.hopme.randomNodeId
 import sh.hopme.bearers.ble.BleBearer
 import sh.hopme.bearers.lan.LanBearer
+import sh.hopme.bearers.meshtastic.MeshtasticBearer
+
+private val HOP_BEARERS = listOf("ble", "lan", "relay", "lora")
+private val BEARER_TAGS = mapOf("ble" to "BT", "lan" to "LAN", "lora" to "LoRa")
 
 private fun missingBearerPermission(context: Context, bearer: String): String? {
   val permissions = when (bearer) {
-    "ble" -> if (Build.VERSION.SDK_INT >= 31) {
+    "ble", "lora" -> if (Build.VERSION.SDK_INT >= 31) {
       listOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.BLUETOOTH_ADVERTISE)
     } else {
       listOf(Manifest.permission.ACCESS_FINE_LOCATION)
@@ -71,13 +75,15 @@ class HopMeshModule(private val reactContext: ReactApplicationContext) :
     private val onBearerTransition: (Entry) -> Unit,
   ) {
     val runtime = HopRuntime(node)
+    lateinit var lora: MeshtasticBearer
+    var loraRadio: String? = null
     @Volatile var pump: ScheduledFuture<*>? = null
     val inFlight = ConcurrentHashMap.newKeySet<String>()
     val pumpLock = java.util.concurrent.locks.ReentrantLock()
 
     private val stateLock = Any()
     private var revision = 0
-    private var lastStates = mapOf("ble" to "enabled", "lan" to "enabled", "relay" to "disabled")
+    private var lastStates = mapOf("ble" to "enabled", "lan" to "enabled", "relay" to "disabled", "lora" to "disabled")
 
     init {
       // This is a process-local 16-byte transport identity, deliberately distinct from Hop's stable
@@ -85,6 +91,9 @@ class HopMeshModule(private val reactContext: ReactApplicationContext) :
       val transportId = randomNodeId()
       runtime.register(BleBearer(context, transportId))
       runtime.register(LanBearer(context, transportId))
+      lora = MeshtasticBearer(context, transportId)
+      runtime.bearers.setEnabled("LoRa", false)
+      runtime.register(lora)
       if (missingBearerPermission(context, "ble") != null) runtime.bearers.setEnabled("BT", false)
       if (missingBearerPermission(context, "lan") != null) runtime.bearers.setEnabled("LAN", false)
 
@@ -107,13 +116,9 @@ class HopMeshModule(private val reactContext: ReactApplicationContext) :
     fun snapshot(): Pair<BearerSnapshot, Boolean> {
       val enabled = runtime.bearers.bearerStates()
       val active = runtime.bearers.securedTransports()
-      val states = mapOf(
-        "ble" to nativeState("BT", enabled, active),
-        "lan" to nativeState("LAN", enabled, active),
-        // Relay has its own native-bearer probe. This cross-platform bridge intentionally owns BLE
-        // and LAN only, so it never advertises a relay capability it does not register.
-        "relay" to "disabled",
-      )
+      val states = HOP_BEARERS.associateWith { name ->
+        BEARER_TAGS[name]?.let { nativeState(it, enabled, active) } ?: "disabled"
+      }
       return synchronized(stateLock) {
         val changed = states != lastStates
         if (changed) {
@@ -153,9 +158,7 @@ class HopMeshModule(private val reactContext: ReactApplicationContext) :
 
   private fun snapshotMap(snapshot: BearerSnapshot): WritableMap {
     val states = Arguments.createMap()
-    states.putString("ble", snapshot.states["ble"] ?: "disabled")
-    states.putString("lan", snapshot.states["lan"] ?: "disabled")
-    states.putString("relay", snapshot.states["relay"] ?: "disabled")
+    for (bearer in HOP_BEARERS) states.putString(bearer, snapshot.states.getValue(bearer))
     return Arguments.createMap().apply {
       putInt("revision", snapshot.revision)
       putMap("states", states)
@@ -478,6 +481,10 @@ class HopMeshModule(private val reactContext: ReactApplicationContext) :
   @ReactMethod
   fun setBearerEnabled(handle: Int, bearer: String, enabled: Boolean, promise: Promise) {
     val e = entry(handle, promise) ?: return
+    if (bearer == "lora" && enabled && e.loraRadio == null) {
+      promise.reject("hop_bearer_unavailable", "lora needs a radio; call setLoraRadio first")
+      return
+    }
     val missing = if (enabled) missingBearerPermission(reactContext, bearer) else null
     if (missing != null) {
       promise.reject("hop_bearer_unavailable", "$bearer needs $missing permission")
@@ -486,6 +493,7 @@ class HopMeshModule(private val reactContext: ReactApplicationContext) :
     when (bearer) {
       "ble" -> e.runtime.bearers.setEnabled("BT", enabled)
       "lan" -> e.runtime.bearers.setEnabled("LAN", enabled)
+      "lora" -> e.runtime.bearers.setEnabled(BEARER_TAGS.getValue(bearer), enabled)
       "relay" -> {
         if (enabled) {
           promise.reject(
@@ -500,6 +508,56 @@ class HopMeshModule(private val reactContext: ReactApplicationContext) :
         return
       }
     }
+    promise.resolve(emitBearerSnapshot(e))
+  }
+
+  @ReactMethod
+  fun loraRadios(handle: Int, scanMs: Double, promise: Promise) {
+    val e = entry(handle, promise) ?: return
+    val missing = missingBearerPermission(reactContext, "lora")
+    if (missing != null) {
+      promise.reject("hop_bearer_unavailable", "lora needs $missing permission")
+      return
+    }
+    if (!scanMs.isFinite() || scanMs <= 0 || scanMs > Int.MAX_VALUE || scanMs % 1.0 != 0.0) {
+      promise.reject("hop_error", "scanMs must be a positive integer")
+      return
+    }
+    e.lora.scan(scanMs.toLong()).whenComplete { radios, error ->
+      if (error != null) {
+        promise.reject("hop_error", error)
+      } else {
+        val result = Arguments.createArray()
+        radios.forEach { radio ->
+          result.pushMap(Arguments.createMap().apply {
+            putString("id", radio.id)
+            putString("name", radio.name)
+            putBoolean("bonded", radio.bonded)
+          })
+        }
+        promise.resolve(result)
+      }
+    }
+  }
+
+  @ReactMethod
+  fun setLoraRadio(handle: Int, id: String?, promise: Promise) {
+    val e = entry(handle, promise) ?: return
+    if (id != null) {
+      if (!android.bluetooth.BluetoothAdapter.checkBluetoothAddress(id)) {
+        promise.reject("hop_error", "invalid lora radio id")
+        return
+      }
+      val missing = missingBearerPermission(reactContext, "lora")
+      if (missing != null) {
+        promise.reject("hop_bearer_unavailable", "lora needs $missing permission")
+        return
+      }
+    }
+    if (id == null) e.runtime.bearers.setEnabled("LoRa", false)
+    e.lora.setRadio(id)
+    e.loraRadio = id
+    if (id != null) e.runtime.bearers.setEnabled("LoRa", true)
     promise.resolve(emitBearerSnapshot(e))
   }
 
