@@ -731,8 +731,10 @@ jobs:
             sdk/react-native/package-lock.json
             apps/react-native/HopDemo/package-lock.json
 
-      - name: Build React Native iOS app against staged XCFramework
-        shell: stoop sh {0}
+      # Run 51027644032: CocoaPods mkdir reported "Input/output error @ dir_s_mkdir",
+      # and "stoop: not recorded: overlay ran out of file descriptors". Keep setup unwrapped.
+      - name: Install React Native iOS dependencies
+        shell: bash
         run: |
           set -euo pipefail
           (cd sdk/react-native && npm ci --ignore-scripts --no-audit --no-fund)
@@ -740,6 +742,14 @@ jobs:
           (cd apps/react-native/HopDemo && npm ci --ignore-scripts --no-audit --no-fund)
           cd apps/react-native/HopDemo/ios
           pod install --no-repo-update
+
+      - name: Build React Native iOS app against staged XCFramework
+        env:
+          STOOP_FULL: "1"
+        shell: stoop sh {0}
+        run: |
+          set -euo pipefail
+          cd apps/react-native/HopDemo/ios
           xcodebuild -workspace HopDemo.xcworkspace -scheme HopDemo \
             -sdk iphonesimulator -configuration Debug \
             -derivedDataPath "$RUNNER_TEMP/hop-rn-ios-build" \

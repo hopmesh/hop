@@ -71,7 +71,9 @@ test('argument and source validation refuses invalid invocations', async () => {
 test('npm inventory excludes stale Maven and stray native files', () => {
   const dir = fixture();
   try {
-    copyFileSync(resolve(__dirname, '../package.json'), join(dir, 'package.json'));
+    const packageJson = JSON.parse(readFileSync(resolve(__dirname, '../package.json'), 'utf8'));
+    delete packageJson.scripts;
+    writeFileSync(join(dir, 'package.json'), JSON.stringify(packageJson));
     for (const path of ['android/.hop-maven/sh/hopme/stale.aar', 'ios/build/stale', 'ios/vendor/libhop.xcframework/ios-arm64/extra.a']) {
       mkdirSync(dirname(join(dir, path)), { recursive: true });
       writeFileSync(join(dir, path), 'stale');
