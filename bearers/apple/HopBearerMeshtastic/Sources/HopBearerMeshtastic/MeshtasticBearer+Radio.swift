@@ -17,7 +17,10 @@
 
 import Foundation
 import CoreBluetooth
+
+#if canImport(HopContract)
 import HopContract
+#endif
 final class CoreBluetoothMeshtasticRadio: NSObject, MeshtasticRadio {
     var onConnect: (() -> Void)?
     var onDisconnect: (() -> Void)?

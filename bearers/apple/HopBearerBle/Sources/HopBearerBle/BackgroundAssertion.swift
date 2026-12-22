@@ -13,7 +13,10 @@
 // (bleQueue / bleRunLoop) and serialized by an internal lock, so the UIKit token is never raced.
 
 import Foundation
+
+#if canImport(HopContract)
 import HopContract   // log(_:_:)
+#endif
 
 #if canImport(UIKit)
 import UIKit
