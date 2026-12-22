@@ -37,6 +37,35 @@ the sink and exclusion are removed on disable.
 4. Check the channel and policies again, and exercise a message exchange between two nodes.
    Confirm `delivered=true` and `forwardHops=2`.
 
+Two copies of `relaymac` on one Mac are enough for that exchange; no handset is needed. From the
+repository root, build the Apple frameworks from the current core as the CI Apple job does, build
+the tool once, and run it twice:
+
+```sh
+HOP_SQLCIPHER=0 bash sdk/apple/build-xcframework.sh
+HOP_SQLCIPHER=0 bash tools/build-xcframework.sh
+sdk/apple/with-local-framework.sh swift build --package-path ../../drivers/apple/HopDriver --product relaymac
+drivers/apple/HopDriver/.build/debug/relaymac listen
+drivers/apple/HopDriver/.build/debug/relaymac <address>
+```
+
+Do not skip the two framework scripts. The framework and Swift bindings committed under
+`drivers/apple/HopDriver` are older than the core, so a build without them links an old core, and
+a build that swaps in only a newer library stops at start with `UniFFI API checksum mismatch`.
+`tools/build-xcframework.sh` rewrites those tracked files; restore them before committing.
+
+On macOS 27 with Xcode 27.3 both framework scripts stop with `can't find crate` for a proc macro,
+because the stripped host libraries no longer load there. Prefix each of the two with
+`CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP=false`. That setting covers build scripts and proc
+macros only.
+
+The listener prints `address=<address>` and keeps running. Start the sender in a second terminal
+with that address. It exits 0 after printing `DELIVERED delivered=true forwardHops=2`, and exits 3
+with `TIMEOUT delivered=false` when nothing is delivered within 120 seconds. Each run uses a fresh
+random identity and keeps its files in a throwaway home under the temporary folder, so it reads no
+message from an earlier run. Both copies dial `wss://relay.hopme.sh/` unless `--relay <url>` names
+another relay, so a `TIMEOUT` while the fleet is off is the expected result.
+
 The off-state and relay-state HTTPS forwarding rules share the same addresses. During the swap,
 `example.hopme.sh` and `dashboard.hopme.sh` may have a service gap. A failure reporting that
 an address is already in use can leave a partial apply. Re-run the failed job; the plan guard
