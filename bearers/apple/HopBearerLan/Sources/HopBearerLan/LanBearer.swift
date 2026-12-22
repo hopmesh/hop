@@ -16,7 +16,10 @@
 
 import Foundation
 import Network
+
+#if canImport(HopContract)
 import HopContract   // the bearer contract (no libhop)
+#endif
 
 let LAN_SERVICE_TYPE = "_hoplan._tcp"
 
@@ -380,6 +383,15 @@ final class LanLink {
 // MARK: - LanBearer: Bonjour listen + browse, one-pipe-per-peer dedup, monotonic LinkId ---------------
 
 public final class LanBearer: Bearer {
+    public static func missingHostKey(_ info: [String: Any]) -> String? {
+        guard let services = info["NSBonjourServices"] as? [String],
+            services.contains(LAN_SERVICE_TYPE)
+        else {
+            return "NSBonjourServices"
+        }
+        return nil
+    }
+
     private let myId: Data
     public weak var sink: LinkSink?
     /// Short transport tag for the consumer's UI (Bearer contract). LAN (mDNS+TCP) links surface as "LAN".

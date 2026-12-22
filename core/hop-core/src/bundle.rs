@@ -126,10 +126,10 @@ pub const BUNDLE_VERSION: u8 = 16;
 /// v16 (each of those bumps changed no layout and no semantics; see the ladder above), so the whole
 /// family is one wire format and the gate accepts all of it. hop-sdk-apple v0.0.2, the version
 /// published to real consumers, speaks v14; a relay or peer built from current main must keep
-/// delivering to it. RULES: raise this floor to the new [`BUNDLE_VERSION`] on any bump that changes
-/// layout or semantics (v12 and older are genuinely different formats and stay rejected); a purely
-/// mechanical bump may extend the family downward only with byte-identity stated in the ladder, as
-/// v13..v15 each do.
+/// delivering to it. Each release must accept the previous stable release's wire version. A layout
+/// change takes two releases: accept the new version while still emitting the old one, then emit
+/// the new version in the following release. The C ABI may change in any release. Versions v12 and
+/// earlier are different formats and remain rejected.
 pub const MIN_SUPPORTED_BUNDLE_VERSION: u8 = 13;
 
 /// Maximum encoded size accepted by [`Bundle::from_bytes`]. Oversized application content is carried
@@ -966,6 +966,10 @@ fn compute_vaccine_id(token: &[u8; 32]) -> BundleId {
     hasher.update(token);
     *hasher.finalize().as_bytes()
 }
+
+#[cfg(test)]
+#[path = "wire_overlap_tests.rs"]
+mod wire_overlap_tests;
 
 #[cfg(test)]
 mod tests {

@@ -41,6 +41,51 @@ private final class FakeSink: LinkSink {
 
 final class BleBearerDedupTests: XCTestCase {
 
+    func testHostConfigurationWithoutBackgroundCapabilities() {
+        let info: [String: Any] = ["NSBluetoothAlwaysUsageDescription": "Bluetooth"]
+        let config = BleHostConfiguration(info: info)
+        XCTAssertNil(BleBearer.missingHostKey(info))
+        XCTAssertNil(config.centralRestoreIdentifier)
+        XCTAssertNil(config.peripheralRestoreIdentifier)
+        XCTAssertFalse(config.beaconWakeEnabled)
+    }
+
+    func testHostConfigurationWithDemoCapabilities() {
+        let info: [String: Any] = [
+            "NSBluetoothAlwaysUsageDescription": "Bluetooth",
+            "UIBackgroundModes": [
+                "bluetooth-central", "bluetooth-peripheral", "location", "fetch", "processing",
+            ],
+            "NSLocationAlwaysAndWhenInUseUsageDescription": "Location",
+        ]
+        let config = BleHostConfiguration(info: info)
+        XCTAssertNil(BleBearer.missingHostKey(info))
+        XCTAssertEqual(config.centralRestoreIdentifier, "hoplab.ble.central")
+        XCTAssertEqual(config.peripheralRestoreIdentifier, "hoplab.ble.peripheral")
+        XCTAssertTrue(config.beaconWakeEnabled)
+    }
+
+    func testHostConfigurationRequiresEachMatchingMode() {
+        let central = BleHostConfiguration(info: ["UIBackgroundModes": ["bluetooth-central"]])
+        XCTAssertNotNil(central.centralRestoreIdentifier)
+        XCTAssertNil(central.peripheralRestoreIdentifier)
+        let peripheral = BleHostConfiguration(info: ["UIBackgroundModes": ["bluetooth-peripheral"]])
+        XCTAssertNil(peripheral.centralRestoreIdentifier)
+        XCTAssertNotNil(peripheral.peripheralRestoreIdentifier)
+        XCTAssertNil(
+            BleHostConfiguration(info: ["UIBackgroundModes": "bluetooth-central"])
+                .centralRestoreIdentifier)
+    }
+
+    func testBluetoothUsageDescriptionMustBeNonempty() {
+        let key = "NSBluetoothAlwaysUsageDescription"
+        XCTAssertEqual(BleBearer.missingHostKey([:]), key)
+        XCTAssertEqual(BleBearer.missingHostKey([key: ""]), key)
+        XCTAssertEqual(BleBearer.missingHostKey([key: "  "]), key)
+        XCTAssertEqual(BleBearer.missingHostKey([key: 1]), key)
+        XCTAssertNil(BleBearer.missingHostKey([key: "Bluetooth"]))
+    }
+
     private func d(_ v: [UInt8]) -> Data { Data(v) }
     /// A 16-byte nodeId whose first byte is `first` (so the greater-id tiebreak is easy to control).
     private func nodeId(_ first: UInt8) -> Data { Data([first] + [UInt8](repeating: 0, count: 15)) }

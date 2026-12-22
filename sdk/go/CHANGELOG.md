@@ -22,6 +22,7 @@ git-cliff. Do not edit by hand.
 - drop the root license, license per-component (FSL-1.1-ALv2) (#146) (570c680)
 
 ### Documentation
+- regenerate from conventional commits (c2df742)
 - regenerate from conventional commits (1678044)
 - regenerate from conventional commits (22aa130)
 - regenerate from conventional commits (82ae13e)
@@ -65,6 +66,7 @@ git-cliff. Do not edit by hand.
 - regenerate from conventional commits (7eb4bed)
 
 ### Features
+- add endpoint acceptance runner (0ad10ef)
 - run this repository's own CI, and repoint every canonical-repo gate at hopmesh/hop (d6f9618)
 - expose the endpoint CP quorum setter in all six SDKs (#161) (3ce3c0c)
 - cluster bindings across all six SDKs (+ passphrase ABI entry) (#154) (865a687)

@@ -1,6 +1,6 @@
 {
   "_comment": [
-    "Workflows that fire on EVERY merge to main, and the job inside each that has to have really run.",
+    "Critical workflows and the job inside each that has to have really run.",
     "",
     "Every entry exists because a run reporting `success` is not evidence that anything happened. A job",
     "gated on an `if` that evaluates false is SKIPPED, and a run whose only meaningful job skipped still",
@@ -22,10 +22,9 @@
     "and bootstrap-apply's apply had genuinely run five times on 2026-07-22, twenty-five days before the",
     "break, comfortably inside 120. A window wider than the outage it is meant to catch is decoration.",
     "",
-    "So the rule now is: only list a job that fires on EVERY merge to main, and set the window to a small",
-    "multiple of the merge cadence. This repo merges at least daily (the changelog workflow alone",
-    "guarantees it), so three days is roughly three missed merges, which is an anomaly worth failing on",
-    "while still surviving a genuinely quiet weekend."
+    "For workflows that fire on every merge, set the window to a small multiple of the merge cadence.",
+    "For path-filtered workflows, max_age_days is null: require the last real execution to succeed",
+    "without imposing a time limit on a workflow that has no fixed cadence."
   ],
   "workflows": [
     {
@@ -37,8 +36,8 @@
     {
       "file": "native-artifacts.yml",
       "job": "Sign and attest native release bundle",
-      "max_age_days": 3,
-      "why": "Builds and signs the native release bundle on every merge to main; the bundle is what release-tags.yml and the mirrors' release jobs consume. Every job in the workflow hangs off the authorize gate, whose repository check can skip the whole workflow silently, which is exactly the failure mode this manifest exists to catch. It was also roughly a fifth of the old private-repo CI bill, so a quiet death here is the expensive kind."
+      "max_age_days": null,
+      "why": "Builds and signs the native release bundle when its inputs change; the bundle is what release-tags.yml and the mirrors' release jobs consume. Every job in the workflow hangs off the authorize gate, whose repository check can skip the whole workflow silently, so the latest real execution must succeed."
     }
   ]
 }
