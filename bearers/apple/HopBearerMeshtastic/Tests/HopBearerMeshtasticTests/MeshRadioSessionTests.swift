@@ -1,4 +1,5 @@
 import Foundation
+import HopContract
 import XCTest
 
 @testable import HopBearerMeshtastic
@@ -49,6 +50,34 @@ final class MeshRadioSessionTests: XCTestCase {
             outstanding = nil
             session.readComplete(bytes, success: true)
         }
+    }
+
+    func testPendingLinkUsesMeshtasticDeadline() {
+        let manager = BearerManager(clockMs: { 1_000 })
+        let radio = FakeRadio()
+        let bearer = MeshtasticBearer(myId: Data(repeating: 0x80, count: 16), radio: radio)
+        let sink = RecordingSink()
+        manager.sink = sink
+        manager.register(bearer)
+        manager.start()
+        _ = bearer.testLinkCount
+        radio.fireConnect()
+        _ = bearer.testLinkCount
+        let hello = MeshFrame.hello(myId: Data(repeating: 1, count: 16), isGreater: false)
+        for fragment in meshFragment(hello, msgId: 1)! {
+            radio.deliverHopPacket(from: 42, payload: fragment)
+        }
+        _ = bearer.testLinkCount
+        XCTAssertEqual(sink.ups.count, 1)
+        manager.checkPreauthDeadlines(11_000)
+        manager.checkPreauthDeadlines(120_999)
+        XCTAssertTrue(sink.downs.isEmpty)
+        XCTAssertEqual(bearer.testLinkCount, 1)
+        manager.checkPreauthDeadlines(121_000)
+        _ = bearer.testLinkCount
+        XCTAssertEqual(sink.downs, [sink.ups[0].link])
+        XCTAssertEqual(bearer.testLinkCount, 0)
+        manager.stop()
     }
 
     func testRejectsOversizedNestedQueueField() {
@@ -541,6 +570,7 @@ final class MeshRadioSessionTests: XCTestCase {
             var bearer: MeshtasticBearer? = MeshtasticBearer(
                 myId: Data(repeating: 1, count: 16), radio: radio)
             bearer?.start()
+            _ = bearer?.testLinkCount
             _ = bearer?.testLinkCount
             bearer = nil
         }

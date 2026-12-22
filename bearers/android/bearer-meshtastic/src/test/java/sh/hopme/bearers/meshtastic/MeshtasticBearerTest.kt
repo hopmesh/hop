@@ -10,6 +10,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import sh.hopme.HopRole
+import sh.hopme.BearerManager
 import sh.hopme.LinkSink
 
 // Drives the full MeshtasticBearer state machine against a fake radio: connect handshake, discovery via
@@ -147,6 +148,30 @@ class MeshtasticBearerTest {
     }
 
     // ---- tests ----------------------------------------------------------------------------------------
+
+    @Test fun pendingLinkUsesMeshtasticDeadline() {
+        val manager = BearerManager(clockMs = { 1_000L })
+        val radio = FakeRadio()
+        val bearer = MeshtasticBearer(myId, radio)
+        val sink = RecordingSink()
+        manager.sink = sink
+        manager.register(bearer)
+        manager.start()
+        bearer.awaitIdle()
+        radio.fireConnect()
+        bearer.awaitIdle()
+        deliverFrame(bearer, radio, MeshFrame.hello(peerId, false))
+        assertEquals(1, sink.ups.size)
+        manager.checkPreauthDeadlines(11_000)
+        manager.checkPreauthDeadlines(120_999)
+        assertTrue(sink.downs.isEmpty())
+        assertEquals(1, bearer.linkCountForTest())
+        manager.checkPreauthDeadlines(121_000)
+        bearer.awaitIdle()
+        assertEquals(listOf(sink.ups.single().link), sink.downs)
+        assertEquals(0, bearer.linkCountForTest())
+        manager.stop()
+    }
 
     @Test fun startStartsRadio() {
         val (_, radio, _) = makeBearer()

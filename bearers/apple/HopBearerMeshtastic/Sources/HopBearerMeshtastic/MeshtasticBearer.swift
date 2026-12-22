@@ -77,6 +77,7 @@ public final class MeshtasticBearer: Bearer {
     public weak var sink: LinkSink?
     /// Short transport tag for the consumer's UI (Bearer contract). Meshtastic/LoRa links surface as "LoRa".
     public let transportName = "LoRa"
+    public let preauthDeadlineMs: UInt64 = UInt64(MESH_PREAUTH_MS)
 
     private let myId: Data
     private let meshQueue = DispatchQueue(label: "hop.mesh")

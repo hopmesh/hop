@@ -116,6 +116,7 @@ class MeshtasticBearer internal constructor(
     override var sink: LinkSink? = null
     /// Short transport tag for the consumer's UI (Bearer contract). Meshtastic/LoRa links surface as "LoRa".
     override val transportName = "LoRa"
+    override val preauthDeadlineMs: Long = MESH_PREAUTH_MS.toLong()
 
     private var work: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor()
     private val linksByNode = HashMap<Long, MeshLink>()
