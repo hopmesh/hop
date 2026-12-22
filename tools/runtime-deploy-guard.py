@@ -232,7 +232,8 @@ def check(root: Path) -> list[str]:
         errors.append("runtime plan policy does not reject deletion and replacement")
     for required in (
         'target not in ("true", "false")',
-        'data.get("variables", {}).get("relays_enabled", {}).get("value") is not (target == "true")',
+        'planned = data.get("variables", {}).get("relays_enabled", {}).get("value")',
+        'not (planned is (target == "true") or planned == target)',
         'actions == ("delete",) and address in deletes',
         '"previous_address" not in change and "deposed" not in change',
         '"importing" in detail or "importing" in change',

@@ -399,7 +399,10 @@ jobs:
           prior = (data.get("prior_state") or {}).get("values", {}).get("root_module", {}).get("resources", [])
           addresses = {resource.get("address") for resource in prior}
           target = os.environ["RELAYS_ENABLED"]
-          if target not in ("true", "false") or data.get("variables", {}).get("relays_enabled", {}).get("value") is not (target == "true"):
+          # OpenTofu records a variable set through TF_VAR_ as the text it was given, and a default
+          # or tfvars value as a JSON boolean. Accept those two spellings of the validated setting.
+          planned = data.get("variables", {}).get("relays_enabled", {}).get("value")
+          if target not in ("true", "false") or not (planned is (target == "true") or planned == target):
               raise SystemExit("runtime plan relay switch does not match the validated setting")
           deletes = set()
           if target == "true":
