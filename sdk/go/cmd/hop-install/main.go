@@ -24,12 +24,12 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"time"
 )
 
 const (
-	currentVersion = "v0.0.1"
 	manifestSchema = "https://hopme.sh/schemas/native-artifacts-v1.json"
 	// The canonical source moved: hopmesh/monorepo was archived and hopmesh/hop became the public
 	// source of truth. Published artifacts are immutable, so v0.0.2 keeps a manifest and a Sigstore
@@ -120,13 +120,20 @@ func main() {
 	}
 }
 
+func moduleVersion() string {
+	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Path == "github.com/hopmesh/hop-sdk-go" {
+		return info.Main.Version
+	}
+	return ""
+}
+
 func run() error {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return fmt.Errorf("resolve home directory: %w", err)
 	}
 	defaultPrefix := filepath.Join(home, ".local", "hop")
-	version := flag.String("version", currentVersion, "exact release tag")
+	version := flag.String("version", moduleVersion(), "exact release tag (defaults to the installed Go module version)")
 	target := flag.String("target", hostTarget(), "exact native target")
 	prefix := flag.String("prefix", defaultPrefix, "stable installation prefix")
 	bundle := flag.String("bundle", "", "local release bundle instead of network download")
