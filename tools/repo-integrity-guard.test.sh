@@ -107,6 +107,15 @@ lay_down "$TMP/fsldrift";   printf '%s\nextra line makes this copy differ\n' "$F
 expect "$TMP/fsldrift" fail "fsl_licenses_drift"
 lay_down "$TMP/apachedrift"; printf '%s\nextra line makes this copy differ\n' "$APACHE_BODY" > "$TMP/apachedrift/$APACHEONE"
 expect "$TMP/apachedrift" fail "apache_licenses_drift"
+# pub.dev only recognises a licence named plain LICENSE, so the Dart package carries that name. It is
+# held to the same tier, floor and byte-identity rules as every LICENSE.md.
+mkdir -p "$TMP/plainok/sdk/flutter"; lay_down "$TMP/plainok"; printf '%s\n' "$APACHE_BODY" > "$TMP/plainok/sdk/flutter/LICENSE"
+expect "$TMP/plainok" pass "plain_license_name_healthy"
+mkdir -p "$TMP/plaindrift/sdk/flutter"; lay_down "$TMP/plaindrift"
+printf '%s\nextra line makes this copy differ\n' "$APACHE_BODY" > "$TMP/plaindrift/sdk/flutter/LICENSE"
+expect "$TMP/plaindrift" fail "plain_license_name_drift"
+mkdir -p "$TMP/plainzero/sdk/flutter"; lay_down "$TMP/plainzero"; : > "$TMP/plainzero/sdk/flutter/LICENSE"
+expect "$TMP/plainzero" fail "plain_license_name_zero_byte"
 lay_down "$TMP/sdkwrongtier"; printf '%s\n' "$FSL_BODY" > "$TMP/sdkwrongtier/$APACHEONE"   # sdk/ wearing FSL
 expect "$TMP/sdkwrongtier" fail "sdk_wears_fsl_wrong_tier"
 lay_down "$TMP/svcwrongtier"; printf '%s\n' "$APACHE_BODY" > "$TMP/svcwrongtier/$FSLONE"   # services/ wearing Apache

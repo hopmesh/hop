@@ -7,7 +7,8 @@
 # indentation (which folds to spaces and is legitimate), (c) FAILS the more-indented fold that caused
 # the incident, (d) FAILS a newline-bearing expression on a step-level `if`, not just a job-level one,
 # (e) passes an `if` with a newline but NO expression (a plain string, which GitHub treats literally
-# and is not this bug), (f) fails on an empty workflows dir, and (g) fails when pyyaml is missing (PROC-017). No repo state.
+# and is not this bug), (f) fails on an empty workflows dir, (g) fails when pyyaml is missing (PROC-017),
+# and (h) checks a local composite action beside the workflows directory the same way. No repo state.
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 GUARD="$HERE/workflow-if-guard.py"
@@ -107,6 +108,36 @@ expect "$TMP/noexpr" pass "newline_without_expression_is_ignored"
 # (f) no workflows at all
 mkdir -p "$TMP/empty"
 expect "$TMP/empty" fail "empty_workflows_dir"
+
+# (h) a local composite action beside the workflows directory: its step conditions are checked too
+mkdir -p "$TMP/action_ok/workflows" "$TMP/action_ok/actions/build"
+cp "$TMP/oneline/w.yml" "$TMP/action_ok/workflows/w.yml"
+cat > "$TMP/action_ok/actions/build/action.yml" <<'YML'
+name: build
+description: valid condition
+runs:
+  using: composite
+  steps:
+    - if: ${{ inputs.package == 'npm' }}
+      shell: bash
+      run: 'true'
+YML
+expect "$TMP/action_ok/workflows" pass "local_action_single_line_condition"
+mkdir -p "$TMP/action_bad/workflows" "$TMP/action_bad/actions/build"
+cp "$TMP/oneline/w.yml" "$TMP/action_bad/workflows/w.yml"
+cat > "$TMP/action_bad/actions/build/action.yml" <<'YML'
+name: build
+description: condition that keeps a newline
+runs:
+  using: composite
+  steps:
+    - if: >-
+        ${{ inputs.package == 'npm'
+          || inputs.package == 'pypi' }}
+      shell: bash
+      run: 'true'
+YML
+expect "$TMP/action_bad/workflows" fail "local_action_newline_condition"
 
 # (g) missing pyyaml dependency fails closed (PROC-017)
 mkdir -p "$TMP/empty_pythonpath"

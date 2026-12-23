@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import zipfile
 from pathlib import Path
 
@@ -19,6 +20,10 @@ SHA = re.compile(r"^[0-9a-f]{40}$")
 VERSION = re.compile(r"^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$")
 # Older versions were published before the canonical release rail existed.
 FIRST_RAIL_VERSION = (0, 0, 4)
+# GitHub's release list can trail a release it has just created. On the v0.0.4 cut the journal was
+# created, the list did not show it yet, and the run stopped until a person re-ran it. The read back
+# waits this many seconds between tries before it calls the journal lost.
+JOURNAL_READBACK_DELAYS = (1, 2, 4, 8, 15)
 RECORD_MARKER = "hop-release-record"
 RECORD_RE = re.compile(r"<!-- hop-release-record\r?\n([^\r\n]+)\r?\n-->")
 GO_RELEASE_ASSETS = (
@@ -701,6 +706,17 @@ def lookup_release(repo, tag, token):
     return found[0] if found else None
 
 
+def await_release(repo, tag, token, delays=JOURNAL_READBACK_DELAYS):
+    """Find a release that was just created, allowing the release list a bounded time to show it."""
+    for delay in (0, *delays):
+        if delay:
+            time.sleep(delay)
+        release = lookup_release(repo, tag, token)
+        if release is not None:
+            return release
+    return None
+
+
 def publish_release(repo, tag, target, assets, token, require_existing=False, bot=None):
     ref_path = f"/repos/{repo}/git/ref/tags/{tag}"
     ref = lookup(ref_path, token)
@@ -816,7 +832,7 @@ def execute_publication(version, token, app_token, bot, directory):
                         "draft": True, "prerelease": False, "body": record_body(record)}, app_token)
         if read_record(draft, version, bot) != record:
             raise ReleaseError("new canonical release journal did not preserve its record")
-        if lookup_release(REPOSITORY, tag, app_token) is None:
+        if await_release(REPOSITORY, tag, app_token) is None:
             raise ReleaseError("new canonical release journal cannot be read back")
 
     apple_text = apple_package(source, bundle, version)

@@ -139,7 +139,13 @@ if method == "GET":
             save()
         if not value: missing()
         emit({{"object":{{"type":"commit","sha":value}}}})
-    elif resource == "/releases": emit(list(s["releases"].get(repo,{{}}).values()))
+    elif resource == "/releases":
+        listed = list(s["releases"].get(repo,{{}}).values())
+        # A release list that trails a create: the new journal is missing from the next reads.
+        if repo == "hopmesh/hop" and s.get("hidden_reads"):
+            s["hidden_reads"] -= 1; save()
+            listed = [item for item in listed if item["tag_name"] != s["hidden_release"]]
+        emit(listed)
     elif resource == "/tags": emit([{{"name": tag}} for tag in s["refs"].get(repo,{{}})])
     elif repo == "hopmesh/hop" and resource.startswith("/releases/assets/"):
         sys.stdout.buffer.write(base64.b64decode(s["assets"][resource.rsplit("/",1)[-1]]))
@@ -157,6 +163,8 @@ body = json.load(sys.stdin) if "--input" in a else {{}}
 if method == "POST" and resource == "/releases":
     rid=s["next_id"]; s["next_id"] += 1
     body.update({{"id":rid,"author":{{"login":os.environ["RELEASE_BOT"]}},"assets":[]}})
+    if repo == "hopmesh/hop" and s.get("lag_release_list"):
+        s["hidden_release"] = body["tag_name"]; s["hidden_reads"] = s.pop("lag_release_list")
     s["releases"].setdefault(repo,{{}})[body["tag_name"]]=body; save(); emit(body)
 elif method == "POST" and resource == "/git/blobs": emit({{"sha":"e"*40}})
 elif method == "POST" and resource == "/git/trees": emit({{"sha":s["apple_tree"]}})
@@ -354,11 +362,18 @@ else: raise RuntimeError(a)
     assert not untouched["releases"] and not untouched["refs"], "missing registry policy caused release writes"
     state_path.write_text(json.dumps(state))
 
-    s = json.loads(state_path.read_text()); s["fail_canonical_patch"] = True; state_path.write_text(json.dumps(s))
+    # The release list trails the new journal by one read here, as it did on the v0.0.4 cut. The run
+    # has to wait for it and carry on to the injected failure, not stop at the read back.
+    s = json.loads(state_path.read_text()); s["fail_canonical_patch"] = True; s["lag_release_list"] = 1
+    state_path.write_text(json.dumps(s))
     log.write_text("")
     first = run()
     assert first.returncode != 0 and "injected failure" in first.stderr, (first.stdout, first.stderr)
     s = json.loads(state_path.read_text())
+    assert s["hidden_reads"] == 0, "the lagging release list was never read"
+    journals = [line for line in map(json.loads, log.read_text().splitlines())
+                if line[:4] == ["api", "--method", "POST", "/repos/hopmesh/hop/releases"]]
+    assert len(journals) == 1, "the read back retry created a second journal"
     assert s["refs"]["hopmesh/hop"]["v" + version] == sha
     draft = s["releases"]["hopmesh/hop"]["v" + version]
     assert draft["draft"] is True and sha in draft["body"]

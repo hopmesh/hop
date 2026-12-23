@@ -18,7 +18,11 @@ This guard extracts every `run:` script block from all workflow files and valida
 with `bash -n`. In addition, if `actionlint` is available on the path, it runs static workflow linting
 across each workflow file.
 
-Usage:  tools/workflow-run-syntax-guard.py [--workflows DIR]
+Local composite actions are scanned the same way. A build recipe moved out of a workflow into
+`.github/actions/<name>/action.yml` is still a shell script that only runs when its job is scheduled,
+so moving it must not move it out of this check. `actionlint` reads workflows only.
+
+Usage:  tools/workflow-run-syntax-guard.py [--workflows DIR] [--actions DIR]
 """
 
 import argparse
@@ -54,6 +58,8 @@ def walk_runs(node, trail):
 def main():
     parser = argparse.ArgumentParser(description="Validate syntax of workflow run scripts.")
     parser.add_argument("--workflows", default=".github/workflows")
+    parser.add_argument("--actions", default=None,
+                        help="local composite actions directory (default: `actions` beside the workflows directory)")
     args = parser.parse_args()
 
     root = Path(args.workflows)
@@ -65,11 +71,13 @@ def main():
     if not files:
         print(f"workflow-run-syntax-guard: MISSING no workflow files under {root}", file=sys.stderr)
         return 1
+    actions_root = Path(args.actions) if args.actions else root.parent / "actions"
+    actions = sorted(p for p in actions_root.rglob("*") if p.name in ("action.yml", "action.yaml")) if actions_root.is_dir() else []
 
     failures = 0
     checked = 0
 
-    for path in files:
+    for path in files + actions:
         try:
             doc = yaml.safe_load(path.read_text(encoding="utf-8"))
         except yaml.YAMLError as exc:
@@ -113,14 +121,14 @@ def main():
 
     if failures:
         print(
-            f"workflow-run-syntax-guard: FAIL ({failures} error(s) across {len(files)} workflow(s))",
+            f"workflow-run-syntax-guard: FAIL ({failures} error(s) across {len(files)} workflow(s) and {len(actions)} local action(s))",
             file=sys.stderr,
         )
         return 1
 
     lint_note = " (including actionlint)" if actionlint_bin else ""
     print(
-        f"workflow-run-syntax-guard: OK ({checked} `run:` block(s) validated{lint_note} across {len(files)} workflow(s))"
+        f"workflow-run-syntax-guard: OK ({checked} `run:` block(s) validated{lint_note} across {len(files)} workflow(s) and {len(actions)} local action(s))"
     )
     return 0
 

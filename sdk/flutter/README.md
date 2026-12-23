@@ -170,5 +170,5 @@ yet, and libhop is the C ABI it exposes, not a separate release.
 
 ## License
 
-[Apache-2.0](./LICENSE.md), embed it freely. The protocol core it binds (`hop-core`) is
+[Apache-2.0](./LICENSE), embed it freely. The protocol core it binds (`hop-core`) is
 also Apache-2.0.

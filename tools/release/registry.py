@@ -37,6 +37,44 @@ def require_write():
         raise RegistryError("registry writes are disabled")
 
 
+COMPACT_JWT = re.compile(r"[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}")
+UNBROKEN_RUN = re.compile(r"[A-Za-z0-9_+/=-]{20,}")
+
+
+def _opaque(match):
+    """Redact a run when any part between slashes looks like a credential and not like a word or a path."""
+    for piece in match.group(0).split("/"):
+        mixed = any(ch.isdigit() for ch in piece) and any(ch.isalpha() for ch in piece)
+        if len(piece) >= 32 or (len(piece) >= 20 and mixed):
+            return "[redacted]"
+    return match.group(0)
+
+
+def clean(text, limit):
+    """One printable line of somebody else's text, safe for a public log.
+
+    Registries and their tools answer a refusal in free-form text, and this log is public. Anything
+    shaped like a credential is removed: a compact JWT, any unbroken run of 32 characters or more, and
+    any run of 20 or more that mixes letters and digits. A line can never begin with a runner command.
+    Words, sentences, package names and file paths survive, which is what makes a refusal readable.
+    """
+    text = text.decode("utf-8", "replace") if isinstance(text, bytes) else str(text)
+    text = " ".join("".join(ch if " " <= ch <= "~" else " " for ch in text).split())
+    text = UNBROKEN_RUN.sub(_opaque, COMPACT_JWT.sub("[redacted]", text))[:limit]
+    return "| " + text if text.startswith(("::", "##[")) else text
+
+
+def refusal(body):
+    """A registry's own words for a refusal, as one printable line with anything token-like removed.
+
+    v0.0.4 failed on four registries with nothing but a status code in the log, so nobody could tell a
+    missing publisher setting from a wrong one. An error response should carry no credential. The
+    assertion this tool sends is masked where it is fetched, and `clean` removes whatever else is
+    shaped like one.
+    """
+    return clean(body, 300)
+
+
 def request(url, *, data=None, headers=None, missing_ok=False):
     if data is not None:
         require_write()
@@ -47,7 +85,13 @@ def request(url, *, data=None, headers=None, missing_ok=False):
     except urllib.error.HTTPError as error:
         if missing_ok and error.code == 404:
             return None
-        raise RegistryError(f"registry request failed: HTTP {error.code}") from error
+        target = urllib.parse.urlsplit(url)
+        try:
+            detail = refusal(error.read(4096))
+        except OSError:
+            detail = ""
+        message = f"registry request failed: HTTP {error.code} from {target.hostname}{target.path}"
+        raise RegistryError(message + (f": {detail}" if detail else "")) from error
     except urllib.error.URLError as error:
         raise RegistryError("registry request failed") from error
 
@@ -118,14 +162,14 @@ def react_native_asset(version):
         release = json.loads(body)
         if release["tag_name"] != f"v{version}" or release["draft"] is not False:
             raise ValueError("wrong tag or draft")
-        found = [item for item in release["assets"] if item["name"] == f"hop-mesh-react-native-{version}.tgz"]
+        found = [item for item in release["assets"] if item["name"] == artifact_names("react-native", version)[0]]
     except (ValueError, KeyError, TypeError) as error:
         raise RegistryError("GitHub returned a malformed or unpublished release record") from error
     return found[0] if found else None
 
 
 def react_native_pending(version, directory):
-    archive = Path(directory) / f"hop-mesh-react-native-{version}.tgz"
+    archive = Path(directory) / artifact_names("react-native", version)[0]
     with archive.open("rb") as handle:
         digest = hashlib.file_digest(handle, "sha256").hexdigest()
     item = react_native_asset(version)
@@ -160,8 +204,11 @@ def oidc(audience):
     body = request(url + separator + urllib.parse.urlencode({"audience": audience}),
                    headers={"Authorization": "Bearer " + token})
     value = json.loads(body).get("value")
-    if not isinstance(value, str) or not value:
+    if not isinstance(value, str) or not value or "\n" in value or "\r" in value:
         raise RegistryError("GitHub returned no OIDC token")
+    # Mask the assertion before anything can print it: a registry that echoed it in a refusal, or a
+    # tool that logged it, would otherwise put a live credential in a public log.
+    print(f"::add-mask::{value}", flush=True)
     return value
 
 
@@ -183,12 +230,14 @@ def exchange(registry):
     if registry == "crates":
         require_write()
         response = subprocess.run(
-            ["curl", "--fail", "--silent", "--show-error", "--header", "Content-Type: application/json",
+            ["curl", "--fail-with-body", "--silent", "--show-error", "--header", "Content-Type: application/json",
              "--header", "User-Agent: hop-release/1", "--data-binary", "@-", url],
             input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
         )
         if response.returncode:
-            raise RegistryError(f"crates token exchange failed with exit {response.returncode}")
+            detail = refusal(response.stdout or b"")
+            raise RegistryError(f"crates token exchange failed with exit {response.returncode}"
+                                + (f": {detail}" if detail else ""))
         result = json.loads(response.stdout)
     else:
         result = json.loads(request(url, data=data, headers={"Content-Type": content_type, "Accept": "application/json"}))
@@ -220,10 +269,58 @@ def check_context(version):
 
 
 def invoke(command, environment=None, cwd=None):
+    """Run a publishing tool and pass its output through `clean`, line by line as it arrives.
+
+    These tools print what the registry answered, and npm at verbose level prints a refused exchange
+    word for word. Nothing a registry says reaches the public log without the redaction.
+    """
     require_write()
-    process = subprocess.run(command, env=environment, cwd=cwd, check=False)
-    if process.returncode:
+    process = subprocess.Popen(command, env=environment, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    for raw in process.stdout:
+        line = clean(raw, 500)
+        if line:
+            print(line, flush=True)
+    if process.wait():
         raise RegistryError(f"{command[0]} failed with exit {process.returncode}")
+
+
+def artifact_names(registry, version):
+    """The files one registry's build must leave in the release directory. Publishing opens these names."""
+    if registry == "pypi":
+        return [f"hop_endpoint-{version}-*.whl", f"hop_endpoint-{version}.tar.gz"]
+    return {
+        "npm": [f"hop-mesh-endpoint-{version}.tgz"],
+        "react-native": [f"hop-mesh-react-native-{version}.tgz"],
+        "rubygems": [f"hop-endpoint-{version}.gem"],
+        "hex": [f"hop_endpoint-{version}.tar"],
+        "pubdev": [f"hop_endpoint-{version}.tar.gz"],
+        "crates": [f"{name}-{version}{suffix}" for name in CRATES for suffix in (".crate", ".metadata.json")],
+    }[registry]
+
+
+def check_files(registry, version, directory):
+    """Fail unless the release directory holds exactly this registry's package files, each with content.
+
+    A build command can succeed and write nothing, and a manifest of an empty directory is still a
+    valid manifest. Without this check the first step to notice would be the publish job at the tag.
+    """
+    directory = Path(directory)
+    if not directory.is_dir():
+        raise RegistryError(f"{registry}: release directory is missing")
+    present = sorted(item.name for item in directory.iterdir())
+    expected = []
+    for pattern in artifact_names(registry, version):
+        found = sorted(item.name for item in directory.glob(pattern))
+        if len(found) != 1:
+            raise RegistryError(f"{registry}: expected exactly one {pattern}, found {len(found)} (directory holds: {', '.join(present) or 'nothing'})")
+        path = directory / found[0]
+        if path.is_symlink() or not path.is_file() or path.stat().st_size == 0:
+            raise RegistryError(f"{registry}: {found[0]} is empty or not a regular file")
+        expected.append(found[0])
+    extra = sorted(set(present) - set(expected))
+    if extra:
+        raise RegistryError(f"{registry}: unexpected files beside the package: {', '.join(extra)}")
+    print(f"{registry}: {len(expected)} package file(s) ready: {', '.join(expected)}")
 
 
 def publish(registry, version, directory, dry_run=False):
@@ -254,7 +351,10 @@ def publish_pending(registry, version, directory, pending):
     directory = Path(directory).resolve()
     env = os.environ.copy()
     if registry == "npm":
-        invoke(["npm", "publish", str(directory / f"hop-mesh-endpoint-{version}.tgz"), "--access", "public", "--provenance"], env)
+        # Verbose, because npm reports a refused trusted publisher only at that level: without it a
+        # publisher that does not match reads as a bare 404 on the upload.
+        invoke(["npm", "publish", str(directory / artifact_names("npm", version)[0]), "--access", "public",
+                "--provenance", "--loglevel", "verbose"], env)
     elif registry == "react-native":
         item = react_native_asset(version)
         if item is not None and item.get("state") == "starter":
@@ -269,10 +369,10 @@ def publish_pending(registry, version, directory, pending):
         invoke(["python3", "-m", "twine", "upload", *map(str, pending)], env)
     elif registry == "rubygems":
         env["GEM_HOST_API_KEY"] = exchange("rubygems")
-        invoke(["gem", "push", str(directory / f"hop-endpoint-{version}.gem")], env)
+        invoke(["gem", "push", str(directory / artifact_names("rubygems", version)[0])], env)
     elif registry == "hex":
         token = exchange("hex")
-        archive = directory / f"hop_endpoint-{version}.tar"
+        archive = directory / artifact_names("hex", version)[0]
         body = request("https://hex.pm/api/packages/hop_endpoint/releases?replace=false", data=archive.read_bytes(),
                        headers={"Authorization": "Bearer " + token, "Content-Type": "application/octet-stream"})
         try:
@@ -288,14 +388,15 @@ def publish_pending(registry, version, directory, pending):
     elif registry == "pubdev":
         invoke(["dart", "pub", "get"], env, cwd=directory)
         env["PUB_TOKEN"] = oidc("https://pub.dev")
-        print(f"::add-mask::{env['PUB_TOKEN']}", flush=True)
         invoke(["dart", "pub", "token", "add", "https://pub.dev", "--env-var", "PUB_TOKEN"], env)
         invoke(["dart", "pub", "publish", "--force"], env, cwd=directory)
     else:
         env["CARGO_REGISTRY_TOKEN"] = exchange("crates")
+        names = artifact_names("crates", version)
         for name in pending:
-            invoke(["python3", "tools/crates-publish.py", "publish", "--crate", str(directory / f"{name}-{version}.crate"),
-                    "--metadata", str(directory / f"{name}-{version}.metadata.json")], env)
+            crate, metadata = (item for item in names if item.startswith(f"{name}-{version}."))
+            invoke(["python3", "tools/crates-publish.py", "publish", "--crate", str(directory / crate),
+                    "--metadata", str(directory / metadata)], env)
     print(f"{registry}: published {version}")
 
 
@@ -306,12 +407,18 @@ def main():
     parser.add_argument("--directory", required=True)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--wait", action="store_true", help="wait for the exact version to appear")
+    parser.add_argument("--check-files", action="store_true",
+                        help="check the directory holds exactly this registry's package files; no network")
     args = parser.parse_args()
     if not VERSION.fullmatch(args.version):
         parser.error("version must be a bare X.Y.Z")
     if args.wait and args.registry == "react-native":
         parser.error("react-native has no wait mode; the release file is read back after upload")
-    if args.wait:
+    if sum((args.wait, args.check_files, args.dry_run)) > 1:
+        parser.error("--wait, --check-files and --dry-run are separate modes")
+    if args.check_files:
+        check_files(args.registry, args.version, args.directory)
+    elif args.wait:
         wait_visible(args.registry, args.version)
     else:
         publish(args.registry, args.version, args.directory, args.dry_run)

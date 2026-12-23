@@ -151,6 +151,71 @@ at the release. What a rerun does:
   That version cannot finish its consumer check, so it is superseded: ship the correct file in the next
   version.
 
+##### The build half is rehearsed before a tag runs it
+
+Every toolchain pin and build command for a registry package lives in one composite action,
+`.github/actions/release-build`. The `build-*` jobs in `release.yml` run it at the tag, and the six
+`release-build-*` jobs in `ci.yml` run the same file on every pull request that can affect a package,
+followed by the same manifest step. The Dart SDK pin lives in `.github/actions/install-dart`, which
+CI's Flutter job and the release workflow's build, publish and verify jobs all use.
+The action ends by checking that the release directory holds exactly the files publishing opens, each
+with content (`tools/release/registry.py <package> --check-files`), because a build command can exit
+0 and write nothing. A rehearsal runs when `full` is set or its own package's filter is: that
+includes the two Elixir native manifest templates under `tools/copybara` for Hex, and the two root
+notice files for the crates, which the build scripts copy into the archives.
+`tools/release/registry-workflow.test.sh` fails if a pin or a build command moves back into either
+workflow, if a package loses its rehearsal or runs behind another package's filter, if the file check
+or a Dart install is removed or made skippable, or if the PyPI build and publish jobs name different
+Python versions. The shell syntax and `if:` guards scan local actions as well as workflows.
+
+This exists because v0.0.4 could not ship to PyPI or pub.dev. `ubuntu-latest` had moved to an image
+with no build of the pinned Python, and `dart pub publish --dry-run`, which exits non-zero on a
+warning, found a licence file pub does not recognise and a changelog that did not name the version.
+Both steps ran for the first time at the tag. A rerun could not help, because a rerun uses the tagged
+workflow and the tagged tree, so both packages had to wait for the next version.
+
+##### Registry publisher settings
+
+Every registry job publishes with the workflow's identity and nothing else. Each registry has to name
+this identity as a publisher of its package, with these four values:
+
+| Value | Setting |
+| --- | --- |
+| Owner | `hopmesh` |
+| Repository | `hop` |
+| Workflow file | `release.yml` |
+| Environment | `registry` |
+
+That is one publisher entry each for `@hop-mesh/endpoint` on npm, `hop-endpoint` on PyPI,
+`hop-endpoint` on RubyGems, `hop_endpoint` on Hex, and each of the three crates on crates.io. pub.dev
+takes the repository `hopmesh/hop`, the tag pattern `v{{version}}` and the environment `registry`
+under the package's automated publishing settings.
+
+The four values name the identity. Two registries also ask whether that identity may publish without
+a person approving each release, and this workflow publishes directly, so both answers must be yes:
+
+| Registry | Also required |
+| --- | --- |
+| npm | Under "Allowed actions", allow `npm publish`. `npm stage publish` is always allowed, and an entry made after 3 September 2026 allows nothing else until direct publishing is ticked. A new entry also expires unless it completes a publish within 2 days; an expired entry cannot be edited, so delete it and make it again. See [npm trusted publishing](https://docs.npmjs.com/trusted-publishers/). |
+| Hex | Staged publishing off for the package and for its organization. With it on, a release from a workload identity waits for an approval, and the job fails with `Hex staged the release for approval; it is not published`. See [Hex workload identity](https://hex.pm/docs/workload-identity). |
+
+No registry here lets a workflow identity create a public package. npm, pub.dev, Hex and
+[crates.io](https://crates.io/docs/trusted-publishing) all need the name to exist before its first
+automated publish. This repository never publishes to npm from a workstation, so a package npm does
+not have yet ships as a file on the GitHub release instead, as the React Native package does.
+
+A registry that does not recognise the identity refuses the job, and the job log says so in the
+registry's own words: the publisher prints the status, the endpoint and the response text for a
+refused request, and runs npm at its verbose level, which is the only level where npm reports a
+refused publisher. That text is somebody else's and the log is public, so every line of it passes
+through one filter (`clean` in `tools/release/registry.py`) that removes anything shaped like a
+credential, and every identity assertion is masked where it is fetched. A refusal is a setting to
+correct at the registry, then "Re-run failed jobs". Versions already published are skipped. If Hex
+staged a release, approve or reject it at Hex and turn staging off before the re-run.
+
+The settings cannot be read by any tool, so a release run is their only test. A rehearsal proves the
+package builds; it does not prove a registry will accept it.
+
 Never merge a version bump while the previous version has a mirror tag without a canonical tag and
 verified registries. The one exception is a public version that has to be superseded as described above.
 An interrupted cut before its first mirror tag can leave a private canonical
@@ -178,11 +243,18 @@ bash tools/version-align-guard.sh --exact
 ```
 
 `set-version.py` writes every release-owned literal: the package manifests and their lock files,
-the Copybara preambles, the Apple manifest URL, the Apple README and local installer default, and
-the crate version in the site quickstart. `sim/build-wasm.sh` regenerates `sim/pkg`, because the
+the Copybara preambles, the Apple manifest URL, the Apple README and local installer default,
+the crate version in the site quickstart, and a section for the version in
+`sdk/flutter/CHANGELOG.md`, which pub.dev's validator requires. `sim/build-wasm.sh` regenerates `sim/pkg`, because the
 generated wasm glue is named after the crate version and `sim/check-pkg-fresh.sh` refuses a stale
 copy. The exact guard then reads the writer's own inventory, so a literal the writer owns cannot
 be left behind.
+
+After the version pull request merges, watch the runtime deploy for that commit finish before doing
+anything else. The deploy builds the pinned commercial source against the tree at the new version, and
+it is the first place that combination is built. The 0.0.4 change stopped every deploy for hours
+because that source required a public crate at one exact patch version; the requirement has since been
+removed, and the deploy is still the only check.
 
 The checksum in `sdk/apple/Package.swift` does not move in that pull request. It names a published
 archive, and the archive for the new version does not exist until the release has run. The rail

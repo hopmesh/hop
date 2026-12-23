@@ -1,17 +1,9 @@
 # Changelog
 
-Notable changes, generated from [conventional commits](https://www.conventionalcommits.org) by
-git-cliff. Do not edit by hand.
-## Unreleased
+`hop_endpoint` is released together with Hop, under the same version number. Each section below
+links to the notes for that release. `tools/release/set-version.py` adds the section when the
+version changes; pub.dev's validator requires the version being published to be named here.
 
-### Documentation
-- regenerate from conventional commits (d195880)
-- regenerate from conventional commits (9fece1e)
-- regenerate from conventional commits (fc4e725)
-- regenerate from conventional commits (910695c)
-- regenerate from conventional commits (7160289)
-- regenerate from conventional commits (3b47a5f)
-- regenerate from conventional commits (ffb2acb)
-- regenerate from conventional commits (e19ed95)
-- regenerate from conventional commits (7a81fb6)
+## 0.0.4
 
+Release notes: https://github.com/hopmesh/hop/releases/tag/v0.0.4
