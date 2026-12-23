@@ -31,7 +31,8 @@ incident is about availability and metadata, not message confidentiality.
 4. Check the status page, `https://hopme.sh/status/`. It runs the health check above from the
    browser that opens it and says what answered. It shows incident notes only when
    `apps/web/site/src/data/status-notes.js` has entries, so declaring an outage there means
-   landing a change to that file.
+   landing a change to that file. An agent may post what a check shows: which check, what it got,
+   and when. A note that names a cause or says something is repaired waits for the owner.
 
 Note on the activity log: `curl -sN https://relay.hopme.sh/` streams the relay's public log
 to anyone. By default it shows only the node's identity, its aggregate counters, and its start
