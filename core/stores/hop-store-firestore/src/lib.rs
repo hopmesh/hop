@@ -2226,7 +2226,7 @@ struct FirestoreClient {
     operation_fence_document: String,
     operation_fence: Mutex<Option<OperationFence>>,
     operation_recovery: Mutex<()>,
-    token: Mutex<Option<(String, Instant)>>,
+    token: Mutex<Option<CachedToken>>,
 }
 
 impl FirestoreClient {
@@ -2284,7 +2284,11 @@ impl FirestoreClient {
     #[cfg(test)]
     fn with_base_url_for_test(base: &str, project: &str, node_addr: &[u8]) -> Self {
         let client = Self::new_with_base(base, project, node_addr);
-        *client.token.lock().unwrap() = Some(("mock-test-token".to_string(), Instant::now()));
+        *client.token.lock().unwrap() = Some((
+            "mock-test-token".to_string(),
+            Instant::now(),
+            Duration::from_secs(3000),
+        ));
         *client.operation_fence.lock().unwrap() = Some(OperationFence {
             generation: [9; 32],
             update_time: "fence-update-time".into(),
@@ -3642,12 +3646,33 @@ fn firestore_document_id(document: &serde_json::Value) -> Result<String, String>
 // Shared GCP auth (used by the store and the liveness registry).
 // ---------------------------------------------------------------------------
 
-/// Fetch a GCP OAuth token: the `FIRESTORE_ACCESS_TOKEN` env var (local runs) or the
-/// GCE/Cloud Run metadata server (workload identity).
-fn fetch_gcp_token(http: &reqwest::blocking::Client) -> Result<String, String> {
+type CachedToken = (String, Instant, Duration);
+
+// The metadata server replaces its cached token only close to expiry; asking earlier returns it again.
+const TOKEN_EXPIRY_MARGIN: Duration = Duration::from_secs(60);
+
+#[cfg(test)]
+#[path = "lib_token_tests.rs"]
+mod token_tests;
+
+fn parse_metadata_token(value: &serde_json::Value) -> Result<(String, Duration), String> {
+    let token = value["access_token"]
+        .as_str()
+        .ok_or_else(|| "no access_token".to_string())?;
+    let lifetime = value["expires_in"].as_u64().unwrap_or(0);
+    Ok((token.to_string(), Duration::from_secs(lifetime)))
+}
+
+fn token_is_reusable(fetched_at: Instant, lifetime: Duration, now: Instant) -> bool {
+    now.saturating_duration_since(fetched_at) < lifetime.saturating_sub(TOKEN_EXPIRY_MARGIN)
+}
+
+/// Fetch a GCP OAuth token and its lifetime from the local environment override or metadata server.
+/// The local override has a 3000-second lifetime; metadata supplies its remaining lifetime.
+fn fetch_gcp_token(http: &reqwest::blocking::Client) -> Result<(String, Duration), String> {
     if let Ok(t) = std::env::var("FIRESTORE_ACCESS_TOKEN") {
         if !t.is_empty() {
-            return Ok(t);
+            return Ok((t, Duration::from_secs(3000)));
         }
     }
     // Ask the metadata server for a token scoped to Firestore. Without an explicit `scopes`,
@@ -3662,24 +3687,21 @@ fn fetch_gcp_token(http: &reqwest::blocking::Client) -> Result<String, String> {
         .send()
         .map_err(|e| e.to_string())?;
     let v: serde_json::Value = resp.json().map_err(|e| e.to_string())?;
-    v["access_token"]
-        .as_str()
-        .map(|s| s.to_string())
-        .ok_or_else(|| "no access_token".into())
+    parse_metadata_token(&v)
 }
 
-/// A token with a ~50-minute cache (tokens last 1h).
+/// Reuse a token until its lifetime reaches the expiry margin, then fetch it again.
 fn cached_token(
-    cache: &Mutex<Option<(String, Instant)>>,
+    cache: &Mutex<Option<CachedToken>>,
     http: &reqwest::blocking::Client,
 ) -> Result<String, String> {
-    if let Some((tok, at)) = cache.lock().unwrap().clone() {
-        if at.elapsed() < Duration::from_secs(3000) {
+    if let Some((tok, at, lifetime)) = cache.lock().unwrap().clone() {
+        if token_is_reusable(at, lifetime, Instant::now()) {
             return Ok(tok);
         }
     }
-    let tok = fetch_gcp_token(http)?;
-    *cache.lock().unwrap() = Some((tok.clone(), Instant::now()));
+    let (tok, lifetime) = fetch_gcp_token(http)?;
+    *cache.lock().unwrap() = Some((tok.clone(), Instant::now(), lifetime));
     Ok(tok)
 }
 
@@ -3711,7 +3733,7 @@ pub struct Registry {
     http: reqwest::blocking::Client,
     collection_url: String, // .../documents/registry
     me: String,             // our node id (excluded from `online`)
-    token: Mutex<Option<(String, Instant)>>,
+    token: Mutex<Option<CachedToken>>,
 }
 
 impl Registry {
@@ -3847,7 +3869,7 @@ pub struct TenantRecord {
 pub struct TenantRegistry {
     http: reqwest::blocking::Client,
     collection_url: String, // .../documents/tenants
-    token: Mutex<Option<(String, Instant)>>,
+    token: Mutex<Option<CachedToken>>,
 }
 
 impl TenantRegistry {
@@ -4104,7 +4126,7 @@ pub struct Presence {
     /// point them at a loopback responder.
     base: String,
     presence_url: String, // .../documents/presence
-    token: Mutex<Option<(String, Instant)>>,
+    token: Mutex<Option<CachedToken>>,
 }
 
 impl Presence {
@@ -4460,7 +4482,7 @@ pub struct KvReader {
     project: String,
     /// The Firestore REST base, a field so tests can point it at a loopback responder.
     base: String,
-    token: Mutex<Option<(String, Instant)>>,
+    token: Mutex<Option<CachedToken>>,
 }
 
 impl KvReader {
@@ -7430,9 +7452,13 @@ mod tests {
             .unwrap()
     }
 
-    fn seeded_token() -> Mutex<Option<(String, Instant)>> {
+    fn seeded_token() -> Mutex<Option<CachedToken>> {
         // A fresh cached token, so token() returns it without any metadata-server round-trip.
-        Mutex::new(Some(("test-token".to_string(), Instant::now())))
+        Mutex::new(Some((
+            "test-token".to_string(),
+            Instant::now(),
+            Duration::from_secs(3000),
+        )))
     }
 
     fn b64(bytes: &[u8]) -> String {
@@ -8426,9 +8452,12 @@ mod tests {
         std::env::set_var("FIRESTORE_ACCESS_TOKEN", "env-tok");
         let http = test_http();
         // fetch_gcp_token short-circuits on the env var before any metadata call.
-        assert_eq!(fetch_gcp_token(&http).unwrap(), "env-tok");
+        assert_eq!(
+            fetch_gcp_token(&http).unwrap(),
+            ("env-tok".to_string(), Duration::from_secs(3000))
+        );
         // cached_token on an EMPTY cache fetches (via env), stores, and returns it.
-        let empty: Mutex<Option<(String, Instant)>> = Mutex::new(None);
+        let empty: Mutex<Option<CachedToken>> = Mutex::new(None);
         assert_eq!(cached_token(&empty, &http).unwrap(), "env-tok");
         assert!(
             empty.lock().unwrap().is_some(),
@@ -8436,9 +8465,10 @@ mod tests {
         );
         // An EXPIRED cache entry forces a refetch (kept deterministic via the env var).
         std::env::set_var("FIRESTORE_ACCESS_TOKEN", "fresh-env");
-        let expired: Mutex<Option<(String, Instant)>> = Mutex::new(Some((
+        let expired: Mutex<Option<CachedToken>> = Mutex::new(Some((
             "old".into(),
             Instant::now() - Duration::from_secs(3001),
+            Duration::from_secs(3000),
         )));
         assert_eq!(
             cached_token(&expired, &http).unwrap(),
@@ -8447,8 +8477,11 @@ mod tests {
         );
         std::env::remove_var("FIRESTORE_ACCESS_TOKEN");
         // A FRESH cache entry is returned without any fetch (env var now gone, yet this still works).
-        let fresh: Mutex<Option<(String, Instant)>> =
-            Mutex::new(Some(("cached".into(), Instant::now())));
+        let fresh: Mutex<Option<CachedToken>> = Mutex::new(Some((
+            "cached".into(),
+            Instant::now(),
+            Duration::from_secs(3000),
+        )));
         assert_eq!(cached_token(&fresh, &http).unwrap(), "cached");
     }
 
