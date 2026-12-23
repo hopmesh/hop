@@ -55,7 +55,7 @@ let package = Package(
         // tools/apple-pin-guard.py enforces compatibility and catches header/source drift.
         .binaryTarget(
             name: "CHop",
-            url: "https://github.com/hopmesh/hop-sdk-apple/releases/download/v0.0.3/libhop.xcframework.zip",
+            url: "https://github.com/hopmesh/hop-sdk-apple/releases/download/v0.0.4/libhop.xcframework.zip",
             checksum: "79f63ccb805b6bb407beaa98d35488e58c0245479aa58d41827309e836311571"
         ),
         .target(name: "Hop", dependencies: ["CHop", "HopContract"]),
