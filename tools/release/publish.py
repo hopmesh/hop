@@ -111,15 +111,17 @@ def patch_wire_gate(version, sha):
                 f"{declared[0]} and the stable baseline {baseline['release']} records {recorded} ({STABLE_WIRE})")
 
 
-def version_commit(version, order):
-    """The first-parent commit that brought `version` to main: the version pull request's merge."""
-    wanted = tuple(map(int, version.split(".")))
-    found = None
+def version_commits(version, order):
+    """The newest unbroken run of first-parent commits that declare `version`, newest first.
+
+    Its last entry is the commit that brought the version to main. A version that left main and
+    came back is read from the commits that brought it back.
+    """
+    found = []
     for commit in order:
-        declared = source_version(commit)
-        if declared == version:
-            found = commit
-        elif found is not None or tuple(map(int, declared.split("."))) < wanted:
+        if source_version(commit) == version:
+            found.append(commit)
+        elif found:
             break
     return found
 
@@ -127,8 +129,10 @@ def version_commit(version, order):
 def choose_source(version, source, token):
     """Pick the release source and its native run.
 
-    The source is the commit that brought the version to main, so a later merge never moves it.
-    Only that commit's own native run can supply the bundle.
+    The source is the oldest update of main that declares the version: the version pull request's
+    merge commit, or the tip of the update that carried it when the merge queue landed it together
+    with other pull requests, because only the tip of an update is built and signed. A later update
+    never replaces it, whatever became of the source's own native run.
     """
     main = git("rev-parse", "origin/main^{commit}")
     remote = github(f"/repos/{REPOSITORY}/git/ref/heads/main", token).get("object", {}).get("sha")
@@ -140,38 +144,44 @@ def choose_source(version, source, token):
             raise ReleaseError("source must be a full first-parent commit on canonical main")
         if source_version(source) != version:
             raise ReleaseError("source workspace version does not match requested version")
+        commits = [source]
     else:
-        source = version_commit(version, order)
-        if source is None:
+        commits = version_commits(version, order)
+        if not commits:
             raise NativeRunUnavailable("no canonical main commit declares the requested version")
-    candidates = []
+    newest_run = {}
     page = 1
     while True:
-        response = github(
-            f"/repos/{REPOSITORY}/actions/workflows/native-artifacts.yml/runs"
-            f"?branch=main&event=push&head_sha={source}&per_page=100&page={page}", token)
+        query = f"/repos/{REPOSITORY}/actions/workflows/native-artifacts.yml/runs?branch=main&event=push&per_page=100&page={page}"
+        if len(commits) == 1:
+            query += f"&head_sha={commits[0]}"
+        response = github(query, token)
         runs = response.get("workflow_runs")
         if not isinstance(runs, list):
             raise ReleaseError("native workflow run list is malformed")
         for item in runs:
-            if (item.get("head_sha") == source and item.get("event") == "push"
-                    and item.get("head_branch") == "main"
+            sha = item.get("head_sha", "")
+            if (sha in commits and item.get("event") == "push" and item.get("head_branch") == "main"
                     and item.get("path") == ".github/workflows/native-artifacts.yml"
-                    and item.get("display_title") == f"Native artifacts for {source}"):
-                candidates.append(item)
+                    and item.get("display_title") == f"Native artifacts for {sha}"
+                    and (sha not in newest_run or item["id"] > newest_run[sha]["id"])):
+                newest_run[sha] = item
         if len(runs) < 100:
             break
         page += 1
-    if not candidates:
-        raise NativeRunUnavailable(f"release source {source} has no canonical native artifact run")
-    candidate = max(candidates, key=lambda item: item["id"])
-    if candidate.get("status") != "completed":
-        print(f"native artifacts for {source} are still in progress; waiting for completion")
-        return None
-    if candidate.get("conclusion") != "success":
-        raise NativeRunFailure(
-            f"native artifact run {candidate['id']} for release source {source} concluded {candidate.get('conclusion')}")
-    return candidate
+    for commit in reversed(commits):
+        candidate = newest_run.get(commit)
+        if candidate is None:
+            # No update of main ended on this commit, so nothing built it.
+            continue
+        if candidate.get("status") != "completed":
+            print(f"native artifacts for {commit} are still in progress; waiting for completion")
+            return None
+        if candidate.get("conclusion") != "success":
+            raise NativeRunFailure(
+                f"native artifact run {candidate['id']} for release source {commit} concluded {candidate.get('conclusion')}")
+        return candidate
+    raise NativeRunUnavailable(f"no canonical native artifact run exists for a commit that declares v{version}")
 
 
 def object_id(kind, data):
