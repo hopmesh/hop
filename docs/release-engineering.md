@@ -266,24 +266,30 @@ it is the first place that combination is built. The 0.0.4 change stopped every 
 because that source required a public crate at one exact patch version; the requirement has since been
 removed, and the deploy is still the only check.
 
-Merge nothing else into `main` until the tag `vX.Y.Z` exists, and leave the merge queue empty while
-you wait. Two properties of the rail make an early merge expensive, and the 0.0.5 cut met both:
+The release is cut from the version pull request's merge commit. `choose_source` in
+`tools/release/publish.py` walks `main` back from its newest commit to the commit that brought the
+release version to `main`, and takes that commit's own native artifacts run and no other. A later
+merge does not move the source, so the tag lands on the version pull request's commit whatever
+merges after it. The 0.0.5 cut ran under an older rule, the newest commit with a native run, and a
+merge that touched a native path moved its tag off the version pull request's commit.
 
-- The release picks its own source. `choose_source` in `tools/release/publish.py` walks `main` from
-  its newest commit and takes the first one that has a native artifacts run and declares the release
-  version. A later merge that touches a native path (the `paths` list in `native-artifacts.yml`)
-  starts a native run of its own and becomes the source, so the tag lands on that commit and not on
-  the version pull request's.
-- CI on `main` runs one commit at a time and holds one waiting run. A push that arrives while a run
-  is waiting replaces it, and GitHub cancels the replaced run. The native run for a commit ends by
-  requiring one successful push CI run for that exact commit (`authorize-ci`), so a commit that lost
-  its CI run this way cannot sign a bundle, and the release waits on it.
+One thing can still stop the release, and it takes two pushes close together. CI on `main` runs one
+commit at a time and holds one waiting run. A push that arrives while a run is waiting replaces it,
+and GitHub cancels the replaced run. The native run for a commit ends by requiring one successful
+push CI run for that exact commit (`authorize-ci`), so a version commit that lost its CI run this
+way cannot sign a bundle, and the release waits on it. So after the version pull request merges,
+merge nothing else into `main` until CI for that commit is running. Once it is running, a later
+push cannot cancel it.
 
-If it has already happened, rerun the cancelled CI run of the commit the release will pick, and do
-it before that commit's native run reaches `Authorize successful canonical CI`. That step follows
-the one push CI run of its commit and accepts its newest attempt: in the 0.0.5 cut it authorized
-attempt 2. The rerun takes the waiting slot, so GitHub cancels the waiting run of any newer commit.
-Rerun that one once the first is running.
+If the version commit's CI run was cancelled, rerun it, and do it before that commit's native run
+reaches `Authorize successful canonical CI`. That step follows the one push CI run of its commit
+and accepts its newest attempt: in the 0.0.5 cut it authorized attempt 2. The rerun takes the
+waiting slot, so GitHub cancels the waiting run of any newer commit. Rerun that one once the first
+is running.
+
+If the version commit's native run fails, rerun its failed jobs: the release reads that run again
+when it completes. If the commit cannot build at all, land the fix, revert the version pull
+request, and land it again. The newest commit that brought the version to `main` is the source.
 
 The checksum in `sdk/apple/Package.swift` does not move in that pull request. It names a published
 archive, and the archive for the new version does not exist until the release has run. The rail

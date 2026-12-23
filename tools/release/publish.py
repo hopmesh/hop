@@ -111,7 +111,25 @@ def patch_wire_gate(version, sha):
                 f"{declared[0]} and the stable baseline {baseline['release']} records {recorded} ({STABLE_WIRE})")
 
 
+def version_commit(version, order):
+    """The first-parent commit that brought `version` to main: the version pull request's merge."""
+    wanted = tuple(map(int, version.split(".")))
+    found = None
+    for commit in order:
+        declared = source_version(commit)
+        if declared == version:
+            found = commit
+        elif found is not None or tuple(map(int, declared.split("."))) < wanted:
+            break
+    return found
+
+
 def choose_source(version, source, token):
+    """Pick the release source and its native run.
+
+    The source is the commit that brought the version to main, so a later merge never moves it.
+    Only that commit's own native run can supply the bundle.
+    """
     main = git("rev-parse", "origin/main^{commit}")
     remote = github(f"/repos/{REPOSITORY}/git/ref/heads/main", token).get("object", {}).get("sha")
     if remote != main:
@@ -122,38 +140,38 @@ def choose_source(version, source, token):
             raise ReleaseError("source must be a full first-parent commit on canonical main")
         if source_version(source) != version:
             raise ReleaseError("source workspace version does not match requested version")
-    positions = {commit: index for index, commit in enumerate(order)}
+    else:
+        source = version_commit(version, order)
+        if source is None:
+            raise NativeRunUnavailable("no canonical main commit declares the requested version")
     candidates = []
     page = 1
     while True:
-        query = f"/repos/{REPOSITORY}/actions/workflows/native-artifacts.yml/runs?branch=main&event=push&per_page=100&page={page}"
-        if source is not None:
-            query += f"&head_sha={source}"
-        response = github(query, token)
+        response = github(
+            f"/repos/{REPOSITORY}/actions/workflows/native-artifacts.yml/runs"
+            f"?branch=main&event=push&head_sha={source}&per_page=100&page={page}", token)
         runs = response.get("workflow_runs")
         if not isinstance(runs, list):
             raise ReleaseError("native workflow run list is malformed")
         for item in runs:
-            sha = item.get("head_sha", "")
-            if (sha in positions and (source is None or source == sha)
-                and item.get("event") == "push" and item.get("head_branch") == "main"
-                and item.get("path") == ".github/workflows/native-artifacts.yml"
-                and item.get("display_title") == f"Native artifacts for {sha}"):
+            if (item.get("head_sha") == source and item.get("event") == "push"
+                    and item.get("head_branch") == "main"
+                    and item.get("path") == ".github/workflows/native-artifacts.yml"
+                    and item.get("display_title") == f"Native artifacts for {source}"):
                 candidates.append(item)
         if len(runs) < 100:
             break
         page += 1
-    candidates.sort(key=lambda item: (positions[item["head_sha"]], -item["id"]))
-    for candidate in candidates:
-        if source_version(candidate["head_sha"]) != version:
-            continue
-        if candidate.get("status") != "completed":
-            print(f"native artifacts for {candidate['head_sha']} are still in progress; waiting for completion")
-            return None
-        if candidate.get("conclusion") != "success":
-            raise NativeRunFailure(f"newest canonical native artifact run concluded {candidate.get('conclusion')}")
-        return candidate
-    raise NativeRunUnavailable("no canonical native artifact run declares the requested version")
+    if not candidates:
+        raise NativeRunUnavailable(f"release source {source} has no canonical native artifact run")
+    candidate = max(candidates, key=lambda item: item["id"])
+    if candidate.get("status") != "completed":
+        print(f"native artifacts for {source} are still in progress; waiting for completion")
+        return None
+    if candidate.get("conclusion") != "success":
+        raise NativeRunFailure(
+            f"native artifact run {candidate['id']} for release source {source} concluded {candidate.get('conclusion')}")
+    return candidate
 
 
 def object_id(kind, data):
