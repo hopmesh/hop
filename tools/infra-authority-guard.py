@@ -107,6 +107,7 @@ EXPECTED_DRIFT_PERMISSIONS = {
     "monitoring.alertPolicies.list",
     "monitoring.notificationChannels.get",
     "monitoring.notificationChannels.list",
+    "monitoring.uptimeCheckConfigs.get",
     "resourcemanager.projects.get",
     "run.services.get",
     "run.services.list",
@@ -142,6 +143,7 @@ RUNTIME_TYPE_READ_PERMISSION = {
     "google_logging_project_sink": "logging.sinks.get",
     "google_monitoring_alert_policy": "monitoring.alertPolicies.get",
     "google_monitoring_notification_channel": "monitoring.notificationChannels.get",
+    "google_monitoring_uptime_check_config": "monitoring.uptimeCheckConfigs.get",
     "time_sleep": None,
 }
 LEGACY_CLEANUP_SHA256 = "5a0d2bb3ce619a904f32f0d347e0c9763c033b8197ff7f3e6ec969c0a95391b7"
@@ -407,6 +409,10 @@ def check(root):
         expression = condition.group(1) if condition else ""
         if "@sha256:[0-9a-f]{64}$" not in expression or f"var.{image_variable}" not in expression:
             errors.append(f"runtime {image_variable} does not require a sha256 digest")
+    # Cloud Run v2 rewrites a run.googleapis.com annotation into its own field and drops the annotation,
+    # so declaring one makes every plan show an update that no apply can clear.
+    if re.search(r'^\s*"run\.googleapis\.com/[^"]+"\s*=', runtime, re.MULTILINE):
+        errors.append("runtime root sets a run.googleapis.com annotation; declare the Cloud Run v2 field instead")
     data_sources = re.findall(r'^\s*data\s+"([^"]+)"\s+"[^"]+"\s*\{', runtime, re.MULTILINE)
     if len(data_sources) != len(re.findall(r'^\s*data\b', runtime, re.MULTILINE)) or not set(data_sources) <= ALLOWED_RUNTIME_DATA_SOURCES:
         errors.append(f"runtime data sources drifted: {data_sources}")
@@ -579,12 +585,12 @@ def check(root):
 
     resource_manifest = load_manifest(
         "infra/runtime-resource-manifest.txt",
-        73,
-        "13ae275e4c0fcd205eae4655404ec0ab8daa7e6da500e854d7dafe5fb18982da",
+        74,
+        "98eb0e737ff8c4a9d31cdec98c8c81321402847c5a51a77b7ae1cb9ac117362f",
     )
     declared_resources = sorted(f"{kind}.{name}" for kind, name in resource_declarations)
     if declared_resources != resource_manifest:
-        errors.append("runtime resource declarations differ from the 73-address authority manifest")
+        errors.append("runtime resource declarations differ from the 74-address authority manifest")
     removed_manifest = load_manifest(
         "infra/runtime-removed-manifest.txt",
         20,

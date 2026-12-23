@@ -147,7 +147,7 @@ resource "google_secret_manager_secret_version" "console_db_url" {
 # addressing it by var.console_db_connection_name.
 #
 # Connectivity: hop-accountd reaches this instance through the Cloud SQL Auth proxy socket that Cloud
-# Run mounts via the run.googleapis.com/cloudsql-instances template annotation (IAM-authenticated), so
+# Run mounts as a volume on the service template (IAM-authenticated), so
 # there are no authorized networks and no public client path. deletion_protection guards the data.
 resource "google_sql_database_instance" "console" {
   name             = "hop-console-db"

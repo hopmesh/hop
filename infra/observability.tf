@@ -1,7 +1,8 @@
 # Observability + log retention for the relay fleet (docs/audits/GAP-ANALYSIS.md F-16, F-24).
 #
-# Monitoring and Logging API enablement is a bootstrap invariant. Set TF_VAR_alert_email to provision
-# alerting before enabling the fleet. The log bucket persists when the fleet is disabled.
+# Monitoring and Logging API enablement is a bootstrap invariant. The ALERT_EMAIL repository secret
+# reaches this root as TF_VAR_alert_email and provisions alerting before the fleet is enabled. The log
+# bucket persists when the fleet is disabled.
 
 # ---- F-16: stop the relay netlog metadata from persisting 30 days in _Default ---------------------
 #
@@ -46,6 +47,7 @@ variable "alert_email" {
   description = "Email to receive relay fleet alerts (F-24). Empty disables the channel + alerts."
   type        = string
   default     = ""
+  sensitive   = true
 }
 
 resource "google_monitoring_notification_channel" "email" {
@@ -112,6 +114,37 @@ resource "google_monitoring_alert_policy" "relay_5xx" {
         group_by_fields      = ["resource.labels.service_name"]
       }
     }
+  }
+  notification_channels = [google_monitoring_notification_channel.email[0].id]
+}
+
+# Connections Cloud Run refused. A 429 here comes from Cloud Run, not from the relay: with one instance
+# per region there was no instance able to take the request. The count is small even in a full outage,
+# because only the few clients that retry are counted: 5 to 12 in ten minutes in each of the eight
+# outages of 2026-12-22 and 23. The fix is never a second instance (docs/runbooks/quota-and-429.md).
+resource "google_monitoring_alert_policy" "relay_429" {
+  count        = var.alert_email != "" ? 1 : 0
+  project      = var.project_id
+  display_name = "Relay refused connections (429)"
+  combiner     = "OR"
+  conditions {
+    display_name = "request_count 429 > 3 in 10m"
+    condition_threshold {
+      filter          = "resource.type=\"cloud_run_revision\" AND resource.labels.service_name=monitoring.regex.full_match(\"hop-relay-.*\") AND metric.type=\"run.googleapis.com/request_count\" AND metric.labels.response_code=\"429\""
+      comparison      = "COMPARISON_GT"
+      threshold_value = 3
+      duration        = "0s"
+      aggregations {
+        alignment_period     = "600s"
+        per_series_aligner   = "ALIGN_DELTA"
+        cross_series_reducer = "REDUCE_SUM"
+        group_by_fields      = ["resource.labels.service_name"]
+      }
+    }
+  }
+  # A new revision starts with no 429 series, and an incident stays open while its data is missing.
+  alert_strategy {
+    auto_close = "1800s"
   }
   notification_channels = [google_monitoring_notification_channel.email[0].id]
 }

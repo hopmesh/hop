@@ -74,11 +74,16 @@ resource "google_cloud_run_v2_service" "accountd" {
   template {
     service_account = local.accountd_service_account
 
-    # Mount the Cloud SQL Auth proxy socket for the hop_console instance at /cloudsql/<connection>.
-    # The instance itself is bootstrap-owned (infra/bootstrap/console.tf), so the runtime root takes
-    # its connection name as a pinned variable rather than a resource reference.
-    annotations = {
-      "run.googleapis.com/cloudsql-instances" = var.console_db_connection_name
+    # The Cloud SQL Auth proxy socket for the hop_console instance, mounted below at
+    # /cloudsql/<connection>. The instance itself is bootstrap-owned (infra/bootstrap/console.tf), so
+    # the runtime root takes its connection name as a pinned variable rather than a resource reference.
+    # Declare the volume and its mount, not the run.googleapis.com/cloudsql-instances annotation: Cloud
+    # Run v2 stores that annotation as exactly this pair and drops it, so every plan showed an update.
+    volumes {
+      name = "cloudsql"
+      cloud_sql_instance {
+        instances = [var.console_db_connection_name]
+      }
     }
 
     # At most one instance: one tenant-sync writer. A second instance would double-write the Firestore
@@ -93,6 +98,11 @@ resource "google_cloud_run_v2_service" "accountd" {
 
       ports {
         container_port = 8080
+      }
+
+      volume_mounts {
+        name       = "cloudsql"
+        mount_path = "/cloudsql"
       }
 
       # --- plain config -----------------------------------------------------------------
