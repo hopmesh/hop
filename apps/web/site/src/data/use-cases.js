@@ -60,7 +60,7 @@ export const cases = [
     description:
       'Sensors, crews, and assets past coverage push readings that hop back to whichever node has a link, then bridge home the moment any carrier touches the internet.',
     body: [
-      "Sensors, crews, and assets spread past coverage push readings that hop back to whichever node has a link, then bridge home the moment any carrier touches the internet. Topic-based pub/sub over <code>hps://</code> fans data only to regions with live subscribers, no wasted egress to empty regions.",
+      "Sensors, crews, and assets spread past coverage push readings that hop back to whichever node has a link, then bridge home the moment any carrier touches the internet. Topic-based pub/sub over <code>hps://</code> fans data out to live subscribers.",
     ],
     uses: [['hps://', '/protocol/hps/'], ['hdp://', '/protocol/hdp/'], ['cloud backbone', '/protocol/tcp/']],
     scenarios: ['iot', 'offgrid'],

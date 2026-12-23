@@ -42,8 +42,8 @@ import Base from '../layouts/Base.astro';
 
       <h2>What the hosted backbone holds</h2>
       <p>When you use the optional cloud backbone, it stores <strong>sealed bundles</strong> (ciphertext)
-         and their routing envelope so a message can wait for an offline recipient and bridge across
-         regions. Held messages in the message spool are evicted on their lifetime/TTL and purged upon verified delivery. The backbone
+         and their routing envelope so a message can wait for an offline recipient. Held messages in
+         the message spool are evicted on their lifetime/TTL and purged upon verified delivery. The backbone
          relays what it's given; it does not decrypt it.</p>
       <p>In addition to transient message spools, relay instances persistently store session and device metadata in Google Cloud Firestore under <code>{`relays/{node}/kv`}</code>. This metadata includes base58 device public keys and timestamps of connected devices, used for active connection tracking, peer routing, and network rate limiting. While payload contents remain strictly encrypted and inaccessible, these session records persist across connections to enable reliable store-and-forward routing.</p>
       <h2>What we measure for billing</h2>
@@ -54,10 +54,11 @@ import Base from '../layouts/Base.astro';
 
       <h2>Where data lives</h2>
       <p>The hosted backbone's durable store is a <strong>single database in one Google Cloud
-         multi-region, currently the United States</strong>. Relays in other regions read and write
-         that same store, so backbone-held sealed bundles and their routing envelope rest under US
-         residency wherever the relay carrying them runs. We do not offer regional pinning or a
-         per-user home region today, and we will not claim to until it ships.</p>
+         multi-region, currently the United States</strong>. The hosted relay runs in one United States
+         region today. Any relay added in another region reads and writes that same store, so
+         backbone-held sealed bundles and their routing envelope rest under US residency wherever the
+         relay carrying them runs. We do not offer regional pinning or a per-user home region today,
+         and we will not claim to until it ships.</p>
       <p>If that placement does not work for you, the protocol does not require our backbone: run
          peer-to-peer with no backbone at all, or operate your own in the jurisdiction you need
          (see Self-hosting below).</p>

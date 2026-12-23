@@ -64,7 +64,7 @@ export const drivers = [
       'The host that runs the cloud backbone and private fleets, TCP/WebSocket bearers, durable mailboxes, and internet egress.',
     bearers: ['Internet relay, TCP / WebSocket', 'LAN'],
     notes: [
-      'Runs the relay fleet (region-aware, anycast) and private or on-prem backbones.',
+      'Runs the hosted relay (one region today, behind one anycast address) and private or on-prem backbones.',
       'Bridges device meshes across the world and terminates internet egress for hops://.',
     ],
     refs: [['Internet relay', '/protocol/tcp/'], ['For business', '/business/']],
