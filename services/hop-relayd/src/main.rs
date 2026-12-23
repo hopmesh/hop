@@ -67,6 +67,18 @@ const FIRESTORE_READ_RESERVATION_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_RELAY_QUEUED_RESERVED_STARTUP_BYTES: usize =
     MAX_EVENT_QUEUE_BYTES + FIRESTORE_STARTUP_MAX_BYTES;
 const MAX_OUTBOUND_FRAMES_PER_LINK: usize = 32;
+/// Frames that did not fit a link's hand-off queue wait in the driver ([`OutboundBacklog`]). One
+/// link may hold this many bytes there, and every link together [`MAX_OUTBOUND_BACKLOG_BYTES`].
+const MAX_OUTBOUND_BACKLOG_BYTES_PER_LINK: usize = 8 * 1024 * 1024;
+const MAX_OUTBOUND_BACKLOG_BYTES: usize = 64 * 1024 * 1024;
+/// A link whose writer takes no waiting frame for this long is dropped: its reader has stalled. A
+/// socket write that blocks this long fails, which closes the link and frees its connection slot.
+const OUTBOUND_STALL_LIMIT: Duration = Duration::from_secs(10);
+/// The most a WebSocket link buffers for a socket that will not take it; past this the write fails
+/// and the link closes. Larger than one frame, so a healthy link never reaches it.
+const MAX_WS_WRITE_BUFFER_BYTES: usize = 4 * MAX_FRAME_BYTES;
+/// While frames wait, the driver comes back this often to hand them to the writers.
+const OUTBOUND_RETRY_INTERVAL: Duration = Duration::from_millis(10);
 const FRAME_RESERVATION_TIMEOUT: Duration = Duration::from_millis(250);
 const MAX_LOG_SUBSCRIBER_LINES: usize = 128;
 
@@ -1915,30 +1927,213 @@ fn ingest_durable<S: Store>(node: &mut Node<S>, bytes: Vec<u8>, require_flush: b
     false
 }
 
-/// Drain the node's outgoing link packets to each link's writer thread, dropping a writer whose
-/// thread has gone. Extracted from the driver loop for unit testing.
-fn pump_outgoing<S: Store>(node: &mut Node<S>, writers: &mut HashMap<u64, SyncSender<Vec<u8>>>) {
+/// Frames the node produced for a link whose hand-off queue ([`MAX_OUTBOUND_FRAMES_PER_LINK`]) was
+/// full. The node emits everything it owes a link at once, so a peer that connects while the relay
+/// holds more than a handful of bundles is owed more frames than the queue takes. Dropping the link
+/// for that (the old behaviour) cut every new peer's first link as soon as the relay held about ten
+/// bundles. The driver keeps those frames here, in order, and hands them over as the writer drains.
+///
+/// What waits here is bounded before it is kept: a frame that would take its link past
+/// [`MAX_OUTBOUND_BACKLOG_BYTES_PER_LINK`] drops that link, and one that would take all links past
+/// [`MAX_OUTBOUND_BACKLOG_BYTES`] drops the largest backlog first. A link whose writer takes no
+/// frame for [`OUTBOUND_STALL_LIMIT`] is dropped as well. The node still builds everything it owes
+/// in one batch before this type sees it; that batch is the node's to bound.
+#[derive(Default)]
+struct OutboundBacklog {
+    links: HashMap<u64, LinkBacklog>,
+    bytes: usize,
+}
+
+struct LinkBacklog {
+    frames: VecDeque<Vec<u8>>,
+    bytes: usize,
+    /// When this link's writer last took a frame, or when its backlog began.
+    progress: Instant,
+}
+
+impl OutboundBacklog {
+    fn is_empty(&self) -> bool {
+        self.links.is_empty()
+    }
+
+    fn clear(&mut self) {
+        self.links.clear();
+        self.bytes = 0;
+    }
+
+    /// Give `link` one frame: straight to its writer when nothing waits for it and the queue has
+    /// room, otherwise behind the frames that already wait. A link that has to go for the budgets
+    /// to hold is appended to `dropped`. That can be `link` itself, and then the frame is discarded.
+    fn offer(
+        &mut self,
+        link: u64,
+        frame: Vec<u8>,
+        out: &SyncSender<Vec<u8>>,
+        now: Instant,
+        dropped: &mut Vec<u64>,
+    ) {
+        let frame = if self.links.contains_key(&link) {
+            frame
+        } else {
+            match out.try_send(frame) {
+                Ok(()) => return,
+                Err(TrySendError::Full(frame)) => frame,
+                Err(TrySendError::Disconnected(_)) => {
+                    dropped.push(link);
+                    return;
+                }
+            }
+        };
+        let waiting = self.links.get(&link).map_or(0, |pending| pending.bytes);
+        if waiting + frame.len() > MAX_OUTBOUND_BACKLOG_BYTES_PER_LINK {
+            self.forget(link);
+            dropped.push(link);
+            return;
+        }
+        while self.bytes + frame.len() > MAX_OUTBOUND_BACKLOG_BYTES {
+            let Some(largest) = self
+                .links
+                .iter()
+                .max_by_key(|(id, pending)| (pending.bytes, **id))
+                .map(|(id, _)| *id)
+            else {
+                break;
+            };
+            self.forget(largest);
+            dropped.push(largest);
+            if largest == link {
+                return;
+            }
+        }
+        let pending = self.links.entry(link).or_insert_with(|| LinkBacklog {
+            frames: VecDeque::new(),
+            bytes: 0,
+            progress: now,
+        });
+        pending.bytes += frame.len();
+        self.bytes += frame.len();
+        pending.frames.push_back(frame);
+    }
+
+    fn forget(&mut self, link: u64) {
+        if let Some(pending) = self.links.remove(&link) {
+            self.bytes -= pending.bytes;
+        }
+    }
+
+    /// A link that went down takes its backlog with it. Link ids are never reused.
+    fn keep_only(&mut self, writers: &HashMap<u64, SyncSender<Vec<u8>>>) {
+        let gone: Vec<u64> = self
+            .links
+            .keys()
+            .filter(|link| !writers.contains_key(link))
+            .copied()
+            .collect();
+        for link in gone {
+            self.forget(link);
+        }
+    }
+
+    /// Hand each link's waiting frames to its writer, oldest first, until that queue is full.
+    /// Returns the links to drop: the writer thread has gone, or it took no frame for the stall limit.
+    fn flush(&mut self, writers: &HashMap<u64, SyncSender<Vec<u8>>>, now: Instant) -> Vec<u64> {
+        let mut dropped = Vec::new();
+        for (link, pending) in self.links.iter_mut() {
+            let Some(out) = writers.get(link) else {
+                continue;
+            };
+            let mut gone = false;
+            while let Some(frame) = pending.frames.pop_front() {
+                let len = frame.len();
+                match out.try_send(frame) {
+                    Ok(()) => {
+                        pending.bytes -= len;
+                        self.bytes -= len;
+                        pending.progress = now;
+                    }
+                    Err(TrySendError::Full(frame)) => {
+                        pending.frames.push_front(frame);
+                        break;
+                    }
+                    Err(TrySendError::Disconnected(frame)) => {
+                        pending.frames.push_front(frame);
+                        gone = true;
+                        break;
+                    }
+                }
+            }
+            let stalled = !pending.frames.is_empty()
+                && now.saturating_duration_since(pending.progress) >= OUTBOUND_STALL_LIMIT;
+            if gone || stalled {
+                dropped.push(*link);
+            }
+        }
+        for link in &dropped {
+            self.forget(*link);
+        }
+        self.links.retain(|_, pending| !pending.frames.is_empty());
+        dropped
+    }
+}
+
+/// Drain the node's outgoing link packets to each link's writer thread. Frames a full queue cannot
+/// take wait in `backlog`; a link is dropped when its writer thread has gone or the backlog's bounds
+/// say so. Returns whether a link was dropped. Extracted from the driver loop for unit testing.
+fn pump_outgoing<S: Store>(
+    node: &mut Node<S>,
+    writers: &mut HashMap<u64, SyncSender<Vec<u8>>>,
+    backlog: &mut OutboundBacklog,
+) -> bool {
     // Guarded like the other core calls: a panic while serializing outbound packets must not kill the
     // driver either. On a caught panic there is simply nothing to pump this tick.
     let outgoing = guard_core("drain-outgoing", || node.drain_outgoing()).unwrap_or_default();
-    let mut blocked = Vec::new();
+    let now = Instant::now();
+    backlog.keep_only(writers);
+    // Frames that already wait go first, so a link's new frames never overtake them. A dropped link
+    // loses its writer at once, so nothing later in this batch reaches it.
+    let mut evicted = backlog.flush(writers, now);
+    for link in &evicted {
+        writers.remove(link);
+    }
+    let mut dropped = Vec::new();
     for (link, bytes) in outgoing {
-        if let Some(out) = writers.get(&link) {
-            if matches!(
-                out.try_send(bytes),
-                Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_))
-            ) {
-                blocked.push(link);
-            }
+        let Some(out) = writers.get(&link) else {
+            continue;
+        };
+        backlog.offer(link, bytes, out, now, &mut dropped);
+        for link in dropped.drain(..) {
+            writers.remove(&link);
+            evicted.push(link);
         }
     }
-    for link in blocked {
-        writers.remove(&link);
+    for link in &evicted {
         guard_core("bearer-disconnected", || {
-            node.handle(BearerEvent::Disconnected(link))
+            node.handle(BearerEvent::Disconnected(*link))
         });
     }
+    !evicted.is_empty()
 }
+
+/// How long the driver may wait for an event: until the next tick, or no longer than
+/// [`OUTBOUND_RETRY_INTERVAL`] while frames wait for a writer to drain its queue.
+fn driver_wait(next_tick: Instant, now: Instant, frames_waiting: bool) -> Duration {
+    let until_tick = next_tick.saturating_duration_since(now);
+    if frames_waiting {
+        until_tick.min(OUTBOUND_RETRY_INTERVAL)
+    } else {
+        until_tick
+    }
+}
+
+/// A peer that stops reading must not keep its link's thread, and with it a connection slot, in a
+/// blocked write. The write fails after [`OUTBOUND_STALL_LIMIT`] and the link closes.
+fn bound_outbound_writes(stream: &TcpStream) {
+    let _ = stream.set_write_timeout(Some(OUTBOUND_STALL_LIMIT));
+}
+
+#[cfg(test)]
+#[path = "main_outbound_tests.rs"]
+mod outbound_tests;
 
 /// Log authenticated peer joins/leaves (by address) privately and return the new peer set.
 /// services-03: a per-peer address join/leave is correlatable traffic metadata, so it goes only to
@@ -1983,6 +2178,7 @@ struct DriverSchedule {
     last_stats_ms: u64,
     next_tick: Instant,
     next_durability_probe: Instant,
+    outbound: OutboundBacklog,
 }
 
 fn driver_step<S: Store>(
@@ -2017,6 +2213,7 @@ fn driver_step<S: Store>(
         }
         if node.store.durability_status() != DurabilityReadiness::Ready {
             suspend_protocol(node, writers);
+            schedule.outbound.clear();
             match rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(event) => reject_degraded_event(event),
                 Err(RecvTimeoutError::Timeout) => {}
@@ -2028,8 +2225,13 @@ fn driver_step<S: Store>(
             return true;
         }
     }
+    let tick_mark = schedule.next_tick;
     tick_if_due(node, &mut schedule.next_tick);
-    let wait = schedule.next_tick.saturating_duration_since(Instant::now());
+    let wait = driver_wait(
+        schedule.next_tick,
+        Instant::now(),
+        !schedule.outbound.is_empty(),
+    );
     let first = match rx.recv_timeout(wait) {
         Ok(event) => Some(event),
         Err(RecvTimeoutError::Timeout) => {
@@ -2038,6 +2240,7 @@ fn driver_step<S: Store>(
         }
         Err(RecvTimeoutError::Disconnected) => return false,
     };
+    let had_event = first.is_some();
     if let Some(first) = first {
         apply_event(node, writers, first);
         tx.bind_peers(&node.peer_links());
@@ -2063,12 +2266,17 @@ fn driver_step<S: Store>(
     }
     if node.store.durability_status() != DurabilityReadiness::Ready {
         suspend_protocol(node, writers);
+        schedule.outbound.clear();
         return true;
     }
     tick_if_due(node, &mut schedule.next_tick);
-    pump_outgoing(node, writers);
-    // Log authenticated peer joins/leaves privately; emit periodic public AGGREGATE stats.
-    *prev_peers = log_peer_changes(node, prev_peers);
+    let dropped = pump_outgoing(node, writers, &mut schedule.outbound);
+    // Log authenticated peer joins/leaves privately; emit periodic public AGGREGATE stats. Peers
+    // change only through an event, a tick or a dropped link, so a step that only handed waiting
+    // frames over (up to a hundred a second) skips the snapshot.
+    if had_event || dropped || schedule.next_tick != tick_mark {
+        *prev_peers = log_peer_changes(node, prev_peers);
+    }
     schedule.last_stats_ms = maybe_emit_stats(node, schedule.last_stats_ms, now_ms());
     // §35: periodically drain the meter into the durable usage ledger.
     maybe_flush_usage(node, now_ms());
@@ -2332,6 +2540,7 @@ fn main() {
         last_stats_ms: 0,
         next_tick: Instant::now() + DRIVER_TICK_INTERVAL,
         next_durability_probe: Instant::now() + DURABILITY_PROBE_INTERVAL,
+        outbound: OutboundBacklog::default(),
     };
     #[cfg(feature = "firestore")]
     let mut last_handoff_ms: u64 = 0;
@@ -2409,6 +2618,7 @@ fn serve_tcp(stream: TcpStream, role: Role, ev_tx: &EventTx) {
     // idle timeout `read_exact` errors and the loop breaks, releasing the slot. A live peer resets the
     // clock on every frame, so a legitimately quiet link only closes after a full idle window.
     let _ = stream.set_read_timeout(Some(conn_idle_read_timeout()));
+    bound_outbound_writes(&stream);
     let mut write_half = match stream.try_clone() {
         Ok(w) => w,
         Err(_) => return,
@@ -2559,6 +2769,7 @@ fn ws_bearer_config() -> tungstenite::protocol::WebSocketConfig {
     tungstenite::protocol::WebSocketConfig::default()
         .max_message_size(Some(MAX_FRAME_BYTES))
         .max_frame_size(Some(MAX_FRAME_BYTES))
+        .max_write_buffer_size(MAX_WS_WRITE_BUFFER_BYTES)
 }
 
 fn serve_ws(stream: TcpStream, kind: WsKind, ev_tx: &EventTx) {
@@ -2592,6 +2803,7 @@ fn serve_ws(stream: TcpStream, kind: WsKind, ev_tx: &EventTx) {
     let _ = ws
         .get_ref()
         .set_read_timeout(Some(Duration::from_millis(100)));
+    bound_outbound_writes(ws.get_ref());
 
     let link = NEXT_LINK.fetch_add(1, Ordering::Relaxed);
     let (out_tx, out_rx) = mpsc::sync_channel::<Vec<u8>>(MAX_OUTBOUND_FRAMES_PER_LINK);
@@ -2812,8 +3024,14 @@ fn dial_peer(url: &str, ev_tx: &EventTx) {
             match out_rx.try_recv() {
                 Ok(bytes) => match ws.write(Message::Binary(bytes.into())) {
                     Ok(()) => {}
+                    // The frame is in the socket's write buffer. Stop taking more until a flush
+                    // makes room, so the hand-off queue and the driver see a socket that is stuck.
+                    // A buffer past [`MAX_WS_WRITE_BUFFER_BYTES`] is the error arm: the link closes.
                     Err(tungstenite::Error::Io(e))
-                        if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                        if e.kind() == std::io::ErrorKind::WouldBlock =>
+                    {
+                        break
+                    }
                     Err(_) => break 'conn,
                 },
                 Err(mpsc::TryRecvError::Empty) => break,
@@ -5840,6 +6058,7 @@ mod driver_tests {
             last_stats_ms: 0,
             next_tick: Instant::now() + DRIVER_TICK_INTERVAL,
             next_durability_probe: Instant::now() + DURABILITY_PROBE_INTERVAL,
+            outbound: OutboundBacklog::default(),
         };
         assert!(driver_step(
             &mut node,
@@ -5874,6 +6093,7 @@ mod driver_tests {
             last_stats_ms: 0,
             next_tick: Instant::now(),
             next_durability_probe: Instant::now(),
+            outbound: OutboundBacklog::default(),
         };
         tx.send(Ev::Down(999)).unwrap();
         assert!(driver_step(
@@ -5908,6 +6128,7 @@ mod driver_tests {
             last_stats_ms: 0,
             next_tick: Instant::now(),
             next_durability_probe: Instant::now(),
+            outbound: OutboundBacklog::default(),
         };
         assert!(driver_step(
             &mut node,
@@ -6004,6 +6225,7 @@ mod driver_tests {
             last_stats_ms: now_ms(),
             next_tick: Instant::now(),
             next_durability_probe: Instant::now() + DURABILITY_PROBE_INTERVAL,
+            outbound: OutboundBacklog::default(),
         };
         for deadline in 1..=4 {
             schedule.next_tick = Instant::now();
@@ -6357,12 +6579,13 @@ mod driver_tests {
         // must be evicted from the table when the send fails.
         let mut node = test_node();
         let mut writers: HashMap<u64, SyncSender<Vec<u8>>> = HashMap::new();
+        let mut backlog = OutboundBacklog::default();
 
         let (live_tx, live_rx) = mpsc::sync_channel::<Vec<u8>>(MAX_OUTBOUND_FRAMES_PER_LINK);
         node.handle(BearerEvent::Connected(1, Role::Initiator));
         node.tick(now_ms());
         writers.insert(1u64, live_tx);
-        pump_outgoing(&mut node, &mut writers);
+        pump_outgoing(&mut node, &mut writers, &mut backlog);
         assert!(
             live_rx.try_recv().is_ok(),
             "the handshake packet is delivered to link 1's live writer"
@@ -6374,7 +6597,7 @@ mod driver_tests {
         node.handle(BearerEvent::Connected(2, Role::Initiator));
         node.tick(now_ms());
         writers.insert(2u64, dead_tx);
-        pump_outgoing(&mut node, &mut writers);
+        pump_outgoing(&mut node, &mut writers, &mut backlog);
         assert!(
             !writers.contains_key(&2),
             "a writer whose thread is gone is dropped from the table"
@@ -6756,6 +6979,7 @@ mod driver_tests {
             last_stats_ms: clock,
             next_tick: Instant::now(),
             next_durability_probe: Instant::now() + DURABILITY_PROBE_INTERVAL,
+            outbound: OutboundBacklog::default(),
         };
         assert!(driver_step(
             &mut node,
@@ -7242,6 +7466,7 @@ mod shutdown_tests {
             last_stats_ms: 0,
             next_tick: Instant::now(),
             next_durability_probe: Instant::now() + DURABILITY_PROBE_INTERVAL,
+            outbound: OutboundBacklog::default(),
         };
 
         SHUTDOWN.store(false, Ordering::SeqCst);

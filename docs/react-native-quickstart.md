@@ -4,7 +4,14 @@
 
 ## Install from a release
 
-Once the package version is published, install it with `npm install @hop-mesh/react-native`. Run `pod install` in the app's iOS directory. Autolinking adds the `HopMesh` pod; no separate Hop pods or local Hop Maven repository are needed.
+Install the package from the GitHub release by its address. Replace `X.Y.Z` with the release version:
+
+```sh
+VERSION=X.Y.Z
+npm install "https://github.com/hopmesh/hop/releases/download/v$VERSION/hop-mesh-react-native-$VERSION.tgz"
+```
+
+Run `pod install` in the app's iOS directory. Autolinking adds the `HopMesh` pod; no separate Hop pods or local Hop Maven repository are needed. The [package README](../sdk/react-native/README.md) covers upgrades and how to check where the file came from.
 
 ## Stage from this repository
 

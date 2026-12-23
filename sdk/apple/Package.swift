@@ -25,7 +25,7 @@ let package = Package(
         .library(name: "Hop", targets: ["Hop"]),
     ],
     targets: [
-        .target(name: "HopContract"),   // pure Swift, no libhop
+        .target(name: "HopContract"),  // pure Swift, no libhop
         // CHop is the ONLY value in this repo that must be updated by measurement, never by hand.
         // The release job downloads the native-artifacts build for the source commit it is releasing
         // and asserts `swift package compute-checksum` on it equals the value below, so a stale
@@ -47,16 +47,20 @@ let package = Package(
         // change must bump the workspace version and update whatever depends on it.
         //
         // Measured, not inferred, from the native-release bundle of the `Native artifacts` run
-        // 33942180382 for source 37a620b432a1a1968ec1bbb503c5f1b02ca3083f, attempts 1 AND 2 of which produced
-        // byte-identical archives (REL-009 proof), verified with `native-artifacts.py verify-provenance`
-        // against the rotated tools/native-artifacts-public.pem before this value was committed (ABI-008).
+        // 51279563306, attempt 1, for source 3f9f47ca43efef829f627fc7df9e713e5080a80b (the v0.0.4 tag):
+        // the bundle the release rail published. Verified with `native-artifacts.py verify-provenance`
+        // against tools/native-artifacts-public.pem before this value was committed (ABI-008). It equals
+        // the sha256 GitHub reports for the published archive and the value the rail wrote into the
+        // tagged manifest. That run had one attempt, so the two-attempt identity proof of REL-009 was
+        // not repeated for this value.
         // Its hop.h carries the current C ABI level, the one Sources/Hop/Hop.swift asserts (the pin
         // guard proves this on every run). To move the pin again, follow docs/apple-release.md.
         // tools/apple-pin-guard.py enforces compatibility and catches header/source drift.
         .binaryTarget(
             name: "CHop",
-            url: "https://github.com/hopmesh/hop-sdk-apple/releases/download/v0.0.3/libhop.xcframework.zip",
-            checksum: "79f63ccb805b6bb407beaa98d35488e58c0245479aa58d41827309e836311571"
+            url:
+                "https://github.com/hopmesh/hop-sdk-apple/releases/download/v0.0.4/libhop.xcframework.zip",
+            checksum: "e6ade3c363ff46e2d242606c089264557ea70170962cdb226b247e98fa28bcc9"
         ),
         .target(name: "Hop", dependencies: ["CHop", "HopContract"]),
         .executableTarget(name: "HopSmoke", dependencies: ["Hop"]),

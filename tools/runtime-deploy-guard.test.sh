@@ -50,6 +50,9 @@ def expect(label, old=None, new=None, first=False, last=False):
 
 
 expect("clean runtime workflow")
+expect("private build failure line must reach stderr", 'echo "::error::private commercial image build failed for ${image}; detailed output withheld" >&2', 'echo "::error::private commercial image build failed for ${image}; detailed output withheld"')
+expect("private push failure line must reach stderr", 'echo "::error::private commercial image push failed for ${image}; detailed output withheld" >&2', 'echo "::error::private commercial image push failed for ${image}; detailed output withheld"')
+expect("public image step failure line must reach stderr", 'docker build --no-cache --pull -f "$dockerfile" -t "$tagged" . >&2', 'docker build --no-cache --pull -f "$dockerfile" -t "$tagged" . >&2 || { echo "::error::public image build failed"; exit 1; }')
 expect("workflow run must filter main", "    branches: [main]\n  workflow_dispatch:", "  workflow_dispatch:")
 expect("workflow level concurrency rejected", "jobs:\n  validate:", "concurrency:\n  group: hop-runtime-deploy\n  cancel-in-progress: false\njobs:\n  validate:")
 expect("wrong upstream repository rejected", "head_repository.full_name == 'hopmesh/hop'", "head_repository.full_name == 'hopmesh/legacy'")

@@ -278,17 +278,20 @@ jobs:
           set -euo pipefail
           # Digest parsing runs inside command substitution. Inherit errexit so a
           # parse failure fails the step. Build and push already exit on their own.
+          # build_push itself runs inside command substitution too, which captures its
+          # stdout: a failure line written there is thrown away and the step fails with
+          # no text at all. Failure lines go to stderr.
           shopt -s inherit_errexit
           registry="${AR_REGION}-docker.pkg.dev/${PROJECT_ID}/hop"
           build_push() {
             local image="$1" dockerfile="$2" log="$3"
             local tagged="${registry}/${image}:${DEPLOY_SHA}"
             docker build --no-cache --pull -f "$dockerfile" -t "$tagged" . >"${log%.log}-build.log" 2>&1 || {
-              echo "::error::private commercial image build failed; detailed output withheld"
+              echo "::error::private commercial image build failed for ${image}; detailed output withheld" >&2
               exit 1
             }
             docker push "$tagged" >"$log" 2>&1 || {
-              echo "::error::private commercial image push failed; detailed output withheld"
+              echo "::error::private commercial image push failed for ${image}; detailed output withheld" >&2
               exit 1
             }
             local digest

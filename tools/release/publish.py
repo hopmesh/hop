@@ -627,6 +627,14 @@ def lookup(path, token):
     return json.loads(result.stdout)
 
 
+# The two workflows whose completion may start a release, by file. A run's `name` cannot identify
+# them: native-artifacts.yml sets `run-name`, so its runs are named "Native artifacts for <sha>".
+RELEASE_TRIGGER_WORKFLOWS = (
+    ".github/workflows/native-artifacts.yml",
+    ".github/workflows/sync-components.yml",
+)
+
+
 def require_release_event():
     if (os.environ.get("GITHUB_ACTIONS") != "true"
         or os.environ.get("GITHUB_REPOSITORY") != REPOSITORY
@@ -635,9 +643,13 @@ def require_release_event():
         raise ReleaseError("publication requires a canonical main workflow_run")
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
     workflow = event.get("workflow_run", {})
+    definition = event.get("workflow")
+    # Every path the event reports must name an authorized workflow, and it must report at least one.
+    paths = [workflow.get("path")] + ([definition.get("path")] if isinstance(definition, dict) else [])
+    paths = [path for path in paths if path is not None]
     if (event.get("action") != "completed" or workflow.get("conclusion") != "success"
         or workflow.get("event") != "push" or workflow.get("head_branch") != "main"
-        or workflow.get("name") not in ("Native artifacts", "Sync component")
+        or not paths or any(path not in RELEASE_TRIGGER_WORKFLOWS for path in paths)
         or event.get("repository", {}).get("full_name") != REPOSITORY
         or workflow.get("head_repository", {}).get("full_name") != REPOSITORY):
         raise ReleaseError("workflow completion is not an authorized canonical main push")
@@ -759,7 +771,11 @@ def execute_publication(version, token, app_token, bot, directory):
                                 or ref["object"].get("sha") != record["source_sha"]):
             raise ReleaseError("canonical tag differs from its recorded source")
         if draft.get("draft") is False:
-            if ref is None or not verified_journal_assets(draft, record):
+            assets = asset_map(draft)
+            extra = assets.pop(f"hop-mesh-react-native-{version}.tgz", None)
+            signed_release = {**draft, "assets": list(assets.values())}
+            if (ref is None or (extra is not None and extra.get("state") != "uploaded")
+                    or not verified_journal_assets(signed_release, record)):
                 raise ReleaseError("published canonical release is incomplete or mismatched")
             print(f"{REPOSITORY}: {tag} is already public and complete")
             return

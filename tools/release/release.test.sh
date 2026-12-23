@@ -142,6 +142,42 @@ record = {"schema": 1, "version": "0.0.4", "source_sha": "a" * 40, "native_run_i
 release = {"body": publish.record_body(record), "target_commitish": "a" * 40,
            "author": {"login": "hop-component-sync[bot]"}}
 assert publish.read_record(release, "0.0.4", "hop-component-sync[bot]") == record
+
+# The public path accepts the one additional uploaded React Native file, not arbitrary extras.
+saved_lookup, saved_release, saved_source = publish.lookup, publish.lookup_release, publish.source_on_main
+saved_prepare, saved_helper, saved_started = publish.prepare_source, publish.export_helper, publish.mirrors_started
+pub_assets = [{"name": name, "state": "uploaded", "digest": "sha256:" + digest}
+              for name, digest in record["assets"].items()]
+rn = {"name": "hop-mesh-react-native-0.0.4.tgz", "state": "uploaded"}
+publish.lookup = lambda *args: {"object": {"type": "commit", "sha": record["source_sha"]}}
+publish.source_on_main = lambda *args: None
+try:
+    with tempfile.TemporaryDirectory() as temp:
+        def test_public(extra, accepted):
+            publish.lookup_release = lambda *args: {**release, "draft": False, "assets": [*pub_assets, *extra]}
+            try:
+                publish.execute_publication("0.0.4", None, None, "hop-component-sync[bot]", Path(temp))
+            except publish.ReleaseError as error:
+                assert not accepted and "incomplete or mismatched" in str(error), error
+            else:
+                assert accepted, "public release accepted an unexpected asset"
+        test_public([], True)
+        test_public([rn], True)
+        test_public([{"name": "other.tgz", "state": "uploaded"}], False)
+        test_public([{**rn, "state": "starter"}], False)
+        publish.lookup_release = lambda *args: {**release, "draft": True, "assets": [*pub_assets, rn]}
+        publish.prepare_source = lambda *args: root
+        publish.export_helper = lambda: type("Helper", (), {"load_components": lambda self, path: {}})()
+        try:
+            publish.execute_publication("0.0.4", None, None, "hop-component-sync[bot]", Path(temp))
+        except publish.ReleaseError as error:
+            assert "incomplete canonical journal bundle" in str(error), error
+        else:
+            raise AssertionError("draft release accepted the extra file")
+finally:
+    publish.lookup, publish.lookup_release, publish.source_on_main = saved_lookup, saved_release, saved_source
+    publish.prepare_source, publish.export_helper, publish.mirrors_started = saved_prepare, saved_helper, saved_started
+
 bad_records = [
     {**record, "schema": True},
     {**record, "native_run_attempt": True},
@@ -279,25 +315,43 @@ echo '{}'
 # The mutating path only runs for a successful canonical main push completion.
 with tempfile.TemporaryDirectory() as temp:
     event_file = Path(temp) / "event.json"
+    # The shape GitHub sends for run 51279563306: native-artifacts.yml sets `run-name`, so the run is
+    # named after its commit and only `path` says which workflow it is.
+    native = ".github/workflows/native-artifacts.yml"
     event = {"action": "completed", "repository": {"full_name": "hopmesh/hop"},
-             "workflow_run": {"name": "Native artifacts", "conclusion": "success", "event": "push",
+             "workflow": {"name": "Native artifacts", "path": native},
+             "workflow_run": {"name": "Native artifacts for 3f9f47ca43efef829f627fc7df9e713e5080a80b",
+                              "path": native, "conclusion": "success", "event": "push",
                               "head_branch": "main", "head_repository": {"full_name": "hopmesh/hop"}}}
     event_file.write_text(json.dumps(event))
     values = {"GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": "hopmesh/hop", "GITHUB_REF": "refs/heads/main",
               "GITHUB_EVENT_NAME": "workflow_run", "GITHUB_EVENT_PATH": str(event_file)}
     os.environ.update(values)
     publish.require_release_event()
-    for key, bad in (("conclusion", "failure"), ("event", "workflow_dispatch"), ("head_branch", "feature")):
-        original = event["workflow_run"][key]
-        event["workflow_run"][key] = bad
-        event_file.write_text(json.dumps(event))
+    def rejected(candidate):
+        event_file.write_text(json.dumps(candidate))
         try:
             publish.require_release_event()
         except publish.ReleaseError:
-            pass
-        else:
-            raise AssertionError(f"accepted wrong {key}")
-        event["workflow_run"][key] = original
+            return True
+        return False
+    for key, bad in (("conclusion", "failure"), ("event", "workflow_dispatch"), ("head_branch", "feature"),
+                     ("path", ".github/workflows/ci.yml")):
+        assert rejected({**event, "workflow_run": {**event["workflow_run"], key: bad}}), f"accepted wrong {key}"
+    sync = ".github/workflows/sync-components.yml"
+    by_sync = {**event, "workflow": {"name": "Sync component", "path": sync},
+               "workflow_run": {**event["workflow_run"], "name": "Sync component", "path": sync}}
+    assert not rejected(by_sync), "the sync workflow's completion was refused"
+    # One report of the path is enough; either report alone decides.
+    assert not rejected({key: value for key, value in event.items() if key != "workflow"})
+    without_run_path = {**event, "workflow_run": {k: v for k, v in event["workflow_run"].items() if k != "path"}}
+    assert not rejected(without_run_path)
+    # A trusted name does not stand in for the file, and two reports must agree.
+    named_only = {key: value for key, value in without_run_path.items() if key != "workflow"}
+    named_only["workflow_run"] = {**named_only["workflow_run"], "name": "Native artifacts"}
+    assert rejected(named_only), "a run was authorized by its name alone"
+    assert rejected({**event, "workflow": {"name": "Native artifacts", "path": ".github/workflows/ci.yml"}})
+    assert rejected({**event, "workflow": "Native artifacts"} | {"workflow_run": without_run_path["workflow_run"]})
 print("release tests passed")
 PY
 bash "$root/tools/release/set-version.test.sh"

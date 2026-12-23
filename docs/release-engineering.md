@@ -123,13 +123,37 @@ workflow run because the tag event can arrive before the draft GitHub release be
 final consumer check waits for that public release and verifies its signed assets. Native workflow
 artifacts are retained for 90 days, which bounds recovery when a journal has not yet sealed its bundle.
 
-The React Native npm package is packed once from that verified bundle. The registry job publishes
-the verified archive, and the consumer check validates the archive fetched from npm. The package
-name and npm trusted publisher must exist before the first OIDC publication. The same consumer
-check installs the Crystal mirror at the release version and links it to the verified native library.
+React Native ships as a file on the canonical GitHub release, not as an npm package. Hop publishes with
+workflow identity only, and npm will not create a package name for a workflow identity. The
+`react-native` job in `release.yml` takes the archive packed once from the verified bundle, writes a
+GitHub build attestation for it, and attaches it as `hop-mesh-react-native-X.Y.Z.tgz`. The rail makes
+the release public with its 17 signed files, and this job adds the eighteenth. It is the only job in
+that workflow that can write to the repository, and it never replaces a finished file.
+
+The consumer check requires exactly those 18 files. It checks the React Native attestation against the
+tag and its commit, fetches the package from its public address with npm, requires those bytes to equal
+the attested file, and installs them. In the installed package it checks the native libraries and
+frameworks against the signed manifests the package carries, and the vendored Swift and Kotlin sources
+and the native bridge against the files at the tagged commit. It also installs the Crystal mirror at
+the release version and links it to the verified native library.
+
+Recover a failed `Release packages` run with "Re-run failed jobs". A rerun uses the workflow from the
+tag, so a defect in the workflow or its tools needs a new version. The `react-native` job attests first
+and attaches second, so every rerun of it writes an attestation again for the same bytes before it looks
+at the release. What a rerun does:
+
+- `authorize-ci` failed because the release was still a draft: it passes once `Release tags` finishes.
+- The attestation step failed: nothing was attached. The rerun attests, then attaches.
+- The file is already attached with the same digest: after attesting, the job leaves the file as it is
+  and passes.
+- GitHub never finished an upload: the job deletes that entry and uploads again.
+- The digest differs: the job stops. Do not delete or replace the file. Find out what attached it.
+  That version cannot finish its consumer check, so it is superseded: ship the correct file in the next
+  version.
 
 Never merge a version bump while the previous version has a mirror tag without a canonical tag and
-verified registries. An interrupted cut before its first mirror tag can leave a private canonical
+verified registries. The one exception is a public version that has to be superseded as described above.
+An interrupted cut before its first mirror tag can leave a private canonical
 release and uploaded assets behind; automatic discovery does not resume it after a later version
 reaches main. To remove that unused record, first confirm its tag has not appeared on any mirror,
 then identify its release ID and delete that exact release:
