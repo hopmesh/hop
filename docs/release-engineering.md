@@ -12,15 +12,17 @@ Two versions travel independently and MUST NOT be conflated:
    Semantic-versioning-shaped, currently `0.0.x` (pre-1.0). Bumping this is a
    product release. All workspace crates inherit it via `version.workspace = true`.
 2. Wire / ABI versions: the interop contract, versioned SEPARATELY from the product.
-   - `BUNDLE_VERSION` (`core/hop-core/src/bundle.rs`): the on-the-wire bundle/frame
-     format. A change here is a protocol break and needs the wire-stability test
-     updated deliberately.
+   - `BUNDLE_VERSION` (`core/hop-core/src/bundle.rs`): the bundle wire version.
+     A bundle layout change takes two releases: the first accepts the new version
+     while still writing the old one, and the next writes the new version. Update
+     wire tests deliberately and retain the previous stable release's compatibility.
    - `HOP_ABI_VERSION` (`sdk/hop.h`, currently ABI 7): the C-ABI contract every
      non-Rust client binds. Wrappers assert `hop_abi_version() == HOP_ABI_VERSION`
      at load, so a mismatch fails loudly at app launch.
 
 Rule: a product-version bump does NOT imply a wire/ABI bump, and vice versa. State
-both in the release notes.
+both in the release notes. The [compatibility policy](https://hopme.sh/docs/compatibility/)
+describes the tested release, platform minimums, and limits.
 
 A patch release (`X.Y.Z` with `Z` above 0) never changes the wire. Before it tags anything,
 `tools/release/publish.py --decide` reads `BUNDLE_VERSION` and `ADVERT_VERSION` from the
@@ -277,7 +279,7 @@ python3 tools/apple-pin-guard.py
 Until that pin lands, the mirror's `main` names the new URL with the previous checksum, so a
 consumer that tracks the branch instead of a tag cannot resolve the binary target.
 
-The wire baseline moves after the release is public too, in one more pull request. Two files name
+The wire baseline moves after the release is public too, in one more pull request. Three files name
 the previous release and they move together:
 
 - `core/hop-core/vectors/stable-wire.json` holds the bundles and adverts of the newest release.
@@ -285,6 +287,16 @@ the previous release and they move together:
   patch release is refused when its wire version differs from this file.
 - `core/hop/examples/interop-previous.json` names the newest release's native archives. The
   `contract` job runs them against the current tree in both directions.
+- `apps/web/site/src/data/compatibility.js` states the tested release and its bundle and advert
+  versions on the compatibility page (`tested`, and the two evidence strings that quote the files
+  above). `apps/web/site/test/compatibility.test.mjs` fails while it names a different release.
+
+The same job runs `store_upgrade.sh` against the archive named by this baseline. It opens a database
+written by that release with the same host-saved identity secret, checks the address, decrypts a
+peer message using the saved session, delivers a queued message that the release stored as an
+encrypted bundle, and checks for dropped records. It does not cover a message kept back until the
+peer's prekey arrives. The store upgrade test moves with `interop-previous.json` when the baseline
+changes.
 
 The same job runs `store_upgrade.sh` against the archive named by this baseline. It opens a database
 written by that release with the same host-saved identity secret, checks the address, decrypts a

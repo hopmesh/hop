@@ -8,16 +8,16 @@ import { drivers } from '../../data/drivers.js';
 >
   <div class="eyebrow">Docs</div>
   <h1>Overview</h1>
-  <p class="lede">How the pieces fit and how to embed them. Start with the
+  <p class="lede">How the pieces fit and how to embed them. Start with the{' '}
      <a href="/docs/quickstart/">Quickstart</a>, then pick the driver for your platform.</p>
 
   <h2>How Hop is layered</h2>
   <p><code>hop-core</code> is a pure Rust core: it seals, addresses, holds, and routes datagrams, but it
      has no bearer system of its own. It only moves bytes. A <strong>driver</strong> is the per-platform
-     host that embeds the core and implements the bearer trait (<code>send_frame</code> /
+     host that embeds the core and implements the bearer trait (<code>send_frame</code> /{' '}
      <code>recv_frame</code> / <code>peer_events</code>): it owns discovery, connections, background
      operation, and power for one platform.</p>
-  <p>Above the core sit the semantics (<a href="/protocol/hops/">hops://</a>, <a href="/protocol/hps/">hps://</a>,
+  <p>Above the core sit the semantics (<a href="/protocol/hops/">hops://</a>, <a href="/protocol/hps/">hps://</a>,{' '}
      <a href="/protocol/streams/">streams</a>, <a href="/protocol/hns/">HNS</a>); below it, the bearers
      (BLE, Wi-Fi/LAN, the internet relay). See the <a href="/protocol/">protocol stack</a> for the full picture.</p>
 
@@ -37,7 +37,7 @@ import { drivers } from '../../data/drivers.js';
   </div>
 
   <h2>Background reading</h2>
-  <p>Why a delay-tolerant mesh can't just run TCP/TLS end to end:
+  <p>Why a delay-tolerant mesh can't just run TCP/TLS end to end:{' '}
      <a href="/learn/tcp-tls-delay-tolerance.html">TCP, TLS, and delay tolerance</a>, an interactive primer.</p>
 
   <h2>Start building</h2>

@@ -1517,6 +1517,8 @@ jobs:
       - uses: jwaldrip/stoop@v0 # moving major tag
         with:
           scope: docs-tokens
+      - name: Check compatibility evidence and platform minimums
+        run: node --test apps/web/site/test/compatibility.test.mjs
       - name: Self-test mirror release provenance
         run: bash tools/release-provenance.test.sh
       - name: Self-test clean package exports and signed native artifacts

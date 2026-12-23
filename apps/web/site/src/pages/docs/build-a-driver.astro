@@ -59,7 +59,7 @@ ${k('interface')} ${t('Bearer')} {
 >
   <div class="eyebrow"><a href="/docs/" style="color:var(--accent)">Docs</a> · Drivers</div>
   <h1>Build a driver</h1>
-  <p class="lede">hop-core has no bearer system of its own, it only moves bytes. A <strong>driver</strong>
+  <p class="lede">hop-core has no bearer system of its own, it only moves bytes. A <strong>driver</strong>{' '}
      gives it bearers: it implements the HopContract protocol for one transport or platform and registers it with the
      node. Everything else, sealing, addressing, routing, fragmentation, retransmit, dedup, delivery, stays in the core.</p>
 
@@ -87,7 +87,7 @@ ${k('interface')} ${t('Bearer')} {
 
   <h2>The Bearer protocol</h2>
   <p>Under HopContract, a bearer is defined by lifecycle control (<code>start</code> and <code>stop</code>),
-     sending bytes over identified links (<code>send</code>), and optional teardown hooks (<code>close</code>
+     sending bytes over identified links (<code>send</code>), and optional teardown hooks (<code>close</code>{' '}
      and <code>authenticated</code>).</p>
   <pre class="code-block sm" set:html={swiftBearerCode}></pre>
 
@@ -121,7 +121,7 @@ ${k('interface')} ${t('Bearer')} {
   </ul>
 
   <p class="note mt-m">Illustrative, the shape of the interface, not the exact signatures; the real
-     contract ships with the SDK in HopContract. Bringing an unusual transport or platform?
+     contract ships with the SDK in HopContract. Bringing an unusual transport or platform?{' '}
      <a href="mailto:hello@hopme.sh?subject=Hop%20platform%20request">Tell us</a>.</p>
 
   <h2>Related</h2>

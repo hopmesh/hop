@@ -578,7 +578,7 @@ hop/
   crypto, link framing/reassembly. No async radio assumptions, it's driven by
   events (`on_peer`, `on_frame`, `tick`) so it runs identically in tests, the
   simulator, and on-device.
-- **`hop` (the C-ABI crate)** exposes a small, stable surface (create identity, submit bundle,
+- **`hop` (the C-ABI crate)** exposes a small, versioned surface (create identity, submit bundle,
   poll outbox/inbox, feed peer/frame events) through `sdk/hop.h`. UniFFI Swift/Kotlin
   bindings are an optional convenience layer over the same core.
 - **Bearers and drivers** implement only the byte-frame `Bearer` contract against

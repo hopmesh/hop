@@ -1,4 +1,4 @@
-//! libhop, the stable C ABI for hop-core: the universal client SDK.
+//! libhop, the versioned C ABI for hop-core: the universal client SDK.
 //!
 //! This is the ONE contract every non-Rust client binds: mobile bearer libs (Swift/Kotlin via the
 //! generated `hop.h`), C/C++ tools, and embedded FULL clients, e.g. an ESP32 that opens a node,

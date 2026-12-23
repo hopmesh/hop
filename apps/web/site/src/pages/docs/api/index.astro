@@ -11,9 +11,9 @@ import { apiLangs, apiFlows } from '../../../data/api-reference.js';
   <p class="lede">One interface, every language. The driver handles discovery, connections,
      background, and power behind the scenes, so the code you write is nearly the same whichever
      language you're in. Pick yours; every example below switches with you.</p>
-  <p class="note"><strong>Illustrative, not the current API. Do not copy these into a build.</strong>
+  <p class="note"><strong>Illustrative, not the current API. Do not copy these into a build.</strong>{' '}
      The snippets below sketch the SHAPE each flow is heading toward; they are not generated from the
-     shipped surface and the names and types differ from it today (the real entry points are
+     shipped surface and the names and types differ from it today (the real entry points are{' '}
      <code>hop_node_open</code>, <code>hop_send_to</code>, <code>hop_poll_inbox</code> and friends).
      For code that compiles, read the C ABI in <code>sdk/hop.h</code> and the wrapper for your
      language under <code>sdk/</code>. Generating this page from that header per release is the fix,
@@ -43,7 +43,7 @@ import { apiLangs, apiFlows } from '../../../data/api-reference.js';
   <h2>Where this goes next</h2>
   <p>This is the shared, flow-level interface, the part that's the same everywhere. The full
      per-language reference (rustdoc, Swift DocC, Kotlin/Java Dokka) is generated per release from the
-     same interface and linked here as it lands. Building on a platform that isn't here yet?
+     same interface and linked here as it lands. Building on a platform that isn't here yet?{' '}
      <a href="mailto:hello@hopme.sh?subject=Hop%20platform%20request">Tell us</a>.</p>
 
   <script is:inline>
