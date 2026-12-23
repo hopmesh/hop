@@ -80,6 +80,37 @@ def source_version(sha):
     return value["workspace"]["package"]["version"]
 
 
+STABLE_WIRE = "core/hop-core/vectors/stable-wire.json"
+WIRE_DECLARATIONS = (
+    ("bundle", "core/hop-core/src/bundle.rs", "BUNDLE_VERSION", "bundle_version"),
+    ("advert", "core/hop-core/src/discover.rs", "ADVERT_VERSION", "advert_version"),
+)
+
+
+def patch_wire_gate(version, sha):
+    """A patch release keeps the wire versions of the stable baseline recorded in its own source."""
+    if version.split(".")[2] == "0":
+        return
+    try:
+        baseline = json.loads(run("git", "show", f"{sha}:{STABLE_WIRE}").decode())
+    except ValueError as error:
+        raise ReleaseError(f"{STABLE_WIRE} is not valid JSON") from error
+    if not isinstance(baseline, dict) or not isinstance(baseline.get("release"), str):
+        raise ReleaseError(f"{STABLE_WIRE} names no stable release")
+    for label, path, constant, key in WIRE_DECLARATIONS:
+        recorded = baseline.get(key)
+        if type(recorded) is not int:
+            raise ReleaseError(f"{STABLE_WIRE} has no integer {key}")
+        text = run("git", "show", f"{sha}:{path}").decode()
+        declared = re.findall(rf"^pub const {constant}: u8 = ([0-9]+);$", text, re.MULTILINE)
+        if len(declared) != 1:
+            raise ReleaseError(f"expected exactly one {constant} declaration in {path}")
+        if int(declared[0]) != recorded:
+            raise ReleaseError(
+                f"patch release v{version} changes the {label} wire version: the source declares "
+                f"{declared[0]} and the stable baseline {baseline['release']} records {recorded} ({STABLE_WIRE})")
+
+
 def choose_source(version, source, token):
     main = git("rev-parse", "origin/main^{commit}")
     remote = github(f"/repos/{REPOSITORY}/git/ref/heads/main", token).get("object", {}).get("sha")
@@ -275,12 +306,21 @@ def decide(version, token):
             current = False
     else:
         try:
-            current = choose_source(version, None, token) is not None
+            chosen = choose_source(version, None, token)
+            current = chosen is not None
         except (NativeRunFailure, NativeRunUnavailable) as error:
             if not versions:
                 raise
             print(f"current version v{version} deferred: {error}", file=sys.stderr)
             current = False
+        if current:
+            try:
+                patch_wire_gate(version, chosen["head_sha"])
+            except ReleaseError as error:
+                if not versions:
+                    raise
+                print(f"current version v{version} deferred: {error}", file=sys.stderr)
+                current = False
         if current:
             registry_ready(token)
     if current:

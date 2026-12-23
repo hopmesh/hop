@@ -195,9 +195,16 @@ s=json.loads(Path(os.environ["GH_STATE"]).read_text())
 a=sys.argv[1:]
 if a[0] == "archive": sys.stdout.buffer.write(Path(os.environ["SOURCE_TAR"]).read_bytes())
 elif a[0] == "show":
-    target=a[1].split(":",1)[0]
-    value=s["current_version"] if target == s["main"] else "0.0.4"
-    print('[workspace.package]\\nversion = "' + value + '"')
+    target, path = a[1].split(":",1)
+    if path == "Cargo.toml":
+        value=s["current_version"] if target == s["main"] else "0.0.4"
+        print('[workspace.package]\\nversion = "' + value + '"')
+    elif path == "core/hop-core/vectors/stable-wire.json":
+        print(json.dumps(dict(release="v0.0.4", bundle_version=16, advert_version=3)))
+    elif path == "core/hop-core/src/bundle.rs":
+        print("pub const BUNDLE_VERSION: u8 = " + str(s.get("wire_bundle", 16)) + ";")
+    elif path == "core/hop-core/src/discover.rs": print("pub const ADVERT_VERSION: u8 = 3;")
+    else: raise RuntimeError(a)
 elif a[0] == "rev-parse": print(s["main"])
 elif a[0] == "rev-list": print(s["main"] + ("\\n" + s["source"] if s["main"] != s["source"] else ""))
 elif a[0] == "merge-base": pass
@@ -433,6 +440,17 @@ else: raise RuntimeError(a)
     partial["main"] = newer
     partial["source"] = newer
     partial["current_version"] = "0.0.5"
+    # A patch release that changes the wire version is deferred; the pending recovery still runs.
+    partial["wire_bundle"] = 17
+    state_path.write_text(json.dumps(partial))
+    decision_output.write_text("")
+    wire_refused = subprocess.run([sys.executable, str(publish_path), "--decide",
+                                   "--version", "0.0.5"], cwd=root, env=decision_env,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    assert wire_refused.returncode == 0, (wire_refused.stdout, wire_refused.stderr)
+    assert "patch release v0.0.5 changes the bundle wire version" in wire_refused.stderr, wire_refused.stderr
+    assert "versions=0.0.4\n" in decision_output.read_text(), decision_output.read_text()
+    del partial["wire_bundle"]
     state_path.write_text(json.dumps(partial))
     decision_output.write_text("")
     discovery = subprocess.run([sys.executable, str(publish_path), "--decide",
