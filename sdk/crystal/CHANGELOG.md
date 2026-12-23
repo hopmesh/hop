@@ -20,11 +20,13 @@ git-cliff. Do not edit by hand.
 - run Crystal formatting through stoop (d12982c)
 
 ### Chore
+- 0.0.4 (a6e57e8)
 - bump version to 0.0.3 across workspace and SDKs (ABI-008) (e01ecbb)
 - bind the v6 hps surface in the Node and Crystal wrappers (ea6f186)
 - drop the root license, license per-component (FSL-1.1-ALv2) (#146) (570c680)
 
 ### Documentation
+- regenerate from conventional commits (f47ea8e)
 - regenerate from conventional commits (c2df742)
 - regenerate from conventional commits (1678044)
 - regenerate from conventional commits (22aa130)
@@ -70,6 +72,8 @@ git-cliff. Do not edit by hand.
 - regenerate from conventional commits (7eb4bed)
 
 ### Features
+- add registry publication jobs (84c26e8)
+- publish verified mirror releases from main (d20b4ac)
 - run this repository's own CI, and repoint every canonical-repo gate at hopmesh/hop (d6f9618)
 - expose the endpoint CP quorum setter in all six SDKs (#161) (3ce3c0c)
 - cluster bindings across all six SDKs (+ passphrase ABI entry) (#154) (865a687)

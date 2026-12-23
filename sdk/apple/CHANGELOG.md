@@ -5,6 +5,10 @@ git-cliff. Do not edit by hand.
 ## Unreleased
 
 ### Bug Fixes
+- allow single-module SDK sources (209308b)
+- serialize link reconciliation (b9279e9)
+- reconcile bearer link liveness (d5b0d74)
+- preserve historical package references (fbf5a65)
 - remove template disclaimers, document CLA and DCO, and add DCO workflow (2bbcbc6)
 - align SDK READMEs and deny.toml with core Apache-2.0 license (84474f5)
 - pin CHop to the reproducible v0.0.3 bundle built at 37a620b432a1a1968ec1bbb503c5f1b02ca3083f (ABI-008) (9532aa8)
@@ -28,10 +32,13 @@ git-cliff. Do not edit by hand.
 - wrap additional Rust and SDK checks (bde90a7)
 
 ### Chore
+- remove retired pod trunk publisher (e3914cb)
+- move the Apple pin, the installer and the sim package to 0.0.4 (a57e983)
 - bump version to 0.0.3 across workspace and SDKs (ABI-008) (e01ecbb)
 - drop the root license, license per-component (FSL-1.1-ALv2) (#146) (570c680)
 
 ### Documentation
+- regenerate from conventional commits (f47ea8e)
 - regenerate from conventional commits (c2df742)
 - regenerate from conventional commits (1678044)
 - regenerate from conventional commits (22aa130)
@@ -79,6 +86,7 @@ git-cliff. Do not edit by hand.
 - regenerate from conventional commits (7eb4bed)
 
 ### Features
+- publish verified mirror releases from main (d20b4ac)
 - give the Swift SDK the hps:// channel surface (894d361)
 - ship the Apple SDK as CocoaPods pods, and make the React Native iOS build work (bcb3796)
 - run this repository's own CI, and repoint every canonical-repo gate at hopmesh/hop (d6f9618)
@@ -88,8 +96,11 @@ git-cliff. Do not edit by hand.
 - publish the three pods to CocoaPods trunk (9dd5b93)
 
 ### Refactor
+- rename Hop package namespace (4ae2937)
 - enforce purpose/platform/package (collapse sdk/wrappers, apps/web -> apps/web/site) (#116) (48ec524)
 
 ### Testing
+- verify secured links past deadline (cca3062)
+- cover bearer deadline overrides (be7b4c1)
 - add openKeyed encryption and wrong-key failure integration assertions (ABI-001) (7db937c)
 
