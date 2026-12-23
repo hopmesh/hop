@@ -126,6 +126,7 @@ expect("switch exemptions reject replacement", 'actions == ("delete",) and addre
 expect("switch must match the plan", 'not (planned is (target == "true") or planned == target)', 'False')
 expect("switch reads the planned variable", 'planned = data.get("variables", {}).get("relays_enabled", {}).get("value")', 'planned = target')
 expect("alert address is forwarded", '"alert_email": "ALERT_EMAIL"', '"alert_email": ""')
+expect("alert address stays a secret", "ALERT_EMAIL: ${{ secrets.ALERT_EMAIL }}", "ALERT_EMAIL: ${{ vars.ALERT_EMAIL }}")
 
 # Execute the actual shell steps against a clone and a bare local origin.
 workflow = guard.load(root / ".github/workflows/runtime-deploy.yml")

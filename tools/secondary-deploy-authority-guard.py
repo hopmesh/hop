@@ -14,7 +14,7 @@ BILLING = ".github/workflows/billing-catalog.yml"
 DRIFT = ".github/workflows/infra-drift.yml"
 BOOTSTRAP = ".github/workflows/bootstrap-apply.yml"
 BOOTSTRAP_PROOF_SHA256 = "17bcf1cbf80e21485f3bbb3177a49200bd58d18437cefbfae27d5df6e54566cd"
-DRIFT_PLAN_SHA256 = "3c3d15cbb93f46d39e58e4ef2d0acd27faa4c16fc3eb49b2255b67d3a7ea7524"
+DRIFT_PLAN_SHA256 = "79c16f3bb7d4ddfe7b0cd46e18aba1c59bc104aeefdd37b07c2af920f215dec5"
 
 
 def load(path: Path) -> dict:
@@ -246,8 +246,8 @@ def check_drift(root: Path) -> list[str]:
         if forbidden in text:
             errors.append(f"drift workflow contains forbidden mutation or admin surface: {forbidden}")
     runtime_text = yaml.safe_dump(runtime, sort_keys=False)
-    if "secrets." in runtime_text:
-        errors.append("drift runtime job may not read GitHub secrets")
+    if re.findall(r"\bsecrets\b[^\s}]*", runtime_text) != ["secrets.ALERT_EMAIL"]:
+        errors.append("drift runtime job may read the alert address secret and no other")
     try:
         auth_index, auth = step_by_name(runtime, "Authenticate read-only drift identity")
         restore_index, restore = step_by_name(runtime, "Restore non-secret applied runtime inputs")
@@ -262,8 +262,11 @@ def check_drift(root: Path) -> list[str]:
             errors.append("drift does not restore the applied non-secret runtime inputs")
         if "value if isinstance(value, str) else json.dumps(value" not in restore_text:
             errors.append("drift does not restore string inputs without JSON quoting")
-        if drift_env.get("ALERT_EMAIL") != "${{ vars.ALERT_EMAIL }}" or '"alert_email": "ALERT_EMAIL"' not in restore_text:
+        if drift_env.get("ALERT_EMAIL") != "${{ secrets.ALERT_EMAIL }}" or '"alert_email": "ALERT_EMAIL"' not in restore_text:
             errors.append("drift does not forward the alert email")
+        address_index, address = step_by_name(runtime, "Require the alert address while relays are on")
+        if address_index > plan_index or '[ -z "${ALERT_EMAIL//[[:space:]]/}" ]' not in address.get("run", ""):
+            errors.append("drift does not require the alert address before it plans")
         plan_text = plan.get("run", "")
         if not re.search(r"(?m)^set \+e\n(?:.*\n)*?tofu plan .*?\n(?:.*\n)*?rc=\$\?\nset -e$", plan_text):
             errors.append("drift must capture the plan exit code with errexit disabled")

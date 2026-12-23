@@ -254,8 +254,8 @@ def check(root: Path) -> list[str]:
     ):
         if required not in policy:
             errors.append(f"runtime switch deletion restriction missing: {required}")
-    if job_env.get("ALERT_EMAIL") != "${{ vars.ALERT_EMAIL }}":
-        errors.append("runtime does not read the alert email variable")
+    if job_env.get("ALERT_EMAIL") != "${{ secrets.ALERT_EMAIL }}":
+        errors.append("runtime does not read the alert address from its secret")
     if '"alert_email": "ALERT_EMAIL"' not in named(deploy_steps, "Assemble immutable OpenTofu inputs").get("run", ""):
         errors.append("runtime does not forward the alert email")
     for step in (live, ordering):

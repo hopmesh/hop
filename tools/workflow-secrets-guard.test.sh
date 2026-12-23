@@ -298,8 +298,8 @@ def presence(label, environ, scopes, expect_error):
     assert not expect_error, f"{label}: guard accepted it"
 
 
-# Only the branch protection audit credential remains in this scope.
 live = {
+    "ALERT_EMAIL": "true",
     "BRANCH_PROTECTION_TOKEN": "false",
 }
 presence("repository and organization inventory", live, ["organization", "repository"], None)
@@ -309,6 +309,13 @@ presence(
     {**live, "BRANCH_PROTECTION_TOKEN": "true"},
     ["organization", "repository"],
     "clear provisioned:false",
+)
+
+presence(
+    "deleted alert address",
+    {**live, "ALERT_EMAIL": "false"},
+    ["organization", "repository"],
+    "ALERT_EMAIL is declared provisioned in repository but is NOT set there",
 )
 
 component = {

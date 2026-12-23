@@ -112,7 +112,7 @@ jobs:
       CLOUD_RUN_INGRESS: ${{ vars.CLOUD_RUN_INGRESS }}
       MAX_INSTANCES_PER_REGION: ${{ vars.MAX_INSTANCES_PER_REGION }}
       RELAY_REGION_ALLOWLIST: ${{ vars.RELAY_REGION_ALLOWLIST }}
-      ALERT_EMAIL: ${{ vars.ALERT_EMAIL }}
+      ALERT_EMAIL: ${{ secrets.ALERT_EMAIL }}
     steps:
       - name: Prove trusted event and required configuration
         env:

@@ -55,7 +55,7 @@ jobs:
       CLOUD_RUN_INGRESS: ${{ vars.CLOUD_RUN_INGRESS }}
       MAX_INSTANCES_PER_REGION: ${{ vars.MAX_INSTANCES_PER_REGION }}
       RELAY_REGION_ALLOWLIST: ${{ vars.RELAY_REGION_ALLOWLIST }}
-      ALERT_EMAIL: ${{ vars.ALERT_EMAIL }}
+      ALERT_EMAIL: ${{ secrets.ALERT_EMAIL }}
       EXPECTED_SHA: ${{ github.sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -74,6 +74,15 @@ jobs:
             CLOUD_RUN_INGRESS MAX_INSTANCES_PER_REGION RELAY_REGION_ALLOWLIST; do
             test -n "${!name}" || { echo "::error::$name is not configured"; exit 1; }
           done
+
+      - name: Require the alert address while relays are on
+        run: |
+          set -euo pipefail
+          # Without it the plan below would report the alert channel and its policies as deleted.
+          if [ "$RELAYS_ENABLED" = true ] && [ -z "${ALERT_EMAIL//[[:space:]]/}" ]; then
+            echo "::error::the ALERT_EMAIL secret is not set"
+            exit 1
+          fi
 
       - name: Authenticate read-only drift identity
         uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
@@ -148,15 +157,72 @@ jobs:
             2)
               tofu show -json drift.tfplan > "$RUNNER_TEMP/runtime-drift.json"
               python3 - "$RUNNER_TEMP/runtime-drift.json" <<'PY'
-          import json, sys
+          import json, pathlib, re, sys
+
           plan = json.load(open(sys.argv[1], encoding="utf-8"))
-          changes = []
-          for item in plan.get("resource_changes", []):
-              actions = tuple(item.get("change", {}).get("actions", []))
-              if actions not in {(), ("no-op",), ("read",)}:
-                  changes.append((item.get("address"), actions))
-          for address, actions in sorted(changes):
+          # This log is public: it names what differs and never prints a value. Attribute names are the
+          # provider's own words, in lower snake case. Any other name (a map key, an environment entry)
+          # is printed only when the public *.tf files in this directory already contain it.
+          public = set()
+          for source in pathlib.Path(".").glob("*.tf"):
+              public.update(re.findall(r"[A-Za-z0-9_./-]+", source.read_text(encoding="utf-8")))
+
+          def attribute(name):
+              if re.fullmatch(r"[a-z][a-z0-9_]*", name):
+                  return f".{name}"
+              return f'["{name}"]' if name in public else "[name withheld]"
+
+          def leaves(value, labels, key=(), path=""):
+              # Yields (match key, printable path, value). Blocks that carry their own name are matched by
+              # it, because the order of a set is not stable; other blocks are matched by position.
+              # labels is the side that holds those names.
+              if isinstance(value, dict):
+                  for name, item in value.items():
+                      label = labels.get(name) if isinstance(labels, dict) else None
+                      yield from leaves(item, label, (*key, name), path + attribute(name))
+              elif isinstance(value, list) and any(isinstance(item, (dict, list)) for item in value):
+                  blocks = labels if isinstance(labels, list) else []
+                  names = [block.get("name") if isinstance(block, dict) else None for block in blocks]
+                  for index, item in enumerate(value):
+                      name = names[index] if index < len(names) else None
+                      own = isinstance(name, str) and name != "" and names.count(name) == 1
+                      yield from leaves(
+                          item, blocks[index] if index < len(blocks) else None,
+                          (*key, ("name", name) if own else index),
+                          path + (f"[{name}]" if own and name in public else f"[{index}]"),
+                      )
+              elif value not in (None, "", [], {}):
+                  yield key, path.lstrip("."), value
+
+          def differences(change):
+              before, after = change["before"], change["after"]
+              old = {key: (path, value) for key, path, value in leaves(before, before)}
+              new = {key: (path, value) for key, path, value in leaves(after, after)}
+              unknown = {key: path for key, path, value in leaves(change.get("after_unknown"), after) if value is True}
+              for key in old.keys() | new.keys() | unknown.keys():
+                  if key in unknown:
+                      yield unknown[key], "known after apply"
+                  elif key not in old:
+                      yield new[key][0], "added"
+                  elif key not in new:
+                      yield old[key][0], "removed"
+                  elif old[key][1] != new[key][1]:
+                      yield new[key][0], "changed"
+
+          changes = [(item.get("address"), item.get("change", {})) for item in plan.get("resource_changes", [])]
+          changes += [(f"output.{name}", change) for name, change in (plan.get("output_changes") or {}).items()]
+          for address, change in sorted(changes, key=lambda entry: entry[0]):
+              actions = tuple(change.get("actions", []))
+              if actions in {(), ("no-op",), ("read",)}:
+                  continue
               print(f"{address}: {','.join(actions)}")
+              if not isinstance(change.get("before"), dict) or not isinstance(change.get("after"), dict):
+                  continue
+              found = sorted(set(differences(change)))
+              for path, kind in found:
+                  print(f"  {path} ({kind})")
+              if not found:
+                  print("  no attribute differs, only what is marked sensitive")
           PY
               echo "::error::runtime infrastructure drift detected"
               exit 1
