@@ -159,6 +159,18 @@ if bash "$TMP/exact_ok/tools/version-align-guard.sh" >/dev/null 2>&1; then
 else
   fail=$((fail + 1)); echo "FAIL [dart_changelog_names_version]: guard rejected a changelog that names the version"
 fi
+# The same changelog saved with CRLF line endings still names the version. The writer reads it with
+# universal newlines and leaves it alone, so the guard must accept it in both modes.
+awk '{printf "%s\r\n", $0}' "$TMP/dart-changelog" > "$TMP/exact_ok/sdk/flutter/CHANGELOG.md"
+for mode in "" "--exact"; do
+  # shellcheck disable=SC2086
+  if bash "$TMP/exact_ok/tools/version-align-guard.sh" $mode >/dev/null 2>&1; then
+    pass=$((pass + 1)); echo "ok   [dart_changelog_crlf${mode}]: guard accepted the heading with CRLF line endings"
+  else
+    fail=$((fail + 1)); echo "FAIL [dart_changelog_crlf${mode}]: guard rejected a changelog that names the version with CRLF line endings"
+  fi
+done
+cp "$TMP/dart-changelog" "$TMP/exact_ok/sdk/flutter/CHANGELOG.md"
 rm "$TMP/exact_ok/sdk/node/package.json"
 if bash "$TMP/exact_ok/tools/version-align-guard.sh" --exact >/dev/null 2>&1; then
   fail=$((fail + 1)); echo "FAIL [missing_manifest]: guard accepted missing declaration"

@@ -124,3 +124,13 @@ runs:
         set -euo pipefail
         python3 tools/crates-publish.py dry-run --output-dir "$RUNNER_TEMP/crates"
         cp "$RUNNER_TEMP/crates/"*.crate "$RUNNER_TEMP/crates/"*.metadata.json "$RUNNER_TEMP/release/"
+
+    # A build command can exit 0 and write nothing, and a manifest of an empty directory is still a
+    # valid manifest. The publisher's own file table decides what must be here, so a missing, empty or
+    # stray file stops the rehearsal and the tag at the build, not at the publish job.
+    - name: Check the package files publishing will open
+      shell: bash
+      env:
+        PACKAGE: ${{ inputs.package }}
+        VERSION: ${{ inputs.version }}
+      run: python3 tools/release/registry.py "$PACKAGE" --version "$VERSION" --directory "$RUNNER_TEMP/release" --check-files

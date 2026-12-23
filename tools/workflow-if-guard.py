@@ -21,7 +21,10 @@ The rule: any `if:` value containing `${{` must be a single line. Folding across
 when done with equal indentation (that folds to spaces); this only rejects a value that actually
 retained a newline inside an expression.
 
-Usage:  tools/workflow-if-guard.py [--workflows DIR]
+Local composite actions (`.github/actions/<name>/action.yml`) are scanned too: a step condition
+there skips just as silently.
+
+Usage:  tools/workflow-if-guard.py [--workflows DIR] [--actions DIR]
 """
 
 import argparse
@@ -52,6 +55,8 @@ def walk_ifs(node, trail):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--workflows", default=".github/workflows")
+    parser.add_argument("--actions", default=None,
+                        help="local composite actions directory (default: `actions` beside the workflows directory)")
     args = parser.parse_args()
 
     root = Path(args.workflows)
@@ -63,10 +68,12 @@ def main():
     if not files:
         print(f"workflow-if-guard: MISSING no workflow files under {root}", file=sys.stderr)
         return 1
+    actions_root = Path(args.actions) if args.actions else root.parent / "actions"
+    actions = sorted(p for p in actions_root.rglob("*") if p.name in ("action.yml", "action.yaml")) if actions_root.is_dir() else []
 
     failures = 0
     checked = 0
-    for path in files:
+    for path in files + actions:
         try:
             doc = yaml.safe_load(path.read_text(encoding="utf-8"))
         except yaml.YAMLError as exc:
@@ -91,7 +98,7 @@ def main():
     if failures:
         print(f"workflow-if-guard: FAIL ({failures} bad `if:` expression(s))", file=sys.stderr)
         return 1
-    print(f"workflow-if-guard: OK ({checked} `if:` expressions across {len(files)} workflows)")
+    print(f"workflow-if-guard: OK ({checked} `if:` expressions across {len(files)} workflows and {len(actions)} local actions)")
     return 0
 
 

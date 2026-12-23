@@ -85,6 +85,7 @@ jobs:
       sdk_elixir: ${{ steps.f.outputs.sdk_elixir }}
       sdk_flutter: ${{ steps.f.outputs.sdk_flutter }}
       sdk_react_native: ${{ steps.f.outputs.sdk_react_native }}
+      crates_package: ${{ steps.f.outputs.crates_package }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
@@ -203,8 +204,17 @@ jobs:
               - 'sdk/crystal/**'
             sdk_elixir:
               - 'sdk/elixir/**'
+              # sdk/elixir/build-hex-package.sh copies these two into the Hex archive as the native
+              # crate's manifest and lock, so a change to either changes the published package.
+              - 'tools/copybara/elixir-native-Cargo.toml'
+              - 'tools/copybara/elixir-native-Cargo.lock'
             sdk_flutter:
               - 'sdk/flutter/**'
+            # Files outside core/ that tools/crates-publish.py copies into every crate archive. Without
+            # this filter a change to either one selects only the docs job and never builds a crate.
+            crates_package:
+              - 'LICENSE.md'
+              - 'THIRD-PARTY-NOTICES.md'
             sdk_react_native:
               - 'sdk/react-native/**'
               - 'apps/react-native/HopDemo/**'
@@ -2034,12 +2044,13 @@ jobs:
         with:
           package: pubdev
 
-  # The three crates live under core/, which sets `full`.
+  # The three crates live under core/, which sets `full`. The archives also carry the two root notice
+  # files, which `crates_package` selects.
   release-build-crates:
     name: Release build rehearsal (crates.io)
     runs-on: ubuntu-latest
     needs: changes
-    if: needs.changes.outputs.full == 'true'
+    if: needs.changes.outputs.full == 'true' || needs.changes.outputs.crates_package == 'true'
     permissions:
       contents: read
     steps:

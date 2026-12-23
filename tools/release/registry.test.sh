@@ -98,6 +98,22 @@ except reg.RegistryError as error:
 else:
     raise AssertionError("a refused registry request did not raise")
 
+# Redaction is by shape. A credential shorter than the old 40 character rule goes too; words, package
+# names and file paths stay, because they are what makes a refusal readable.
+opaque32 = "0123456789abcdef0123456789abcdef"
+mixed24 = "tok3nvalue9x8y7z6w5v4u3t"
+base64ish = "A1b2C3d4E5f6G7h8I9j0K1/l2M3n4O5p6Q7r8S9t0"
+kept = "No matching config for hop-mesh-store-firestore at /home/runner/work/_temp/release/hop-mesh-core-1.2.3.crate"
+line = reg.clean(f"{kept} key {opaque32} and {mixed24} and {base64ish}", 500)
+assert kept in line, line
+assert opaque32 not in line and mixed24 not in line and base64ish not in line, line
+assert line.count("[redacted]") == 3, line
+assert len(reg.refusal(("x " * 400).encode())) == 300, "a refusal is cut to 300 characters"
+# Somebody else's text can never start a line with a runner command.
+assert reg.clean("::add-mask::value", 100) == "| ::add-mask::value"
+assert reg.clean("  ##[error]x", 100) == "| ##[error]x"
+assert reg.clean("npm verbose ::x", 100) == "npm verbose ::x"
+
 def unavailable(req, timeout):
     raise urllib.error.HTTPError(req.full_url, 503, "unavailable", {}, io.BytesIO())
 reg.urllib.request.urlopen = unavailable
@@ -239,6 +255,58 @@ with tempfile.TemporaryDirectory() as temp:
     finally:
         reg.request, reg.exchange = saved_request, saved_exchange
 
+# The build must leave exactly the files publishing opens. An empty directory, an empty file, a stray
+# file and another version are all refused, and the check never touches the network.
+package_files = {
+    "npm": ["hop-mesh-endpoint-1.2.3.tgz"],
+    "pypi": ["hop_endpoint-1.2.3-py3-none-any.whl", "hop_endpoint-1.2.3.tar.gz"],
+    "rubygems": ["hop-endpoint-1.2.3.gem"],
+    "hex": ["hop_endpoint-1.2.3.tar"],
+    "pubdev": ["hop_endpoint-1.2.3.tar.gz"],
+    "crates": [f"{crate}-1.2.3{suffix}" for crate in reg.CRATES for suffix in (".crate", ".metadata.json")],
+}
+def files_refused(registry, directory, message):
+    try:
+        reg.check_files(registry, version, directory)
+    except reg.RegistryError as error:
+        assert message in str(error), error
+    else:
+        raise AssertionError(f"{registry}: package file check accepted a directory it must refuse ({message})")
+saved_request = reg.request
+def no_network(*args, **kwargs):
+    raise AssertionError("the package file check used the network")
+reg.request = no_network
+try:
+    for registry, files in package_files.items():
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            files_refused(registry, directory / "absent", "release directory is missing")
+            files_refused(registry, directory, "found 0")
+            for name in files:
+                (directory / name).write_bytes(b"package")
+            reg.check_files(registry, version, directory)
+            (directory / files[-1]).write_bytes(b"")
+            files_refused(registry, directory, "is empty or not a regular file")
+            (directory / files[-1]).write_bytes(b"package")
+            (directory / "stray.txt").write_bytes(b"stray")
+            files_refused(registry, directory, "unexpected files beside the package: stray.txt")
+            (directory / "stray.txt").unlink()
+            (directory / files[0]).rename(directory / files[0].replace("1.2.3", "1.2.4"))
+            files_refused(registry, directory, "found 0")
+finally:
+    reg.request = saved_request
+with tempfile.TemporaryDirectory() as temp:
+    checked = subprocess.run([sys.executable, str(root / "tools/release/registry.py"), "npm", "--version", version,
+                              "--directory", temp, "--check-files"], capture_output=True, text=True)
+    assert checked.returncode != 0 and "registry publication rejected: npm: expected exactly one" in checked.stderr, checked
+    (Path(temp) / "hop-mesh-endpoint-1.2.3.tgz").write_bytes(b"package")
+    checked = subprocess.run([sys.executable, str(root / "tools/release/registry.py"), "npm", "--version", version,
+                              "--directory", temp, "--check-files"], capture_output=True, text=True)
+    assert checked.returncode == 0 and "npm: 1 package file(s) ready: hop-mesh-endpoint-1.2.3.tgz" in checked.stdout, checked
+    both = subprocess.run([sys.executable, str(root / "tools/release/registry.py"), "npm", "--version", version,
+                           "--directory", temp, "--check-files", "--dry-run"], capture_output=True, text=True)
+    assert both.returncode == 2 and "separate modes" in both.stderr, both
+
 # Waiting retries only version absence; lookup failures stop immediately.
 saved_exists, saved_sleep = reg.exists, reg.time.sleep
 attempts = []
@@ -299,6 +367,64 @@ finally:
     reg.WRITES_ALLOWED = False
     reg.subprocess.run = original_run
     reg.oidc = original_oidc
+
+# Every assertion is masked where it is fetched, before any registry or tool can print it.
+import contextlib
+saved_request = reg.request
+saved_url, saved_token = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL"), os.environ.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
+os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"] = "https://run.actions.githubusercontent.com/token?api=1"
+os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"] = "request-token"
+try:
+    reg.request = lambda url, **kwargs: json.dumps({"value": "synthetic.assertion.value"}).encode()
+    captured = io.StringIO()
+    with contextlib.redirect_stdout(captured):
+        assert reg.oidc("crates.io") == "synthetic.assertion.value"
+    assert captured.getvalue() == "::add-mask::synthetic.assertion.value\n", captured.getvalue()
+    reg.request = lambda url, **kwargs: json.dumps({"value": "two\nlines"}).encode()
+    try:
+        reg.oidc("crates.io")
+    except reg.RegistryError as error:
+        assert "no OIDC token" in str(error)
+    else:
+        raise AssertionError("a multi-line assertion was accepted and would have broken the mask command")
+finally:
+    reg.request = saved_request
+    for key, value in (("ACTIONS_ID_TOKEN_REQUEST_URL", saved_url), ("ACTIONS_ID_TOKEN_REQUEST_TOKEN", saved_token)):
+        if value is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = value
+
+# A publishing tool's output reaches the log only through the redaction, from both of its streams,
+# and a failed tool still fails the publish.
+with tempfile.TemporaryDirectory() as temp:
+    tool = Path(temp) / "tool"
+    tool.write_text("#!/usr/bin/env bash\n"
+                    'echo "npm verbose oidc Failed token exchange request with body message: ' + assertion + '"\n'
+                    'echo "key ' + opaque32 + '" >&2\n'
+                    'echo "::add-mask::not-a-command"\n'
+                    'echo "package not found for hopmesh/hop"\n'
+                    'exit "$1"\n')
+    tool.chmod(0o755)
+    reg.WRITES_ALLOWED = True
+    try:
+        captured = io.StringIO()
+        with contextlib.redirect_stdout(captured):
+            reg.invoke([str(tool), "0"])
+        shown = captured.getvalue()
+        assert assertion not in shown and opaque32 not in shown, shown
+        assert "Failed token exchange request with body message: [redacted]" in shown, shown
+        assert "key [redacted]" in shown and "package not found for hopmesh/hop" in shown, shown
+        assert "| ::add-mask::not-a-command" in shown and "\n::add-mask" not in "\n" + shown, shown
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                reg.invoke([str(tool), "3"])
+        except reg.RegistryError as error:
+            assert "failed with exit 3" in str(error), error
+        else:
+            raise AssertionError("a failed publishing tool was accepted")
+    finally:
+        reg.WRITES_ALLOWED = False
 
 with tempfile.TemporaryDirectory() as temp:
     stub = Path(temp) / "npm"

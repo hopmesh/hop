@@ -8,6 +8,7 @@
 # (c) FAILS on an unclosed if block
 # (d) FAILS on an empty workflows directory
 # (e) FAILS when pyyaml is missing (PROC-017)
+# (f) passes a valid local composite action and FAILS a broken one beside valid workflows
 # No repo state.
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -124,6 +125,49 @@ else
   echo "  PASS missing_pyyaml (exit $rc as expected)"
   pass=$((pass + 1))
 fi
+# (f) a local composite action beside the workflows directory is scanned too
+mkdir -p "$TMP/action_good/workflows" "$TMP/action_good/actions/build"
+cp "$TMP/good/w.yml" "$TMP/action_good/workflows/w.yml"
+cat > "$TMP/action_good/actions/build/action.yml" <<'YML'
+name: build
+description: valid composite action
+runs:
+  using: composite
+  steps:
+    - name: Valid loop
+      shell: bash
+      run: |
+        set -euo pipefail
+        for i in 1 2 3; do
+          echo "$i"
+        done
+YML
+expect "$TMP/action_good/workflows" pass "valid_local_action"
+if grep -q 'and 1 local action(s)' "$TMP/out"; then
+  echo "  PASS local_action_is_counted"
+  pass=$((pass + 1))
+else
+  echo "  FAIL local_action_is_counted: the guard did not report the action it scanned"
+  cat "$TMP/out" >&2
+  fail=$((fail + 1))
+fi
+mkdir -p "$TMP/action_bad/workflows" "$TMP/action_bad/actions/nested/build"
+cp "$TMP/good/w.yml" "$TMP/action_bad/workflows/w.yml"
+cat > "$TMP/action_bad/actions/nested/build/action.yml" <<'YML'
+name: build
+description: composite action with a lost done
+runs:
+  using: composite
+  steps:
+    - name: Broken loop
+      shell: bash
+      run: |
+        set -euo pipefail
+        for i in 1 2 3; do
+          echo "$i"
+YML
+expect "$TMP/action_bad/workflows" fail "broken_local_action"
+
 echo
 if [ "$fail" -eq 0 ]; then
   echo "workflow-run-syntax-guard.test.sh: all $pass tests passed"

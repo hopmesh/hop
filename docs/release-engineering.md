@@ -158,9 +158,15 @@ Every toolchain pin and build command for a registry package lives in one compos
 `release-build-*` jobs in `ci.yml` run the same file on every pull request that can affect a package,
 followed by the same manifest step. The Dart SDK pin lives in `.github/actions/install-dart`, which
 CI's Flutter job and the release workflow's build, publish and verify jobs all use.
+The action ends by checking that the release directory holds exactly the files publishing opens, each
+with content (`tools/release/registry.py <package> --check-files`), because a build command can exit
+0 and write nothing. A rehearsal runs when `full` is set or its own package's filter is: that
+includes the two Elixir native manifest templates under `tools/copybara` for Hex, and the two root
+notice files for the crates, which the build scripts copy into the archives.
 `tools/release/registry-workflow.test.sh` fails if a pin or a build command moves back into either
-workflow, if a package loses its rehearsal, or if the PyPI build and publish jobs name different
-Python versions.
+workflow, if a package loses its rehearsal or runs behind another package's filter, if the file check
+or a Dart install is removed or made skippable, or if the PyPI build and publish jobs name different
+Python versions. The shell syntax and `if:` guards scan local actions as well as workflows.
 
 This exists because v0.0.4 could not ship to PyPI or pub.dev. `ubuntu-latest` had moved to an image
 with no build of the pinned Python, and `dart pub publish --dry-run`, which exits non-zero on a
@@ -183,14 +189,32 @@ this identity as a publisher of its package, with these four values:
 That is one publisher entry each for `@hop-mesh/endpoint` on npm, `hop-endpoint` on PyPI,
 `hop-endpoint` on RubyGems, `hop_endpoint` on Hex, and each of the three crates on crates.io. pub.dev
 takes the repository `hopmesh/hop`, the tag pattern `v{{version}}` and the environment `registry`
-under the package's automated publishing settings. Two registries will not let a workflow identity
-create a package name: npm and pub.dev need the name to exist first.
+under the package's automated publishing settings.
 
-A registry that does not recognise the identity refuses the job, and the job log now says so in the
+The four values name the identity. Two registries also ask whether that identity may publish without
+a person approving each release, and this workflow publishes directly, so both answers must be yes:
+
+| Registry | Also required |
+| --- | --- |
+| npm | Under "Allowed actions", allow `npm publish`. `npm stage publish` is always allowed, and an entry made after 3 September 2026 allows nothing else until direct publishing is ticked. A new entry also expires unless it completes a publish within 2 days; an expired entry cannot be edited, so delete it and make it again. See [npm trusted publishing](https://docs.npmjs.com/trusted-publishers/). |
+| Hex | Staged publishing off for the package and for its organization. With it on, a release from a workload identity waits for an approval, and the job fails with `Hex staged the release for approval; it is not published`. See [Hex workload identity](https://hex.pm/docs/workload-identity). |
+
+No registry here lets a workflow identity create a public package. npm, pub.dev, Hex and
+[crates.io](https://crates.io/docs/trusted-publishing) all need the name to exist before its first
+automated publish. This repository never publishes to npm from a workstation, so a package npm does
+not have yet ships as a file on the GitHub release instead, as the React Native package does.
+
+A registry that does not recognise the identity refuses the job, and the job log says so in the
 registry's own words: the publisher prints the status, the endpoint and the response text for a
-refused request, with anything token-like removed, and runs npm at its verbose level, which is the
-only level where npm reports a refused publisher. A refusal is a setting to correct at the registry,
-then "Re-run failed jobs". Versions already published are skipped.
+refused request, and runs npm at its verbose level, which is the only level where npm reports a
+refused publisher. That text is somebody else's and the log is public, so every line of it passes
+through one filter (`clean` in `tools/release/registry.py`) that removes anything shaped like a
+credential, and every identity assertion is masked where it is fetched. A refusal is a setting to
+correct at the registry, then "Re-run failed jobs". Versions already published are skipped. If Hex
+staged a release, approve or reject it at Hex and turn staging off before the re-run.
+
+The settings cannot be read by any tool, so a release run is their only test. A rehearsal proves the
+package builds; it does not prove a registry will accept it.
 
 Never merge a version bump while the previous version has a mirror tag without a canonical tag and
 verified registries. The one exception is a public version that has to be superseded as described above.

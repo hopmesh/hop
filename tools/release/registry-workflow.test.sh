@@ -100,6 +100,13 @@ for original, broken in (
 # no build for the runner, or a build command that fails, reddens a pull request before a tag runs it
 # for the first time. v0.0.4 could not ship to PyPI or pub.dev for want of this.
 BUILT = ("npm", "pypi", "rubygems", "hex", "pubdev", "crates")
+# The change filter that selects each rehearsal besides `full`. A rehearsal behind another package's
+# filter never runs for its own package's changes.
+FILTER = {"npm": "sdk_node", "pypi": "sdk_python", "rubygems": "sdk_ruby", "hex": "sdk_elixir",
+          "pubdev": "sdk_flutter", "crates": "crates_package"}
+CHECKOUT = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
+FILE_CHECK = ('run: python3 tools/release/registry.py "$PACKAGE" --version "$VERSION" '
+              '--directory "$RUNNER_TEMP/release" --check-files')
 OWN_RECIPE = re.compile(
     r"uses: (?:actions/setup-(?:node|python|go)|ruby/setup-ruby|erlef/setup-beam)@|"
     r"npm pack|python3? -m build|gem build|build-hex-package\.sh|dart pub|crates-publish\.py|dartsdk-")
@@ -134,8 +141,14 @@ def check_rehearsal(release, ci, action, rehearsal):
                 in practice), f"the {registry} rehearsal does not run the rehearsal action for its own package"
         assert not re.search(r"(?m)^        (?:if|continue-on-error):", practice), \
             f"the {registry} rehearsal has a step that can skip or fail open"
-        assert re.search(r"(?m)^    if: needs\.changes\.outputs\.full == 'true'(?: \|\| needs\.changes\.outputs\.sdk_\w+ == 'true')?$",
-                         practice), f"the {registry} rehearsal does not run on every repository-wide change"
+        assert (f"    if: needs.changes.outputs.full == 'true' || needs.changes.outputs.{FILTER[registry]} == 'true'\n"
+                in practice), f"the {registry} rehearsal is not selected by `full` and its own package's filter"
+        # The rehearsal job is a checkout and the wrapper action. A toolchain step of its own would
+        # hide a broken pin in the shared recipe.
+        used = re.findall(r"(?m)^      - (?:name|uses|run|id): ?(\S*)", practice)
+        assert used == [CHECKOUT, "./.github/actions/release-rehearsal"], \
+            f"the {registry} rehearsal has steps besides the checkout and the rehearsal action: {used}"
+        assert not OWN_RECIPE.search(practice), f"the {registry} rehearsal carries its own toolchain pin or build command"
         assert f"      - release-build-{registry}\n" in gate.group(1), f"the CI gate does not wait for the {registry} rehearsal"
     assert len(runners) == 1, f"release build jobs use different runners: {runners}"
     extra = sorted(name for name in ci_jobs if name.startswith("release-build-") and name[len("release-build-"):] not in BUILT)
@@ -145,6 +158,25 @@ def check_rehearsal(release, ci, action, rehearsal):
     assert 'run: python3 tools/release-artifact.py create --directory "$RUNNER_TEMP/release"' in rehearsal, \
         "the rehearsal action skips the manifest step"
     assert not re.search(r"(?m)^      (?:if|continue-on-error):", rehearsal), "the rehearsal action has a step that can skip or fail open"
+    # The build action ends by checking the files publishing opens, for every package, with no way out.
+    build_steps = re.split(r"(?m)^    - ", action)[1:]
+    assert build_steps and FILE_CHECK in build_steps[-1], "the build action does not end with the package file check"
+    assert not re.search(r"(?m)^      (?:if|continue-on-error):", build_steps[-1]) and "||" not in build_steps[-1], \
+        "the package file check can skip or fail open"
+    # The pinned Dart SDK is installed where a package is built, published and verified, each time
+    # directly before the step that needs it.
+    dart = [i for i, step in enumerate(build_steps)
+            if step.startswith("if: inputs.package == 'pubdev'\n      uses: ./.github/actions/install-dart\n")]
+    assert len(dart) == 1 and build_steps[dart[0] + 1].startswith("name: Build Dart package archive\n"), \
+        "the build action does not install the pinned Dart SDK directly before the Dart build"
+    for name, needs_dart in (("pubdev", "tools/release/registry.py pubdev "), ("verify", "tools/release/verify-registries.sh")):
+        steps = re.split(r"(?m)^      - (?=(?:name|uses|run|id):)", release_jobs[name])[1:]
+        installs = [i for i, step in enumerate(steps) if step.startswith("uses: ./.github/actions/install-dart\n")]
+        users = [i for i, step in enumerate(steps) if needs_dart in step]
+        assert len(installs) == 1 and users and installs[0] < users[0], \
+            f"the {name} job does not install the pinned Dart SDK before it uses Dart"
+        assert not re.search(r"(?m)^        (?:if|continue-on-error):", steps[installs[0]]), \
+            f"the {name} job's Dart install can skip or fail open"
     # One Python builds and publishes the distributions, and one Dart pin serves every job.
     pins = [re.findall(r"python-version: '([^']+)'", text) for text in (action, release_jobs["pypi"])]
     assert len(pins[0]) == 1 and pins[0] == pins[1], f"PyPI build and publish use different Python versions: {pins}"
@@ -175,6 +207,34 @@ for name, original, broken in (
     ("ci", "    if: needs.changes.outputs.full == 'true' || needs.changes.outputs.sdk_flutter == 'true'\n    permissions:\n      contents: read\n    steps:\n      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n        with:\n          persist-credentials: false\n      - uses: ./.github/actions/release-rehearsal",
      "    if: needs.changes.outputs.sdk_flutter == 'true'\n    permissions:\n      contents: read\n    steps:\n      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n        with:\n          persist-credentials: false\n      - uses: ./.github/actions/release-rehearsal"),
     ("ci", "      - release-build-hex\n", ""),
+    # The same two ways out, placed after the step's `with:` block so the step text itself is intact
+    # and only the skip and fail-open assertion can refuse them.
+    ("ci", "          package: pypi\n", "          package: pypi\n        continue-on-error: true\n"),
+    ("ci", "          package: rubygems\n", "          package: rubygems\n        if: github.event_name == 'push'\n"),
+    # A rehearsal behind another package's filter, or behind no filter of its own.
+    ("ci", "    if: needs.changes.outputs.full == 'true' || needs.changes.outputs.sdk_python == 'true'\n",
+     "    if: needs.changes.outputs.full == 'true' || needs.changes.outputs.sdk_ruby == 'true'\n"),
+    ("ci", "    if: needs.changes.outputs.full == 'true' || needs.changes.outputs.crates_package == 'true'\n",
+     "    if: needs.changes.outputs.full == 'true'\n"),
+    # A toolchain step of the rehearsal job's own.
+    ("ci", "      - uses: ./.github/actions/release-rehearsal\n        with:\n          package: npm\n",
+     "      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0\n"
+     "      - uses: ./.github/actions/release-rehearsal\n        with:\n          package: npm\n"),
+    ("ci", "      - uses: ./.github/actions/release-rehearsal\n        with:\n          package: hex\n",
+     "      - run: echo extra\n      - uses: ./.github/actions/release-rehearsal\n        with:\n          package: hex\n"),
+    # The pinned Dart SDK missing where a package is built or published.
+    ("action", "    - if: inputs.package == 'pubdev'\n      uses: ./.github/actions/install-dart\n", ""),
+    ("release", "      - uses: ./.github/actions/install-dart\n      - name: Publish Dart package if absent\n",
+     "      - name: Publish Dart package if absent\n"),
+    ("release", "      - uses: ./.github/actions/install-dart\n      - name: Publish Dart package if absent\n",
+     "      - uses: ./.github/actions/install-dart\n        if: false\n      - name: Publish Dart package if absent\n"),
+    ("release", "      - uses: ./.github/actions/install-dart\n      - name: Install pinned Rust toolchain\n",
+     "      - name: Install pinned Rust toolchain\n"),
+    # The package file check removed, skipped, ignored or pointed at nothing.
+    ("action", "    - name: Check the package files publishing will open\n", "    - name: Check the package files publishing will open\n      if: inputs.package == 'npm'\n"),
+    ("action", "    - name: Check the package files publishing will open\n", "    - name: Check the package files publishing will open\n      continue-on-error: true\n"),
+    ("action", '--directory "$RUNNER_TEMP/release" --check-files', '--directory "$RUNNER_TEMP/release" --check-files || true'),
+    ("action", '--directory "$RUNNER_TEMP/release" --check-files', '--directory "$RUNNER_TEMP/release" --dry-run'),
     ("action", "      if: inputs.package == 'rubygems'\n", "      if: inputs.package == 'gems'\n"),
     ("action", "        python-version: '3.14.11'\n", "        python-version: '3.14.12'\n"),
     ("rehearsal", "    - uses: ./.github/actions/release-build\n", "    - uses: ./.github/actions/other-build\n"),
