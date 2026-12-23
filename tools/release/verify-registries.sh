@@ -24,12 +24,19 @@ npm install --prefix "$tmp/node" "@hop-mesh/endpoint@$version"
 (cd "$tmp/node" && node --input-type=module -e 'import {HopEndpoint} from "@hop-mesh/endpoint"; if (!HopEndpoint) throw Error("missing endpoint")')
 echo 'PASS npm'
 
-wait_registry npm-react-native
+[ -n "${HOP_REACT_NATIVE_ARCHIVE:-}" ] && [ -f "$HOP_REACT_NATIVE_ARCHIVE" ] && [ -r "$HOP_REACT_NATIVE_ARCHIVE" ] || {
+  echo 'HOP_REACT_NATIVE_ARCHIVE must name a readable attested React Native package' >&2
+  exit 1
+}
 mkdir "$tmp/react-native"
-(cd "$tmp/react-native" && npm pack "@hop-mesh/react-native@$version" --silent)
+(cd "$tmp/react-native" && npm pack "https://github.com/hopmesh/hop/releases/download/v$version/hop-mesh-react-native-$version.tgz" --silent)
+cmp -s "$tmp/react-native/hop-mesh-react-native-$version.tgz" "$HOP_REACT_NATIVE_ARCHIVE" || {
+  echo 'the public address served bytes that differ from the attested React Native package' >&2
+  exit 1
+}
 node "$root/sdk/react-native/scripts/stage-native.mjs" --check-archive "$tmp/react-native/hop-mesh-react-native-$version.tgz"
-python3 -m tarfile -e "$tmp/react-native/hop-mesh-react-native-$version.tgz" "$tmp/react-native"
-node "$root/sdk/react-native/scripts/stage-native.mjs" --check "$tmp/react-native/package" --release
+npm install --prefix "$tmp/react-native" --legacy-peer-deps "$tmp/react-native/hop-mesh-react-native-$version.tgz"
+node "$root/sdk/react-native/scripts/stage-native.mjs" --check "$tmp/react-native/node_modules/@hop-mesh/react-native" --release
 echo 'PASS React Native'
 
 wait_registry pypi

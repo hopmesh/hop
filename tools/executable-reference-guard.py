@@ -19,7 +19,7 @@ PLATFORMIO_REF_RE = re.compile(
 )
 PUBLISH_RE = re.compile(
     r"cargo\s+publish|crates-publish\.py\s+publish|npm\s+publish|pio\s+pkg\s+publish|mix\s+hex\.publish|"
-    r"tools/release/registry\.py\s+(?:npm-react-native|npm|pypi|rubygems|hex|pubdev|crates)\b|"
+    r"tools/release/registry\.py\s+(?:npm|react-native|pypi|rubygems|hex|pubdev|crates)\b|"
     r"\bgem\s+push\b|bundle\s+exec\s+rake\s+release|gh\s+release\s+create|"
     r"gh-action-pypi-publish@|softprops/action-gh-release@|hex\.pm/api/packages/|"
     r"publishHopPublicationToHopRepository|pod\s+trunk\s+push|trunk-publish\.py\s+publish"
@@ -219,7 +219,7 @@ def scan_installs(path, text, errors):
             errors.append(f"{path}:{line_number}: Homebrew install is not immutable")
         if re.search(r"\bpipx\s+install\b", code):
             errors.append(f"{path}:{line_number}: pipx install cannot enforce the repository hash lock")
-        # Consumer verification installs the version selected by the validated release tag. These two
+        # Consumer verification installs the version selected by the validated release tag. These three
         # exact commands are the only dynamic install exceptions; all other installs remain pinned.
         release_verification = (
             path.as_posix() == "tools/release/verify-registries.sh"
@@ -228,8 +228,10 @@ def scan_installs(path, text, errors):
         dynamic_pip = release_verification and code.strip() == (
             'python3 -m pip install --target "$tmp/python" "hop-endpoint==$version"'
         )
-        dynamic_npm = release_verification and code.strip() == (
-            'npm install --prefix "$tmp/node" "@hop-mesh/endpoint@$version"'
+        dynamic_npm = release_verification and code.strip() in (
+            'npm install --prefix "$tmp/node" "@hop-mesh/endpoint@$version"',
+            'npm install --prefix "$tmp/react-native" --legacy-peer-deps '
+            '"$tmp/react-native/hop-mesh-react-native-$version.tgz"',
         )
         if (
             re.search(r"(?:\bpip|/pip\"|\buv\s+pip)\s+install\b", code)
@@ -505,7 +507,7 @@ def scan_release_authority(path, text, errors):
             builder = jobs.get(f"build-{name}", "")
             helper = f"tools/release/registry.py {name} "
             publish_step = executable_step(block, f"python3 {helper.strip()}")
-            if name not in {"npm", "npm-react-native", "pypi", "rubygems", "hex", "pubdev", "crates"} or publish_step is None:
+            if name not in {"npm", "react-native", "pypi", "rubygems", "hex", "pubdev", "crates"} or publish_step is None:
                 errors.append(f"{path}: registry publication identity does not match its job: {name}")
             if PUBLISH_RE.search("\n".join(active_lines(block.replace(helper, "", 1)))):
                 errors.append(f"{path}: registry job {name} contains another publication path")

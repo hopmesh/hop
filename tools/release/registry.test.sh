@@ -17,6 +17,12 @@ spec = importlib.util.spec_from_file_location("registry", root / "tools/release/
 reg = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(reg)
 version = "1.2.3"
+import subprocess
+wait = subprocess.run([sys.executable, str(root / "tools/release/registry.py"), "react-native",
+                       "--version", version, "--directory", "/unused", "--wait"],
+                      capture_output=True, text=True)
+assert wait.returncode == 2, (wait.returncode, wait.stderr)
+assert "react-native has no wait mode; the release file is read back after upload" in wait.stderr
 
 class Response:
     def __init__(self, data): self.data = data
@@ -39,18 +45,16 @@ for crate in reg.CRATES:
     assert reg.exists("crates", version, crate)
 reg.publish("npm", version, "/unused", dry_run=True)
 assert all(method == "GET" for method, _ in calls)
-assert any("@hop-mesh%2Freact-native/1.2.3" in url for _, url in calls)
+assert not any("react-native" in url for url in reg.URLS.values()), "React Native is not a registry package"
 
 original_invoke = reg.invoke
 published = []
 reg.invoke = lambda command, environment=None, cwd=None: published.append(command)
 try:
     reg.publish_pending("npm", version, "/release", ["npm"])
-    reg.publish_pending("npm-react-native", version, "/release", ["npm-react-native"])
 finally:
     reg.invoke = original_invoke
-assert published[0] == ["npm", "publish", "/release/hop-mesh-endpoint-1.2.3.tgz", "--access", "public", "--provenance"]
-assert published[1] == ["npm", "publish", "/release/hop-mesh-react-native-1.2.3.tgz", "--access", "public", "--provenance"]
+assert published == [["npm", "publish", "/release/hop-mesh-endpoint-1.2.3.tgz", "--access", "public", "--provenance"]]
 
 def absent(req, timeout):
     raise urllib.error.HTTPError(req.full_url, 404, "not found", {}, io.BytesIO())
@@ -123,6 +127,67 @@ with tempfile.TemporaryDirectory() as temp:
             raise AssertionError("conflicting PyPI file was accepted")
     finally:
         reg.request = saved_request
+
+# React Native is one file on the public release: attach it once, finish an interrupted upload, never
+# replace a finished file.
+with tempfile.TemporaryDirectory() as temp:
+    archive = Path(temp) / "hop-mesh-react-native-1.2.3.tgz"
+    archive.write_bytes(b"package")
+    good = "sha256:" + hashlib.sha256(b"package").hexdigest()
+    other = "sha256:" + "0" * 64
+    native = {"id": 1, "name": "native-artifacts.json", "state": "uploaded", "digest": other}
+    upload = ["gh", "release", "upload", "v1.2.3", str(archive), "--repo", "hopmesh/hop"]
+    public, commands = {}, []
+
+    def entry(state, digest):
+        return {"id": 7, "name": archive.name, "state": state, "digest": digest}
+
+    def lookup(url, *, headers=None, missing_ok=False):
+        assert url == "https://api.github.com/repos/hopmesh/hop/releases/tags/v1.2.3" and missing_ok
+        return json.dumps(public["release"]).encode() if public["release"] else None
+
+    def run_command(command, environment=None, cwd=None):
+        commands.append(command)
+        assets = public["release"]["assets"]
+        if command[:2] == ["gh", "api"]:
+            assets.remove(next(item for item in assets if item["id"] == 7))
+        elif public["lands"]:
+            assets.append(entry("uploaded", good))
+
+    def attempt(*files, lands=True, **fields):
+        commands.clear()
+        public.update(lands=lands, release={"tag_name": "v1.2.3", "draft": False, "assets": [native, *files], **fields})
+        reg.publish("react-native", version, temp)
+        return list(commands)
+
+    def refused(message, *files, **options):
+        try:
+            attempt(*files, **options)
+        except reg.RegistryError as error:
+            assert message in str(error), error
+        else:
+            raise AssertionError(f"React Native release accepted: {message}")
+
+    saved_request, saved_context, saved_invoke = reg.request, reg.check_context, reg.invoke
+    reg.request, reg.check_context, reg.invoke = lookup, lambda value: None, run_command
+    try:
+        assert attempt() == [upload]
+        assert attempt(entry("uploaded", good)) == [], "rerun touched a finished file"
+        assert attempt(entry("starter", None)) == [
+            ["gh", "api", "--method", "DELETE", "/repos/hopmesh/hop/releases/assets/7"], upload]
+        refused("digest differs", entry("uploaded", other))
+        assert commands == [], "a finished file was replaced"
+        refused("does not show", lands=False)
+        refused("malformed or unpublished", draft=True)
+        public["release"] = None
+        try:
+            reg.publish("react-native", version, temp)
+        except reg.RegistryError as error:
+            assert "is not public" in str(error)
+        else:
+            raise AssertionError("React Native attached without a public release")
+    finally:
+        reg.request, reg.check_context, reg.invoke = saved_request, saved_context, saved_invoke
 
 # Only an exact published Hex response succeeds; staged releases must not report success.
 with tempfile.TemporaryDirectory() as temp:
