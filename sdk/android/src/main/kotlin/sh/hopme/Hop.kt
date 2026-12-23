@@ -118,8 +118,19 @@ data class HopStatus(
  *  return register. The x86-64 SysV ABI does NOT require the upper bits to be zeroed on a `false`
  *  return, and JNA's `boolean` return mapping reads a full-width int, so a `false` left with dirty
  *  upper bits misreads as `true` (seen only on x86-64 Linux; arm64 happens to zero-extend). Every
- *  bool-returning native is declared to return [Byte] here so libffi reads exactly the low byte; the
- *  Kotlin wrappers convert with [toBool]. Do NOT change these back to Boolean. */
+ *  bool-returning native is declared to return [Byte] here so only the low byte is used (JNA narrows
+ *  the returned int to a byte, where its `boolean` mapping compares the whole int with zero); the
+ *  Kotlin wrappers convert with [toBool]. Do NOT change these back to Boolean.
+ *
+ *  bool-argument marshalling: a C `bool` ARGUMENT is declared [Byte] too, for a different reason.
+ *  JNA marshals a JVM `Boolean` argument as a 32-bit int whose true value is -1
+ *  (`Function.INTEGER_TRUE`), so the callee's one-byte `_Bool` arrives as 0xFF, a value C itself
+ *  never produces. libhop is Rust, where a bool is only valid as 0 or 1: an optimised build copied
+ *  that 0xFF into the stored bundle's `request_ack` flag, the stored bundle could not be decoded
+ *  again, and a send that asked for a delivery confirmation returned an id and was then never
+ *  offered to any peer. Pass [toCBool], which is exactly 0 or 1.
+ *  tools/codegen/verify-abi-signatures.py rejects a `Boolean` on this interface and on the callback
+ *  interfaces its functions take. */
 internal interface CHop : Library {
     fun hop_node_new(): Pointer?
     fun hop_node_open(dbPath: String, secret: ByteArray?, secretLen: NativeLong, appSecret: ByteArray?, appSecretLen: NativeLong): Pointer?
@@ -134,7 +145,7 @@ internal interface CHop : Library {
     fun hop_bytes_received(node: Pointer?, link: Long, data: ByteArray?, len: NativeLong)
     fun hop_link_down(node: Pointer?, link: Long)
     fun hop_drain_outgoing(node: Pointer?, sink: DrainSink, ctx: Pointer?)
-    fun hop_send_message(node: Pointer?, dst: ByteArray, contentType: String, body: ByteArray?, bodyLen: NativeLong, requestAck: Boolean, outId: ByteArray?): Byte
+    fun hop_send_message(node: Pointer?, dst: ByteArray, contentType: String, body: ByteArray?, bodyLen: NativeLong, requestAck: Byte, outId: ByteArray?): Byte
     fun hop_poll_inbox(node: Pointer?, sink: InboxSink, ctx: Pointer?)
     fun hop_accept_inbox(node: Pointer?, inboxId: ByteArray): Byte
     fun hop_message_status(node: Pointer?, id: ByteArray, relayed: IntByReference?, delivered: ByteByReference?, hops: ByteByReference?, ms: IntByReference?): Byte
@@ -149,15 +160,15 @@ internal interface CHop : Library {
     fun hop_node_set_name(node: Pointer?, name: String)
     fun hop_is_secured(node: Pointer?, addr: ByteArray): Byte
     fun hop_subscribe(node: Pointer?, topic: String)
-    fun hop_send_to(node: Pointer?, dst: ByteArray, contentType: String, body: ByteArray?, bodyLen: NativeLong, requestAck: Boolean, outId: ByteArray?): Byte
+    fun hop_send_to(node: Pointer?, dst: ByteArray, contentType: String, body: ByteArray?, bodyLen: NativeLong, requestAck: Byte, outId: ByteArray?): Byte
     fun hop_send_service_request(node: Pointer?, dst: ByteArray, service: String, method: String, args: ByteArray?, argsLen: NativeLong, outId: ByteArray?): Byte
     fun hop_send_service_response(node: Pointer?, to: ByteArray, forRequestId: ByteArray, status: Short, body: ByteArray?, bodyLen: NativeLong): Byte
     // §19 relay pool: the surface the v4 -> v5 ABI bump was taken for (PLAT-003). `out` for
     // hop_relay_next is a NUL-terminated C string buffer, so it marshals as a ByteArray like
     // hop_address_to_base58's; `out_available` is a `uintptr_t *`, hence NativeLongByReference.
-    fun hop_relay_add(node: Pointer?, url: String, configured: Boolean): Byte
+    fun hop_relay_add(node: Pointer?, url: String, configured: Byte): Byte
     fun hop_relay_next(node: Pointer?, out: ByteArray, outCap: NativeLong): NativeLong
-    fun hop_relay_report(node: Pointer?, url: String, ok: Boolean)
+    fun hop_relay_report(node: Pointer?, url: String, ok: Byte)
     fun hop_relay_pool_size(node: Pointer?, outAvailable: NativeLongByReference?): NativeLong
     fun hop_poll_service_requests(node: Pointer?, sink: ServiceReqSink, ctx: Pointer?)
     fun hop_accept_service_request(node: Pointer?, requestId: ByteArray): Byte
@@ -196,6 +207,10 @@ internal interface CHop : Library {
 /** Read a JNA byte-width C `bool` return: libhop returns 0/1 in the low byte; any non-zero is true.
  *  See the bool-return note on [CHop] for why these natives return [Byte] rather than Boolean. */
 private fun Byte.toBool(): Boolean = this != 0.toByte()
+
+/** Write a C `bool` ARGUMENT as the single byte 0 or 1. See the bool-argument note on [CHop] for why
+ *  these natives take [Byte] rather than Boolean. */
+private fun Boolean.toCBool(): Byte = if (this) 1 else 0
 
 /** Guard an address/bundle-id argument handed to a native call.
  *
@@ -551,7 +566,7 @@ class HopNode private constructor(rawPtr: Pointer) : AutoCloseable {
     /** Offer a relay endpoint to the pool. [configured] marks an operator/user choice, which a
      *  gossiped endpoint can never demote. Returns true if the endpoint is now pooled. */
     fun relayAdd(url: String, configured: Boolean = true): Boolean = native { handle ->
-        C.hop_relay_add(handle, url, configured).toBool()
+        C.hop_relay_add(handle, url, configured.toCBool()).toBool()
     }
 
     /** The relay to dial right now, or null when there is nothing dialable.
@@ -568,7 +583,7 @@ class HopNode private constructor(rawPtr: Pointer) : AutoCloseable {
 
     /** Report a dial outcome so the pool can score it. A success clears that endpoint's failure
      *  history; failures back it off exponentially and always eventually recover. */
-    fun relayReport(url: String, ok: Boolean) = native { handle -> C.hop_relay_report(handle, url, ok) }
+    fun relayReport(url: String, ok: Boolean) = native { handle -> C.hop_relay_report(handle, url, ok.toCBool()) }
 
     /** Pooled endpoint counts: total known, and how many are dialable right now. */
     fun relayPool(): HopRelayPool = native { handle ->
@@ -597,7 +612,7 @@ class HopNode private constructor(rawPtr: Pointer) : AutoCloseable {
         require32(dst, "dst")
         val id = ByteArray(32)
         return native { handle ->
-            if (C.hop_send_message(handle, dst, contentType, body, NativeLong(body.size.toLong()), requestAck, id).toBool()) id else null
+            if (C.hop_send_message(handle, dst, contentType, body, NativeLong(body.size.toLong()), requestAck.toCBool(), id).toBool()) id else null
         }
     }
 
@@ -677,7 +692,7 @@ class HopNode private constructor(rawPtr: Pointer) : AutoCloseable {
         require32(dst, "dst")
         val id = ByteArray(32)
         return native { handle ->
-            if (C.hop_send_to(handle, dst, contentType, body, NativeLong(body.size.toLong()), requestAck, id).toBool()) id else null
+            if (C.hop_send_to(handle, dst, contentType, body, NativeLong(body.size.toLong()), requestAck.toCBool(), id).toBool()) id else null
         }
     }
 

@@ -74,6 +74,43 @@ pub enum HopHpsVisibility {
     Discoverable = 1,
 }
 
+/// A C `bool` crossing INTO libhop: an argument, or the value a caller-supplied callback returns.
+/// It is read as the byte it occupies, never as a Rust `bool`.
+///
+/// A Rust `bool` is only valid as 0 or 1, and a foreign caller does not have to honour that. JNA
+/// marshals a JVM `Boolean` argument as a 32-bit int whose true value is -1, which arrives here as
+/// the byte 0xFF. With the parameter typed `bool`, an optimised build copied that byte verbatim into
+/// the stored bundle's `request_ack` flag; the stored bundle could then no longer be decoded, so a
+/// send that asked for a delivery confirmation returned an id and was never offered to any peer.
+/// Every bool input is therefore typed `CBool` and read through [`CBool::get`], which treats any
+/// non-zero byte as true, the same conversion C applies when it makes a `_Bool`.
+///
+/// The header does not change: `cbindgen.toml` renames this to `bool`, and a `_Bool` and a byte are
+/// passed the same way, so a C caller still passes a `bool`. Values libhop hands OUT (returns,
+/// `bool *` out-params, callback arguments) stay Rust `bool`, which Rust itself keeps at 0 or 1.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CBool(u8);
+
+impl CBool {
+    /// Wrap the raw byte a foreign caller passed. Any value is accepted.
+    pub const fn from_byte(byte: u8) -> Self {
+        CBool(byte)
+    }
+
+    /// The truth value: any non-zero byte is true.
+    #[inline]
+    pub const fn get(self) -> bool {
+        self.0 != 0
+    }
+}
+
+impl From<bool> for CBool {
+    fn from(value: bool) -> Self {
+        CBool(value as u8)
+    }
+}
+
 // ---- internal helpers (not exported) ----------------------------------------------------------
 
 unsafe fn node_ref<'a>(node: *const HopNode) -> Option<&'a HopNode> {
@@ -532,10 +569,10 @@ pub unsafe extern "C" fn hop_node_set_name(node: *const HopNode, name: *const c_
 pub unsafe extern "C" fn hop_relay_add(
     node: *const HopNode,
     url: *const c_char,
-    configured: bool,
+    configured: CBool,
 ) -> bool {
     catch(false, || match (node_ref(node), cstr(url)) {
-        (Some(node), Some(url)) => node.relay_add(url, configured),
+        (Some(node), Some(url)) => node.relay_add(url, configured.get()),
         _ => false,
     })
 }
@@ -571,10 +608,10 @@ pub unsafe extern "C" fn hop_relay_next(
 /// Report a dial outcome so the pool can score it. A success clears that endpoint's failure
 /// history; failures back it off exponentially and always eventually recover.
 #[no_mangle]
-pub unsafe extern "C" fn hop_relay_report(node: *const HopNode, url: *const c_char, ok: bool) {
+pub unsafe extern "C" fn hop_relay_report(node: *const HopNode, url: *const c_char, ok: CBool) {
     catch((), || {
         if let (Some(node), Some(url)) = (node_ref(node), cstr(url)) {
-            node.relay_report(url, ok);
+            node.relay_report(url, ok.get());
         }
     })
 }
@@ -732,7 +769,7 @@ pub unsafe extern "C" fn hop_poll_inbox(
             body_len: usize,
             hops: u8,
             created_at: u64,
-        ) -> bool,
+        ) -> CBool,
     >,
     ctx: *mut c_void,
 ) {
@@ -753,7 +790,7 @@ pub unsafe extern "C" fn hop_poll_inbox(
             m.hops,
             m.created_at,
         );
-        if accepted {
+        if accepted.get() {
             let _ = node.accept_inbox(id);
         }
     }
@@ -786,7 +823,7 @@ pub unsafe extern "C" fn hop_send_to(
     content_type: *const c_char,
     body: *const u8,
     body_len: usize,
-    request_ack: bool,
+    request_ack: CBool,
     out_id: *mut u8,
 ) -> bool {
     catch(false, || {
@@ -806,7 +843,7 @@ pub unsafe extern "C" fn hop_send_to(
             slice(dst, 32).to_vec(),
             ct.to_string(),
             body.to_vec(),
-            request_ack,
+            request_ack.get(),
         ) {
             Ok(id) => {
                 if !out_id.is_null() {
@@ -1068,7 +1105,7 @@ pub unsafe extern "C" fn hop_poll_service_requests(
             method: *const c_char,
             args: *const u8,
             args_len: usize,
-        ) -> bool,
+        ) -> CBool,
     >,
     ctx: *mut c_void,
 ) {
@@ -1090,7 +1127,7 @@ pub unsafe extern "C" fn hop_poll_service_requests(
             r.args.as_ptr(),
             r.args.len(),
         );
-        if accepted {
+        if accepted.get() {
             let _ = node.accept_service_request(r.request_id);
         }
     }
@@ -1146,7 +1183,7 @@ pub unsafe extern "C" fn hop_poll_service_responses(
             status: u16,
             body: *const u8,
             body_len: usize,
-        ) -> bool,
+        ) -> CBool,
     >,
     ctx: *mut c_void,
 ) {
@@ -1164,7 +1201,7 @@ pub unsafe extern "C" fn hop_poll_service_responses(
             r.body.as_ptr(),
             r.body.len(),
         );
-        if accepted {
+        if accepted.get() {
             let _ = node.accept_service_response(r.id);
         }
     }
@@ -1339,7 +1376,7 @@ pub unsafe extern "C" fn hop_poll_hps_messages(
             sender: *const u8,
             body: *const u8,
             body_len: usize,
-        ) -> bool,
+        ) -> CBool,
     >,
     ctx: *mut c_void,
 ) {
@@ -1357,7 +1394,7 @@ pub unsafe extern "C" fn hop_poll_hps_messages(
             m.body.as_ptr(),
             m.body.len(),
         );
-        if accepted {
+        if accepted.get() {
             let _ = node.accept_hps_message(m.id);
         }
     }
@@ -1795,7 +1832,7 @@ pub unsafe extern "C" fn hop_send_message(
     content_type: *const c_char,
     body: *const u8,
     body_len: usize,
-    request_ack: bool,
+    request_ack: CBool,
     out_id: *mut u8,
 ) -> bool {
     catch(false, || {
@@ -1815,7 +1852,7 @@ pub unsafe extern "C" fn hop_send_message(
             slice(dst, 32).to_vec(),
             ct.to_string(),
             body.to_vec(),
-            request_ack,
+            request_ack.get(),
         ) {
             Ok(id) => {
                 if !out_id.is_null() {
@@ -2346,7 +2383,7 @@ mod tests {
         body_len: usize,
         hops: u8,
         _created_at: u64,
-    ) -> bool {
+    ) -> CBool {
         unsafe {
             let c = &mut *(ctx as *mut InboxCollector);
             let ct = CStr::from_ptr(content_type).to_string_lossy().into_owned();
@@ -2358,7 +2395,7 @@ mod tests {
                 slice(inbox_id, 32).to_vec(),
             ));
         }
-        unsafe { (*(ctx as *mut InboxCollector)).accept }
+        unsafe { (*(ctx as *mut InboxCollector)).accept.into() }
     }
     unsafe fn poll_inbox_with_acceptance(
         node: *const HopNode,
@@ -2509,7 +2546,7 @@ mod tests {
                 ct.as_ptr(),
                 body.as_ptr(),
                 body.len(),
-                false,
+                false.into(),
                 std::ptr::null_mut(),
             ));
             assert!(
@@ -2567,7 +2604,7 @@ mod tests {
                     ct.as_ptr(),
                     body.as_ptr(),
                     body.len(),
-                    true,
+                    true.into(),
                     handle.as_mut_ptr(),
                 ),
                 "the send is ACCEPTED (deferred) even without a prekey, returning a stable handle"
@@ -2649,7 +2686,7 @@ mod tests {
                     ct.as_ptr(),
                     body.as_ptr(),
                     body.len(),
-                    true,
+                    true.into(),
                     id.as_mut_ptr(),
                 ),
                 "send_message returns true and writes a bundle id"
@@ -2692,7 +2729,7 @@ mod tests {
                 ct.as_ptr(),
                 body.as_ptr(),
                 body.len(),
-                true,
+                true.into(),
                 id.as_mut_ptr(),
             ));
 
@@ -2729,6 +2766,113 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_non_canonical_bool_byte_reads_as_exactly_true() {
+        // A foreign caller is not held to 0 or 1 where the header says `bool`. JNA passed a JVM
+        // Boolean as -1, so `request_ack` arrived as the byte 0xFF. `CBool` reads the byte, and any
+        // non-zero byte must come out as the one valid true, never as the byte that went in.
+        for byte in [1u8, 2, 0x80, 0xFF] {
+            assert_eq!(CBool::from_byte(byte).get() as u8, 1, "byte {byte:#04x}");
+        }
+        assert_eq!(CBool::from_byte(0).get() as u8, 0);
+        assert_eq!(CBool::from(true), CBool::from_byte(1));
+        assert_eq!(CBool::from(false), CBool::from_byte(0));
+
+        // Every bool ARGUMENT in the ABI is read that way. These coercions stop compiling if one is
+        // typed `bool` again; the generated header says `bool` either way, so nothing else would.
+        let _: unsafe extern "C" fn(*const HopNode, *const c_char, CBool) -> bool = hop_relay_add;
+        let _: unsafe extern "C" fn(*const HopNode, *const c_char, CBool) = hop_relay_report;
+        type SendFn = unsafe extern "C" fn(
+            *const HopNode,
+            *const u8,
+            *const c_char,
+            *const u8,
+            usize,
+            CBool,
+            *mut u8,
+        ) -> bool;
+        let _: SendFn = hop_send_message;
+        let _: SendFn = hop_send_to;
+    }
+
+    #[test]
+    fn a_foreign_send_whose_ack_flag_arrives_as_0xff_is_stored_offered_and_acknowledged() {
+        // The whole failure, through the disk-backed store a phone uses and the way a foreign
+        // caller reaches it: an opaque function pointer whose flag is a raw byte, so 0xFF arrives
+        // at run time exactly as JNA delivered it. The bundle must be stored, read back, offered to
+        // the peer and delivered, and the private ACK must return.
+        //
+        // With the parameter typed `bool`, an OPTIMISED libhop stored a flag byte that could not be
+        // decoded again: the send returned an id and the bundle was never offered. An unoptimised
+        // build did not show that when measured, so this test tells the two apart only under
+        // `cargo test --release`. In the default profile the guard is the signature check in
+        // `a_non_canonical_bool_byte_reads_as_exactly_true`.
+        type ForeignSend = unsafe extern "C" fn(
+            *const HopNode,
+            *const u8,
+            *const c_char,
+            *const u8,
+            usize,
+            u8,
+            *mut u8,
+        ) -> bool;
+        unsafe {
+            let foreign_send: ForeignSend =
+                std::hint::black_box(std::mem::transmute::<*const (), ForeignSend>(
+                    hop_send_message as *const (),
+                ));
+            let dir = std::env::temp_dir().join(format!("hop-abi-cbool-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let open = |name: &str| {
+                let path = std::ffi::CString::new(dir.join(name).to_str().unwrap()).unwrap();
+                let node = hop_node_open(path.as_ptr(), std::ptr::null(), 0, std::ptr::null(), 0);
+                assert!(!node.is_null(), "open returns a handle");
+                assert!(hop_node_is_persistent(node), "the node is disk-backed");
+                node
+            };
+            let a = open("a.db");
+            let b = open("b.db");
+            let (_aa, ba) = connect(a, b);
+
+            let ct = std::ffi::CString::new("text/plain").unwrap();
+            let body = b"ack me, whatever byte says so";
+            let mut id = [0u8; 32];
+            assert!(foreign_send(
+                a,
+                ba.as_ptr(),
+                ct.as_ptr(),
+                body.as_ptr(),
+                body.len(),
+                std::hint::black_box(0xFF),
+                id.as_mut_ptr(),
+            ));
+
+            pump(a, 11, b, 22);
+            let got = poll_inbox(b);
+            assert_eq!(got.len(), 1, "the stored bundle was offered and delivered");
+            assert_eq!(got[0].2.as_slice(), &body[..], "body arrives intact");
+            pump(a, 11, b, 22);
+
+            let mut delivered = false;
+            assert!(hop_message_status(
+                a,
+                id.as_ptr(),
+                std::ptr::null_mut(),
+                &mut delivered,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            ));
+            assert!(
+                delivered,
+                "the acknowledgement that 0xFF asked for came back"
+            );
+            hop_node_free(a);
+            hop_node_free(b);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
     // ---- service request/response full round trip (hops://) ----------------------------------
 
     // (from, request_id, service, method, args)
@@ -2749,7 +2893,7 @@ mod tests {
         method: *const c_char,
         args: *const u8,
         args_len: usize,
-    ) -> bool {
+    ) -> CBool {
         unsafe {
             let c = &mut *(ctx as *mut SvcReqCollector);
             c.reqs.push((
@@ -2759,7 +2903,7 @@ mod tests {
                 CStr::from_ptr(method).to_string_lossy().into_owned(),
                 slice(args, args_len).to_vec(),
             ));
-            c.accept
+            c.accept.into()
         }
     }
     unsafe fn poll_requests_with_acceptance(node: *const HopNode, accept: bool) -> Vec<SvcReqRow> {
@@ -2785,7 +2929,7 @@ mod tests {
         status: u16,
         body: *const u8,
         body_len: usize,
-    ) -> bool {
+    ) -> CBool {
         unsafe {
             let c = &mut *(ctx as *mut SvcRespCollector);
             c.resps.push((
@@ -2794,7 +2938,7 @@ mod tests {
                 status,
                 slice(body, body_len).to_vec(),
             ));
-            c.accept
+            c.accept.into()
         }
     }
     unsafe fn poll_responses_with_acceptance(
@@ -2996,7 +3140,7 @@ mod tests {
                     ct.as_ptr(),
                     body.as_ptr(),
                     body.len(),
-                    false,
+                    false.into(),
                     std::ptr::null_mut(),
                 ),
                 "send_to a directly-linked peer succeeds while the link is up"
@@ -3011,7 +3155,7 @@ mod tests {
                     ct.as_ptr(),
                     body.as_ptr(),
                     body.len(),
-                    false,
+                    false.into(),
                     std::ptr::null_mut(),
                 ),
                 "send_to a peer whose link dropped is a clean false"
@@ -3040,7 +3184,7 @@ mod tests {
                     ct.as_ptr(),
                     body.as_ptr(),
                     body.len(),
-                    false,
+                    false.into(),
                     id.as_mut_ptr(),
                 ),
                 "send_to a directly-connected peer succeeds"
@@ -3097,7 +3241,7 @@ mod tests {
                 ct.as_ptr(),
                 body.as_ptr(),
                 body.len(),
-                false,
+                false.into(),
                 std::ptr::null_mut()
             ));
             assert!(!hop_send_to(
@@ -3106,7 +3250,7 @@ mod tests {
                 ct.as_ptr(),
                 body.as_ptr(),
                 body.len(),
-                false,
+                false.into(),
                 std::ptr::null_mut()
             ));
             assert!(!hop_publish_prekey(std::ptr::null()));
@@ -3129,7 +3273,7 @@ mod tests {
                     ct.as_ptr(),
                     body.as_ptr(),
                     body.len(),
-                    false,
+                    false.into(),
                     std::ptr::null_mut()
                 ),
                 "NULL dst rejected"
@@ -3141,7 +3285,7 @@ mod tests {
                     std::ptr::null(),
                     body.as_ptr(),
                     body.len(),
-                    false,
+                    false.into(),
                     std::ptr::null_mut()
                 ),
                 "NULL content_type rejected"
@@ -3263,7 +3407,7 @@ mod tests {
                 ct.as_ptr(),
                 body.as_ptr(),
                 body.len(),
-                false,
+                false.into(),
                 std::ptr::null_mut(),
             ));
             pump(a, 11, b, 22);
@@ -3380,7 +3524,7 @@ mod tests {
                 ct.as_ptr(),
                 body.as_ptr(),
                 body.len(),
-                false,
+                false.into(),
                 out_id.as_mut_ptr(),
             );
             assert!(!sent, "send_to to an unconnected peer is a clean false");
@@ -3422,16 +3566,16 @@ mod tests {
             )
             .unwrap();
             let clearnet = std::ffi::CString::new("wss://relay.example/_hop").unwrap();
-            assert!(hop_relay_add(node, onion.as_ptr(), true));
-            assert!(hop_relay_add(node, clearnet.as_ptr(), true));
+            assert!(hop_relay_add(node, onion.as_ptr(), true.into()));
+            assert!(hop_relay_add(node, clearnet.as_ptr(), true.into()));
 
             let mut avail = 0usize;
             assert_eq!(hop_relay_pool_size(node, &mut avail), 2);
             assert_eq!(avail, 2);
 
             // Round trip: what comes back must be the FULL onion URL, byte for byte.
-            hop_relay_report(node, clearnet.as_ptr(), false);
-            hop_relay_report(node, clearnet.as_ptr(), false);
+            hop_relay_report(node, clearnet.as_ptr(), false.into());
+            hop_relay_report(node, clearnet.as_ptr(), false.into());
             let mut buf = [0i8; 256];
             let n = hop_relay_next(node, buf.as_mut_ptr(), buf.len());
             let got = CStr::from_ptr(buf.as_ptr()).to_str().unwrap();
@@ -3476,7 +3620,7 @@ mod tests {
         sender: *const u8,
         body: *const u8,
         body_len: usize,
-    ) -> bool {
+    ) -> CBool {
         unsafe {
             let c = &mut *(ctx as *mut HpsCollector);
             c.msgs.push((
@@ -3485,7 +3629,7 @@ mod tests {
                 slice(sender, 32).to_vec(),
                 slice(body, body_len).to_vec(),
             ));
-            c.accept
+            c.accept.into()
         }
     }
 

@@ -18,6 +18,13 @@ parse_deps = false        # don't descend into hop-core; HopNode stays opaque
 
 [export]
 include = ["HopLinkRole", "HopHpsKind", "HopHpsAccess", "HopHpsVisibility"]
+# `CBool` is how cabi.rs READS a C bool that crosses into libhop (any non-zero byte is true). The
+# header keeps saying `bool`: a C caller passes a bool, and the type itself is never emitted.
+# cbindgen prints "Can't find CBool" once per use; that is this exclusion working, not an error.
+exclude = ["CBool"]
+
+[export.rename]
+"CBool" = "bool"
 
 [enum]
 prefix_with_name = true   # HopLinkRole::Dialer -> HopLinkRole_Dialer
