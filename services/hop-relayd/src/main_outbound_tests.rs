@@ -275,7 +275,36 @@ fn pump_outgoing_keeps_a_link_whose_queue_is_full() {
 }
 
 #[test]
-fn the_driver_comes_back_early_while_frames_wait() {
+fn pump_outgoing_reports_and_removes_a_link_it_drops() {
+    let mut node = Node::with_store(Identity::generate(), MemoryStore::new());
+    let (tx, rx) = link(1);
+    drop(rx);
+    let mut writers = HashMap::from([(2u64, tx)]);
+    let mut backlog = OutboundBacklog::default();
+    node.handle(BearerEvent::Connected(2, Role::Initiator));
+    node.tick(now_ms());
+    assert!(pump_outgoing(&mut node, &mut writers, &mut backlog));
+    assert!(!writers.contains_key(&2));
+    assert!(backlog.is_empty());
+}
+
+#[test]
+fn the_driver_waits_no_longer_than_the_retry_interval_while_frames_wait() {
+    let now = Instant::now();
+    let second = Duration::from_secs(1);
+    assert_eq!(driver_wait(now + second, now, false), second);
+    assert_eq!(
+        driver_wait(now + second, now, true),
+        OUTBOUND_RETRY_INTERVAL
+    );
+    let soon = OUTBOUND_RETRY_INTERVAL / 2;
+    assert_eq!(driver_wait(now + soon, now, true), soon);
+    assert_eq!(driver_wait(now, now + second, true), Duration::ZERO);
+    assert_eq!(driver_wait(now, now + second, false), Duration::ZERO);
+}
+
+#[test]
+fn a_driver_step_hands_a_waiting_frame_over() {
     let _lock = lock_driver_statics();
     let mut node = Node::with_store(Identity::generate(), MemoryStore::new());
     let (tx, rx) = event_channel();
