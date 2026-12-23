@@ -142,7 +142,13 @@ CI_COVERAGE=(
   "react-native-sdk|none|the React Native SDK typecheck and JS bridge tests are not run here; unlike the other SDKs it has no mirror CI, so ci.yml is its only gate"
   "lowest-supported-bounds|none|the Python + Go lowest-supported-dependency-bounds run (go mod tidy -compat, uv lowest resolution) is not run here; it needs pinned Go 1.22 and Python 3.12 toolchains, and it is what INFRA-013 gates on"
   "infrastructure|full|both OpenTofu roots format/init/validate, infra-authority guard plus self-test, immutable private-source lock check plus self-test, runtime deploy guard plus self-test, and bootstrap/drift/billing authority guard plus self-test"
-  "gate|none|the aggregate that depends on the other 21; it exists only in CI and is the ONE required context on main"
+  "release-build-npm|none|the release workflow's npm pack of sdk/node is not run here; it needs the pinned Node the release build action installs on a runner"
+  "release-build-pypi|none|the release workflow's python -m build of sdk/python is not run here; it needs the pinned Python and the hash-locked build tooling the release build action installs on a runner"
+  "release-build-rubygems|none|the release workflow's gem build of sdk/ruby is not run here; it needs the pinned Ruby the release build action installs on a runner"
+  "release-build-hex|none|the release workflow's Hex archive build of sdk/elixir is not run here; it needs the pinned BEAM toolchain the release build action installs on a runner"
+  "release-build-pubdev|none|the release workflow's dart pub publish dry run and archive of sdk/flutter are not run here; they need the pinned Dart SDK the release build action installs on a runner"
+  "release-build-crates|none|the release workflow's crates dry run (tools/crates-publish.py dry-run) is not run here as a release rehearsal; it runs on a runner through the release build action"
+  "gate|none|the aggregate that depends on the other 28; it exists only in CI and is the ONE required context on main"
 )
 
 step() { printf '%-46s' "$1"; shift; if "$@" >"$LOG" 2>&1; then echo "OK"; else echo "FAIL"; fail=1; tail -6 "$LOG" | sed 's/^/    /'; fi; }
