@@ -82,6 +82,8 @@ expect("price version lookup uses gcloud", "gcloud secrets versions list hop-bil
 expect("canonical ancestry required", 'git merge-base --is-ancestor "$DEPLOY_SHA" "$tip"', 'true', first=True)
 expect("canonical ancestry cannot ignore failure", 'not on canonical main"; exit 1; }', 'not on canonical main"; exit 1; } || true')
 expect("canonical step cannot skip", "      - name: Verify exact canonical source\n", "      - name: Verify exact canonical source\n        if: false\n")
+expect("runtime configuration preflight cannot skip", "      - name: Prove trusted event and required configuration\n", "      - name: Prove trusted event and required configuration\n        if: false\n")
+expect("runtime configuration preflight cannot tolerate failure", "      - name: Prove trusted event and required configuration\n", "      - name: Prove trusted event and required configuration\n        continue-on-error: false\n")
 expect("canonical manual tip required", 'test "$tip" = "$DEPLOY_SHA" || { echo "::error::manual deploy superseded by $tip"; exit 1; }', 'true', first=True)
 expect("order manual tip required", 'test "$tip" = "$DEPLOY_SHA" || { echo "::error::manual deploy superseded by $tip"; exit 1; }', 'true', last=True)
 expect("order tip argument required", 'python3 - "$DEPLOY_SHA" "$tip" "$RUNNER_TEMP/live-runtime-commits.json"', 'python3 - "$DEPLOY_SHA" "$RUNNER_TEMP/live-runtime-commits.json"')
@@ -129,6 +131,7 @@ expect("switch exemptions reject replacement", 'actions == ("delete",) and addre
 expect("switch must match the plan", 'not (planned is (target == "true") or planned == target)', 'False')
 expect("switch reads the planned variable", 'planned = data.get("variables", {}).get("relays_enabled", {}).get("value")', 'planned = target')
 expect("alert address is forwarded", '"alert_email": "ALERT_EMAIL"', '"alert_email": ""')
+expect("alert address stays a secret", "ALERT_EMAIL: ${{ secrets.ALERT_EMAIL }}", "ALERT_EMAIL: ${{ vars.ALERT_EMAIL }}")
 
 # Execute the actual shell steps against a clone and a bare local origin.
 workflow = guard.load(root / ".github/workflows/runtime-deploy.yml")
@@ -633,6 +636,20 @@ with tempfile.TemporaryDirectory() as directory:
         assert (result.returncode == 0) == (switch in ("true", "false")), switch
 passed += 1
 print("ok   [only canonical relay switch values pass preflight]")
+
+for switch in ("true", "false"):
+    for address, accepted in (("configured", True), ("", False), (" \t", False)):
+        values = dict(os.environ, REPOSITORY="hopmesh/hop", REF_NAME="refs/heads/main",
+                      DEPLOY_SHA="a", DEPLOY_OPERATION="plan", EVENT_NAME="dispatch",
+                      PROJECT_ID="a", RUNTIME_WIF_PROVIDER="a", RUNTIME_SERVICE_ACCOUNT="a",
+                      RELAYS_ENABLED=switch, RELAY_IDENTITY_VERSION="1", EXAMPLE_IDENTITY_VERSION="1",
+                      DEPLOYMENT_ENVIRONMENT="test", CLOUD_RUN_INGRESS="a", MAX_INSTANCES_PER_REGION="1",
+                      RELAY_REGION_ALLOWLIST='["us-central1"]', ALERT_EMAIL=address)
+        result = subprocess.run(["bash", "-c", trusted], env=values, capture_output=True, text=True)
+        assert (result.returncode == 0) == accepted, (switch, accepted, result.stdout)
+        assert accepted or result.stdout == "::error::the ALERT_EMAIL secret is not set\n", result.stdout
+passed += 1
+print("ok   [runtime requires a nonblank alert secret with relays on or off]")
 
 probe = guard.named(guard.steps(workflow["jobs"]["deploy"]), guard.PROBE)["run"]
 assert "--retry" not in probe, "the probe waits in its own bounded loops, not in curl's retry"

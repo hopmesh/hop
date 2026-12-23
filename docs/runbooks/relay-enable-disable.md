@@ -8,9 +8,10 @@ A variable change does not itself trigger a deployment.
 ## Preconditions
 
 - The owner authorizes the alert address, region list, and expected infrastructure spend.
-- Set `ALERT_EMAIL` to an operational email address and `RELAY_REGION_ALLOWLIST` to a nonempty
-  JSON array such as `["us-central1"]`. Read both variables back. Although OpenTofu treats an
-  empty region list as all available regions, the production workflow rejects it when relays
+- Set the repository secret `ALERT_EMAIL` to an operational email address and the repository
+  variable `RELAY_REGION_ALLOWLIST` to a nonempty JSON array such as `["us-central1"]`.
+  Confirm the secret is configured and read the region variable back. Although OpenTofu treats
+  an empty region list as all available regions, the production workflow rejects it when relays
   are enabled.
 - Confirm `MAX_INSTANCES_PER_REGION` and the configured relay identity version are appropriate.
   The workflow requires both and does not supply a default. Confirm the identity secret version
