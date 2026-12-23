@@ -410,8 +410,9 @@ def check(root):
         if "@sha256:[0-9a-f]{64}$" not in expression or f"var.{image_variable}" not in expression:
             errors.append(f"runtime {image_variable} does not require a sha256 digest")
     # Cloud Run v2 rewrites a run.googleapis.com annotation into its own field and drops the annotation,
-    # so declaring one makes every plan show an update that no apply can clear.
-    if re.search(r'^\s*"run\.googleapis\.com/[^"]+"\s*=', runtime, re.MULTILINE):
+    # so declaring one makes every plan show an update that no apply can clear. A map key can sit on
+    # the line of its opening brace and can be written with a colon, so the key is matched anywhere.
+    if re.search(r'"run\.googleapis\.com/[^"]+"\s*[=:](?!=)', runtime):
         errors.append("runtime root sets a run.googleapis.com annotation; declare the Cloud Run v2 field instead")
     data_sources = re.findall(r'^\s*data\s+"([^"]+)"\s+"[^"]+"\s*\{', runtime, re.MULTILINE)
     if len(data_sources) != len(re.findall(r'^\s*data\b', runtime, re.MULTILINE)) or not set(data_sources) <= ALLOWED_RUNTIME_DATA_SOURCES:
