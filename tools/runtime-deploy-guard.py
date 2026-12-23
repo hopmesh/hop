@@ -193,6 +193,12 @@ def check(root: Path) -> list[str]:
             errors.append(f"private image logs are not withheld: {required}")
     if "| tee" in private or "cat " in private:
         errors.append("private image step can emit captured commercial build output")
+    # Both image steps call build_push inside command substitution, which captures stdout.
+    # An annotation written there never reaches the log: the step fails with no text.
+    for label, step_text in (("public", public), ("private", private)):
+        for line in step_text.splitlines():
+            if "::error::" in line and not line.rstrip().endswith(">&2"):
+                errors.append(f"{label} image step writes a failure line to captured stdout: {line.strip()}")
     if token_step.get("uses") != "actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1":
         errors.append("private source token action is not immutable")
     expected_token = {
