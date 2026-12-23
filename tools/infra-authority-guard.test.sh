@@ -351,6 +351,12 @@ expect_message(
     "runtime resource type google_storage_bucket has no drift read permission mapped",
 )
 
+expect_message(
+    "Cloud Run v2 annotation that never settles",
+    lambda r: replace(r, "infra/console.tf", '    volumes {\n      name = "cloudsql"\n', '    annotations = {\n      "run.googleapis.com/cloudsql-instances" = var.console_db_connection_name\n    }\n    volumes {\n      name = "cloudsql"\n'),
+    "sets a run.googleapis.com annotation",
+)
+
 expect("platform rollback WIF remains phase-bound", lambda r: mutate_block(r, "infra/bootstrap/runtime_deploy.tf", "google_service_account_iam_member", "deploy_runtime_wif_platform_rollback", 'count              = var.github_authority_phase == "handoff" ? 1 : 0', "count              = 1"))
 expect("runtime WIF replacement creates before destroy", lambda r: mutate_block(r, "infra/bootstrap/runtime_deploy.tf", "google_service_account_iam_member", "deploy_runtime_wif", "create_before_destroy = true", "create_before_destroy = false"))
 expect("runtime WIF waits for workflow mapping", lambda r: mutate_block(r, "infra/bootstrap/runtime_deploy.tf", "google_service_account_iam_member", "deploy_runtime_wif", "depends_on = [google_iam_workload_identity_pool_provider.github]", "depends_on = []"))

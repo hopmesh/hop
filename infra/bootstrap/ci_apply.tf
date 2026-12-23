@@ -155,6 +155,7 @@ resource "google_project_iam_custom_role" "infra_drift" {
     "monitoring.alertPolicies.list",
     "monitoring.notificationChannels.get",
     "monitoring.notificationChannels.list",
+    "monitoring.uptimeCheckConfigs.get",
     "resourcemanager.projects.get",
     "run.services.get",
     "run.services.list",
