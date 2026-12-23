@@ -7,6 +7,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -54,26 +55,63 @@ def expected_names():
     }
 
 
+def react_native_name(tag):
+    return f"hop-mesh-react-native-{tag[1:]}.tgz"
+
+
 def validate_assets(release):
     assets = release.get("assets")
     if not isinstance(assets, list):
         raise PublicBundleError("canonical release asset list is malformed")
     names = [asset.get("name") for asset in assets if isinstance(asset, dict)]
-    if len(names) != len(assets) or len(set(names)) != len(names) or set(names) != expected_names():
-        raise PublicBundleError("canonical release asset inventory differs from the signed bundle")
+    expected = expected_names() | {react_native_name(release["tag_name"])}
+    if len(names) != len(assets) or len(set(names)) != len(names) or set(names) != expected:
+        raise PublicBundleError("canonical release assets differ from the signed bundle plus the React Native package")
     if any(asset.get("state") != "uploaded" for asset in assets):
         raise PublicBundleError("canonical release contains an incomplete asset")
 
 
-def download(tag, source, output):
+def verify_react_native(tag, source, destination=None):
+    """Require a build attestation from this tag's release workflow for the public React Native file."""
+    name = react_native_name(tag)
+    with tempfile.TemporaryDirectory(prefix="hop-react-native-") as temp:
+        command("gh", "release", "download", tag, "--repo", "hopmesh/hop", "--dir", temp, "--pattern", name)
+        command("gh", "attestation", "verify", str(Path(temp) / name), "--repo", "hopmesh/hop",
+                "--cert-identity", f"https://github.com/hopmesh/hop/.github/workflows/release.yml@refs/tags/{tag}",
+                "--source-ref", f"refs/tags/{tag}", "--source-digest", source, "--deny-self-hosted-runners")
+        print(f"React Native provenance verified: {name} source={source}")
+        if destination is not None:
+            # Exclusive creation prevents replacing a path that appeared during verification.
+            created = False
+            try:
+                with destination.open("xb") as target:
+                    created = True
+                    with (Path(temp) / name).open("rb") as source_file:
+                        shutil.copyfileobj(source_file, target)
+                (Path(temp) / name).unlink()
+            except BaseException:
+                if created:
+                    destination.unlink(missing_ok=True)
+                raise
+
+
+def download(tag, source, output, react_native_output=None):
+    if react_native_output is not None:
+        if react_native_output.exists() or react_native_output.is_symlink():
+            raise PublicBundleError("React Native output path already exists")
+        if react_native_output.resolve().is_relative_to(output.resolve()):
+            raise PublicBundleError("React Native output path is inside the signed bundle")
     release = release_metadata(tag)
     validate_assets(release)
     if output.exists():
         raise PublicBundleError("output path already exists")
     output.mkdir(parents=True)
     success = False
+    react_native_created = False
     try:
-        command("gh", "release", "download", tag, "--repo", "hopmesh/hop", "--dir", str(output))
+        # Only the signed files: verify-provenance rejects a directory holding anything else.
+        patterns = [part for name in sorted(expected_names()) for part in ("--pattern", name)]
+        command("gh", "release", "download", tag, "--repo", "hopmesh/hop", "--dir", str(output), *patterns)
         manifest = json.loads((output / "native-artifacts.json").read_text(encoding="utf-8"))
         run_id = manifest["builder"]["run_id"]
         attempt = manifest["builder"]["run_attempt"]
@@ -86,11 +124,17 @@ def download(tag, source, output):
                 "--directory", str(output), "--provenance-bundle",
                 str(output / "native-artifacts.provenance.sigstore.json"), "--source-sha", source,
                 "--tag", tag, "--run-id", str(run_id), "--run-attempt", str(attempt))
+        verify_react_native(tag, source, react_native_output)
+        react_native_created = react_native_output is not None
+        print(f"public release verified: {tag} source={source} run={run_id}/{attempt}")
         success = True
     finally:
         if not success:
-            shutil.rmtree(output)
-    print(f"public release verified: {tag} source={source} run={run_id}/{attempt}")
+            try:
+                shutil.rmtree(output)
+            finally:
+                if react_native_created:
+                    react_native_output.unlink(missing_ok=True)
 
 
 def main():
@@ -98,6 +142,7 @@ def main():
     parser.add_argument("--tag", required=True)
     parser.add_argument("--source-sha", required=True)
     parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--react-native-output", type=Path)
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
     if not TAG.fullmatch(args.tag) or not SHA.fullmatch(args.source_sha):
@@ -105,7 +150,7 @@ def main():
     if args.dry_run:
         print(f"would verify public release {args.tag} for {args.source_sha}")
         return
-    download(args.tag, args.source_sha, args.output)
+    download(args.tag, args.source_sha, args.output, args.react_native_output)
 
 
 if __name__ == "__main__":

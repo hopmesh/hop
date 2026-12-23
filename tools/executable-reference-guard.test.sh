@@ -123,7 +123,7 @@ expect_bad wasm-secondary-download $'jobs:\n  x:\n    steps:\n      - run: wasm-
 expect_bad apt-floating $'jobs:\n  x:\n    steps:\n      - run: |\n          apt-get install -y ca-certificates\n          command --flag'
 expect_bad split-download $'jobs:\n  x:\n    steps:\n      - run: |\n          curl --fail --location \\\n            https://example.test/tool.tar.gz \\\n            --output /tmp/tool.tar.gz'
 expect_bad release-combined $'name: release\njobs:\n  publish:\n    environment: release\n    steps:\n      - run: npm ci\n      - run: npm publish'
-expect_bad release-rn-unauthorized $'name: release\njobs:\n  publish:\n    steps:\n      - run: python3 tools/release/registry.py npm-react-native --version "$VERSION" --directory "$RUNNER_TEMP/release"'
+expect_bad release-rn-unauthorized $'name: release\njobs:\n  publish:\n    steps:\n      - run: python3 tools/release/registry.py react-native --version "$VERSION" --directory "$RUNNER_TEMP/release"'
 expect_bad hex-api-combined $'name: release\njobs:\n  publish:\n    environment: release\n    steps:\n      - run: mix test\n      - run: python3 -c "print(\"https://hex.pm/api/packages/hop_endpoint/releases\")"'
 expect_bad crates-api-combined $'name: release\njobs:\n  publish:\n    environment: release\n    steps:\n      - run: cargo test\n      - run: python3 .github/crates-publish.py publish --crate fixture.crate --metadata metadata.json'
 expect_bad trunk-combined $'name: release\njobs:\n  publish-pods:\n    environment: release\n    steps:\n      - run: swift test\n      - run: python3 .github/trunk-publish.py publish --directory .'
@@ -237,6 +237,9 @@ for path, changed in (
     (Path("tools/other.sh"), source),
     (Path("tools/release/verify-registries.sh"), source.replace('[[ "$version" =~', '[[ "$other" =~', 1)),
     (Path("tools/release/verify-registries.sh"), source + '\nnpm install arbitrary@latest\n'),
+    (Path("tools/release/verify-registries.sh"), source.replace(
+        'npm install --prefix "$tmp/react-native" --legacy-peer-deps "$tmp/react-native/hop-mesh-react-native-$version.tgz"',
+        'npm install --prefix "$tmp/react-native" --legacy-peer-deps "$tmp/react-native/other-$version.tgz"')),
 ):
     errors = []
     guard.scan_installs(path, changed, errors)

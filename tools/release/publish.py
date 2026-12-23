@@ -759,7 +759,11 @@ def execute_publication(version, token, app_token, bot, directory):
                                 or ref["object"].get("sha") != record["source_sha"]):
             raise ReleaseError("canonical tag differs from its recorded source")
         if draft.get("draft") is False:
-            if ref is None or not verified_journal_assets(draft, record):
+            assets = asset_map(draft)
+            extra = assets.pop(f"hop-mesh-react-native-{version}.tgz", None)
+            signed_release = {**draft, "assets": list(assets.values())}
+            if (ref is None or (extra is not None and extra.get("state") != "uploaded")
+                    or not verified_journal_assets(signed_release, record)):
                 raise ReleaseError("published canonical release is incomplete or mismatched")
             print(f"{REPOSITORY}: {tag} is already public and complete")
             return

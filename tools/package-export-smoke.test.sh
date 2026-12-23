@@ -833,14 +833,14 @@ with tempfile.TemporaryDirectory(prefix="hop-package-export-test-") as temporary
     (npm_bad_dep / "sdk/node/package.json").write_text(json.dumps(bad_dep_pkg))
     rejected(lambda: exports.validate_npm_surface(npm_bad_dep), "npm local file dependency")
 
-    rn_not_public = temporary / "rn-not-public"
-    shutil.copytree(root / "sdk/node", rn_not_public / "sdk/node")
-    shutil.copytree(root / "sdk/react-native", rn_not_public / "sdk/react-native")
-    shutil.copy2(root / "Cargo.toml", rn_not_public / "Cargo.toml")
-    bad_rn_pkg = json.loads((rn_not_public / "sdk/react-native/package.json").read_text())
-    bad_rn_pkg["publishConfig"]["access"] = "restricted"
-    (rn_not_public / "sdk/react-native/package.json").write_text(json.dumps(bad_rn_pkg))
-    rejected(lambda: exports.validate_npm_surface(rn_not_public), "react-native publish access is not public")
+    rn_on_npm = temporary / "rn-on-npm"
+    shutil.copytree(root / "sdk/node", rn_on_npm / "sdk/node")
+    shutil.copytree(root / "sdk/react-native", rn_on_npm / "sdk/react-native")
+    shutil.copy2(root / "Cargo.toml", rn_on_npm / "Cargo.toml")
+    bad_rn_pkg = json.loads((rn_on_npm / "sdk/react-native/package.json").read_text())
+    bad_rn_pkg["publishConfig"] = {"access": "public"}
+    (rn_on_npm / "sdk/react-native/package.json").write_text(json.dumps(bad_rn_pkg))
+    rejected(lambda: exports.validate_npm_surface(rn_on_npm), "react-native declares npm publish settings")
 
     # 2. Python surface fail-closed checks
     py_bad_name = temporary / "py-bad-name"

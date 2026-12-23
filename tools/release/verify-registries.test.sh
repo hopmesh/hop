@@ -18,6 +18,9 @@ if [ "$(basename "$0")" = crystal ]; then
   printf '%s\n' "${CRYSTAL_LIBRARY_PATH:-}" > "$CRYSTAL_LIBRARY"
 fi
 if [ "${FAIL_NPM:-false}" = true ] && [ "$(basename "$0")" = npm ]; then exit 1; fi
+if [ "$(basename "$0")" = npm ] && [ "${1:-}" = pack ]; then
+  printf '%s' "${PACK_BYTES:-package}" > hop-mesh-react-native-1.2.3.tgz
+fi
 exit 0
 SH
   chmod +x "$tmp/$tool"
@@ -25,12 +28,15 @@ done
 WRITE_LOG="$tmp/dry-writes" PATH="$tmp:$PATH" bash "$root/tools/release/verify-registries.sh" 1.2.3 --dry-run > "$tmp/dry-output"
 [ ! -e "$tmp/dry-writes" ] || { echo 'dry-run invoked an external command' >&2; exit 1; }
 grep -q 'npm, React Native, PyPI, RubyGems, Hex, pub.dev, crates.io and Crystal' "$tmp/dry-output"
-WRITE_LOG="$tmp/calls" CRATE_SOURCE="$tmp/crate-source" SHARD_SOURCE="$tmp/shard-source" CRYSTAL_SOURCE="$tmp/crystal-source" CRYSTAL_LIBRARY="$tmp/crystal-library" HOP_LIBDIR="$tmp/lib" PATH="$tmp:$PATH" \
+printf '%s' package > "$tmp/attested.tgz"
+WRITE_LOG="$tmp/calls" CRATE_SOURCE="$tmp/crate-source" SHARD_SOURCE="$tmp/shard-source" CRYSTAL_SOURCE="$tmp/crystal-source" CRYSTAL_LIBRARY="$tmp/crystal-library" HOP_LIBDIR="$tmp/lib" HOP_REACT_NATIVE_ARCHIVE="$tmp/attested.tgz" PATH="$tmp:$PATH" \
   bash "$root/tools/release/verify-registries.sh" 1.2.3 > "$tmp/output"
-[ "$(grep -c -- 'registry.py .* --wait' "$tmp/calls")" -eq 7 ]
-grep -q '/npm pack @hop-mesh/react-native@1.2.3 --silent' "$tmp/calls"
+[ "$(grep -c -- 'registry.py .* --wait' "$tmp/calls")" -eq 6 ]
+package='https://github.com/hopmesh/hop/releases/download/v1.2.3/hop-mesh-react-native-1.2.3.tgz'
+grep -q "/npm pack $package --silent" "$tmp/calls"
+grep -q '/npm install --prefix .*/react-native --legacy-peer-deps .*/react-native/hop-mesh-react-native-1.2.3.tgz$' "$tmp/calls"
 grep -q 'stage-native.mjs --check-archive .*hop-mesh-react-native-1.2.3.tgz' "$tmp/calls"
-grep -q 'stage-native.mjs --check .*react-native/package --release' "$tmp/calls"
+grep -q 'stage-native.mjs --check .*/node_modules/@hop-mesh/react-native --release' "$tmp/calls"
 grep -q 'github: hopmesh/hop-sdk-crystal' "$tmp/shard-source"
 grep -q 'version: 1.2.3' "$tmp/shard-source"
 grep -q 'Hop::Endpoint.new' "$tmp/crystal-source"
@@ -47,4 +53,14 @@ if FAIL_NPM=true WRITE_LOG="$tmp/failed-calls" HOP_LIBDIR="$tmp/lib" PATH="$tmp:
 fi
 [ "$(grep -c '/npm install' "$tmp/failed-calls")" -eq 1 ] || { echo 'failed installer was retried' >&2; exit 1; }
 ! grep -q 'PASS npm' "$tmp/failed-output"
+if WRITE_LOG="$tmp/missing-calls" HOP_LIBDIR="$tmp/lib" PATH="$tmp:$PATH" env -u HOP_REACT_NATIVE_ARCHIVE \
+  bash "$root/tools/release/verify-registries.sh" 1.2.3 > "$tmp/missing-output" 2>&1; then
+  echo 'missing attested archive was accepted' >&2; exit 1
+fi
+grep -q 'HOP_REACT_NATIVE_ARCHIVE must name a readable' "$tmp/missing-output"
+if PACK_BYTES=different WRITE_LOG="$tmp/different-calls" HOP_LIBDIR="$tmp/lib" HOP_REACT_NATIVE_ARCHIVE="$tmp/attested.tgz" PATH="$tmp:$PATH" \
+  bash "$root/tools/release/verify-registries.sh" 1.2.3 > "$tmp/different-output" 2>&1; then
+  echo 'different public package bytes were accepted' >&2; exit 1
+fi
+grep -q 'the public address served bytes that differ from the attested React Native package' "$tmp/different-output"
 echo 'registry verification tests passed'

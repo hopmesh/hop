@@ -142,6 +142,42 @@ record = {"schema": 1, "version": "0.0.4", "source_sha": "a" * 40, "native_run_i
 release = {"body": publish.record_body(record), "target_commitish": "a" * 40,
            "author": {"login": "hop-component-sync[bot]"}}
 assert publish.read_record(release, "0.0.4", "hop-component-sync[bot]") == record
+
+# The public path accepts the one additional uploaded React Native file, not arbitrary extras.
+saved_lookup, saved_release, saved_source = publish.lookup, publish.lookup_release, publish.source_on_main
+saved_prepare, saved_helper, saved_started = publish.prepare_source, publish.export_helper, publish.mirrors_started
+pub_assets = [{"name": name, "state": "uploaded", "digest": "sha256:" + digest}
+              for name, digest in record["assets"].items()]
+rn = {"name": "hop-mesh-react-native-0.0.4.tgz", "state": "uploaded"}
+publish.lookup = lambda *args: {"object": {"type": "commit", "sha": record["source_sha"]}}
+publish.source_on_main = lambda *args: None
+try:
+    with tempfile.TemporaryDirectory() as temp:
+        def test_public(extra, accepted):
+            publish.lookup_release = lambda *args: {**release, "draft": False, "assets": [*pub_assets, *extra]}
+            try:
+                publish.execute_publication("0.0.4", None, None, "hop-component-sync[bot]", Path(temp))
+            except publish.ReleaseError as error:
+                assert not accepted and "incomplete or mismatched" in str(error), error
+            else:
+                assert accepted, "public release accepted an unexpected asset"
+        test_public([], True)
+        test_public([rn], True)
+        test_public([{"name": "other.tgz", "state": "uploaded"}], False)
+        test_public([{**rn, "state": "starter"}], False)
+        publish.lookup_release = lambda *args: {**release, "draft": True, "assets": [*pub_assets, rn]}
+        publish.prepare_source = lambda *args: root
+        publish.export_helper = lambda: type("Helper", (), {"load_components": lambda self, path: {}})()
+        try:
+            publish.execute_publication("0.0.4", None, None, "hop-component-sync[bot]", Path(temp))
+        except publish.ReleaseError as error:
+            assert "incomplete canonical journal bundle" in str(error), error
+        else:
+            raise AssertionError("draft release accepted the extra file")
+finally:
+    publish.lookup, publish.lookup_release, publish.source_on_main = saved_lookup, saved_release, saved_source
+    publish.prepare_source, publish.export_helper, publish.mirrors_started = saved_prepare, saved_helper, saved_started
+
 bad_records = [
     {**record, "schema": True},
     {**record, "native_run_attempt": True},

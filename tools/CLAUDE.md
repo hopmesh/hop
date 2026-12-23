@@ -107,8 +107,9 @@ release/                    plan.py resolves every configured component version.
                             matches mirror trees, and publishes the mirrors before the canonical tag.
                             authorize-registry.py binds a protected version tag to main and a native run.
                             registry.py checks version and file existence, reauthorizes, and publishes
-                            verified artifacts using workload identity. public-bundle.py verifies the
-                            published canonical bundle; verify-registries.sh installs and loads packages.
+                            verified artifacts using workload identity. React Native goes on the canonical
+                            release as a file. public-bundle.py verifies the published canonical bundle and
+                            the React Native attestation; verify-registries.sh installs and loads packages.
                             Self-tests: release/release.test.sh, release/set-version.test.sh,
                             release/authorize-registry.test.sh, release/registry.test.sh,
                             release/registry-workflow.test.sh, release/public-bundle.test.sh,

@@ -87,12 +87,10 @@ rejects(
 # A workflow that publishes nothing outside the repo is simply out of scope, not a failure.
 assert guard.check_workflow("ci.yml", "name: ci\njobs:\n  test:\n    steps:\n      - run: cargo test\n") is False
 
-# And the real tree passes. It currently has ZERO workflows in scope (libhop-esp-release.yml, the only
-# one, was deleted as unprovisionable and superseded by native-artifacts.yml), so the assertion here is
-# that the scan runs and reports honestly, NOT that some live path was verified. The fixtures above are
-# what prove the rule bites; keep them, because they are now the guard's entire teeth.
+# And the real tree passes, with release.yml in scope because it attaches the React Native package to
+# the public release. The fixtures above are what prove the rule bites.
 in_scope = guard.check(root)
-assert isinstance(in_scope, list), "check() no longer reports the in-scope set"
+assert in_scope == ["release.yml"], f"workflows that publish a build artifact: {in_scope}"
 for name in in_scope:
     assert guard.check_workflow(name, (root / ".github/workflows" / name).read_text()) is True
 
