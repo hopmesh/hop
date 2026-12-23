@@ -12,15 +12,17 @@ Two versions travel independently and MUST NOT be conflated:
    Semantic-versioning-shaped, currently `0.0.x` (pre-1.0). Bumping this is a
    product release. All workspace crates inherit it via `version.workspace = true`.
 2. Wire / ABI versions: the interop contract, versioned SEPARATELY from the product.
-   - `BUNDLE_VERSION` (`core/hop-core/src/bundle.rs`): the on-the-wire bundle/frame
-     format. A change here is a protocol break and needs the wire-stability test
-     updated deliberately.
+   - `BUNDLE_VERSION` (`core/hop-core/src/bundle.rs`): the bundle wire version.
+     A bundle layout change takes two releases: the first accepts the new version
+     while still writing the old one, and the next writes the new version. Update
+     wire tests deliberately and retain the previous stable release's compatibility.
    - `HOP_ABI_VERSION` (`sdk/hop.h`, currently ABI 7): the C-ABI contract every
      non-Rust client binds. Wrappers assert `hop_abi_version() == HOP_ABI_VERSION`
      at load, so a mismatch fails loudly at app launch.
 
 Rule: a product-version bump does NOT imply a wire/ABI bump, and vice versa. State
-both in the release notes.
+both in the release notes. The [compatibility policy](https://hopme.sh/docs/compatibility/)
+describes the tested release, platform minimums, and limits.
 
 A patch release (`X.Y.Z` with `Z` above 0) never changes the wire. Before it tags anything,
 `tools/release/publish.py --decide` reads `BUNDLE_VERSION` and `ADVERT_VERSION` from the

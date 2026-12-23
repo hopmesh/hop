@@ -44,7 +44,7 @@ compile_error!(
      `--no-default-features` build (neither) is the embedded surface."
 );
 
-/// libhop, the stable C ABI (cbindgen → `include/hop.h`): the universal client SDK + bearer seam,
+/// libhop, the versioned C ABI (cbindgen → `include/hop.h`): the universal client SDK + bearer seam,
 /// for every non-UniFFI target (C/C++, ESP32, …). Wraps the SAME `HopNode` as the UniFFI surface.
 pub mod cabi;
 

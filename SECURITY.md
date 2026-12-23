@@ -14,9 +14,10 @@ upgrade to the latest tag or `main` to receive fixes.
 | latest tag + `main`  | Yes                |
 | any earlier tag      | No (upgrade)       |
 
-The wire format is versioned independently of the crate version. See
-`BUNDLE_VERSION` (`core/hop-core/src/bundle.rs`) and `HOP_ABI_VERSION` (`sdk/hop.h`);
-the CI wire-stability test pins both so a security fix cannot silently break interop.
+The wire format is versioned independently of the crate version. CI tests the previous
+stable release's wire vectors and checks C ABI version consistency. See the
+[compatibility policy](https://hopme.sh/docs/compatibility/) for the tested release,
+platform minimums, and limits.
 
 ## Reporting a vulnerability
 

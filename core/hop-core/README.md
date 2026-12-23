@@ -109,9 +109,10 @@ A dependency bump must produce byte-identical wire output; the round-trip tests 
 
 ## Status
 
-Prototype, iterating in the open. Breaking wire changes are fine for now and are gated behind
-`BUNDLE_VERSION`, so a peer on an older wire fails cleanly rather than silently misreading. The crypto
-and routing are exercised hard by the core suite and the WebAssembly swarm simulator.
+Prototype, iterating in the open. A bundle layout change takes two releases: the first accepts the
+new version while still writing the old one, and the next writes the new version. Unsupported bundle
+versions fail before decoding. The crypto and routing are exercised by the core suite and the
+WebAssembly swarm simulator.
 
 ## The Hop family
 

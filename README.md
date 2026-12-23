@@ -74,6 +74,7 @@ store suites and the client wrappers.
 - `docs/tor.md` - reaching a relay over both the public internet and an onion
   service, what the mesh does and does not hide.
 - `docs/release-engineering.md` - versioning, tagging, and publishing.
+- [Compatibility policy](https://hopme.sh/docs/compatibility/) - release compatibility, platform minimums, and limits.
 - `docs/crash-reporting-design.md`, `docs/identity-backup-restore-design.md` -
   privacy-safe diagnostics and identity recovery designs (pending app work).
 - `CONTRIBUTING.md` - how to build, test, and contribute.
