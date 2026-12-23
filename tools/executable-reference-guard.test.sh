@@ -237,7 +237,9 @@ for path, changed in (
     (Path("tools/other.sh"), source),
     (Path("tools/release/verify-registries.sh"), source.replace('[[ "$version" =~', '[[ "$other" =~', 1)),
     (Path("tools/release/verify-registries.sh"), source + '\nnpm install arbitrary@latest\n'),
-    (Path("tools/release/verify-registries.sh"), source.replace("github.com/hopmesh/hop/", "github.com/other/hop/")),
+    (Path("tools/release/verify-registries.sh"), source.replace(
+        'npm install --prefix "$tmp/react-native" --legacy-peer-deps "$tmp/react-native/hop-mesh-react-native-$version.tgz"',
+        'npm install --prefix "$tmp/react-native" --legacy-peer-deps "$tmp/react-native/other-$version.tgz"')),
 ):
     errors = []
     guard.scan_installs(path, changed, errors)

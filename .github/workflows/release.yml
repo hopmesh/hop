@@ -561,12 +561,13 @@ jobs:
           VERSION: ${{ needs.authorize-ci.outputs.version }}
         run: |
           set -euo pipefail
-          python3 tools/release/public-bundle.py --tag "v$VERSION" --source-sha "$SOURCE_SHA" --output "$RUNNER_TEMP/native-bundle"
+          python3 tools/release/public-bundle.py --tag "v$VERSION" --source-sha "$SOURCE_SHA" --output "$RUNNER_TEMP/native-bundle" --react-native-output "$RUNNER_TEMP/hop-mesh-react-native-$VERSION.tgz"
           python3 tools/native-artifacts.py extract --manifest "$RUNNER_TEMP/native-bundle/native-artifacts.json" --signature "$RUNNER_TEMP/native-bundle/native-artifacts.json.sig" --public-key tools/native-artifacts-public.pem --directory "$RUNNER_TEMP/native-bundle" --target x86_64-unknown-linux-gnu --destination "$RUNNER_TEMP/native"
       - name: Install packages from registries
         env:
           VERSION: ${{ needs.authorize-ci.outputs.version }}
           HOP_LIBDIR: ${{ runner.temp }}/native/lib
+          HOP_REACT_NATIVE_ARCHIVE: ${{ runner.temp }}/hop-mesh-react-native-${{ needs.authorize-ci.outputs.version }}.tgz
           RUSTUP_TOOLCHAIN: '1.97.0'
         run: bash tools/release/verify-registries.sh "$VERSION"
       - name: Verify Go module and relay acceptance

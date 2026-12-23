@@ -231,7 +231,7 @@ def scan_installs(path, text, errors):
         dynamic_npm = release_verification and code.strip() in (
             'npm install --prefix "$tmp/node" "@hop-mesh/endpoint@$version"',
             'npm install --prefix "$tmp/react-native" --legacy-peer-deps '
-            '"https://github.com/hopmesh/hop/releases/download/v$version/hop-mesh-react-native-$version.tgz"',
+            '"$tmp/react-native/hop-mesh-react-native-$version.tgz"',
         )
         if (
             re.search(r"(?:\bpip|/pip\"|\buv\s+pip)\s+install\b", code)

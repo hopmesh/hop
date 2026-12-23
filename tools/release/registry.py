@@ -309,6 +309,8 @@ def main():
     args = parser.parse_args()
     if not VERSION.fullmatch(args.version):
         parser.error("version must be a bare X.Y.Z")
+    if args.wait and args.registry == "react-native":
+        parser.error("react-native has no wait mode; the release file is read back after upload")
     if args.wait:
         wait_visible(args.registry, args.version)
     else:

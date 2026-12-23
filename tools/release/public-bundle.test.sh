@@ -66,11 +66,14 @@ with tempfile.TemporaryDirectory() as temp:
         assert patterns == (signed if target == output else [package]), patterns
         if target == output:
             (output / "native-artifacts.json").write_text(json.dumps({"builder": {"run_id": 42, "run_attempt": 2}}))
+        else:
+            (target / package).write_bytes(b"downloaded package")
     def fake_command(*args):
         issued.append(args)
         if args[:3] == ("gh", "release", "download"):
             fetch(args)
         elif args[:3] == ("gh", "attestation", "verify"):
+            assert not (Path(temp) / package).exists(), "package was exposed before attestation"
             assert Path(args[3]).name == package
             assert args[args.index("--cert-identity") + 1] == (
                 "https://github.com/hopmesh/hop/.github/workflows/release.yml@refs/tags/v0.0.4")
@@ -86,10 +89,22 @@ with tempfile.TemporaryDirectory() as temp:
         return b""
     mod.command = fake_command
     try:
-        mod.download(tag, sha, output)
+        kept = Path(temp) / package
+        mod.download(tag, sha, output, kept)
+        assert kept.read_bytes() == b"downloaded package"
         assert len(issued) == 4
         import shutil
         shutil.rmtree(output)
+        for destination in (kept, output / package):
+            issued.clear()
+            try:
+                mod.download(tag, sha, output, destination)
+            except mod.PublicBundleError:
+                pass
+            else:
+                raise AssertionError("unsafe React Native output accepted")
+            assert not issued, "unsafe output was refused after download"
+        kept.unlink()
         for broken in ("verify-provenance", "attestation"):
             def failed_verifier(*args):
                 if args[:3] == ("gh", "release", "download"):
@@ -99,12 +114,29 @@ with tempfile.TemporaryDirectory() as temp:
                 return b""
             mod.command = failed_verifier
             try:
-                mod.download(tag, sha, output)
+                mod.download(tag, sha, output, kept)
             except mod.PublicBundleError:
                 pass
             else:
                 raise AssertionError(f"failed {broken} accepted")
             assert not output.exists(), "failed verification left output"
+            assert not kept.exists(), "failed verification left React Native output"
+        mod.command = fake_command
+        saved_copy = mod.shutil.copyfileobj
+        def failed_copy(source, target):
+            target.write(b"partial")
+            raise OSError("copy failed")
+        mod.shutil.copyfileobj = failed_copy
+        try:
+            try:
+                mod.download(tag, sha, output, kept)
+            except OSError as error:
+                assert str(error) == "copy failed"
+            else:
+                raise AssertionError("failed package copy accepted")
+            assert not output.exists() and not kept.exists(), "failed copy left output"
+        finally:
+            mod.shutil.copyfileobj = saved_copy
         sys.argv = ["public-bundle.py", "--tag", tag, "--source-sha", sha, "--output", str(output), "--dry-run"]
         mod.command = lambda *args: (_ for _ in ()).throw(AssertionError("dry run invoked a command"))
         mod.main()

@@ -17,6 +17,12 @@ spec = importlib.util.spec_from_file_location("registry", root / "tools/release/
 reg = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(reg)
 version = "1.2.3"
+import subprocess
+wait = subprocess.run([sys.executable, str(root / "tools/release/registry.py"), "react-native",
+                       "--version", version, "--directory", "/unused", "--wait"],
+                      capture_output=True, text=True)
+assert wait.returncode == 2, (wait.returncode, wait.stderr)
+assert "react-native has no wait mode; the release file is read back after upload" in wait.stderr
 
 class Response:
     def __init__(self, data): self.data = data
