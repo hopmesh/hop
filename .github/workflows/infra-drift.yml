@@ -75,11 +75,11 @@ jobs:
             test -n "${!name}" || { echo "::error::$name is not configured"; exit 1; }
           done
 
-      - name: Require the alert address while relays are on
+      - name: Require the alert address
         run: |
           set -euo pipefail
           # Without it the plan below would report the alert channel and its policies as deleted.
-          if [ "$RELAYS_ENABLED" = true ] && [ -z "${ALERT_EMAIL//[[:space:]]/}" ]; then
+          if [ -z "${ALERT_EMAIL//[[:space:]]/}" ]; then
             echo "::error::the ALERT_EMAIL secret is not set"
             exit 1
           fi
@@ -160,17 +160,16 @@ jobs:
           import json, pathlib, re, sys
 
           plan = json.load(open(sys.argv[1], encoding="utf-8"))
-          # This log is public: it names what differs and never prints a value. Attribute names are the
-          # provider's own words, in lower snake case. Any other name (a map key, an environment entry)
+          # This log is public: it names what differs and never prints a value. Every name on a path
           # is printed only when the public *.tf files in this directory already contain it.
           public = set()
           for source in pathlib.Path(".").glob("*.tf"):
               public.update(re.findall(r"[A-Za-z0-9_./-]+", source.read_text(encoding="utf-8")))
 
           def attribute(name):
-              if re.fullmatch(r"[a-z][a-z0-9_]*", name):
-                  return f".{name}"
-              return f'["{name}"]' if name in public else "[name withheld]"
+              if name not in public:
+                  return "[name withheld]"
+              return f".{name}" if re.fullmatch(r"[a-z][a-z0-9_]*", name) else f'["{name}"]'
 
           def leaves(value, labels, key=(), path=""):
               # Yields (match key, printable path, value). Blocks that carry their own name are matched by
@@ -180,7 +179,7 @@ jobs:
                   for name, item in value.items():
                       label = labels.get(name) if isinstance(labels, dict) else None
                       yield from leaves(item, label, (*key, name), path + attribute(name))
-              elif isinstance(value, list) and any(isinstance(item, (dict, list)) for item in value):
+              elif isinstance(value, list):
                   blocks = labels if isinstance(labels, list) else []
                   names = [block.get("name") if isinstance(block, dict) else None for block in blocks]
                   for index, item in enumerate(value):
@@ -194,15 +193,46 @@ jobs:
               elif value not in (None, "", [], {}):
                   yield key, path.lstrip("."), value
 
+          def unknown_paths(mask, before, after, key=(), path=""):
+              if mask is True:
+                  yield key, path.lstrip(".")
+              elif isinstance(mask, dict):
+                  for name, item in mask.items():
+                      old = before.get(name) if isinstance(before, dict) else None
+                      new = after.get(name) if isinstance(after, dict) else None
+                      yield from unknown_paths(item, old, new, (*key, name), path + attribute(name))
+              elif isinstance(mask, list):
+                  old_blocks = before if isinstance(before, list) else []
+                  new_blocks = after if isinstance(after, list) else []
+                  blocks = [
+                      new_blocks[index]
+                      if index < len(new_blocks) and isinstance(new_blocks[index], dict)
+                      and (mask[index] is not True or new_blocks[index].get("name"))
+                      else old_blocks[index] if index < len(old_blocks) else None
+                      for index in range(len(mask))
+                  ]
+                  names = [block.get("name") if isinstance(block, dict) else None for block in blocks]
+                  for index, item in enumerate(mask):
+                      name = names[index]
+                      own = isinstance(name, str) and name != "" and names.count(name) == 1
+                      yield from unknown_paths(
+                          item, old_blocks[index] if index < len(old_blocks) else None,
+                          new_blocks[index] if index < len(new_blocks) else None,
+                          (*key, ("name", name) if own else index),
+                          path + (f"[{name}]" if own and name in public else f"[{index}]"),
+                      )
+
           def differences(change):
               before, after = change["before"], change["after"]
               old = {key: (path, value) for key, path, value in leaves(before, before)}
               new = {key: (path, value) for key, path, value in leaves(after, after)}
-              unknown = {key: path for key, path, value in leaves(change.get("after_unknown"), after) if value is True}
-              for key in old.keys() | new.keys() | unknown.keys():
-                  if key in unknown:
-                      yield unknown[key], "known after apply"
-                  elif key not in old:
+              unknown = dict(unknown_paths(change.get("after_unknown"), before, after))
+              for key, path in unknown.items():
+                  yield path, "known after apply"
+              for key in old.keys() | new.keys():
+                  if any(key[:len(prefix)] == prefix for prefix in unknown):
+                      continue
+                  if key not in old:
                       yield new[key][0], "added"
                   elif key not in new:
                       yield old[key][0], "removed"
@@ -222,7 +252,10 @@ jobs:
               for path, kind in found:
                   print(f"  {path} ({kind})")
               if not found:
-                  print("  no attribute differs, only what is marked sensitive")
+                  if change.get("before_sensitive") != change.get("after_sensitive"):
+                      print("  no attribute differs, only what is marked sensitive")
+                  else:
+                      print("  no attribute path differs in the planned values")
           PY
               echo "::error::runtime infrastructure drift detected"
               exit 1

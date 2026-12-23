@@ -14,7 +14,7 @@ BILLING = ".github/workflows/billing-catalog.yml"
 DRIFT = ".github/workflows/infra-drift.yml"
 BOOTSTRAP = ".github/workflows/bootstrap-apply.yml"
 BOOTSTRAP_PROOF_SHA256 = "17bcf1cbf80e21485f3bbb3177a49200bd58d18437cefbfae27d5df6e54566cd"
-DRIFT_PLAN_SHA256 = "79c16f3bb7d4ddfe7b0cd46e18aba1c59bc104aeefdd37b07c2af920f215dec5"
+DRIFT_PLAN_SHA256 = "8a566a62f3cae671b871cba4c8aee765368ab4e7b3d338349d1725629e11bf1b"
 
 
 def load(path: Path) -> dict:
@@ -264,9 +264,11 @@ def check_drift(root: Path) -> list[str]:
             errors.append("drift does not restore string inputs without JSON quoting")
         if drift_env.get("ALERT_EMAIL") != "${{ secrets.ALERT_EMAIL }}" or '"alert_email": "ALERT_EMAIL"' not in restore_text:
             errors.append("drift does not forward the alert email")
-        address_index, address = step_by_name(runtime, "Require the alert address while relays are on")
+        address_index, address = step_by_name(runtime, "Require the alert address")
         if address_index > plan_index or '[ -z "${ALERT_EMAIL//[[:space:]]/}" ]' not in address.get("run", ""):
             errors.append("drift does not require the alert address before it plans")
+        if "if" in address or "continue-on-error" in address:
+            errors.append("drift alert address preflight must run unconditionally without tolerating failure")
         plan_text = plan.get("run", "")
         if not re.search(r"(?m)^set \+e\n(?:.*\n)*?tofu plan .*?\n(?:.*\n)*?rc=\$\?\nset -e$", plan_text):
             errors.append("drift must capture the plan exit code with errexit disabled")

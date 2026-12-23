@@ -167,7 +167,10 @@ def check(root: Path) -> list[str]:
         errors.append("canonical source verification must run without tolerating failure")
     if canonical.get("working-directory") != "public" or canonical.get("env") != {"EVENT_NAME": "${{ github.event_name }}"}:
         errors.append("canonical source verification environment drifted")
-    trusted = named(deploy_steps, "Prove trusted event and required configuration").get("run", "")
+    trusted_step = named(deploy_steps, "Prove trusted event and required configuration")
+    if "if" in trusted_step or "continue-on-error" in trusted_step:
+        errors.append("runtime configuration preflight must run unconditionally without tolerating failure")
+    trusted = trusted_step.get("run", "")
     if 'test "$UPSTREAM_WORKFLOW_PATH" = .github/workflows/ci.yml' not in trusted or deploy.get("env", {}).get("UPSTREAM_WORKFLOW_PATH") != "${{ github.event.workflow_run.path }}":
         errors.append("runtime job does not recheck the canonical upstream workflow path")
 

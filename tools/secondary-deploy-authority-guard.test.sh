@@ -97,6 +97,8 @@ expect("drift alert address stays a secret", "infra-drift.yml", "ALERT_EMAIL: ${
 expect("drift may read no second secret", "infra-drift.yml", "EXPECTED_SHA: ${{ github.sha }}", "EXPECTED_SHA: ${{ github.sha }}\n      TOKEN: ${{ secrets.HOP_SYNC_APP_ID }}")
 expect("drift may not take every secret", "infra-drift.yml", "EXPECTED_SHA: ${{ github.sha }}", "EXPECTED_SHA: ${{ github.sha }}\n      TOKEN: ${{ toJSON(secrets) }}")
 expect("drift requires the alert address", "infra-drift.yml", '[ -z "${ALERT_EMAIL//[[:space:]]/}" ]', "false")
+expect("drift alert preflight cannot skip", "infra-drift.yml", "      - name: Require the alert address\n", "      - name: Require the alert address\n        if: false\n")
+expect("drift alert preflight cannot tolerate failure", "infra-drift.yml", "      - name: Require the alert address\n", "      - name: Require the alert address\n        continue-on-error: false\n")
 expect("drift rejects printing attribute values", "infra-drift.yml", 'print(f"  {path} ({kind})")', 'print(path, kind, change["after"])')
 expect("drift rejects raw summary", "infra-drift.yml", 'print(f"drift plan error: address={address} class={category} http={http} permission={permission}")', 'print(diagnostic.get("summary"))')
 expect("drift rejects raw detail", "infra-drift.yml", 'print(f"drift plan error: address={address} class={category} http={http} permission={permission}")', 'print(diagnostic.get("detail"))')
@@ -142,14 +144,14 @@ with tempfile.TemporaryDirectory() as directory:
 passed += 1
 print("ok   [drift input strings are written without quotes]")
 
-address_run = guard.step_by_name(drift_doc["jobs"]["runtime"], "Require the alert address while relays are on")[1]["run"]
-for relays, address, accepted in (("true", "ops@example.test", True), ("true", "", False), ("true", " \t", False), ("false", "", True)):
+address_run = guard.step_by_name(drift_doc["jobs"]["runtime"], "Require the alert address")[1]["run"]
+for relays, address, accepted in (("true", "configured", True), ("true", "", False), ("true", " \t", False), ("false", "configured", True), ("false", "", False), ("false", " \t", False)):
     result = subprocess.run(["bash", "-c", address_run], capture_output=True, text=True,
                             env=dict(os.environ, RELAYS_ENABLED=relays, ALERT_EMAIL=address))
     assert (result.returncode == 0) == accepted, (relays, accepted, result.stdout)
     assert accepted or result.stdout == "::error::the ALERT_EMAIL secret is not set\n", result.stdout
 passed += 1
-print("ok   [drift stops by name when relays are on without an alert address]")
+print("ok   [drift requires a nonblank alert secret with relays on or off]")
 
 plan_run = guard.step_by_name(drift_doc["jobs"]["runtime"], "Fail on runtime drift without disclosing private build detail")[1]["run"]
 
@@ -220,7 +222,10 @@ def service_plan(before, after, unknown=None):
 
 
 # The real difference found on 2026-12-22: Cloud Run stored the Cloud SQL annotation as a volume and a mount.
-public_config = 'annotations = { "run.googleapis.com/cloudsql-instances" = var.db }\nenv { name = "HOP_CONSOLE_BASE" }\n'
+public_config = '''annotations = { "run.googleapis.com/cloudsql-instances" = var.db }
+template containers volumes cloud_sql_instance instances volume_mounts mount_path labels cpu uri name value env
+env { name = "HOP_CONSOLE_BASE" }
+'''
 cloud_sql = service_plan(
     {"etag": digest, "template": [{"annotations": None, "volumes": [{"name": "cloudsql", "secret": [], "cloud_sql_instance": [{"instances": [secret]}]}],
      "containers": [{"image": digest, "name": "", "volume_mounts": [{"name": "cloudsql", "mount_path": "/" + secret, "sub_path": ""}]}]}]},
@@ -232,7 +237,7 @@ cloud_sql_lines = [
     '  template[0].annotations["run.googleapis.com/cloudsql-instances"] (added)',
     "  template[0].containers[0].volume_mounts[0].mount_path (removed)",
     "  template[0].containers[0].volume_mounts[0].name (removed)",
-    "  template[0].volumes[0].cloud_sql_instance[0].instances (removed)",
+    "  template[0].volumes[0].cloud_sql_instance[0].instances[0] (removed)",
     "  template[0].volumes[0].name (removed)",
     detected,
 ]
@@ -255,14 +260,46 @@ plan_case(
     ["example.service: update", "  labels.cpu (changed)", "  labels[name withheld] (added)", detected],
     plan=service_plan({"labels": {"cpu": "1"}}, {"labels": {"cpu": "2", secret: digest}}), config=public_config, forbidden=(secret, digest),
 )
+private_key = "private_label"
+long_key = "long_private_key_" * 30
+plan_case(
+    "drift withholds lowercase private map keys and allows public words", 2, [],
+    ["example.service: update", "  labels.cpu (changed)", "  labels[name withheld] (added)", detected],
+    plan=service_plan({"labels": {"cpu": "1"}}, {"labels": {"cpu": "2", private_key: digest, long_key: secret}}),
+    config=public_config, forbidden=(private_key, long_key, secret, digest),
+)
 plan_case(
     "drift names a value only known after apply", 2, [], ["example.service: update", "  uri (known after apply)", detected],
-    plan=service_plan({"uri": secret}, {}, {"uri": True}), forbidden=(secret,),
+    plan=service_plan({"uri": secret}, {}, {"uri": True}), config=public_config, forbidden=(secret,),
+)
+plan_case(
+    "drift reports unknown scalar list elements by position", 2, [],
+    ["example.service: update", "  instances[0] (known after apply)", detected],
+    plan=service_plan({"instances": ["old", "same"]}, {"instances": [None, "same"]}, {"instances": [True, False]}),
+    config=public_config,
+)
+plan_case(
+    "drift suppresses removed descendants of an unknown block", 2, [],
+    ["example.service: update", "  template[0].containers[0] (known after apply)", detected],
+    plan=service_plan({"template": [{"containers": [{"name": "old", "value": "old"}]}]},
+                      {"template": [{"containers": [{}]}]}, {"template": [{"containers": [True]}]}),
+    config=public_config,
 )
 plan_case(
     "drift says when only a sensitivity mark differs", 2, [],
     ["example.service: update", "  no attribute differs, only what is marked sensitive", detected],
-    plan=service_plan({"labels": {"email_address": secret}}, {"labels": {"email_address": secret}}), forbidden=(secret,),
+    plan={"resource_changes": [{"address": "example.service", "change": {
+        "actions": ["update"], "before": {"labels": {"cpu": secret}}, "after": {"labels": {"cpu": secret}},
+        "before_sensitive": {"labels": {"cpu": False}}, "after_sensitive": {"labels": {"cpu": True}},
+    }}]}, config=public_config, forbidden=(secret,),
+)
+plan_case(
+    "drift reports equal values and masks neutrally", 2, [],
+    ["example.service: delete,create", "  no attribute path differs in the planned values", detected],
+    plan={"resource_changes": [{"address": "example.service", "change": {
+        "actions": ["delete", "create"], "before": {"labels": {"cpu": secret}}, "after": {"labels": {"cpu": secret}},
+        "before_sensitive": {"labels": {"cpu": True}}, "after_sensitive": {"labels": {"cpu": True}},
+    }}]}, config=public_config, forbidden=(secret,),
 )
 plan_case(
     "drift names an output that differs", 2, [], ["output.endpoint: update", detected],
@@ -286,7 +323,7 @@ plan_case("drift invalid address and permission", 1, [diagnostic("Error 403", "P
 withheld_plan = service_plan({"labels": {"cpu": "1"}}, {"labels": {"cpu": "2", secret: digest}})
 for label, script, expected, plan in (
     ("printing a value", plan_run.replace('print(f"  {path} ({kind})")', 'print(f"  {path} ({kind})", change["after"])'), cloud_sql_lines, cloud_sql),
-    ("printing any map key", plan_run.replace('if name in public else "[name withheld]"', 'if name else "[name withheld]"'),
+    ("printing any map key", plan_run.replace('if name not in public:', 'if False:'),
      ["example.service: update", "  labels.cpu (changed)", "  labels[name withheld] (added)", detected], withheld_plan),
     ("printing any env name", plan_run.replace("if own and name in public else", "if own else"),
      ["example.service: update", "  template[0].containers[0].env[0].value (changed)", detected],
