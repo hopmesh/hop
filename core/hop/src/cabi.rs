@@ -2804,7 +2804,7 @@ mod tests {
         //
         // With the parameter typed `bool`, an OPTIMISED libhop stored a flag byte that could not be
         // decoded again: the send returned an id and the bundle was never offered. An unoptimised
-        // build does not show that, so this test tells the two apart only under
+        // build did not show that when measured, so this test tells the two apart only under
         // `cargo test --release`. In the default profile the guard is the signature check in
         // `a_non_canonical_bool_byte_reads_as_exactly_true`.
         type ForeignSend = unsafe extern "C" fn(

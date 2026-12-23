@@ -118,7 +118,8 @@ data class HopStatus(
  *  return register. The x86-64 SysV ABI does NOT require the upper bits to be zeroed on a `false`
  *  return, and JNA's `boolean` return mapping reads a full-width int, so a `false` left with dirty
  *  upper bits misreads as `true` (seen only on x86-64 Linux; arm64 happens to zero-extend). Every
- *  bool-returning native is declared to return [Byte] here so libffi reads exactly the low byte; the
+ *  bool-returning native is declared to return [Byte] here so only the low byte is used (JNA narrows
+ *  the returned int to a byte, where its `boolean` mapping compares the whole int with zero); the
  *  Kotlin wrappers convert with [toBool]. Do NOT change these back to Boolean.
  *
  *  bool-argument marshalling: a C `bool` ARGUMENT is declared [Byte] too, for a different reason.
@@ -128,7 +129,8 @@ data class HopStatus(
  *  that 0xFF into the stored bundle's `request_ack` flag, the stored bundle could not be decoded
  *  again, and a send that asked for a delivery confirmation returned an id and was then never
  *  offered to any peer. Pass [toCBool], which is exactly 0 or 1.
- *  tools/codegen/verify-abi-signatures.py rejects a `Boolean` anywhere on this surface. */
+ *  tools/codegen/verify-abi-signatures.py rejects a `Boolean` on this interface and on the callback
+ *  interfaces its functions take. */
 internal interface CHop : Library {
     fun hop_node_new(): Pointer?
     fun hop_node_open(dbPath: String, secret: ByteArray?, secretLen: NativeLong, appSecret: ByteArray?, appSecretLen: NativeLong): Pointer?

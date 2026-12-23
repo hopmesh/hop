@@ -613,13 +613,25 @@ def extract_go_cgo_bindings(source: str) -> dict:
 # JNA does not marshal a JVM Boolean as a C bool. An argument leaves as a 32-bit int whose true
 # value is -1, so the callee's one-byte bool is 0xFF, a value C itself never produces: libhop stored
 # that byte in a bundle's request_ack flag, the stored bundle could not be decoded again, and the
-# send was silently never offered to a peer. A return or a callback argument is read back at full
-# width, past the one byte C wrote. The only correct declaration for a C bool on a JNA surface is
-# Byte, so a Boolean anywhere on one is an error whatever the C side says.
+# send was silently never offered to a peer. A Boolean return is read back as a whole int compared
+# with zero, past the one byte C wrote. The only correct declaration for a C bool on a JNA surface
+# is Byte, so a Boolean on a `hop_*` native or on a callback one of them takes is an error whatever
+# the C side says.
 JNA_BOOLEAN_RULE = (
     "JNA marshals a Kotlin Boolean as a 32-bit int whose true is -1, so a C bool argument arrives "
     "as 0xFF and a C bool read back is taken at full width; declare Byte"
 )
+
+
+def kotlin_type_name(type_str) -> str:
+    """The bare name of a Kotlin type: no default value, nullability, parentheses or `kotlin.` prefix.
+
+    A type alias is NOT resolved, so `typealias Flag = Boolean` is not seen as a Boolean here.
+    """
+    name = (type_str or "").split("=")[0].strip().strip("()").strip().rstrip("?").strip()
+    if name.startswith("kotlin."):
+        name = name[len("kotlin."):]
+    return name
 
 
 def kotlin_jna_boolean_slots(raw_params: list, ret_str) -> list:
@@ -627,9 +639,9 @@ def kotlin_jna_boolean_slots(raw_params: list, ret_str) -> list:
     slots = []
     for idx, param in enumerate(raw_params):
         name, _, type_str = param.partition(":")
-        if type_str.split("=")[0].strip().rstrip("?") == "Boolean":
+        if kotlin_type_name(type_str) == "Boolean":
             slots.append(f"param #{idx+1} ({name.strip()})")
-    if (ret_str or "").strip().rstrip("?") == "Boolean":
+    if kotlin_type_name(ret_str) == "Boolean":
         slots.append("the return value")
     return slots
 
@@ -639,7 +651,7 @@ def extract_kotlin_jna_bindings(source: str) -> dict:
     bindings = {}
     # 1. Match formal JNA declaration in interface
     decl_pattern = re.compile(
-        r"\bfun\s+(hop_[a-z0-9_]+)\s*\((.*?)\)(?:\s*:\s*([A-Za-z0-9_?]+))?",
+        r"\bfun\s+(hop_[a-z0-9_]+)\s*\((.*?)\)(?:\s*:\s*([A-Za-z0-9_.?]+))?",
         re.S,
     )
     for m in decl_pattern.finditer(source):
@@ -884,13 +896,14 @@ def extract_wrapper_callbacks(surface_dir: str) -> dict:
                         "parameters": [parse_type_descriptor(param) for param in raw_params],
                     }
             elif f.endswith(".kt"):
+                # Any visibility, `fun interface` or `interface`: JNA takes all of them as a callback.
                 kt_cb_pattern = re.compile(
-                    r"internal\s+fun\s+interface\s+([A-Za-z0-9_]+)\s*:\s*Callback\s*\{\s*fun\s+invoke\s*\((.*?)\)(?:\s*:\s*([A-Za-z0-9_?]+))?",
+                    r"\b(?:fun\s+)?interface\s+([A-Za-z0-9_]+)\s*:\s*(?:com\.sun\.jna\.)?Callback\s*\{\s*(?:override\s+)?fun\s+invoke\s*\((.*?)\)(?:\s*:\s*([A-Za-z0-9_.?]+))?",
                     re.S,
                 )
                 for name, params_str, ret_str in kt_cb_pattern.findall(content):
                     raw_params = [param.strip() for param in params_str.split(",") if param.strip()]
-                    ret = "bool" if ret_str in ("Byte", "Boolean") else "void"
+                    ret = "bool" if kotlin_type_name(ret_str) in ("Byte", "Boolean") else "void"
                     cbs[name] = {
                         "return_type": ret,
                         "parameter_count": len(raw_params),
@@ -898,6 +911,27 @@ def extract_wrapper_callbacks(surface_dir: str) -> dict:
                         "jna_boolean": kotlin_jna_boolean_slots(raw_params, ret_str),
                     }
     return cbs
+
+
+def merge_bindings(combined: dict, found: dict) -> None:
+    """Add one file's bindings to a wrapper's set.
+
+    A bare call (`param_count` -1) never replaces a formal declaration. It carries no types, so
+    letting it win, which used to depend on the order the files were read in, switched every
+    signature check off for that symbol. When two formal declarations name one symbol the later
+    one is kept and the Kotlin Boolean slots of both are reported, so a second declaration cannot
+    hide the first.
+    """
+    for name, binding in found.items():
+        existing = combined.get(name)
+        if existing is not None and existing.get("param_count", -1) >= 0:
+            if binding.get("param_count", -1) < 0:
+                continue
+            slots = list(existing.get("jna_boolean") or [])
+            if slots:
+                binding = dict(binding)
+                binding["jna_boolean"] = slots + [s for s in binding.get("jna_boolean") or [] if s not in slots]
+        combined[name] = binding
 
 
 def extract_wrapper_bindings(surface_dir: str) -> dict:
@@ -916,30 +950,30 @@ def extract_wrapper_bindings(surface_dir: str) -> dict:
 
             if f.endswith((".mjs", ".js")):
                 clean_text = strip_comments_and_strings(content, strip_strings=False)
-                combined.update(extract_node_koffi_bindings(clean_text))
+                merge_bindings(combined, extract_node_koffi_bindings(clean_text))
             elif f.endswith(".py"):
                 clean_text = strip_comments_and_strings(content, strip_strings=False)
-                combined.update(extract_python_ctypes_bindings(clean_text))
+                merge_bindings(combined, extract_python_ctypes_bindings(clean_text))
             elif f.endswith(".rb"):
                 clean_text = strip_comments_and_strings(content, strip_strings=False)
-                combined.update(extract_ruby_fiddle_bindings(clean_text))
+                merge_bindings(combined, extract_ruby_fiddle_bindings(clean_text))
             elif f.endswith(".dart"):
                 clean_text = strip_comments_and_strings(content, strip_strings=False)
-                combined.update(extract_dart_ffi_bindings(clean_text))
+                merge_bindings(combined, extract_dart_ffi_bindings(clean_text))
             elif f.endswith(".cr"):
                 clean_text = strip_comments_and_strings(content, strip_strings=True)
-                combined.update(extract_crystal_lib_bindings(clean_text))
+                merge_bindings(combined, extract_crystal_lib_bindings(clean_text))
             elif f.endswith(".go"):
                 clean_text = strip_comments_and_strings(content, strip_strings=True)
-                combined.update(extract_go_cgo_bindings(clean_text))
+                merge_bindings(combined, extract_go_cgo_bindings(clean_text))
             elif f.endswith(".kt"):
                 clean_text = strip_comments_and_strings(content, strip_strings=True)
-                combined.update(extract_kotlin_jna_bindings(clean_text))
+                merge_bindings(combined, extract_kotlin_jna_bindings(clean_text))
             elif f.endswith((".h", ".cpp", ".c", ".cc")):
-                combined.update(extract_embedded_c_bindings(content))
+                merge_bindings(combined, extract_embedded_c_bindings(content))
             elif f.endswith(".swift"):
                 clean_text = strip_comments_and_strings(content, strip_strings=True)
-                combined.update(extract_swift_bindings(clean_text))
+                merge_bindings(combined, extract_swift_bindings(clean_text))
 
     return combined
 
@@ -1217,6 +1251,13 @@ def verify_signatures(manifest: dict, surface_dir: str, required_symbol: str = N
                                     errors.append(
                                         f"{sym} param #{idx+1} callback {cb_name} declares a Kotlin Boolean for {slot} in {surface_dir}: {JNA_BOOLEAN_RULE}"
                                     )
+                            elif "jna_boolean" in actual:
+                                # A Kotlin JNA native whose callback type was not parsed has an
+                                # unchecked signature. Fail rather than pass it unread.
+                                errors.append(
+                                    f"{sym} param #{idx+1} callback {cb_name} has no parsed signature in {surface_dir}: "
+                                    f"declare it as `fun interface {cb_name} : Callback {{ fun invoke(...) }}` so its types can be checked"
+                                )
 
                         if act_cb_ret:
                             exp_ret_norm = "bool" if exp_cb_ret == "bool" else "void"
@@ -1532,31 +1573,64 @@ const raw = {
             jna_template = """
 internal interface CHop : Library {
     fun hop_relay_add(node: Pointer?, url: String, configured: %(arg)s): %(ret)s
-    fun hop_relay_report(node: Pointer?, url: String, ok: Byte)
+    fun hop_relay_report(node: Pointer?, url: String, ok: %(last)s)
     fun hop_poll_inbox(node: Pointer?, sink: InboxSink, ctx: Pointer?)
 }
-internal fun interface InboxSink : Callback {
+%(cb_decl)s {
     fun invoke(ctx: Pointer?, inboxId: Pointer?, from: Pointer?, contentType: String?, body: Pointer?, bodyLen: NativeLong, hops: Byte, createdAt: Long): %(cb)s
 }
 """
+            good = {"arg": "Byte", "ret": "Byte", "last": "Byte", "cb": "Byte", "cb_decl": "internal fun interface InboxSink : Callback"}
+            # A second file that only CALLS the natives. Read after Hop.kt or before it, it must never
+            # replace the declarations, or every check on those symbols is switched off.
+            caller = "fun relayAdd(u: String) = C.hop_relay_add(handle, u, 1) + C.hop_relay_report(handle, u, 0)\n"
+            arg_error = "hop_relay_add declares a Kotlin Boolean for param #3 (configured)"
+            cb_error = "hop_poll_inbox param #2 callback InboxSink declares a Kotlin Boolean for the return value"
             jna_cases = [
-                ({"arg": "Byte", "ret": "Byte", "cb": "Byte"}, None),
-                ({"arg": "Boolean", "ret": "Byte", "cb": "Byte"}, "hop_relay_add declares a Kotlin Boolean for param #3 (configured)"),
-                ({"arg": "Byte", "ret": "Boolean", "cb": "Byte"}, "hop_relay_add declares a Kotlin Boolean for the return value"),
-                ({"arg": "Byte", "ret": "Byte", "cb": "Boolean"}, "hop_poll_inbox param #2 callback InboxSink declares a Kotlin Boolean for the return value"),
+                ("Byte everywhere passes", {}, {}, None),
+                ("Boolean argument", {"arg": "Boolean"}, {}, arg_error),
+                ("nullable Boolean argument", {"arg": "Boolean?"}, {}, arg_error),
+                ("qualified Boolean argument", {"arg": "kotlin.Boolean"}, {}, arg_error),
+                ("parenthesised Boolean on the last argument", {"last": "(Boolean)"}, {}, "hop_relay_report declares a Kotlin Boolean for param #3 (ok)"),
+                ("Boolean return", {"ret": "Boolean"}, {}, "hop_relay_add declares a Kotlin Boolean for the return value"),
+                ("qualified Boolean return", {"ret": "kotlin.Boolean"}, {}, "hop_relay_add declares a Kotlin Boolean for the return value"),
+                ("Boolean callback return", {"cb": "Boolean"}, {}, cb_error),
+                ("Boolean callback return, public fun interface", {"cb": "Boolean", "cb_decl": "fun interface InboxSink : Callback"}, {}, cb_error),
+                ("Boolean callback return, plain interface", {"cb": "Boolean", "cb_decl": "private interface InboxSink : com.sun.jna.Callback"}, {}, cb_error),
+                ("callback that cannot be parsed fails closed", {"cb_decl": "internal class InboxSink : Callback"}, {}, "hop_poll_inbox param #2 callback InboxSink has no parsed signature"),
+                ("a caller read after the declarations", {"arg": "Boolean"}, {"zz/Caller.kt": caller}, arg_error),
+                ("a caller read before the declarations", {"arg": "Boolean"}, {"aa/Caller.kt": caller}, arg_error),
+                ("a caller does not disturb a good surface", {}, {"aa/Caller.kt": caller, "zz/Caller.kt": caller}, None),
             ]
-            for case_idx, (types, want) in enumerate(jna_cases):
+            for case_idx, (label, change, extra_files, want) in enumerate(jna_cases):
                 jna_dir = os.path.join(tmpdir, f"jna_wrapper_{case_idx}")
-                os.makedirs(jna_dir)
-                with open(os.path.join(jna_dir, "Hop.kt"), "w") as f:
-                    f.write(jna_template % types)
-                errs_jna = verify_signatures(jna_manifest, jna_dir)
-                if want is None:
-                    assert not errs_jna, f"Expected the Byte declarations to pass, got: {errs_jna}"
-                else:
-                    assert len(errs_jna) == 1 and want in errs_jna[0], (
-                        f"Expected exactly one error containing {want!r}, got: {errs_jna}"
-                    )
+                os.makedirs(os.path.join(jna_dir, "mm"))
+                with open(os.path.join(jna_dir, "mm", "Hop.kt"), "w") as f:
+                    f.write(jna_template % {**good, **change})
+                for rel, text in extra_files.items():
+                    os.makedirs(os.path.dirname(os.path.join(jna_dir, rel)), exist_ok=True)
+                    with open(os.path.join(jna_dir, rel), "w") as f:
+                        f.write(text)
+                # os.walk order is the directory's own, so read the files in both orders.
+                for reverse in (False, True):
+                    real_walk = os.walk
+
+                    def ordered_walk(top, _walk=real_walk, _reverse=reverse):
+                        for root, dirs, files in _walk(top):
+                            dirs.sort(reverse=_reverse)  # in place: this is what steers the descent
+                            yield root, dirs, sorted(files, reverse=_reverse)
+
+                    os.walk = ordered_walk
+                    try:
+                        errs_jna = verify_signatures(jna_manifest, jna_dir)
+                    finally:
+                        os.walk = real_walk
+                    if want is None:
+                        assert not errs_jna, f"{label}: expected no error, got: {errs_jna}"
+                    else:
+                        assert len(errs_jna) == 1 and want in errs_jna[0], (
+                            f"{label}: expected exactly one error containing {want!r}, got: {errs_jna}"
+                        )
 
     finally:
         globals()["extract_wrapper_bindings"] = orig_extract
