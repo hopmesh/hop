@@ -1,0 +1,126 @@
+# The build half of a registry release: the toolchain pin and the build commands for one package.
+#
+# release.yml runs this at the tag. ci.yml's `release-build` job runs the same file on every pull
+# request that can affect a package, so a pin with no build for the runner image, or a package the
+# registry's own validator rejects, reddens the pull request instead of costing a version. v0.0.4
+# could not ship to PyPI or pub.dev for exactly those two reasons: nothing had run these steps
+# before the tag did.
+#
+# Keep every toolchain pin and every build command for a registry package in this file, never in
+# either workflow, or the rehearsal stops being the release.
+name: "Build a registry package"
+description: "Set up the pinned toolchain and build one registry package into $RUNNER_TEMP/release."
+
+inputs:
+  package:
+    description: "One of npm, pypi, rubygems, hex, pubdev, crates."
+    required: true
+  version:
+    description: "The version the package must declare."
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Create the release directory
+      shell: bash
+      env:
+        PACKAGE: ${{ inputs.package }}
+      run: |
+        set -euo pipefail
+        case "$PACKAGE" in
+          npm|pypi|rubygems|hex|pubdev|crates) ;;
+          *) echo "::error::unknown registry package: $PACKAGE" >&2; exit 1 ;;
+        esac
+        mkdir "$RUNNER_TEMP/release"
+
+    # ---- npm: @hop-mesh/endpoint ----
+    - if: inputs.package == 'npm'
+      uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      with:
+        node-version: 22.23.1
+    - name: Build Node package
+      if: inputs.package == 'npm'
+      shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        test "$(node -p "require('./sdk/node/package.json').version")" = "$VERSION"
+        npm pack ./sdk/node --pack-destination "$RUNNER_TEMP/release"
+
+    # ---- PyPI: hop-endpoint ----
+    # The same pin as the pypi publish job in release.yml, which runs on macOS: 3.12 has no macOS
+    # build in the runner tool cache, and 3.14.0 has none for Ubuntu 26.04.
+    - if: inputs.package == 'pypi'
+      uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      with:
+        python-version: '3.14.11'
+    - name: Build Python distributions
+      if: inputs.package == 'pypi'
+      shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        test "$(python3 -c 'import tomllib; print(tomllib.load(open("sdk/python/pyproject.toml", "rb"))["project"]["version"])')" = "$VERSION"
+        python3 -m pip install --require-hashes --only-binary=:all: -r tools/release/python-build-requirements.txt
+        python3 -m build --no-isolation --outdir "$RUNNER_TEMP/release" sdk/python
+
+    # ---- RubyGems: hop-endpoint ----
+    - if: inputs.package == 'rubygems'
+      uses: ruby/setup-ruby@95ef2b042f9d7a56d8268cba8559e2842e2ad01b # v1.321.0
+      with:
+        ruby-version: '3.3.12'
+    - name: Build Ruby gem
+      if: inputs.package == 'rubygems'
+      shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        test "$(cd sdk/ruby && ruby -e 'puts Gem::Specification.load("hop-endpoint.gemspec").version')" = "$VERSION"
+        (cd sdk/ruby && gem build hop-endpoint.gemspec --output "$RUNNER_TEMP/release/hop-endpoint-$VERSION.gem")
+
+    # ---- Hex: hop_endpoint ----
+    - if: inputs.package == 'hex'
+      uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
+      with:
+        otp-version: '27.3.4.3'
+        elixir-version: '1.18.4'
+        rebar3-version: '3.27.0'
+    - name: Build Hex archive
+      if: inputs.package == 'hex'
+      shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        test "$(sed -n 's/.*version: *"\([^"]*\)".*/\1/p' sdk/elixir/mix.exs | head -1)" = "$VERSION"
+        mix local.hex 2.2.1 --force
+        bash sdk/elixir/build-hex-package.sh --output "$RUNNER_TEMP/release/hop_endpoint-$VERSION.tar"
+
+    # ---- pub.dev: hop_endpoint ----
+    # `dart pub publish --dry-run` exits 65 on a warning as well as on an error, so a licence file pub
+    # does not recognise, or a changelog that does not name this version, stops the build here.
+    - if: inputs.package == 'pubdev'
+      uses: ./.github/actions/install-dart
+    - name: Build Dart package archive
+      if: inputs.package == 'pubdev'
+      shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        test "$(sed -n 's/^version: *//p' sdk/flutter/pubspec.yaml)" = "$VERSION"
+        (cd sdk/flutter && dart pub get && dart pub publish --dry-run)
+        tar --exclude='./.dart_tool' --exclude='./pubspec.lock' --sort=name --owner=0 --group=0 --numeric-owner --mtime='2020-01-01 00:00:00' -czf "$RUNNER_TEMP/release/hop_endpoint-$VERSION.tar.gz" -C sdk/flutter .
+
+    # ---- crates.io: hop-mesh-core and the two stores ----
+    - name: Build crate archives
+      if: inputs.package == 'crates'
+      shell: bash
+      run: |
+        set -euo pipefail
+        python3 tools/crates-publish.py dry-run --output-dir "$RUNNER_TEMP/crates"
+        cp "$RUNNER_TEMP/crates/"*.crate "$RUNNER_TEMP/crates/"*.metadata.json "$RUNNER_TEMP/release/"

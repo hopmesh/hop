@@ -95,5 +95,102 @@ for original, broken in (
         pass
     else:
         raise AssertionError(f"workflow check failed to reject {original}")
+# The build half is one shared action, and CI rehearses it. Each registry's build job in release.yml
+# and its `release-build-*` job in ci.yml run .github/actions/release-build, so a toolchain pin with
+# no build for the runner, or a build command that fails, reddens a pull request before a tag runs it
+# for the first time. v0.0.4 could not ship to PyPI or pub.dev for want of this.
+BUILT = ("npm", "pypi", "rubygems", "hex", "pubdev", "crates")
+OWN_RECIPE = re.compile(
+    r"uses: (?:actions/setup-(?:node|python|go)|ruby/setup-ruby|erlef/setup-beam)@|"
+    r"npm pack|python3? -m build|gem build|build-hex-package\.sh|dart pub|crates-publish\.py|dartsdk-")
+ci_text = (root / ".github/workflows/ci.yml").read_text()
+action_text = (root / ".github/actions/release-build/action.yml").read_text()
+rehearsal_text = (root / ".github/actions/release-rehearsal/action.yml").read_text()
+
+def runner(job):
+    match = re.search(r"(?m)^    runs-on: (.+)$", job)
+    assert match, "job has no runner"
+    return match.group(1).strip()
+
+def check_rehearsal(release, ci, action, rehearsal):
+    release_jobs, ci_jobs = dict(authority.jobs(release)), dict(authority.jobs(ci))
+    gate = re.search(r"(?m)^    needs:\n((?:      - \S+\n)+)", ci_jobs["gate"])
+    assert gate, "the CI gate lists no dependencies"
+    runners = set()
+    for registry in BUILT:
+        job = release_jobs[f"build-{registry}"]
+        step = ("      - uses: ./.github/actions/release-build\n        with:\n"
+                f"          package: {registry}\n"
+                "          version: ${{ needs.authorize-ci.outputs.version }}\n")
+        assert step in job, f"build-{registry} does not run the shared build action for its own package"
+        assert not OWN_RECIPE.search(job), f"build-{registry} carries its own toolchain pin or build command"
+        assert f"      if: inputs.package == '{registry}'\n" in action, f"the build action has no steps for {registry}"
+        runners.add(runner(job))
+        # The same package is rehearsed in CI: same runner, the wrapper action, no way to fail open.
+        practice = ci_jobs.get(f"release-build-{registry}")
+        assert practice, f"CI has no rehearsal job for {registry}"
+        assert runner(practice) == runner(job), f"the {registry} rehearsal does not use the release build runner"
+        assert (f"      - uses: ./.github/actions/release-rehearsal\n        with:\n          package: {registry}\n"
+                in practice), f"the {registry} rehearsal does not run the rehearsal action for its own package"
+        assert not re.search(r"(?m)^        (?:if|continue-on-error):", practice), \
+            f"the {registry} rehearsal has a step that can skip or fail open"
+        assert re.search(r"(?m)^    if: needs\.changes\.outputs\.full == 'true'(?: \|\| needs\.changes\.outputs\.sdk_\w+ == 'true')?$",
+                         practice), f"the {registry} rehearsal does not run on every repository-wide change"
+        assert f"      - release-build-{registry}\n" in gate.group(1), f"the CI gate does not wait for the {registry} rehearsal"
+    assert len(runners) == 1, f"release build jobs use different runners: {runners}"
+    extra = sorted(name for name in ci_jobs if name.startswith("release-build-") and name[len("release-build-"):] not in BUILT)
+    assert not extra, f"CI rehearses packages the release does not build: {extra}"
+    assert ("    - uses: ./.github/actions/release-build\n      with:\n        package: ${{ inputs.package }}\n"
+            "        version: ${{ steps.version.outputs.version }}\n") in rehearsal, "the rehearsal action does not run the shared build action"
+    assert 'run: python3 tools/release-artifact.py create --directory "$RUNNER_TEMP/release"' in rehearsal, \
+        "the rehearsal action skips the manifest step"
+    assert not re.search(r"(?m)^      (?:if|continue-on-error):", rehearsal), "the rehearsal action has a step that can skip or fail open"
+    # One Python builds and publishes the distributions, and one Dart pin serves every job.
+    pins = [re.findall(r"python-version: '([^']+)'", text) for text in (action, release_jobs["pypi"])]
+    assert len(pins[0]) == 1 and pins[0] == pins[1], f"PyPI build and publish use different Python versions: {pins}"
+    assert "dartsdk-" not in release and "dartsdk-" not in ci, "a Dart pin lives outside .github/actions/install-dart"
+
+check_rehearsal(text, ci_text, action_text, rehearsal_text)
+for name, original, broken in (
+    ("release", "          package: pypi\n", "          package: npm\n"),
+    ("release", "      - uses: ./.github/actions/release-build\n        with:\n          package: hex\n",
+     "      - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124\n"
+     "      - uses: ./.github/actions/release-build\n        with:\n          package: hex\n"),
+    ("release", "      - uses: ./.github/actions/release-build\n        with:\n          package: pubdev\n",
+     "      - run: cd sdk/flutter && dart pub publish --dry-run\n"
+     "      - uses: ./.github/actions/release-build\n        with:\n          package: pubdev\n"),
+    ("release", "          python-version: '3.14.11'\n", "          python-version: '3.14.0'\n"),
+    ("release", "      - uses: ./.github/actions/install-dart\n",
+     "      - run: curl https://storage.googleapis.com/dart-archive/dartsdk-linux-x64-release.zip\n"),
+    ("ci", "  release-build-pubdev:\n", "  release-practice-pubdev:\n"),
+    ("ci", "  release-build-crates:\n", "  release-build-maven:\n"),
+    ("ci", "    name: Release build rehearsal (Hex)\n    runs-on: ubuntu-latest\n",
+     "    name: Release build rehearsal (Hex)\n    runs-on: ubuntu-24.04\n"),
+    ("ci", "      - uses: ./.github/actions/release-rehearsal\n        with:\n          package: rubygems\n",
+     "      - uses: ./.github/actions/release-rehearsal\n        with:\n          package: npm\n"),
+    ("ci", "      - uses: ./.github/actions/release-rehearsal\n        with:\n          package: pypi\n",
+     "      - uses: ./.github/actions/release-rehearsal\n        continue-on-error: true\n        with:\n          package: pypi\n"),
+    ("ci", "      - uses: ./.github/actions/release-rehearsal\n        with:\n          package: npm\n",
+     "      - uses: ./.github/actions/release-rehearsal\n        if: github.event_name == 'push'\n        with:\n          package: npm\n"),
+    ("ci", "    if: needs.changes.outputs.full == 'true' || needs.changes.outputs.sdk_flutter == 'true'\n    permissions:\n      contents: read\n    steps:\n      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n        with:\n          persist-credentials: false\n      - uses: ./.github/actions/release-rehearsal",
+     "    if: needs.changes.outputs.sdk_flutter == 'true'\n    permissions:\n      contents: read\n    steps:\n      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n        with:\n          persist-credentials: false\n      - uses: ./.github/actions/release-rehearsal"),
+    ("ci", "      - release-build-hex\n", ""),
+    ("action", "      if: inputs.package == 'rubygems'\n", "      if: inputs.package == 'gems'\n"),
+    ("action", "        python-version: '3.14.11'\n", "        python-version: '3.14.12'\n"),
+    ("rehearsal", "    - uses: ./.github/actions/release-build\n", "    - uses: ./.github/actions/other-build\n"),
+    ("rehearsal", "    - name: Record the release manifest as the tag run does\n      shell: bash\n",
+     "    - name: Record the release manifest as the tag run does\n      continue-on-error: true\n      shell: bash\n"),
+    ("rehearsal", "      run: python3 tools/release-artifact.py create", "      run: true # python3 tools/release-artifact.py create"),
+):
+    texts = {"release": text, "ci": ci_text, "action": action_text, "rehearsal": rehearsal_text}
+    changed = texts[name].replace(original, broken)
+    assert changed != texts[name], f"mutation did not apply: {original!r}"
+    texts[name] = changed
+    try:
+        check_rehearsal(texts["release"], texts["ci"], texts["action"], texts["rehearsal"])
+    except AssertionError:
+        pass
+    else:
+        raise AssertionError(f"rehearsal check failed to reject {original!r} -> {broken!r}")
 print("registry workflow authority tests passed")
 PY

@@ -1,0 +1,24 @@
+# The one pinned Dart SDK for this repository. CI's Flutter job and the release workflow's build,
+# publish and verify jobs all install it from here, so the pin cannot differ between the place a
+# package is tested and the place it is published. Linux x64 only: every caller runs there.
+name: "Install pinned Dart SDK"
+description: "Download the pinned Dart SDK, check its sha256, and put it on PATH."
+
+runs:
+  using: composite
+  steps:
+    - name: Install Dart SDK (pinned by sha256)
+      shell: bash
+      env:
+        DART_VERSION: '3.5.4'
+        DART_SHA256: '8d0c5e34f2a9d6b9f5ebf05252ae1703893f6087d547c631b390aef2d0cd6967'
+      run: |
+        set -euo pipefail
+        archive="$RUNNER_TEMP/dartsdk.zip"
+        curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location \
+          --retry 3 --retry-all-errors --retry-delay 2 \
+          "https://storage.googleapis.com/dart-archive/channels/stable/release/${DART_VERSION}/sdk/dartsdk-linux-x64-release.zip" \
+          --output "$archive"
+        printf '%s  %s\n' "$DART_SHA256" "$archive" | sha256sum -c -
+        unzip -q "$archive" -d "$RUNNER_TEMP/dart"
+        echo "$RUNNER_TEMP/dart/dart-sdk/bin" >> "$GITHUB_PATH"

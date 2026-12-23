@@ -10,10 +10,10 @@ permissions:
   actions: read
   checks: read
 
-env:
-  DART_VERSION: '3.5.4'
-  DART_SHA256: '8d0c5e34f2a9d6b9f5ebf05252ae1703893f6087d547c631b390aef2d0cd6967'
-
+# The build-* jobs below (all but React Native, which needs the signed native bundle) run
+# .github/actions/release-build. ci.yml's `release-build` job runs that same action on pull requests,
+# so the build commands and toolchain pins have always run before a tag runs them. Do not move a pin
+# or a build command back into this file.
 jobs:
   authorize-ci:
     runs-on: ubuntu-latest
@@ -50,19 +50,14 @@ jobs:
         with:
           ref: ${{ needs.authorize-ci.outputs.source_sha }}
           persist-credentials: false
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: ./.github/actions/release-build
         with:
-          node-version: 22.23.1
-      - name: Build Node package
+          package: npm
+          version: ${{ needs.authorize-ci.outputs.version }}
+      - name: Record the immutable Node package manifest
         env:
-          VERSION: ${{ needs.authorize-ci.outputs.version }}
           SOURCE_SHA: ${{ needs.authorize-ci.outputs.source_sha }}
-        run: |
-          set -euo pipefail
-          test "$(node -p "require('./sdk/node/package.json').version")" = "$VERSION"
-          mkdir "$RUNNER_TEMP/release"
-          npm pack ./sdk/node --pack-destination "$RUNNER_TEMP/release"
-          python3 tools/release-artifact.py create --directory "$RUNNER_TEMP/release" --canonical-source-sha "$SOURCE_SHA"
+        run: python3 tools/release-artifact.py create --directory "$RUNNER_TEMP/release" --canonical-source-sha "$SOURCE_SHA"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: registry-npm-${{ github.run_id }}
@@ -118,20 +113,14 @@ jobs:
         with:
           ref: ${{ needs.authorize-ci.outputs.source_sha }}
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: ./.github/actions/release-build
         with:
-          python-version: '3.14.0'
-      - name: Build Python distributions
+          package: pypi
+          version: ${{ needs.authorize-ci.outputs.version }}
+      - name: Record the immutable Python distributions manifest
         env:
-          VERSION: ${{ needs.authorize-ci.outputs.version }}
           SOURCE_SHA: ${{ needs.authorize-ci.outputs.source_sha }}
-        run: |
-          set -euo pipefail
-          test "$(python3 -c 'import tomllib; print(tomllib.load(open("sdk/python/pyproject.toml", "rb"))["project"]["version"])')" = "$VERSION"
-          python3 -m pip install --require-hashes --only-binary=:all: -r tools/release/python-build-requirements.txt
-          mkdir "$RUNNER_TEMP/release"
-          python3 -m build --no-isolation --outdir "$RUNNER_TEMP/release" sdk/python
-          python3 tools/release-artifact.py create --directory "$RUNNER_TEMP/release" --canonical-source-sha "$SOURCE_SHA"
+        run: python3 tools/release-artifact.py create --directory "$RUNNER_TEMP/release" --canonical-source-sha "$SOURCE_SHA"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: registry-pypi-${{ github.run_id }}
@@ -148,19 +137,14 @@ jobs:
         with:
           ref: ${{ needs.authorize-ci.outputs.source_sha }}
           persist-credentials: false
-      - uses: ruby/setup-ruby@95ef2b042f9d7a56d8268cba8559e2842e2ad01b # v1.321.0
+      - uses: ./.github/actions/release-build
         with:
-          ruby-version: '3.3.12'
-      - name: Build Ruby gem
+          package: rubygems
+          version: ${{ needs.authorize-ci.outputs.version }}
+      - name: Record the immutable Ruby gem manifest
         env:
-          VERSION: ${{ needs.authorize-ci.outputs.version }}
           SOURCE_SHA: ${{ needs.authorize-ci.outputs.source_sha }}
-        run: |
-          set -euo pipefail
-          test "$(cd sdk/ruby && ruby -e 'puts Gem::Specification.load("hop-endpoint.gemspec").version')" = "$VERSION"
-          mkdir "$RUNNER_TEMP/release"
-          (cd sdk/ruby && gem build hop-endpoint.gemspec --output "$RUNNER_TEMP/release/hop-endpoint-$VERSION.gem")
-          python3 tools/release-artifact.py create --directory "$RUNNER_TEMP/release" --canonical-source-sha "$SOURCE_SHA"
+        run: python3 tools/release-artifact.py create --directory "$RUNNER_TEMP/release" --canonical-source-sha "$SOURCE_SHA"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: registry-rubygems-${{ github.run_id }}
@@ -177,22 +161,14 @@ jobs:
         with:
           ref: ${{ needs.authorize-ci.outputs.source_sha }}
           persist-credentials: false
-      - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
+      - uses: ./.github/actions/release-build
         with:
-          otp-version: '27.3.4.3'
-          elixir-version: '1.18.4'
-          rebar3-version: '3.27.0'
-      - name: Build Hex archive
+          package: hex
+          version: ${{ needs.authorize-ci.outputs.version }}
+      - name: Record the immutable Hex archive manifest
         env:
-          VERSION: ${{ needs.authorize-ci.outputs.version }}
           SOURCE_SHA: ${{ needs.authorize-ci.outputs.source_sha }}
-        run: |
-          set -euo pipefail
-          test "$(sed -n 's/.*version: *"\([^"]*\)".*/\1/p' sdk/elixir/mix.exs | head -1)" = "$VERSION"
-          mix local.hex 2.2.1 --force
-          mkdir "$RUNNER_TEMP/release"
-          bash sdk/elixir/build-hex-package.sh --output "$RUNNER_TEMP/release/hop_endpoint-$VERSION.tar"
-          python3 tools/release-artifact.py create --directory "$RUNNER_TEMP/release" --canonical-source-sha "$SOURCE_SHA"
+        run: python3 tools/release-artifact.py create --directory "$RUNNER_TEMP/release" --canonical-source-sha "$SOURCE_SHA"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: registry-hex-${{ github.run_id }}
@@ -209,25 +185,14 @@ jobs:
         with:
           ref: ${{ needs.authorize-ci.outputs.source_sha }}
           persist-credentials: false
-      - name: Install pinned Dart SDK
-        run: |
-          set -euo pipefail
-          archive="$RUNNER_TEMP/dartsdk.zip"
-          curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location "https://storage.googleapis.com/dart-archive/channels/stable/release/${DART_VERSION}/sdk/dartsdk-linux-x64-release.zip" --output "$archive"
-          printf '%s  %s\n' "$DART_SHA256" "$archive" | sha256sum -c -
-          unzip -q "$archive" -d "$RUNNER_TEMP/dart"
-          echo "$RUNNER_TEMP/dart/dart-sdk/bin" >> "$GITHUB_PATH"
-      - name: Build Dart package archive
+      - uses: ./.github/actions/release-build
+        with:
+          package: pubdev
+          version: ${{ needs.authorize-ci.outputs.version }}
+      - name: Record the immutable Dart package manifest
         env:
-          VERSION: ${{ needs.authorize-ci.outputs.version }}
           SOURCE_SHA: ${{ needs.authorize-ci.outputs.source_sha }}
-        run: |
-          set -euo pipefail
-          test "$(sed -n 's/^version: *//p' sdk/flutter/pubspec.yaml)" = "$VERSION"
-          (cd sdk/flutter && dart pub get && dart pub publish --dry-run)
-          mkdir "$RUNNER_TEMP/release"
-          tar --exclude='./.dart_tool' --exclude='./pubspec.lock' --sort=name --owner=0 --group=0 --numeric-owner --mtime='2020-01-01 00:00:00' -czf "$RUNNER_TEMP/release/hop_endpoint-$VERSION.tar.gz" -C sdk/flutter .
-          python3 tools/release-artifact.py create --directory "$RUNNER_TEMP/release" --canonical-source-sha "$SOURCE_SHA"
+        run: python3 tools/release-artifact.py create --directory "$RUNNER_TEMP/release" --canonical-source-sha "$SOURCE_SHA"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: registry-pubdev-${{ github.run_id }}
@@ -244,15 +209,14 @@ jobs:
         with:
           ref: ${{ needs.authorize-ci.outputs.source_sha }}
           persist-credentials: false
-      - name: Build crate archives
+      - uses: ./.github/actions/release-build
+        with:
+          package: crates
+          version: ${{ needs.authorize-ci.outputs.version }}
+      - name: Record the immutable crate archives manifest
         env:
           SOURCE_SHA: ${{ needs.authorize-ci.outputs.source_sha }}
-        run: |
-          set -euo pipefail
-          python3 tools/crates-publish.py dry-run --output-dir "$RUNNER_TEMP/crates"
-          mkdir "$RUNNER_TEMP/release"
-          cp "$RUNNER_TEMP/crates/"*.crate "$RUNNER_TEMP/crates/"*.metadata.json "$RUNNER_TEMP/release/"
-          python3 tools/release-artifact.py create --directory "$RUNNER_TEMP/release" --canonical-source-sha "$SOURCE_SHA"
+        run: python3 tools/release-artifact.py create --directory "$RUNNER_TEMP/release" --canonical-source-sha "$SOURCE_SHA"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: registry-crates-${{ github.run_id }}
@@ -353,9 +317,11 @@ jobs:
         with:
           name: registry-pypi-${{ github.run_id }}
           path: ${{ runner.temp }}/release
+      # The same pin as the pypi build in .github/actions/release-build. This job runs on macOS, where
+      # the runner tool cache has no 3.12 build.
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
-          python-version: '3.14.0'
+          python-version: '3.14.11'
       - name: Verify immutable Python distributions
         env:
           SOURCE_SHA: ${{ needs.authorize-ci.outputs.source_sha }}
@@ -460,14 +426,7 @@ jobs:
         run: |
           attempt="$(python3 -c 'import json,os; n=json.load(open(os.environ["RUNNER_TEMP"]+"/release/release-manifest.json"))["run_attempt"]; assert 0<n<=int(os.environ["GITHUB_RUN_ATTEMPT"]); print(n)')"
           python3 tools/release-artifact.py verify --directory "$RUNNER_TEMP/release" --canonical-source-sha "$SOURCE_SHA" --run-attempt "$attempt"
-      - name: Install pinned Dart SDK
-        run: |
-          set -euo pipefail
-          archive="$RUNNER_TEMP/dartsdk.zip"
-          curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location "https://storage.googleapis.com/dart-archive/channels/stable/release/${DART_VERSION}/sdk/dartsdk-linux-x64-release.zip" --output "$archive"
-          printf '%s  %s\n' "$DART_SHA256" "$archive" | sha256sum -c -
-          unzip -q "$archive" -d "$RUNNER_TEMP/dart"
-          echo "$RUNNER_TEMP/dart/dart-sdk/bin" >> "$GITHUB_PATH"
+      - uses: ./.github/actions/install-dart
       - name: Publish Dart package if absent
         env:
           VERSION: ${{ needs.authorize-ci.outputs.version }}
@@ -545,15 +504,9 @@ jobs:
         uses: crystal-lang/install-crystal@d8ef131ecec0352ce0e39b81b0a6d95def58fe2f # v1.9.2
         with:
           crystal: 1.17.1
-      - name: Install pinned Dart and Rust toolchains
-        run: |
-          set -euo pipefail
-          archive="$RUNNER_TEMP/dartsdk.zip"
-          curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location "https://storage.googleapis.com/dart-archive/channels/stable/release/${DART_VERSION}/sdk/dartsdk-linux-x64-release.zip" --output "$archive"
-          printf '%s  %s\n' "$DART_SHA256" "$archive" | sha256sum -c -
-          unzip -q "$archive" -d "$RUNNER_TEMP/dart"
-          echo "$RUNNER_TEMP/dart/dart-sdk/bin" >> "$GITHUB_PATH"
-          rustup toolchain install 1.97.0 --profile minimal
+      - uses: ./.github/actions/install-dart
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install 1.97.0 --profile minimal
       - name: Verify the public release files and their provenance
         env:
           GH_TOKEN: ${{ github.token }}

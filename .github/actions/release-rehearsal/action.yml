@@ -1,0 +1,28 @@
+# What a release build rehearsal is, for one registry package: the release workflow's own build
+# action at the version this tree declares, then the manifest step the tag run performs on the files
+# it built. ci.yml runs it once per package (the `release-build-*` jobs). Nothing here publishes.
+name: "Rehearse a registry package build"
+description: "Run the release build action and manifest step for one package at the workspace version."
+
+inputs:
+  package:
+    description: "One of npm, pypi, rubygems, hex, pubdev, crates."
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Read the workspace version
+      id: version
+      shell: bash
+      run: |
+        set -euo pipefail
+        version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+        echo "version=$version" >> "$GITHUB_OUTPUT"
+    - uses: ./.github/actions/release-build
+      with:
+        package: ${{ inputs.package }}
+        version: ${{ steps.version.outputs.version }}
+    - name: Record the release manifest as the tag run does
+      shell: bash
+      run: python3 tools/release-artifact.py create --directory "$RUNNER_TEMP/release" --canonical-source-sha "$GITHUB_SHA"

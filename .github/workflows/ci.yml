@@ -1907,19 +1907,9 @@ jobs:
           scope: flutter-sdk
       # Install the Dart SDK by download + checksum (same self-contained pattern as
       # the XcodeGen step), so the job pins the toolchain by hash rather than an
-      # unpinnable third-party action tag.
-      - name: Install Dart SDK (pinned by sha256)
-        run: |
-          ver=3.5.4
-          archive="$RUNNER_TEMP/dartsdk.zip"
-          curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location \
-            --retry 3 --retry-all-errors --retry-delay 2 \
-            "https://storage.googleapis.com/dart-archive/channels/stable/release/${ver}/sdk/dartsdk-linux-x64-release.zip" \
-            --output "$archive"
-          printf '%s  %s\n' 8d0c5e34f2a9d6b9f5ebf05252ae1703893f6087d547c631b390aef2d0cd6967 "$archive" \
-            | sha256sum -c -
-          unzip -q "$archive" -d "$RUNNER_TEMP/dart"
-          echo "$RUNNER_TEMP/dart/dart-sdk/bin" >> "$GITHUB_PATH"
+      # unpinnable third-party action tag. The pin lives in the action, which the release
+      # workflow uses too, so the SDK tested here is the SDK that publishes.
+      - uses: ./.github/actions/install-dart
       - name: Install Rust toolchain
         run: |
           for attempt in 1 2 3; do
@@ -1957,6 +1947,108 @@ jobs:
           dart format --output=none --set-exit-if-changed .
           dart test
 
+
+  # ---- release package builds, rehearsed --------------------------------------------------------------
+  # release.yml builds each registry package at the tag, where a failure costs a version. v0.0.4 could
+  # not ship to PyPI or pub.dev: the Python pin had no build for the runner image, and
+  # `dart pub publish --dry-run` reported two warnings, and neither step had ever run before the tag ran
+  # it. These jobs run the release workflow's own build action (.github/actions/release-build) and its
+  # manifest step on every change that can affect a package, so the same failure reddens a pull request.
+  #
+  # One job per package, each skipped when its package cannot be affected. The commands run in plain
+  # bash, not through stoop: the action is the release's own recipe, shared byte for byte, and the tag
+  # run must always build for real. The jobs carry literal names because tools/required-checks.json
+  # authenticates every CI job by name, which a matrix cannot give.
+  release-build-npm:
+    name: Release build rehearsal (npm)
+    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.full == 'true' || needs.changes.outputs.sdk_node == 'true'
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/release-rehearsal
+        with:
+          package: npm
+
+  release-build-pypi:
+    name: Release build rehearsal (PyPI)
+    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.full == 'true' || needs.changes.outputs.sdk_python == 'true'
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/release-rehearsal
+        with:
+          package: pypi
+
+  release-build-rubygems:
+    name: Release build rehearsal (RubyGems)
+    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.full == 'true' || needs.changes.outputs.sdk_ruby == 'true'
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/release-rehearsal
+        with:
+          package: rubygems
+
+  release-build-hex:
+    name: Release build rehearsal (Hex)
+    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.full == 'true' || needs.changes.outputs.sdk_elixir == 'true'
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/release-rehearsal
+        with:
+          package: hex
+
+  release-build-pubdev:
+    name: Release build rehearsal (pub.dev)
+    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.full == 'true' || needs.changes.outputs.sdk_flutter == 'true'
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/release-rehearsal
+        with:
+          package: pubdev
+
+  # The three crates live under core/, which sets `full`.
+  release-build-crates:
+    name: Release build rehearsal (crates.io)
+    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.full == 'true'
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/release-rehearsal
+        with:
+          package: crates
 
   lowest-supported-bounds:
     name: Lowest supported dependency bounds (Python + Go)
@@ -2205,6 +2297,12 @@ jobs:
       - elixir-sdk
       - flutter-sdk
       - lowest-supported-bounds
+      - release-build-npm
+      - release-build-pypi
+      - release-build-rubygems
+      - release-build-hex
+      - release-build-pubdev
+      - release-build-crates
       - react-native-sdk
       - infrastructure
       - changes
