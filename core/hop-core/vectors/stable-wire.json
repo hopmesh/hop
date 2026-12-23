@@ -1,8 +1,8 @@
 {
-  "release": "v0.0.4",
+  "release": "v0.0.5",
   "bundle_version": 16,
   "advert_version": 3,
-  "corpus_source": "3f9f47ca43efef829f627fc7df9e713e5080a80b",
+  "corpus_source": "1b8e51f81bd4f4366518e29f85277a40c9e258bf",
   "corpus_provenance": "The committed corpus at the release tag, which that source regenerates and compares byte for byte in committed_corpus_matches_deterministic_source. Not bytes captured from the released binary.",
   "next_release": "After the next release is public, replace this entry with the corpus at its tag and move core/hop/examples/interop-previous.json in the same pull request (docs/release-engineering.md).",
   "bundles": [
