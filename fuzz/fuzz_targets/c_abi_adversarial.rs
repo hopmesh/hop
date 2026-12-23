@@ -59,7 +59,8 @@ fuzz_target!(|input: &[u8]| {
             content_type.as_ptr() as *const c_char,
             bytes.as_ptr(),
             bytes.len(),
-            false,
+            // Any byte may arrive where C says `bool`: a foreign caller is not held to 0 or 1.
+            CBool::from_byte(bytes.last().copied().unwrap_or(0)),
             std::ptr::null_mut(),
         );
         hop_node_free(node);

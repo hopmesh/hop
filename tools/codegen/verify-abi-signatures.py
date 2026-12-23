@@ -610,6 +610,30 @@ def extract_go_cgo_bindings(source: str) -> dict:
     return bindings
 
 
+# JNA does not marshal a JVM Boolean as a C bool. An argument leaves as a 32-bit int whose true
+# value is -1, so the callee's one-byte bool is 0xFF, a value C itself never produces: libhop stored
+# that byte in a bundle's request_ack flag, the stored bundle could not be decoded again, and the
+# send was silently never offered to a peer. A return or a callback argument is read back at full
+# width, past the one byte C wrote. The only correct declaration for a C bool on a JNA surface is
+# Byte, so a Boolean anywhere on one is an error whatever the C side says.
+JNA_BOOLEAN_RULE = (
+    "JNA marshals a Kotlin Boolean as a 32-bit int whose true is -1, so a C bool argument arrives "
+    "as 0xFF and a C bool read back is taken at full width; declare Byte"
+)
+
+
+def kotlin_jna_boolean_slots(raw_params: list, ret_str) -> list:
+    """Name every slot of one Kotlin JNA signature that is typed Boolean."""
+    slots = []
+    for idx, param in enumerate(raw_params):
+        name, _, type_str = param.partition(":")
+        if type_str.split("=")[0].strip().rstrip("?") == "Boolean":
+            slots.append(f"param #{idx+1} ({name.strip()})")
+    if (ret_str or "").strip().rstrip("?") == "Boolean":
+        slots.append("the return value")
+    return slots
+
+
 def extract_kotlin_jna_bindings(source: str) -> dict:
     """Kotlin JNA: fun hop_name(params): RetType or general hop_name calls"""
     bindings = {}
@@ -638,6 +662,7 @@ def extract_kotlin_jna_bindings(source: str) -> dict:
             "param_types": param_types,
             "return": ret_type["shape"],
             "return_type": ret_type,
+            "jna_boolean": kotlin_jna_boolean_slots(raw_params, ret_str),
             "raw": f"fun {fn_name}({params_str}) : {ret_str or 'Unit'}",
         }
 
@@ -870,6 +895,7 @@ def extract_wrapper_callbacks(surface_dir: str) -> dict:
                         "return_type": ret,
                         "parameter_count": len(raw_params),
                         "parameters": [parse_type_descriptor(param.split(":")[-1].strip()) for param in raw_params],
+                        "jna_boolean": kotlin_jna_boolean_slots(raw_params, ret_str),
                     }
     return cbs
 
@@ -1112,6 +1138,10 @@ def verify_signatures(manifest: dict, surface_dir: str, required_symbol: str = N
         expected = manifest_funcs[sym]
         actual = bindings[sym]
 
+        # A C bool on a JNA surface must be Byte (see JNA_BOOLEAN_RULE)
+        for slot in actual.get("jna_boolean") or []:
+            errors.append(f"{sym} declares a Kotlin Boolean for {slot} in {surface_dir}: {JNA_BOOLEAN_RULE}")
+
         # Check parameter count if DSL declares arity
         if actual["param_count"] >= 0:
             exp_count = expected["parameter_count"]
@@ -1183,6 +1213,10 @@ def verify_signatures(manifest: dict, surface_dir: str, required_symbol: str = N
                             if cb_info:
                                 act_cb_ret = cb_info.get("return_type")
                                 act_cb_params = cb_info.get("parameters")
+                                for slot in cb_info.get("jna_boolean") or []:
+                                    errors.append(
+                                        f"{sym} param #{idx+1} callback {cb_name} declares a Kotlin Boolean for {slot} in {surface_dir}: {JNA_BOOLEAN_RULE}"
+                                    )
 
                         if act_cb_ret:
                             exp_ret_norm = "bool" if exp_cb_ret == "bool" else "void"
@@ -1487,10 +1521,47 @@ const raw = {
                 f"Expected fail-closed missing symbol error, got: {errs_fail}"
             )
 
+            # 8. Reject a Kotlin Boolean on a JNA surface: argument, return value, callback
+            jna_manifest = {
+                "functions": {
+                    name: manifest["functions"][name]
+                    for name in ("hop_relay_add", "hop_relay_report", "hop_poll_inbox")
+                },
+                "callbacks": manifest["callbacks"],
+            }
+            jna_template = """
+internal interface CHop : Library {
+    fun hop_relay_add(node: Pointer?, url: String, configured: %(arg)s): %(ret)s
+    fun hop_relay_report(node: Pointer?, url: String, ok: Byte)
+    fun hop_poll_inbox(node: Pointer?, sink: InboxSink, ctx: Pointer?)
+}
+internal fun interface InboxSink : Callback {
+    fun invoke(ctx: Pointer?, inboxId: Pointer?, from: Pointer?, contentType: String?, body: Pointer?, bodyLen: NativeLong, hops: Byte, createdAt: Long): %(cb)s
+}
+"""
+            jna_cases = [
+                ({"arg": "Byte", "ret": "Byte", "cb": "Byte"}, None),
+                ({"arg": "Boolean", "ret": "Byte", "cb": "Byte"}, "hop_relay_add declares a Kotlin Boolean for param #3 (configured)"),
+                ({"arg": "Byte", "ret": "Boolean", "cb": "Byte"}, "hop_relay_add declares a Kotlin Boolean for the return value"),
+                ({"arg": "Byte", "ret": "Byte", "cb": "Boolean"}, "hop_poll_inbox param #2 callback InboxSink declares a Kotlin Boolean for the return value"),
+            ]
+            for case_idx, (types, want) in enumerate(jna_cases):
+                jna_dir = os.path.join(tmpdir, f"jna_wrapper_{case_idx}")
+                os.makedirs(jna_dir)
+                with open(os.path.join(jna_dir, "Hop.kt"), "w") as f:
+                    f.write(jna_template % types)
+                errs_jna = verify_signatures(jna_manifest, jna_dir)
+                if want is None:
+                    assert not errs_jna, f"Expected the Byte declarations to pass, got: {errs_jna}"
+                else:
+                    assert len(errs_jna) == 1 and want in errs_jna[0], (
+                        f"Expected exactly one error containing {want!r}, got: {errs_jna}"
+                    )
+
     finally:
         globals()["extract_wrapper_bindings"] = orig_extract
 
-    print("verify-abi-signatures self-test: OK (unsigned rekey, void sink, wrong-width int, callback arity, callback shape, multi-line parsing, fail-closed missing declaration)")
+    print("verify-abi-signatures self-test: OK (unsigned rekey, void sink, wrong-width int, callback arity, callback shape, multi-line parsing, fail-closed missing declaration, Kotlin JNA Boolean)")
     return 0
 
 
