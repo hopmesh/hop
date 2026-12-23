@@ -554,7 +554,7 @@ dependencies = [
 
 [[package]]
 name = "hop-mesh-store-sqlite"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "hop-mesh-core",
  "rusqlite",
