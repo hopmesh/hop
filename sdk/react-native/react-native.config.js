@@ -4,9 +4,10 @@
 module.exports = {
   dependency: {
     platforms: {
-      ios: {
-        podspecPath: __dirname + "/HopMesh.podspec",
-      },
+      // Nothing to declare for iOS. The CLI finds HopMesh.podspec at the package root by itself, and
+      // its schema allows only `scriptPhases` and `configurations` here. A `podspecPath` key made
+      // every CLI command in a consuming app print "contains invalid configuration".
+      ios: {},
       android: {
         sourceDir: "./android",
         packageImportPath: "import sh.hopme.reactnative.HopMeshPackage;",
