@@ -356,6 +356,16 @@ expect_message(
     lambda r: replace(r, "infra/console.tf", '    volumes {\n      name = "cloudsql"\n', '    annotations = {\n      "run.googleapis.com/cloudsql-instances" = var.console_db_connection_name\n    }\n    volumes {\n      name = "cloudsql"\n'),
     "sets a run.googleapis.com annotation",
 )
+expect_message(
+    "Cloud Run v2 annotation on the line of its opening brace",
+    lambda r: replace(r, "infra/console.tf", '    volumes {\n      name = "cloudsql"\n', '    annotations = { "run.googleapis.com/cloudsql-instances" = var.console_db_connection_name }\n    volumes {\n      name = "cloudsql"\n'),
+    "sets a run.googleapis.com annotation",
+)
+expect_message(
+    "Cloud Run v2 annotation written with a colon",
+    lambda r: replace(r, "infra/console.tf", '    volumes {\n      name = "cloudsql"\n', '    annotations = {\n      "run.googleapis.com/cloudsql-instances" : var.console_db_connection_name\n    }\n    volumes {\n      name = "cloudsql"\n'),
+    "sets a run.googleapis.com annotation",
+)
 
 expect("platform rollback WIF remains phase-bound", lambda r: mutate_block(r, "infra/bootstrap/runtime_deploy.tf", "google_service_account_iam_member", "deploy_runtime_wif_platform_rollback", 'count              = var.github_authority_phase == "handoff" ? 1 : 0', "count              = 1"))
 expect("runtime WIF replacement creates before destroy", lambda r: mutate_block(r, "infra/bootstrap/runtime_deploy.tf", "google_service_account_iam_member", "deploy_runtime_wif", "create_before_destroy = true", "create_before_destroy = false"))
