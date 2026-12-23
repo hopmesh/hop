@@ -103,7 +103,7 @@ else:
 opaque32 = "0123456789abcdef0123456789abcdef"
 mixed24 = "tok3nvalue9x8y7z6w5v4u3t"
 base64ish = "A1b2C3d4E5f6G7h8I9j0K1/l2M3n4O5p6Q7r8S9t0"
-kept = "No matching config for hop-mesh-store-firestore at /home/runner/work/_temp/release/hop-mesh-core-1.2.3.crate"
+kept = "No matching config for hop-mesh-store-firestore at /workspace/build/output/_temp/release/hop-mesh-core-1.2.3.crate"
 line = reg.clean(f"{kept} key {opaque32} and {mixed24} and {base64ish}", 500)
 assert kept in line, line
 assert opaque32 not in line and mixed24 not in line and base64ish not in line, line
