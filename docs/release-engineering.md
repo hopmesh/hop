@@ -22,6 +22,14 @@ Two versions travel independently and MUST NOT be conflated:
 Rule: a product-version bump does NOT imply a wire/ABI bump, and vice versa. State
 both in the release notes.
 
+A patch release (`X.Y.Z` with `Z` above 0) never changes the wire. Before it tags anything,
+`tools/release/publish.py --decide` reads `BUNDLE_VERSION` and `ADVERT_VERSION` from the
+release's source commit and compares them with the stable baseline that the same commit records
+in `core/hop-core/vectors/stable-wire.json`. If either differs, the release is refused, or
+deferred while an older release is still being completed. A wire change ships in a minor
+release. Nothing in the repository checks an SDK's public interface or a platform minimum the
+same way; those two parts of the patch promise rest on review.
+
 ### Keep the ABI version in sync (thirteen copies, all guarded)
 `HOP_ABI_VERSION` is hand-duplicated across the contract and every language wrapper,
 and they must all agree:

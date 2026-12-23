@@ -26,26 +26,88 @@ for invalid in ("0.0.04", "00.0.4", "0.01.4"):
 # Eligibility returns before mirror discovery or App issuance on old or pending sources.
 saved_lookup, saved_release = publish.lookup, publish.lookup_release
 saved_choose, saved_ready, saved_pending = publish.choose_source, publish.registry_ready, publish.pending_versions
+saved_gate = publish.patch_wire_gate
 events = []
 try:
     publish.lookup = lambda *args: events.append("canonical-tag") or None
     publish.choose_source = lambda *args: events.append("native") or None
     publish.registry_ready = lambda *args: events.append("registry")
+    publish.patch_wire_gate = lambda version, sha: events.append(f"wire {version} {sha}")
     publish.pending_versions = lambda *args: []
     assert not publish.decide("0.0.3", "reader")
     assert events == []
     assert not publish.decide("0.0.4", "reader")
     assert events == ["canonical-tag", "native"]
     events.clear()
-    publish.choose_source = lambda *args: events.append("native") or {"id": 1}
+    publish.choose_source = lambda *args: events.append("native") or {"id": 1, "head_sha": "c" * 40}
     assert publish.decide("0.0.4", "reader")
-    assert events == ["canonical-tag", "native", "registry"]
+    assert events == ["canonical-tag", "native", "wire 0.0.4 " + "c" * 40, "registry"]
     publish.lookup = lambda *args: {"object": {"sha": "a" * 40}}
     publish.lookup_release = lambda *args: None
     assert publish.decide("0.0.4", "reader"), "an unfinished canonical draft was skipped"
+    # A refused wire check stops the decision before the registry environment is read.
+    events.clear()
+    publish.lookup = lambda *args: events.append("canonical-tag") or None
+    def refuse(version, sha):
+        raise publish.ReleaseError("wire refused")
+    publish.patch_wire_gate = refuse
+    try:
+        publish.decide("0.0.5", "reader")
+    except publish.ReleaseError as error:
+        assert str(error) == "wire refused"
+    else:
+        raise AssertionError("a refused wire check still produced a release decision")
+    assert events == ["canonical-tag", "native"]
+    # It defers the current version, like an unready native run, while an older release is pending.
+    events.clear()
+    publish.pending_versions = lambda *args: ["0.0.4"]
+    assert publish.decide("0.0.5", "reader") == ["0.0.4"]
+    assert events == ["canonical-tag", "native"]
 finally:
     publish.lookup, publish.lookup_release = saved_lookup, saved_release
     publish.choose_source, publish.registry_ready, publish.pending_versions = saved_choose, saved_ready, saved_pending
+    publish.patch_wire_gate = saved_gate
+
+# A patch release keeps the wire versions its own source records for the stable baseline.
+saved_run = publish.run
+def wire_source(bundle, advert, baseline):
+    files = {
+        "core/hop-core/src/bundle.rs": f"//! header\npub const BUNDLE_VERSION: u8 = {bundle};\n",
+        "core/hop-core/src/discover.rs": f"pub const OTHER: u8 = 9;\npub const ADVERT_VERSION: u8 = {advert};\n",
+        "core/hop-core/vectors/stable-wire.json": baseline if isinstance(baseline, str) else json.dumps(baseline),
+    }
+    def fake_run(*args, **kwargs):
+        assert args[:2] == ("git", "show") and args[2].startswith("d" * 40 + ":"), args
+        return files[args[2].split(":", 1)[1]].encode()
+    return fake_run
+def wire_refusal(version, bundle, advert, baseline):
+    publish.run = wire_source(bundle, advert, baseline)
+    try:
+        publish.patch_wire_gate(version, "d" * 40)
+    except publish.ReleaseError as error:
+        return str(error)
+    return None
+stable = {"release": "v0.0.4", "bundle_version": 16, "advert_version": 3}
+try:
+    assert wire_refusal("0.0.5", 16, 3, stable) is None, "an unchanged patch release was refused"
+    refusal = wire_refusal("0.0.5", 17, 3, stable)
+    assert refusal and "bundle wire version" in refusal and "declares 17" in refusal and "v0.0.4 records 16" in refusal, refusal
+    refusal = wire_refusal("0.0.5", 16, 4, stable)
+    assert refusal and "advert wire version" in refusal and "declares 4" in refusal and "records 3" in refusal, refusal
+    assert wire_refusal("0.1.0", 17, 4, stable) is None, "a minor release may change the wire"
+    assert wire_refusal("1.0.0", 17, 4, stable) is None, "a major release may change the wire"
+    for broken in ({**stable, "bundle_version": "16"}, {**stable, "advert_version": True},
+                   {"bundle_version": 16, "advert_version": 3}, [stable], "not json"):
+        assert wire_refusal("0.0.5", 16, 3, broken), f"malformed stable baseline accepted: {broken!r}"
+    publish.run = lambda *args, **kwargs: b"pub const BUNDLE_VERSION: u16 = 16;\n" if args[2].endswith("bundle.rs") else json.dumps(stable).encode()
+    try:
+        publish.patch_wire_gate("0.0.5", "d" * 40)
+    except publish.ReleaseError as error:
+        assert "exactly one BUNDLE_VERSION declaration" in str(error), error
+    else:
+        raise AssertionError("an unreadable wire declaration was accepted")
+finally:
+    publish.run = saved_run
 
 # An older public mirror tag with no canonical release is included before the current version.
 saved_github, saved_lookup, saved_release = publish.github, publish.lookup, publish.lookup_release
