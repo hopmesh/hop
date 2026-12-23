@@ -1,0 +1,126 @@
+---
+import DocsLayout from '../../layouts/DocsLayout.astro';
+import { tested, items, floors } from '../../data/compatibility.js';
+
+const slug = (name) => name.toLowerCase().replaceAll(' ', '-');
+const minimums = 'Platform minimums';
+
+// Every item opens with its claim. The row sets that first sentence apart from the ones after it.
+const row = (item) => {
+  const end = item.text.indexOf('. ') + 1 || item.text.length;
+  return { ...item, claim: item.text.slice(0, end), rest: item.text.slice(end).trimStart() };
+};
+const sections = [...new Set(items.map((item) => item.section))].map((name) => {
+  const rows = items.filter((item) => item.section === name).map(row);
+  return { name, rows, limits: rows.every((item) => item.limit) };
+});
+const index = [...sections.map(({ name }) => name), minimums];
+---
+<DocsLayout
+  title="Compatibility, Hop docs"
+  description="Hop's release compatibility policy, tested baseline, platform minimums and limits."
+>
+  <div class="eyebrow">Reference</div>
+  <h1>Compatibility</h1>
+  <p class="lede">What a Hop release promises, what CI checks, and where the promises stop.</p>
+
+  <div class="policy">
+    <div class="top">
+      <dl>
+        <div><dt>Tested previous release</dt><dd>{tested.release}</dd></div>
+        <div><dt>Bundle version</dt><dd>{tested.bundle}</dd></div>
+        <div><dt>Advert version</dt><dd>{tested.advert}</dd></div>
+      </dl>
+      <nav aria-labelledby="on-this-page">
+        <p id="on-this-page">On this page</p>
+        <ul style={`--rows: ${Math.ceil(index.length / 2)}`}>
+          {index.map((name) => <li><a href={`#${slug(name)}`}>{name}</a></li>)}
+        </ul>
+      </nav>
+    </div>
+
+    {sections.map(({ name, rows, limits }) => (
+      <section class:list={{ limits }}>
+        <h2 id={slug(name)}>{name}</h2>
+        <ul class="checks">
+          {rows.map(({ id, claim, rest }) => (
+            <li>
+              <b>{claim}</b>{' '}
+              {rest && <span>{rest}</span>}
+              {id === 'L4' && <span>See the <a href="/faq/">FAQ</a> and <a href="/terms/">terms</a>.</span>}
+            </li>
+          ))}
+        </ul>
+      </section>
+    ))}
+
+    <section>
+      <h2 id={slug(minimums)}>{minimums}</h2>
+      <div class="stack-rows">
+        <table aria-labelledby={slug(minimums)}>
+          <thead><tr><th scope="col">Package</th><th scope="col">Minimum</th></tr></thead>
+          <tbody>{floors.map((floor) => <tr><th scope="row">{floor.name}</th><td>{floor.minimum}</td></tr>)}</tbody>
+        </table>
+      </div>
+    </section>
+  </div>
+</DocsLayout>
+
+<style>
+  .lede { max-width: 37ch; } /* turns the line at its second comma */
+
+  /* One axis runs down the page: facts and index, claim and detail, package and minimum. */
+  .policy { container-type: inline-size; --axis: 45cqi; --gap: 28px; }
+
+  .top { display: grid; grid-template-columns: var(--axis) minmax(0, 1fr); margin-top: 28px; padding: 18px 0 16px;
+    border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
+  .top :is(dt, p) { margin: 0; font-size: 13px; line-height: 1.6; color: var(--ink-dim); }
+  dl { display: grid; grid-template-columns: 1fr 1fr; align-content: start; row-gap: 12px; padding-right: var(--gap); }
+  dl div:first-child { grid-column: 1 / -1; }
+  dd { font: 600 26px/1.3 var(--mono); letter-spacing: -.02em; }
+  nav ul { list-style: none; display: grid; grid-auto-flow: column; grid-template-rows: repeat(var(--rows), auto);
+    grid-template-columns: repeat(2, minmax(0, max-content)); column-gap: var(--gap); margin-top: 4px; }
+  nav a { display: block; padding: 3px 0; font-size: 14px; line-height: 22px; transition: color .12s ease; }
+  nav a:hover { color: var(--accent); }
+  @media (prefers-reduced-motion: reduce) { :global(html) { scroll-behavior: auto; } }
+
+  .checks { gap: 0; margin-top: 16px; }
+  .checks li { display: grid; grid-template-columns: calc(var(--axis) - var(--gap) - 24px) minmax(0, 1fr); column-gap: var(--gap);
+    padding-block: 14px; border-top: 1px solid var(--line); text-wrap: pretty; }
+  .checks li::before { top: 14px; }
+  .checks b { font-weight: 500; color: var(--ink); }
+
+  /* The panel's padding and border sit outside the text column, so the axis holds. */
+  .limits { --out: 16px; margin: 48px calc(-1px - var(--out)) 0; padding: 24px var(--out) 10px;
+    border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel-2); }
+  .limits h2 { margin-top: 0; scroll-margin-top: calc(84px + 25px); } /* the site's offset, plus the panel above the heading */
+  /* A line that stops, where a promise has an arrow. */
+  .limits .checks li::before { content: ""; top: 21px; left: 1px; width: 10px; height: 9px; color: var(--ink-dim); border-right: 2px solid;
+    background: linear-gradient(currentColor, currentColor) center / 100% 1.5px no-repeat; }
+
+  /* Values to look up, in the site's container for label and value rows. The first column gives back
+     the border and the cell padding, so names start where claims do and values stay on the axis. */
+  .stack-rows { margin-top: 16px; }
+  table { width: 100%; border-collapse: collapse; table-layout: fixed; font-size: 14.5px; text-align: left; background: var(--panel); }
+  :is(th, td) { padding: 10px 20px; vertical-align: top; }
+  th:first-child { width: calc(var(--axis) - 21px); padding-left: 23px; background: var(--panel-2); }
+  thead th { font-size: 13px; font-weight: 400; color: var(--ink-dim); }
+  tbody :is(th, td) { border-top: 1px solid var(--line); }
+  tbody th { font-weight: 500; }
+  td { font-family: var(--mono); font-size: 14px; }
+
+  @media (min-width: 1140px) { .limits { --out: 24px; } }
+
+  /* The column, not the window: the sidebar takes its share above 900px. */
+  @container (max-width: 640px) {
+    .top { grid-template-columns: minmax(0, 1fr); row-gap: 20px; }
+    dl { padding-right: 0; }
+    nav ul { grid-template-columns: 1fr 1fr; column-gap: 0; }
+    nav a { font-size: 13.5px; padding: 5px 10px 5px 0; }
+    .checks li { display: block; }
+    .checks b { display: block; margin-bottom: 4px; }
+    .stack-rows { margin-inline: -17px; }
+    :is(th, td) { padding-inline: 8px; }
+    th:first-child { width: calc(50cqi + 8px); padding: 10px 4px 10px 16px; }
+  }
+</style>

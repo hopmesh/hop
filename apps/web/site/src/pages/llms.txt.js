@@ -61,7 +61,7 @@ export async function GET() {
     ''
   );
   L.push(
-    'Hop ships as a pure-Rust protocol core bound across languages via a stable C ABI (sdk/hop.h) and HopContract for native iOS and Android drivers, plus an optional hosted cloud backbone. The SDK is free and runs fully peer-to-peer on its own; the managed backbone is usage-based and bridges messages across the world whenever any node touches the internet. You can also run a private backbone.',
+    'Hop ships as a pure-Rust protocol core bound across languages via a versioned C ABI (sdk/hop.h) and HopContract for native iOS and Android drivers, plus an optional hosted cloud backbone. The SDK is free and runs fully peer-to-peer on its own; the managed backbone is usage-based and bridges messages across the world whenever any node touches the internet. You can also run a private backbone.',
     ''
   );
   L.push('Key design points:');
@@ -103,6 +103,7 @@ export async function GET() {
   L.push('## For developers');
   L.push('- [Developers](https://hopme.sh/developers/), embed the core; reach a device by key, or the internet.');
   L.push('- [Quickstart](https://hopme.sh/docs/quickstart/), add the dependency, open a node from a secret, send, receive.');
+  L.push('- [Compatibility](https://hopme.sh/docs/compatibility/), release compatibility, platform minimums and limits.');
   L.push('- [Pricing](https://hopme.sh/pricing/), free SDK; usage-based managed backbone.');
   L.push('- [FAQ](https://hopme.sh/faq/), latency, privacy, message size, offline delivery, battery, platforms, licensing.');
   L.push('');

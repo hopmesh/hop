@@ -28,6 +28,7 @@ export const docsNav = [
   {
     title: 'Reference',
     items: [
+      { label: 'Compatibility', href: '/docs/compatibility/' },
       { label: 'Protocol stack', href: '/protocol/' },
       { label: 'Pricing', href: '/pricing/' },
       { label: 'FAQ', href: '/faq/' },
