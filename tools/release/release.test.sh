@@ -56,6 +56,26 @@ try:
 finally:
     publish.github, publish.lookup, publish.lookup_release = saved_github, saved_lookup, saved_release
 
+# The read back of a new journal waits for a release list that trails the create, and gives up after
+# the last delay. The v0.0.4 cut stopped here because the first read came back empty.
+saved_release, saved_sleep = publish.lookup_release, publish.time.sleep
+try:
+    slept = []
+    publish.time.sleep = slept.append
+    answers = [None, None, {"id": 7}]
+    publish.lookup_release = lambda repo, tag, token: answers.pop(0)
+    assert publish.await_release("hopmesh/hop", "v0.0.4", "token") == {"id": 7}
+    assert slept == list(publish.JOURNAL_READBACK_DELAYS[:2]), slept
+    slept.clear()
+    publish.lookup_release = lambda repo, tag, token: {"id": 8}
+    assert publish.await_release("hopmesh/hop", "v0.0.4", "token") == {"id": 8} and slept == []
+    reads = []
+    publish.lookup_release = lambda repo, tag, token: reads.append(tag)
+    assert publish.await_release("hopmesh/hop", "v0.0.4", "token") is None
+    assert slept == list(publish.JOURNAL_READBACK_DELAYS) and len(reads) == len(slept) + 1, (slept, reads)
+finally:
+    publish.lookup_release, publish.time.sleep = saved_release, saved_sleep
+
 workflow = (root / ".github/workflows/release-tags.yml").read_text()
 assert "\nconcurrency:\n" not in workflow
 decide_job = workflow.split("\n  decide:\n", 1)[1].split("\n  release:\n", 1)[0]
