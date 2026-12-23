@@ -27,9 +27,10 @@ unverifiable provenance can be replaced only by the tip. The runtime apply recor
 `hop-source-sha` and `hop-private-source-sha` on every Cloud Run service and reads them back before
 reporting success.
 
-The relay fleet remains OFF. `RELAYS_ENABLED` stays false until the alerting, status, region, and spend
-preconditions in `docs/runbooks/relay-enable-disable.md` are met and the owner flips the repository
-variable.
+The relay fleet is ON since 2026-12-22: `RELAYS_ENABLED` is `true`, `RELAY_REGION_ALLOWLIST` names one
+region (`us-central1`) and `MAX_INSTANCES_PER_REGION` is 1. The owner flips the repository variable.
+The preconditions, the checks after a flip and the way back are in
+`docs/runbooks/relay-enable-disable.md`.
 
 Bootstrap changes use `.github/workflows/bootstrap-apply.yml` from hop `main`. The final authority
 state admits only `hopmesh/hop` through the provider condition and only `refs/heads/main` through the
