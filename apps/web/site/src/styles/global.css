@@ -451,6 +451,9 @@ code {
 .docs-article h3 { font-size: 17px; margin-top: 26px; }
 .docs-article p { color: var(--ink-dim); margin-top: 12px; }
 .docs-article .lede { color: var(--ink-dim); margin-top: 14px; }
+/* Links in running text. The base rule leaves every anchor bare, so prose marks its own. Anything with a
+   class (chips, cards, buttons) and anything in a nav (a page index) already has its own look. */
+.docs-article :is(p, li, th, td) a:not([class], nav a) { color: var(--ink); text-decoration: underline var(--accent); text-underline-offset: 3px; }
 .docs-menu-btn { display: none; }
 @media (max-width: 900px) {
   .docs-shell { grid-template-columns: 1fr; gap: 0; }
