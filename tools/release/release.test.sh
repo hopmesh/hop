@@ -177,21 +177,78 @@ with tempfile.TemporaryDirectory() as temp:
     else:
         raise AssertionError("missing Go release asset was accepted")
 
-# An in-progress newest native run must not fall back to an older successful source.
+# The release source is the oldest update of main that declares the version: the commit that brought
+# the version to main when it merged by itself. A later update never replaces it.
 saved_git, saved_github, saved_version = publish.git, publish.github, publish.source_version
-newest, older = "a" * 40, "b" * 40
-publish.git = lambda *args: newest if args[0] == "rev-parse" else newest + "\n" + older
+later, bump, before = "a" * 40, "b" * 40, "c" * 40
+def history(*commits):
+    """Newest first: (sha, version) pairs become the fake first-parent history."""
+    publish.git = lambda *args: commits[0][0] if args[0] == "rev-parse" else "\n".join(sha for sha, _ in commits)
+    publish.source_version = dict(commits).__getitem__
+history((later, "0.0.5"), (bump, "0.0.5"), (before, "0.0.4"))
 def native_run(sha, run_id, status, conclusion):
     return {"id": run_id, "head_sha": sha, "head_branch": "main", "event": "push",
             "path": ".github/workflows/native-artifacts.yml", "display_title": f"Native artifacts for {sha}",
             "status": status, "conclusion": conclusion}
-runs = [native_run(newest, 2, "in_progress", None), native_run(older, 1, "completed", "success")]
-publish.github = lambda path, token: ({"object": {"sha": newest}} if "git/ref/" in path else {"workflow_runs": runs})
-publish.source_version = lambda sha: "0.0.4"
+runs, queries = [], []
+def native_runs(path, token):
+    if "git/ref/" in path:
+        return {"object": {"sha": publish.git("rev-parse")}}
+    queries.append(path)
+    # Every run comes back whatever the query asked for, so the choice rests on the code's own check.
+    return {"workflow_runs": list(runs)}
+publish.github = native_runs
+def refused(version, kind):
+    try:
+        publish.choose_source(version, None, None)
+    except kind as error:
+        return str(error)
+    raise AssertionError(f"v{version} found a release source")
 try:
-    assert publish.choose_source("0.0.4", None, None) is None
-    runs[0] = native_run(newest, 2, "completed", "success")
-    assert publish.choose_source("0.0.4", None, None)["head_sha"] == newest
+    runs[:] = [native_run(later, 3, "completed", "success"), native_run(bump, 2, "in_progress", None)]
+    assert publish.choose_source("0.0.5", None, None) is None, "a later commit's native run replaced the version commit's"
+    runs[1] = native_run(bump, 2, "completed", "success")
+    assert publish.choose_source("0.0.5", None, None)["head_sha"] == bump
+    # A rerun keeps its id; a second push run for the same commit has a higher one and is the one read.
+    runs.append(native_run(bump, 5, "in_progress", None))
+    assert publish.choose_source("0.0.5", None, None) is None
+    runs.pop()
+    # The source's run is asked for by its own commit and before any later one, so a long list of
+    # newer runs cannot hide a failed run and hand the release to a later commit.
+    asked = len(queries)
+    runs[1] = native_run(bump, 2, "completed", "failure")
+    assert bump in refused("0.0.5", publish.NativeRunFailure)
+    assert [path.split("head_sha=")[1].split("&")[0] for path in queries[asked:]] == [bump], queries[asked:]
+    # The merge queue can land the version pull request inside one update with later ones. Nothing
+    # builds its commit then, and the tip of that update is the oldest update with the version.
+    runs[:] = [native_run(later, 3, "completed", "success")]
+    assert publish.choose_source("0.0.5", None, None)["head_sha"] == later
+    # A run that is not a push to main by this workflow, or belongs to a commit with another version, is no source.
+    for wrong in ({"event": "workflow_dispatch"}, {"head_branch": "fork"}, {"path": ".github/workflows/ci.yml"},
+                  {"display_title": "Native artifacts"}):
+        runs[:] = [{**native_run(bump, 2, "completed", "success"), **wrong}, native_run(before, 1, "completed", "success")]
+        refused("0.0.5", publish.NativeRunUnavailable)
+    # A version main never declared is refused before any run is looked up.
+    asked = len(queries)
+    refused("0.0.6", publish.NativeRunUnavailable)
+    assert len(queries) == asked, "an unknown version reached the native run lookup"
+    # An older version resolves below the newer commits.
+    runs[:] = [native_run(later, 3, "completed", "success"), native_run(before, 1, "completed", "success")]
+    assert publish.choose_source("0.0.4", None, None)["head_sha"] == before
+    # A version that left main and came back is cut from the commit that brought it back.
+    again = "d" * 40
+    history((again, "0.0.5"), (later, "0.0.4"), (bump, "0.0.5"), (before, "0.0.4"))
+    runs[:] = [native_run(again, 4, "completed", "success"), native_run(bump, 2, "completed", "success")]
+    assert publish.choose_source("0.0.5", None, None)["head_sha"] == again
+    # Newer, rolled back and prerelease declarations above the version neither match nor end the search.
+    history((again, "0.0.6"), (later, "0.0.4"), ("e" * 40, "0.0.5-rc.1"), (bump, "0.0.5"), (before, "0.0.4"))
+    runs[:] = [native_run(again, 4, "completed", "success"), native_run(bump, 2, "completed", "success")]
+    assert publish.choose_source("0.0.5", None, None)["head_sha"] == bump
+    # More than one page of runs is read to the end.
+    runs[:] = [native_run(again, 100 + index, "completed", "success") for index in range(100)]
+    pages = iter(({"workflow_runs": list(runs)}, {"workflow_runs": [native_run(bump, 2, "completed", "success")]}))
+    publish.github = lambda path, token: {"object": {"sha": again}} if "git/ref/" in path else next(pages)
+    assert publish.choose_source("0.0.5", None, None)["head_sha"] == bump
 finally:
     publish.git, publish.github, publish.source_version = saved_git, saved_github, saved_version
 
