@@ -27,10 +27,12 @@ WRITE_LOG="$tmp/dry-writes" PATH="$tmp:$PATH" bash "$root/tools/release/verify-r
 grep -q 'npm, React Native, PyPI, RubyGems, Hex, pub.dev, crates.io and Crystal' "$tmp/dry-output"
 WRITE_LOG="$tmp/calls" CRATE_SOURCE="$tmp/crate-source" SHARD_SOURCE="$tmp/shard-source" CRYSTAL_SOURCE="$tmp/crystal-source" CRYSTAL_LIBRARY="$tmp/crystal-library" HOP_LIBDIR="$tmp/lib" PATH="$tmp:$PATH" \
   bash "$root/tools/release/verify-registries.sh" 1.2.3 > "$tmp/output"
-[ "$(grep -c -- 'registry.py .* --wait' "$tmp/calls")" -eq 7 ]
-grep -q '/npm pack @hop-mesh/react-native@1.2.3 --silent' "$tmp/calls"
+[ "$(grep -c -- 'registry.py .* --wait' "$tmp/calls")" -eq 6 ]
+package='https://github.com/hopmesh/hop/releases/download/v1.2.3/hop-mesh-react-native-1.2.3.tgz'
+grep -q "/npm pack $package --silent" "$tmp/calls"
+grep -q "/npm install --prefix .*/react-native --legacy-peer-deps $package\$" "$tmp/calls"
 grep -q 'stage-native.mjs --check-archive .*hop-mesh-react-native-1.2.3.tgz' "$tmp/calls"
-grep -q 'stage-native.mjs --check .*react-native/package --release' "$tmp/calls"
+grep -q 'stage-native.mjs --check .*/node_modules/@hop-mesh/react-native --release' "$tmp/calls"
 grep -q 'github: hopmesh/hop-sdk-crystal' "$tmp/shard-source"
 grep -q 'version: 1.2.3' "$tmp/shard-source"
 grep -q 'Hop::Endpoint.new' "$tmp/crystal-source"

@@ -13,10 +13,14 @@ mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
 sha = "a" * 40
 tag = "v0.0.4"
-assets = [{"name": name, "state": "uploaded"} for name in sorted(mod.expected_names())]
+signed = sorted(mod.expected_names())
+package = "hop-mesh-react-native-0.0.4.tgz"
+assets = [{"name": name, "state": "uploaded"} for name in (*signed, package)]
 release = {"tag_name": tag, "draft": False, "prerelease": False, "assets": assets}
 mod.validate_assets(release)
-for bad in (assets[:-1], assets + [assets[0]], [dict(assets[0], state="starter"), *assets[1:]]):
+for bad in (assets[:-1], assets[1:], assets + [assets[0]], [dict(assets[0], state="starter"), *assets[1:]],
+            assets + [{"name": "extra.tgz", "state": "uploaded"}],
+            [*assets[:-1], {"name": "hop-mesh-react-native-0.0.3.tgz", "state": "uploaded"}]):
     try:
         mod.validate_assets(dict(release, assets=bad))
     except mod.PublicBundleError:
@@ -56,10 +60,23 @@ with tempfile.TemporaryDirectory() as temp:
     saved_metadata, saved_command = mod.release_metadata, mod.command
     mod.release_metadata = lambda value: release
     issued = []
+    def fetch(args):
+        patterns = [value for flag, value in zip(args, args[1:]) if flag == "--pattern"]
+        target = Path(args[args.index("--dir") + 1])
+        assert patterns == (signed if target == output else [package]), patterns
+        if target == output:
+            (output / "native-artifacts.json").write_text(json.dumps({"builder": {"run_id": 42, "run_attempt": 2}}))
     def fake_command(*args):
         issued.append(args)
         if args[:3] == ("gh", "release", "download"):
-            (output / "native-artifacts.json").write_text(json.dumps({"builder": {"run_id": 42, "run_attempt": 2}}))
+            fetch(args)
+        elif args[:3] == ("gh", "attestation", "verify"):
+            assert Path(args[3]).name == package
+            assert args[args.index("--cert-identity") + 1] == (
+                "https://github.com/hopmesh/hop/.github/workflows/release.yml@refs/tags/v0.0.4")
+            assert args[args.index("--source-ref") + 1] == "refs/tags/v0.0.4"
+            assert args[args.index("--source-digest") + 1] == sha
+            assert "--deny-self-hosted-runners" in args
         else:
             assert "verify-provenance" in args
             assert args[args.index("--source-sha") + 1] == sha
@@ -70,22 +87,24 @@ with tempfile.TemporaryDirectory() as temp:
     mod.command = fake_command
     try:
         mod.download(tag, sha, output)
-        assert len(issued) == 2
+        assert len(issued) == 4
         import shutil
         shutil.rmtree(output)
-        def failed_verifier(*args):
-            if args[:3] == ("gh", "release", "download"):
-                (output / "native-artifacts.json").write_text(json.dumps({"builder": {"run_id": 42, "run_attempt": 2}}))
+        for broken in ("verify-provenance", "attestation"):
+            def failed_verifier(*args):
+                if args[:3] == ("gh", "release", "download"):
+                    fetch(args)
+                elif broken in args:
+                    raise mod.PublicBundleError("bad signature")
                 return b""
-            raise mod.PublicBundleError("bad signature")
-        mod.command = failed_verifier
-        try:
-            mod.download(tag, sha, output)
-        except mod.PublicBundleError:
-            pass
-        else:
-            raise AssertionError("failed provenance accepted")
-        assert not output.exists(), "failed verification left output"
+            mod.command = failed_verifier
+            try:
+                mod.download(tag, sha, output)
+            except mod.PublicBundleError:
+                pass
+            else:
+                raise AssertionError(f"failed {broken} accepted")
+            assert not output.exists(), "failed verification left output"
         sys.argv = ["public-bundle.py", "--tag", tag, "--source-sha", sha, "--output", str(output), "--dry-run"]
         mod.command = lambda *args: (_ for _ in ()).throw(AssertionError("dry run invoked a command"))
         mod.main()

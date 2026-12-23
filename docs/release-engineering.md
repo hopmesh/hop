@@ -123,10 +123,26 @@ workflow run because the tag event can arrive before the draft GitHub release be
 final consumer check waits for that public release and verifies its signed assets. Native workflow
 artifacts are retained for 90 days, which bounds recovery when a journal has not yet sealed its bundle.
 
-The React Native npm package is packed once from that verified bundle. The registry job publishes
-the verified archive, and the consumer check validates the archive fetched from npm. The package
-name and npm trusted publisher must exist before the first OIDC publication. The same consumer
-check installs the Crystal mirror at the release version and links it to the verified native library.
+React Native ships as a file on the canonical GitHub release, not as an npm package. Hop publishes with
+workflow identity only, and npm will not create a package name for a workflow identity. The
+`react-native` job in `release.yml` takes the archive packed once from the verified bundle, writes a
+GitHub build attestation for it, and attaches it as `hop-mesh-react-native-X.Y.Z.tgz`. The rail makes
+the release public with its 17 signed files, and this job adds the eighteenth. It is the only job in
+that workflow that can write to the repository, and it never replaces a finished file.
+
+The consumer check requires exactly those 18 files. It checks the React Native attestation against the
+tag and its commit, installs the package by its public address, and compares every native file in it
+with the signed manifest. It also installs the Crystal mirror at the release version and links it to
+the verified native library.
+
+Recover a failed `Release packages` run with "Re-run failed jobs". A rerun uses the workflow from the
+tag, so a defect in the workflow or its tools needs a new version. What a rerun does:
+
+- `authorize-ci` failed because the release was still a draft: it passes once `Release tags` finishes.
+- `react-native` finds its file attached with the same digest: it changes nothing and passes.
+- `react-native` finds an upload GitHub never finished: it deletes that entry and uploads again.
+- `react-native` reports that the digest differs: it stops. Do not delete or replace the file. Find out
+  what attached it, and ship the correct file in the next version.
 
 Never merge a version bump while the previous version has a mirror tag without a canonical tag and
 verified registries. An interrupted cut before its first mirror tag can leave a private canonical

@@ -18,12 +18,14 @@ CRATES = ("hop-mesh-core", "hop-mesh-store-sqlite", "hop-mesh-store-firestore")
 WRITES_ALLOWED = False
 URLS = {
     "npm": "https://registry.npmjs.org/@hop-mesh%2Fendpoint/{version}",
-    "npm-react-native": "https://registry.npmjs.org/@hop-mesh%2Freact-native/{version}",
     "pypi": "https://pypi.org/pypi/hop-endpoint/{version}/json",
     "rubygems": "https://rubygems.org/api/v2/rubygems/hop-endpoint/versions/{version}.json",
     "hex": "https://hex.pm/api/packages/hop_endpoint/releases/{version}",
     "pubdev": "https://pub.dev/api/packages/hop_endpoint/versions/{version}",
 }
+# React Native ships as a file on the public GitHub release, not through a registry: npm will not
+# create a package name for a workflow identity.
+RELEASE = "https://api.github.com/repos/hopmesh/hop/releases/tags/v{version}"
 
 
 class RegistryError(RuntimeError):
@@ -103,6 +105,36 @@ def pypi_pending(version, directory):
         elif published[artifact.name] != digest:
             raise RegistryError(f"PyPI digest differs for {artifact.name}")
     return pending
+
+
+def react_native_asset(version):
+    """Return the React Native entry on the public release, or None when it is not attached."""
+    token = os.environ.get("GH_TOKEN")
+    body = request(RELEASE.format(version=version), missing_ok=True,
+                   headers={"Authorization": "Bearer " + token} if token else None)
+    if body is None:
+        raise RegistryError(f"release v{version} is not public")
+    try:
+        release = json.loads(body)
+        if release["tag_name"] != f"v{version}" or release["draft"] is not False:
+            raise ValueError("wrong tag or draft")
+        found = [item for item in release["assets"] if item["name"] == f"hop-mesh-react-native-{version}.tgz"]
+    except (ValueError, KeyError, TypeError) as error:
+        raise RegistryError("GitHub returned a malformed or unpublished release record") from error
+    return found[0] if found else None
+
+
+def react_native_pending(version, directory):
+    archive = Path(directory) / f"hop-mesh-react-native-{version}.tgz"
+    with archive.open("rb") as handle:
+        digest = hashlib.file_digest(handle, "sha256").hexdigest()
+    item = react_native_asset(version)
+    # A starter entry is an upload GitHub never finished, so nobody can have downloaded it.
+    if item is None or item.get("state") == "starter":
+        return [archive]
+    if item.get("state") != "uploaded" or item.get("digest") != "sha256:" + digest:
+        raise RegistryError(f"release file digest differs for {archive.name}")
+    return []
 
 
 def wait_visible(registry, version, attempts=12, delay=5):
@@ -199,6 +231,8 @@ def publish(registry, version, directory, dry_run=False):
         pending = [name for name in CRATES if not exists("crates", version, name)]
     elif registry == "pypi":
         pending = pypi_pending(version, directory)
+    elif registry == "react-native":
+        pending = react_native_pending(version, directory)
     else:
         pending = [] if exists(registry, version) else [registry]
     if not pending:
@@ -219,9 +253,16 @@ def publish(registry, version, directory, dry_run=False):
 def publish_pending(registry, version, directory, pending):
     directory = Path(directory).resolve()
     env = os.environ.copy()
-    if registry in ("npm", "npm-react-native"):
-        package = "endpoint" if registry == "npm" else "react-native"
-        invoke(["npm", "publish", str(directory / f"hop-mesh-{package}-{version}.tgz"), "--access", "public", "--provenance"], env)
+    if registry == "npm":
+        invoke(["npm", "publish", str(directory / f"hop-mesh-endpoint-{version}.tgz"), "--access", "public", "--provenance"], env)
+    elif registry == "react-native":
+        item = react_native_asset(version)
+        if item is not None and item.get("state") == "starter":
+            invoke(["gh", "api", "--method", "DELETE", f"/repos/hopmesh/hop/releases/assets/{item['id']}"], env)
+        # Never --clobber: a finished file is a published version.
+        invoke(["gh", "release", "upload", f"v{version}", str(pending[0]), "--repo", "hopmesh/hop"], env)
+        if react_native_pending(version, directory):
+            raise RegistryError("the release does not show the uploaded React Native package")
     elif registry == "pypi":
         env["TWINE_USERNAME"] = "__token__"
         env["TWINE_PASSWORD"] = exchange("pypi")
@@ -260,7 +301,7 @@ def publish_pending(registry, version, directory, pending):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("registry", choices=(*URLS, "crates"))
+    parser.add_argument("registry", choices=(*URLS, "react-native", "crates"))
     parser.add_argument("--version", required=True)
     parser.add_argument("--directory", required=True)
     parser.add_argument("--dry-run", action="store_true")

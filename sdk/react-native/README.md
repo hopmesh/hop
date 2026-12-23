@@ -15,8 +15,29 @@ values across the React Native bridge and gives you an idiomatic, promise-based 
 
 ## Installation
 
-Once the package version is published, install it with `npm install @hop-mesh/react-native`. For a
-checkout build, stage the native artifacts first as described in the [quickstart](https://github.com/hopmesh/hop/blob/main/docs/react-native-quickstart.md).
+Install the package from the [Hop release](https://github.com/hopmesh/hop/releases) by its address. It
+is not on the npm registry. Replace `X.Y.Z` with the release version:
+
+```sh
+VERSION=X.Y.Z
+npm install "https://github.com/hopmesh/hop/releases/download/v$VERSION/hop-mesh-react-native-$VERSION.tgz"
+```
+
+npm saves that address in `package.json`. It saves the address and a SHA-512 hash of the file in
+`package-lock.json`, and `npm ci` refuses a file that does not match the hash. To upgrade, run the same
+command with the new version. Your imports still name `@hop-mesh/react-native`.
+
+The release file has a GitHub build attestation that names the commit and the workflow it came from.
+To check it, sign in to the [GitHub CLI](https://cli.github.com) and run:
+
+```sh
+gh release download "v$VERSION" --repo hopmesh/hop --pattern "hop-mesh-react-native-$VERSION.tgz"
+gh attestation verify "hop-mesh-react-native-$VERSION.tgz" --repo hopmesh/hop \
+  --signer-workflow hopmesh/hop/.github/workflows/release.yml --source-ref "refs/tags/v$VERSION"
+```
+
+For a checkout build, stage the native artifacts first as described in the
+[quickstart](https://github.com/hopmesh/hop/blob/main/docs/react-native-quickstart.md).
 
 React Native 0.77.3 or newer is required. The package requires a native build and cannot run in Expo Go.
 

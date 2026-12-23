@@ -87,9 +87,9 @@ Moved OUT, and no longer here at all, so do not look for them in this tree:
 | `mockups/` | `hopmesh/internal` (private) |
 | `docs/audits/`, `business/` | `hopmesh/internal` |
 
-`sdk/react-native` stays in this repository and is not mirrored. The release workflow publishes
-`@hop-mesh/react-native` to npm with its native iOS and Android dependencies bundled. Its first
-publication requires the npm package and trusted publisher to be configured before the release.
+`sdk/react-native` stays in this repository and is not mirrored. The release workflow attaches
+`@hop-mesh/react-native` to the GitHub release as a file, with its native iOS and Android dependencies
+bundled. It is not on the npm registry.
 
 ## Registry fallout of the mirror retirement
 

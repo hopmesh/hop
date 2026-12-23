@@ -7,6 +7,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -54,15 +55,31 @@ def expected_names():
     }
 
 
+def react_native_name(tag):
+    return f"hop-mesh-react-native-{tag[1:]}.tgz"
+
+
 def validate_assets(release):
     assets = release.get("assets")
     if not isinstance(assets, list):
         raise PublicBundleError("canonical release asset list is malformed")
     names = [asset.get("name") for asset in assets if isinstance(asset, dict)]
-    if len(names) != len(assets) or len(set(names)) != len(names) or set(names) != expected_names():
-        raise PublicBundleError("canonical release asset inventory differs from the signed bundle")
+    expected = expected_names() | {react_native_name(release["tag_name"])}
+    if len(names) != len(assets) or len(set(names)) != len(names) or set(names) != expected:
+        raise PublicBundleError("canonical release assets differ from the signed bundle plus the React Native package")
     if any(asset.get("state") != "uploaded" for asset in assets):
         raise PublicBundleError("canonical release contains an incomplete asset")
+
+
+def verify_react_native(tag, source):
+    """Require a build attestation from this tag's release workflow for the public React Native file."""
+    name = react_native_name(tag)
+    with tempfile.TemporaryDirectory(prefix="hop-react-native-") as temp:
+        command("gh", "release", "download", tag, "--repo", "hopmesh/hop", "--dir", temp, "--pattern", name)
+        command("gh", "attestation", "verify", str(Path(temp) / name), "--repo", "hopmesh/hop",
+                "--cert-identity", f"https://github.com/hopmesh/hop/.github/workflows/release.yml@refs/tags/{tag}",
+                "--source-ref", f"refs/tags/{tag}", "--source-digest", source, "--deny-self-hosted-runners")
+    print(f"React Native provenance verified: {name} source={source}")
 
 
 def download(tag, source, output):
@@ -73,7 +90,9 @@ def download(tag, source, output):
     output.mkdir(parents=True)
     success = False
     try:
-        command("gh", "release", "download", tag, "--repo", "hopmesh/hop", "--dir", str(output))
+        # Only the signed files: verify-provenance rejects a directory holding anything else.
+        patterns = [part for name in sorted(expected_names()) for part in ("--pattern", name)]
+        command("gh", "release", "download", tag, "--repo", "hopmesh/hop", "--dir", str(output), *patterns)
         manifest = json.loads((output / "native-artifacts.json").read_text(encoding="utf-8"))
         run_id = manifest["builder"]["run_id"]
         attempt = manifest["builder"]["run_attempt"]
@@ -86,6 +105,7 @@ def download(tag, source, output):
                 "--directory", str(output), "--provenance-bundle",
                 str(output / "native-artifacts.provenance.sigstore.json"), "--source-sha", source,
                 "--tag", tag, "--run-id", str(run_id), "--run-attempt", str(attempt))
+        verify_react_native(tag, source)
         success = True
     finally:
         if not success:

@@ -18,10 +18,9 @@ hopmesh/libhop repo, since RETIRED along with the rest of the mirror fleet, whil
 repository, ref, ref-protected flag, sha shape and version shape. Nothing tied the build to a passing
 test suite, header-drift gate, or wire-version guard. That
 workflow has since been DELETED (its credentials were never provisionable and native-artifacts.yml
-builds a superset of its targets under signature), so this repo currently has NO workflow in scope. The
-rule is still enforced on every run, by the fixtures in tools/artifact-publication-guard.test.sh; what
-a green run here means is stated exactly, in the count it prints, so "0 in scope" can never be read as
-"the publication paths were checked and are sound".
+builds a superset of its targets under signature). release.yml is in scope: it attaches the React Native
+package to the public Hop release. What a green run here means is stated exactly, in the count it prints,
+so "0 in scope" can never be read as "the publication paths were checked and are sound".
 """
 
 import re
@@ -36,6 +35,7 @@ PUBLICATION_MARKERS = (
     "gh release upload",
     "softprops/action-gh-release",
     "actions/upload-release-asset",
+    "tools/release/registry.py react-native ",
 )
 # Jobs that neither build nor publish the artifact and therefore need no CI authorization of their own.
 EXEMPT_JOB_SUFFIXES = ("authorize-ci",)
