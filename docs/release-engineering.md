@@ -264,6 +264,25 @@ it is the first place that combination is built. The 0.0.4 change stopped every 
 because that source required a public crate at one exact patch version; the requirement has since been
 removed, and the deploy is still the only check.
 
+Merge nothing else into `main` until the tag `vX.Y.Z` exists, and leave the merge queue empty while
+you wait. Two properties of the rail make an early merge expensive, and the 0.0.5 cut met both:
+
+- The release picks its own source. `choose_source` in `tools/release/publish.py` walks `main` from
+  its newest commit and takes the first one that has a native artifacts run and declares the release
+  version. A later merge that touches a native path (the `paths` list in `native-artifacts.yml`)
+  starts a native run of its own and becomes the source, so the tag lands on that commit and not on
+  the version pull request's.
+- CI on `main` runs one commit at a time and holds one waiting run. A push that arrives while a run
+  is waiting replaces it, and GitHub cancels the replaced run. The native run for a commit ends by
+  requiring one successful push CI run for that exact commit (`authorize-ci`), so a commit that lost
+  its CI run this way cannot sign a bundle, and the release waits on it.
+
+If it has already happened, rerun the cancelled CI run of the commit the release will pick, and do
+it before that commit's native run reaches `Authorize successful canonical CI`. That step follows
+the one push CI run of its commit and accepts its newest attempt: in the 0.0.5 cut it authorized
+attempt 2. The rerun takes the waiting slot, so GitHub cancels the waiting run of any newer commit.
+Rerun that one once the first is running.
+
 The checksum in `sdk/apple/Package.swift` does not move in that pull request. It names a published
 archive, and the archive for the new version does not exist until the release has run. The rail
 writes the tagged Apple manifest from the signed bundle, so the tag is correct without it. After
