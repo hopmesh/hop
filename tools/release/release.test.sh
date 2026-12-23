@@ -315,25 +315,43 @@ echo '{}'
 # The mutating path only runs for a successful canonical main push completion.
 with tempfile.TemporaryDirectory() as temp:
     event_file = Path(temp) / "event.json"
+    # The shape GitHub sends for run 51279563306: native-artifacts.yml sets `run-name`, so the run is
+    # named after its commit and only `path` says which workflow it is.
+    native = ".github/workflows/native-artifacts.yml"
     event = {"action": "completed", "repository": {"full_name": "hopmesh/hop"},
-             "workflow_run": {"name": "Native artifacts", "conclusion": "success", "event": "push",
+             "workflow": {"name": "Native artifacts", "path": native},
+             "workflow_run": {"name": "Native artifacts for 3f9f47ca43efef829f627fc7df9e713e5080a80b",
+                              "path": native, "conclusion": "success", "event": "push",
                               "head_branch": "main", "head_repository": {"full_name": "hopmesh/hop"}}}
     event_file.write_text(json.dumps(event))
     values = {"GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": "hopmesh/hop", "GITHUB_REF": "refs/heads/main",
               "GITHUB_EVENT_NAME": "workflow_run", "GITHUB_EVENT_PATH": str(event_file)}
     os.environ.update(values)
     publish.require_release_event()
-    for key, bad in (("conclusion", "failure"), ("event", "workflow_dispatch"), ("head_branch", "feature")):
-        original = event["workflow_run"][key]
-        event["workflow_run"][key] = bad
-        event_file.write_text(json.dumps(event))
+    def rejected(candidate):
+        event_file.write_text(json.dumps(candidate))
         try:
             publish.require_release_event()
         except publish.ReleaseError:
-            pass
-        else:
-            raise AssertionError(f"accepted wrong {key}")
-        event["workflow_run"][key] = original
+            return True
+        return False
+    for key, bad in (("conclusion", "failure"), ("event", "workflow_dispatch"), ("head_branch", "feature"),
+                     ("path", ".github/workflows/ci.yml")):
+        assert rejected({**event, "workflow_run": {**event["workflow_run"], key: bad}}), f"accepted wrong {key}"
+    sync = ".github/workflows/sync-components.yml"
+    by_sync = {**event, "workflow": {"name": "Sync component", "path": sync},
+               "workflow_run": {**event["workflow_run"], "name": "Sync component", "path": sync}}
+    assert not rejected(by_sync), "the sync workflow's completion was refused"
+    # One report of the path is enough; either report alone decides.
+    assert not rejected({key: value for key, value in event.items() if key != "workflow"})
+    without_run_path = {**event, "workflow_run": {k: v for k, v in event["workflow_run"].items() if k != "path"}}
+    assert not rejected(without_run_path)
+    # A trusted name does not stand in for the file, and two reports must agree.
+    named_only = {key: value for key, value in without_run_path.items() if key != "workflow"}
+    named_only["workflow_run"] = {**named_only["workflow_run"], "name": "Native artifacts"}
+    assert rejected(named_only), "a run was authorized by its name alone"
+    assert rejected({**event, "workflow": {"name": "Native artifacts", "path": ".github/workflows/ci.yml"}})
+    assert rejected({**event, "workflow": "Native artifacts"} | {"workflow_run": without_run_path["workflow_run"]})
 print("release tests passed")
 PY
 bash "$root/tools/release/set-version.test.sh"
