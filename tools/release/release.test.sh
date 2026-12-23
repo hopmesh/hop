@@ -213,8 +213,12 @@ try:
     runs.append(native_run(bump, 5, "in_progress", None))
     assert publish.choose_source("0.0.5", None, None) is None
     runs.pop()
+    # The source's run is asked for by its own commit and before any later one, so a long list of
+    # newer runs cannot hide a failed run and hand the release to a later commit.
+    asked = len(queries)
     runs[1] = native_run(bump, 2, "completed", "failure")
     assert bump in refused("0.0.5", publish.NativeRunFailure)
+    assert [path.split("head_sha=")[1].split("&")[0] for path in queries[asked:]] == [bump], queries[asked:]
     # The merge queue can land the version pull request inside one update with later ones. Nothing
     # builds its commit then, and the tip of that update is the oldest update with the version.
     runs[:] = [native_run(later, 3, "completed", "success")]

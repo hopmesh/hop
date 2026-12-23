@@ -126,6 +126,29 @@ def version_commits(version, order):
     return found
 
 
+def native_run(commit, token):
+    """The newest canonical native artifacts run for a push of `commit` to main, or None."""
+    newest = None
+    page = 1
+    while True:
+        response = github(
+            f"/repos/{REPOSITORY}/actions/workflows/native-artifacts.yml/runs"
+            f"?branch=main&event=push&head_sha={commit}&per_page=100&page={page}", token)
+        runs = response.get("workflow_runs")
+        if not isinstance(runs, list):
+            raise ReleaseError("native workflow run list is malformed")
+        for item in runs:
+            if (item.get("head_sha") == commit and item.get("event") == "push"
+                    and item.get("head_branch") == "main"
+                    and item.get("path") == ".github/workflows/native-artifacts.yml"
+                    and item.get("display_title") == f"Native artifacts for {commit}"
+                    and (newest is None or item["id"] > newest["id"])):
+                newest = item
+        if len(runs) < 100:
+            return newest
+        page += 1
+
+
 def choose_source(version, source, token):
     """Pick the release source and its native run.
 
@@ -149,28 +172,8 @@ def choose_source(version, source, token):
         commits = version_commits(version, order)
         if not commits:
             raise NativeRunUnavailable("no canonical main commit declares the requested version")
-    newest_run = {}
-    page = 1
-    while True:
-        query = f"/repos/{REPOSITORY}/actions/workflows/native-artifacts.yml/runs?branch=main&event=push&per_page=100&page={page}"
-        if len(commits) == 1:
-            query += f"&head_sha={commits[0]}"
-        response = github(query, token)
-        runs = response.get("workflow_runs")
-        if not isinstance(runs, list):
-            raise ReleaseError("native workflow run list is malformed")
-        for item in runs:
-            sha = item.get("head_sha", "")
-            if (sha in commits and item.get("event") == "push" and item.get("head_branch") == "main"
-                    and item.get("path") == ".github/workflows/native-artifacts.yml"
-                    and item.get("display_title") == f"Native artifacts for {sha}"
-                    and (sha not in newest_run or item["id"] > newest_run[sha]["id"])):
-                newest_run[sha] = item
-        if len(runs) < 100:
-            break
-        page += 1
     for commit in reversed(commits):
-        candidate = newest_run.get(commit)
+        candidate = native_run(commit, token)
         if candidate is None:
             # No update of main ended on this commit, so nothing built it.
             continue
