@@ -54,7 +54,8 @@ try:
     reg.publish_pending("npm", version, "/release", ["npm"])
 finally:
     reg.invoke = original_invoke
-assert published == [["npm", "publish", "/release/hop-mesh-endpoint-1.2.3.tgz", "--access", "public", "--provenance"]]
+assert published == [["npm", "publish", "/release/hop-mesh-endpoint-1.2.3.tgz", "--access", "public", "--provenance",
+                      "--loglevel", "verbose"]]
 
 def absent(req, timeout):
     raise urllib.error.HTTPError(req.full_url, 404, "not found", {}, io.BytesIO())
@@ -67,6 +68,35 @@ except reg.RegistryError as error:
     assert "writes are disabled" in str(error)
 else:
     raise AssertionError("dry-run write boundary did not reject POST")
+
+# A refusal names the registry endpoint and carries the registry's own words, so a missing publisher
+# setting can be told from a wrong one. The query string and anything token-like stay out of the log.
+assertion = "eyJ" + "a" * 30 + "." + "b" * 30 + "." + "c" * 30
+def refused(req, timeout):
+    body = ('{"errors": [{"detail": "No matching Trusted Publishing config found"}]}\n'
+            + "echo " + assertion + "\x00\x1b[31m key " + "k" * 48).encode()
+    raise urllib.error.HTTPError(req.full_url, 400, "bad request", {}, io.BytesIO(body))
+reg.urllib.request.urlopen = refused
+try:
+    reg.request("https://crates.example/api/v1/trusted_publishing/tokens?audience=private-query")
+except reg.RegistryError as error:
+    text = str(error)
+    assert text.startswith("registry request failed: HTTP 400 from crates.example/api/v1/trusted_publishing/tokens: "), text
+    assert "No matching Trusted Publishing config found" in text, text
+    assert "private-query" not in text and assertion not in text and "k" * 48 not in text, text
+    assert text.count("[redacted]") == 2 and not any(ch in text for ch in "\n\x00\x1b"), text
+    assert len(text) < 420, len(text)
+else:
+    raise AssertionError("a refused registry request did not raise")
+def refused_silently(req, timeout):
+    raise urllib.error.HTTPError(req.full_url, 404, "not found", {}, io.BytesIO())
+reg.urllib.request.urlopen = refused_silently
+try:
+    reg.request("https://rubygems.example/api/v1/oidc/trusted_publisher/exchange_token")
+except reg.RegistryError as error:
+    assert str(error) == "registry request failed: HTTP 404 from rubygems.example/api/v1/oidc/trusted_publisher/exchange_token", error
+else:
+    raise AssertionError("a refused registry request did not raise")
 
 def unavailable(req, timeout):
     raise urllib.error.HTTPError(req.full_url, 503, "unavailable", {}, io.BytesIO())
@@ -250,6 +280,25 @@ finally:
 assert observed[0][0][0] == "curl"
 assert b"synthetic-assertion" in observed[0][1]
 assert all("synthetic-assertion" not in part for part in observed[0][0])
+# A refused crates exchange reports what crates.io said, which curl only keeps with --fail-with-body.
+assert "--fail-with-body" in observed[0][0] and "--fail" not in observed[0][0], observed[0][0]
+class Refused:
+    returncode = 22
+    stdout = b'{"errors":[{"detail":"No matching Trusted Publishing config found"}]}'
+    stderr = b'curl: (22) The requested URL returned error: 400'
+reg.subprocess.run = lambda command, **kwargs: Refused()
+reg.oidc = lambda audience: "synthetic-assertion"
+reg.WRITES_ALLOWED = True
+try:
+    reg.exchange("crates")
+except reg.RegistryError as error:
+    assert "exit 22" in str(error) and "No matching Trusted Publishing config found" in str(error), error
+else:
+    raise AssertionError("a refused crates exchange did not raise")
+finally:
+    reg.WRITES_ALLOWED = False
+    reg.subprocess.run = original_run
+    reg.oidc = original_oidc
 
 with tempfile.TemporaryDirectory() as temp:
     stub = Path(temp) / "npm"

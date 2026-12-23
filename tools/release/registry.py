@@ -37,6 +37,19 @@ def require_write():
         raise RegistryError("registry writes are disabled")
 
 
+def refusal(body):
+    """A registry's own words for a refusal, as one printable line with anything token-like removed.
+
+    v0.0.4 failed on four registries with nothing but a status code in the log, so nobody could tell a
+    missing publisher setting from a wrong one. The body of an error response carries no credential,
+    and the redaction is there in case a registry ever echoes the assertion it was sent.
+    """
+    text = body.decode("utf-8", "replace") if isinstance(body, bytes) else str(body)
+    text = " ".join("".join(ch if " " <= ch <= "~" else " " for ch in text).split())
+    text = re.sub(r"[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}|[A-Za-z0-9_+/=-]{40,}", "[redacted]", text)
+    return text[:300]
+
+
 def request(url, *, data=None, headers=None, missing_ok=False):
     if data is not None:
         require_write()
@@ -47,7 +60,13 @@ def request(url, *, data=None, headers=None, missing_ok=False):
     except urllib.error.HTTPError as error:
         if missing_ok and error.code == 404:
             return None
-        raise RegistryError(f"registry request failed: HTTP {error.code}") from error
+        target = urllib.parse.urlsplit(url)
+        try:
+            detail = refusal(error.read(4096))
+        except OSError:
+            detail = ""
+        message = f"registry request failed: HTTP {error.code} from {target.hostname}{target.path}"
+        raise RegistryError(message + (f": {detail}" if detail else "")) from error
     except urllib.error.URLError as error:
         raise RegistryError("registry request failed") from error
 
@@ -183,12 +202,14 @@ def exchange(registry):
     if registry == "crates":
         require_write()
         response = subprocess.run(
-            ["curl", "--fail", "--silent", "--show-error", "--header", "Content-Type: application/json",
+            ["curl", "--fail-with-body", "--silent", "--show-error", "--header", "Content-Type: application/json",
              "--header", "User-Agent: hop-release/1", "--data-binary", "@-", url],
             input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
         )
         if response.returncode:
-            raise RegistryError(f"crates token exchange failed with exit {response.returncode}")
+            detail = refusal(response.stdout or b"")
+            raise RegistryError(f"crates token exchange failed with exit {response.returncode}"
+                                + (f": {detail}" if detail else ""))
         result = json.loads(response.stdout)
     else:
         result = json.loads(request(url, data=data, headers={"Content-Type": content_type, "Accept": "application/json"}))
@@ -254,7 +275,10 @@ def publish_pending(registry, version, directory, pending):
     directory = Path(directory).resolve()
     env = os.environ.copy()
     if registry == "npm":
-        invoke(["npm", "publish", str(directory / f"hop-mesh-endpoint-{version}.tgz"), "--access", "public", "--provenance"], env)
+        # Verbose, because npm reports a refused trusted publisher only at that level: without it a
+        # publisher that does not match reads as a bare 404 on the upload.
+        invoke(["npm", "publish", str(directory / f"hop-mesh-endpoint-{version}.tgz"), "--access", "public",
+                "--provenance", "--loglevel", "verbose"], env)
     elif registry == "react-native":
         item = react_native_asset(version)
         if item is not None and item.get("state") == "starter":
