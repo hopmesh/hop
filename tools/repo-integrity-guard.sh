@@ -94,7 +94,10 @@ while IFS= read -r lf; do
       fi
       ;;
   esac
-done < <(find . -name LICENSE.md \
+# pub.dev only recognises a licence named plain LICENSE, so the Dart package (sdk/flutter) carries that
+# name, and it must not fall out of this pass by being renamed. Only that one path is added: a blanket
+# match on LICENSE would also pick up third-party files in untracked dependency folders.
+done < <(find . \( -name LICENSE.md -o -path ./sdk/flutter/LICENSE \) \
   -not -path '*/node_modules/*' -not -path '*/target/*' -not -path '*/.git/*' \
   -not -path '*/.claude/*' -not -path '*/.build*' -not -path '*/vendor/*' 2>/dev/null | sort)
 if [ "$lic_count" -eq 0 ]; then

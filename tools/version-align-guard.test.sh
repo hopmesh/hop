@@ -103,7 +103,7 @@ spec.loader.exec_module(writer)
 files = list(writer.TARGETS) + list(writer.LOCKS) + [
     "sdk/go/cmd/hop-install/main.go", "sdk/node/package-lock.json",
     "sdk/react-native/package-lock.json", "tools/release/set-version.py",
-    "tools/version-align-guard.sh",
+    "tools/version-align-guard.sh", writer.DART_CHANGELOG,
 ]
 for name in files:
     destination = fixture / name
@@ -141,6 +141,24 @@ else
   pass=$((pass + 1)); echo "ok   [missing_lock_record]: guard rejected missing local package"
 fi
 cp "$TMP/cargo-lock" "$TMP/exact_ok/Cargo.lock"
+# The Dart changelog must name the version: pub.dev's validator stops the release build otherwise.
+# Both modes catch it, the default one by reading the two files and exact mode through the writer.
+cp "$TMP/exact_ok/sdk/flutter/CHANGELOG.md" "$TMP/dart-changelog"
+grep -v '^## 0\.2\.0$' "$TMP/dart-changelog" > "$TMP/exact_ok/sdk/flutter/CHANGELOG.md"
+for mode in "" "--exact"; do
+  # shellcheck disable=SC2086
+  if bash "$TMP/exact_ok/tools/version-align-guard.sh" $mode >/dev/null 2>&1; then
+    fail=$((fail + 1)); echo "FAIL [dart_changelog_missing_version${mode}]: guard accepted a changelog that does not name the version"
+  else
+    pass=$((pass + 1)); echo "ok   [dart_changelog_missing_version${mode}]: guard rejected a changelog that does not name the version"
+  fi
+done
+cp "$TMP/dart-changelog" "$TMP/exact_ok/sdk/flutter/CHANGELOG.md"
+if bash "$TMP/exact_ok/tools/version-align-guard.sh" >/dev/null 2>&1; then
+  pass=$((pass + 1)); echo "ok   [dart_changelog_names_version]: guard passed"
+else
+  fail=$((fail + 1)); echo "FAIL [dart_changelog_names_version]: guard rejected a changelog that names the version"
+fi
 rm "$TMP/exact_ok/sdk/node/package.json"
 if bash "$TMP/exact_ok/tools/version-align-guard.sh" --exact >/dev/null 2>&1; then
   fail=$((fail + 1)); echo "FAIL [missing_manifest]: guard accepted missing declaration"

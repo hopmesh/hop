@@ -107,6 +107,15 @@ check "sdk/elixir native package (Cargo.toml)" \
 
 check "bearers/android (build.gradle.kts)" "$(ver_in bearers/android/build.gradle.kts '^version *=')"
 
+# pub.dev's validator warns when the Dart changelog does not name the version in pubspec.yaml, and
+# `dart pub publish --dry-run` exits non-zero on a warning, which stopped the v0.0.4 release build.
+# tools/release/set-version.py writes the section; this catches a hand edit of either file.
+flutter_version="$(ver_in sdk/flutter/pubspec.yaml '^version:')"
+if [ -n "$flutter_version" ] && ! grep -qxF "## $flutter_version" sdk/flutter/CHANGELOG.md 2>/dev/null; then
+  echo "version-align-guard: MISSING sdk/flutter/CHANGELOG.md has no '## $flutter_version' section, so pub.dev's validator would stop the release build (run tools/release/set-version.py $flutter_version)" >&2
+  fail=1
+fi
+
 # EXACT-MATCH check, not an anchor check. The Android bearers publish POMs that name `sh.hop:hop` as a
 # runtime dependency, and the coordinate they name has to be a version that actually exists on Maven
 # Central. Because the mirror build cannot read sdk/android (it is outside the exported subtree), that

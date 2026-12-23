@@ -18,7 +18,7 @@ with tempfile.TemporaryDirectory() as temp:
     fixture = Path(temp)
     files = list(module.TARGETS) + list(module.LOCKS) + [
         "sdk/go/cmd/hop-install/main.go", "sdk/node/package-lock.json", "sdk/react-native/package-lock.json",
-        "tools/release/set-version.py"
+        "tools/release/set-version.py", module.DART_CHANGELOG
     ]
     for name in files:
         dest = fixture / name
@@ -52,6 +52,26 @@ with tempfile.TemporaryDirectory() as temp:
     assert 'default="v0.0.4"' in (fixture / "sdk/apple/install-local-xcframework.py").read_text()
     assert 'hop-mesh-core = "0.0.4"' in (fixture / "apps/web/site/src/pages/docs/quickstart.astro").read_text()
     assert all(path.read_text() == value for path, value in module.replacements(fixture, "0.0.4").items())
+    # The Dart changelog gains one section per version, newest first, and a repeat run adds nothing.
+    changelog = fixture / module.DART_CHANGELOG
+    changelog.write_text("# Changelog\n\nIntro.\n\n## 0.0.3\n\nOlder.\n")
+    for expected in ("0.0.4", "0.0.4", "0.0.5"):
+        for path, data in module.replacements(fixture, expected).items():
+            path.write_text(data)
+    text = changelog.read_text()
+    assert [line for line in text.splitlines() if line.startswith("## ")] == ["## 0.0.5", "## 0.0.4", "## 0.0.3"], text
+    assert text.startswith("# Changelog\n\nIntro.\n\n## 0.0.5\n\nRelease notes: https://github.com/hopmesh/hop/releases/tag/v0.0.5\n\n## 0.0.4\n"), text
+    assert text.endswith("## 0.0.3\n\nOlder.\n"), text
+    changelog.write_text("# Changelog\n\nNo sections yet.\n")
+    try:
+        module.replacements(fixture, "0.0.5")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("a Dart changelog with no release section was accepted")
+    for path, data in changes.items():
+        if path == changelog:
+            path.write_text(data)
     bad = fixture / "sdk/node/package.json"
     bad.write_text('{}')
     try:

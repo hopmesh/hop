@@ -7,6 +7,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 VERSION = r"[0-9]+\.[0-9]+\.[0-9]+"
+# pub.dev's validator warns when the changelog does not name the version being published, and
+# `dart pub publish --dry-run` exits non-zero on a warning. That stopped the v0.0.4 release build.
+DART_CHANGELOG = "sdk/flutter/CHANGELOG.md"
 STRICT_VERSION = re.compile(r"^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$")
 # Each entry names a release-owned literal, not incidental example versions in prose.
 TARGETS = {
@@ -111,6 +114,19 @@ def replacements(root, version):
         if count != 2:
             raise ValueError(f"{filename}: expected two root version literals")
         pending[path] = content
+
+    # A version change and its Dart changelog entry cannot be separated: the new section goes above
+    # the newest existing one, and a version that already has a section is left alone.
+    path = root / DART_CHANGELOG
+    content = path.read_text(encoding="utf-8")
+    if not re.search(rf"(?m)^## {re.escape(version)}$", content):
+        newest = re.search(r"(?m)^## ", content)
+        if newest is None:
+            raise ValueError(f"{DART_CHANGELOG}: no release section to insert before")
+        entry = (f"## {version}\n\n"
+                 f"Release notes: https://github.com/hopmesh/hop/releases/tag/v{version}\n\n")
+        content = content[:newest.start()] + entry + content[newest.start():]
+    pending[path] = content
     return pending
 
 
