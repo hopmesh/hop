@@ -345,7 +345,7 @@ git show "$tag:core/hop-core/vectors/bundle-v$bundle.json" | jq \
 mv stable-wire.next.json core/hop-core/vectors/stable-wire.json
 ```
 
-Run against `v0.0.4`, that command reproduces the committed file byte for byte.
+Run against the tag the committed file names, that command reproduces it byte for byte.
 
 Then set `tag` in `interop-previous.json` to the new tag, and each `sha256` to the digest GitHub
 records for the Go mirror's archive of the same name:
