@@ -26,6 +26,21 @@ billingd, and console into the exact public commit. No branch or short SHA is ac
 A commercial source change requires two reviewed merges: the private source change, then a hop PR
 updating `private-source.lock`. Only the second merge can deploy.
 
+The second merge cannot deploy until the price payload names the new pinned commit. The runtime plan
+has a precondition on it (`infra/console.tf`), so a deploy after a pin move builds all four images and
+then stops at `Create saved runtime plan` with `hop-billing-price-ids must contain the three Stripe
+price ids produced from the pinned private source commit`. The owner then runs `billing-catalog.yml`
+from hop `main` with `operation=publish`. That operation makes no vendor call, refuses when the pinned
+billing root differs from applied state, and writes a new numeric version of `hop-billing-price-ids`.
+It also refuses when `main` has moved since it was dispatched, so run it while the merge queue is
+empty. The next runtime deploy reads the highest enabled version: re-run the failed deploy, or let
+the next merge start one.
+
+A failed private image build names the image and withholds its output, because that output is
+commercial source. To read the real error, reproduce the build where `hopmesh/platform` is readable:
+check out the pinned commit, stage it into a checkout of the same hop commit the way the
+`Verify and stage pinned commercial source` step does, and build that image's Dockerfile.
+
 ## Runtime apply
 
 `runtime-deploy.yml` runs after the required `CI gate` succeeds on a push to hop `main`, or by a typed
