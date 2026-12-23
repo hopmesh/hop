@@ -77,7 +77,10 @@ with tempfile.TemporaryDirectory() as temp:
     state_path.write_text(json.dumps(state))
     event = t / "event.json"
     event.write_text(json.dumps({"action": "completed", "repository": {"full_name": "hopmesh/hop"},
-        "workflow_run": {"name": "Native artifacts", "conclusion": "success", "event": "push",
+        "workflow": {"name": "Native artifacts", "path": ".github/workflows/native-artifacts.yml"},
+        "workflow_run": {"name": "Native artifacts for " + "a" * 40,
+                         "path": ".github/workflows/native-artifacts.yml",
+                         "conclusion": "success", "event": "push",
                          "head_branch": "main", "head_repository": {"full_name": "hopmesh/hop"}}}))
     gh = t / "gh"
     gh.write_text(f'''#!{sys.executable}

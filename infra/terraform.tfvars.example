@@ -12,7 +12,7 @@ accountd_image = "us-central1-docker.pkg.dev/hop-mesh/hop/hop-accountd@sha256:00
 console_image  = "us-central1-docker.pkg.dev/hop-mesh/hop/hop-console@sha256:0000000000000000000000000000000000000000000000000000000000000000"
 
 deployment_source_sha     = "0000000000000000000000000000000000000000"
-private_source_sha        = "80b18bd5837045845ef2f8ffdb222c1db0ae3a15"
+private_source_sha        = "a212184eddf801dba591db45e132f2b45be055f6"
 billing_price_ids_version = "1"
 deployment_environment    = "production"
 relay_identity_version    = "1"

@@ -15,7 +15,7 @@ plugins {
 }
 
 group = "sh.hopme"
-version = "0.0.1"
+version = "0.0.4"
 
 kotlin {
     androidTarget {
