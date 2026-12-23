@@ -79,9 +79,11 @@ Every byte on the wire is attacker-controlled, so the relay assumes hostility:
   viewers so idle observers can never camp the slots a mesh peer needs.
 - **Bounded on the way out.** A peer that connects is owed every bundle the relay holds, which is
   more frames than a link's hand-off queue of 32 takes. The driver keeps the rest in order and hands
-  them over as the writer drains, so the link stays up. A link is dropped when it holds more than
-  8 MiB there, when its writer takes no frame for 10 seconds, or, largest first, while all links
-  together hold more than 64 MiB.
+  them over as the writer drains, so the link stays up. What waits there is capped before it is
+  kept: 8 MiB per link, and 64 MiB for all links with the largest backlog dropped first. A link whose
+  writer takes no frame for 10 seconds is dropped, a socket write that blocks that long fails and
+  closes the link, and a WebSocket link buffers at most 4 MiB for a socket that will not take it.
+  The node still builds everything it owes a link as one batch, which these caps do not cover.
 - **Panic isolation.** Every core call on hostile bytes runs under `catch_unwind`, so a panic on a
   malformed bundle becomes a logged skip, not a process kill.
 - **Clean shutdown.** A `SIGTERM` handler drains the durable-store queue before the instance is reaped.
