@@ -13,24 +13,31 @@ incident is about availability and metadata, not message confidentiality.
    ```
    If empty or `false`, the fleet is intentionally torn down (P2P test phase). "No relay
    delivery" is expected, not an incident. Clients still dial and retry-loop.
-2. Is the anycast endpoint answering?
+2. Is the relay itself answering at the anycast endpoint?
    ```sh
-   curl -sN https://relay.hopme.sh/     # streaming activity log
+   curl -si https://relay.hopme.sh/healthz
    ```
+   The relay answers `200` with the header `x-hop-service: hop-relayd` and the body `ok`. A
+   `503` with that header is the relay saying it is not ready; the body gives the reason. A
+   `200` without the header is not the relay: while the relay backend is not live, the load
+   balancer sends this host to `hop-example`, which answers `/healthz` with `200` and `ok` too.
    No connection at all points at the load balancer, certificate, or DNS layer (which
-   survives an OFF cycle). Activity streaming but delivery failing points at Firestore
+   survives an OFF cycle). The relay answering while delivery fails points at Firestore
    or regional Cloud Run instances.
 3. Which regions are unhealthy? Check Cloud Run in the Google Cloud Console (project `hop-mesh`)
-   for revisions that are erroring or stuck. Spikes in 5xx or 429 status codes trigger
-   the "Relay Cloud Run 5xx/429" alert policy (defined in `observability.tf`).
-4. Check the status page:
-   Check `https://status.hopme.sh/` to confirm whether public incident status is already posted
-   or if an outage needs to be declared.
+   for revisions that are erroring or stuck. More than 20 responses of class 5xx from one relay
+   service in five minutes trigger the "Relay Cloud Run 5xx" alert policy (defined in
+   `observability.tf`). A 429 is class 4xx and triggers no alert.
+4. Check the status page, `https://hopme.sh/status/`. It runs the health check above from the
+   browser that opens it and says what answered. It shows incident notes only when
+   `apps/web/site/src/data/status-notes.js` has entries, so declaring an outage there means
+   landing a change to that file.
 
-Note on the activity log: `curl -sN https://relay.hopme.sh/` is an unauthenticated
-live stream and it leaks relay traffic metadata to anyone who hits it. Treat the
-URL and its output as sensitive during an incident; do not paste it into public
-tickets. Locking this stream down is a tracked services hardening item.
+Note on the activity log: `curl -sN https://relay.hopme.sh/` streams the relay's public log
+to anyone. By default it shows only the node's identity, its aggregate counters, and its start
+and stop lines. Per-event lines, which carry traffic metadata, appear only when the relay runs
+with `HOP_PUBLIC_LOG_STREAM=1`; the deploy does not set it. If someone has set it, treat the
+output as sensitive and do not paste it into public tickets.
 
 ## Common incidents
 

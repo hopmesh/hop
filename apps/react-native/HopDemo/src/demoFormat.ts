@@ -9,7 +9,7 @@
 // see the notes at the bottom.
 
 /** A transport a link can be running over. Mirrors the native demo's transport vocabulary. */
-export type Transport = "ble" | "lan" | "relay" | "unknown";
+export type Transport = "ble" | "lan" | "relay" | "lora" | "unknown";
 
 /**
  * Human label for the platform a peer is on. The native demos show the device MODEL name, which is
@@ -34,6 +34,8 @@ export function transportIcon(transport: Transport): string {
       return "L";
     case "relay":
       return "R";
+    case "lora":
+      return "M";
     default:
       return "?";
   }

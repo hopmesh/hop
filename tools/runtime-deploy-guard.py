@@ -25,6 +25,7 @@ ORDER = "Refuse an out-of-order apply"
 APPLY = "Apply the saved runtime plan"
 READBACK = "Prove every live runtime came from these commits"
 CANONICAL = "Verify exact canonical source"
+PROBE = "Probe public runtime entry points"
 # The two steps that read live Cloud Run services take their locations from the saved plan. Cloud
 # Run v2 does not support one list across every location: the "-" wildcard answers in part and
 # names what it skipped under "unreachable", which is how the first deploy on this rail stopped.
@@ -40,6 +41,7 @@ RUN_PINS = {
     LIVE: "4ede5cccce44ab09a0e3f793a9c1dff98a9763fbc12b52e9d62d4256f80cf611",
     ORDER: "2a4b24cc9cce83ce1158cd4e86f4f7c0c023c455eb398ac393134dab78607187",
     READBACK: "4db4fe1b1bacfb1640304f828527eabc8b10948b6d06e1395f97f1c09614d70f",
+    PROBE: "6ad17d483d4bdec533050ba9db3e84810f73d79432e10c30fdcafac21c5cc820",
 }
 
 
@@ -276,7 +278,22 @@ def check(root: Path) -> list[str]:
         errors.append("runtime order check must immediately precede apply")
     # The proof step is pinned like the order steps: required strings can be satisfied by a comment
     # or by a script that reads one location, and only the whole body says what runs.
-    for step in (canonical, live, ordering, named(deploy_steps, READBACK)):
+    # The public probe is pinned too. Its relay half must wait for the relay's own identity header:
+    # while the relay backend is not live, another service answers at the relay's address. Its
+    # first half must wait for each fixed entry point: a listener swap leaves the shared addresses
+    # without a listener for minutes after the apply.
+    try:
+        probe = named(deploy_steps, PROBE)
+    except ValueError as error:
+        errors.append(str(error))
+        return errors
+    if probe.get("if") != "steps.apply.outputs.applied == 'true'":
+        errors.append("public probe must run after every apply")
+    if probe.get("continue-on-error", "false") not in (None, "false"):
+        errors.append("public probe tolerates failure")
+    if names.index(PROBE) < names.index(READBACK):
+        errors.append("public probe must follow the runtime readback")
+    for step in (canonical, live, ordering, named(deploy_steps, READBACK), probe):
         text = step.get("run", "")
         if hashlib.sha256(text.encode()).hexdigest() != RUN_PINS[step["name"]]:
             errors.append(f"runtime step script changed: {step['name']}")

@@ -55,14 +55,19 @@ config, so if you see 429/wake-churn, first confirm the defaults are still in pl
 
 ## If 429s persist with defaults intact
 
-Then the region is genuinely over its single-instance concurrency for real
-traffic, and the answer is NOT more instances (split-brain). The unlock is the
-cross-instance directory/store sharing project. Until then, the region is at its
-designed ceiling; escalate to that project rather than tuning the ceiling.
+Check the Cloud Run service's `maxInstanceRequestConcurrency` setting and active
+requests. The relay template sets it to 1,000 requests per instance. Each
+WebSocket link occupies one request, and other requests share that limit. The
+relay's own admission limit is 1,024 connections, not a guarantee that the
+instance has capacity for 1,000 links. Do not add instances: that causes
+split-brain. Escalate sustained capacity pressure to the cross-instance
+directory/store sharing project.
 
 ## Alerting
 
-With `TF_VAR_alert_email` unset (its current state), the "Relay Cloud Run 5xx/429"
-alert policy is not created, so 429/wake-churn is invisible until someone notices.
-Set `TF_VAR_alert_email` when the fleet is on so this pages you. See
+No alert policy counts 429 responses. With `ALERT_EMAIL` set, three policies exist: "Relay FAILED
+ops (handoff/spool/presence)", "Relay Cloud Run 5xx", and "Relay crash/restart loop". The 5xx
+policy counts class 5xx only, and a 429 is class 4xx. So 429/wake-churn emails nobody unless it
+also produces 5xx responses, `FAILED` log lines, or restarts. Read the request counts by response
+code in the Cloud Run console. With `ALERT_EMAIL` unset, no policy exists at all. See
 `hopmesh/platform/infra/observability.tf`.

@@ -93,6 +93,10 @@ expect("drift failure output remains withheld", "infra-drift.yml", "detailed out
 expect("drift restores raw strings", "infra-drift.yml", "value if isinstance(value, str) else json.dumps(value", "json.dumps(value")
 expect("drift captures plan exit code", "infra-drift.yml", "set +e\n          tofu plan", "tofu plan")
 expect("drift forwards alert address", "infra-drift.yml", '"alert_email": "ALERT_EMAIL"', '"alert_email": ""')
+expect("drift rejects raw summary", "infra-drift.yml", 'print(f"drift plan error: address={address} class={category} http={http} permission={permission}")', 'print(diagnostic.get("summary"))')
+expect("drift rejects raw detail", "infra-drift.yml", 'print(f"drift plan error: address={address} class={category} http={http} permission={permission}")', 'print(diagnostic.get("detail"))')
+expect("drift rejects printing plan log", "infra-drift.yml", 'echo "::error::runtime infrastructure drift check failed; detailed output withheld"', 'cat "$RUNNER_TEMP/runtime-drift.log"')
+expect("drift requires JSON plan", "infra-drift.yml", "-no-color -json -detailed-exitcode", "-no-color -detailed-exitcode")
 
 drift_doc = guard.load(root / ".github/workflows/infra-drift.yml")
 restore_run = guard.step_by_name(drift_doc["jobs"]["runtime"], "Restore non-secret applied runtime inputs")[1]["run"]
@@ -134,19 +138,82 @@ passed += 1
 print("ok   [drift input strings are written without quotes]")
 
 plan_run = guard.step_by_name(drift_doc["jobs"]["runtime"], "Fail on runtime drift without disclosing private build detail")[1]["run"]
-with tempfile.TemporaryDirectory() as directory:
-    temp = pathlib.Path(directory)
-    tofu = temp / "tofu"
-    tofu.write_text('#!/bin/bash\nif [ "$1" = plan ]; then exit 2; fi\nprintf \'%s\\n\' \'{\"resource_changes\":[{\"address\":\"example.changed\",\"change\":{\"actions\":[\"update\"]}}]}\'\n')
-    tofu.chmod(0o755)
-    import os
-    result = subprocess.run(["bash", "-e", "-c", plan_run], cwd=temp,
-                            env=dict(os.environ, PATH=f"{temp}:{os.environ['PATH']}", RUNNER_TEMP=str(temp)),
-                            capture_output=True, text=True)
-    assert result.returncode == 1 and "example.changed: update" in result.stdout, (result.returncode, result.stdout, result.stderr)
-    assert "drift check failed" not in result.stdout
-passed += 1
-print("ok   [drift exit 2 reports changed address under bash errexit]")
+
+
+def diagnostic(summary, detail="", address=None):
+    return json.dumps({"type": "diagnostic", "diagnostic": {
+        "severity": "error", "summary": summary, "detail": detail, "address": address,
+    }})
+
+
+def run_plan(script, rc, lines):
+    with tempfile.TemporaryDirectory() as directory:
+        temp = pathlib.Path(directory)
+        (temp / "events").write_text("\n".join(lines) + "\n")
+        tofu = temp / "tofu"
+        tofu.write_text('''#!/bin/bash
+if [ "$1" = plan ]; then
+  for flag in -json -detailed-exitcode -lock=false -out=drift.tfplan; do
+    case " $* " in *" $flag "*) ;; *) exit 99 ;; esac
+  done
+  while IFS= read -r line; do printf '%s\\n' "$line"; done < "$RUNNER_TEMP/events"
+  exit "$FAKE_RC"
+fi
+printf '%s\\n' '{"resource_changes":[{"address":"example.changed","change":{"actions":["update"]}}]}'
+''')
+        tofu.chmod(0o755)
+        return subprocess.run(["bash", "-e", "-c", script], cwd=temp,
+                              env=dict(os.environ, PATH=f"{temp}:{os.environ['PATH']}",
+                                       RUNNER_TEMP=str(temp), FAKE_RC=str(rc)),
+                              capture_output=True, text=True)
+
+
+def plan_case(label, rc, lines, expected, script=plan_run, forbidden=()):
+    global passed
+    result = run_plan(script, rc, lines)
+    output = result.stdout + result.stderr
+    assert result.returncode == (1 if rc == 2 else rc), (label, result.returncode, output)
+    assert result.stdout.splitlines() == expected, (label, output)
+    assert not result.stderr, (label, result.stderr)
+    assert all(value not in output for value in forbidden), (label, output)
+    passed += 1
+    print(f"ok   [{label}]")
+
+
+failure = "::error::runtime infrastructure drift check failed; detailed output withheld"
+permission_event = diagnostic("Error 403: denied", "Permission 'storage.objects.get' denied", 'module.runtime.google_bucket.data["a"]')
+permission_line = 'drift plan error: address=module.runtime.google_bucket.data["a"] class=permission http=403 permission=storage.objects.get'
+not_found = diagnostic("Error 404: missing", "NOT_FOUND")
+validation = diagnostic("Unsupported argument", "Invalid configuration")
+secret = "FAKE_SECRET_drift_abcdef"
+digest = "sha256:deadbeefcafed00d"
+sensitive = diagnostic(f"Failure {secret}", f"image {digest}", "invalid address")
+plan_case("drift exit 0", 0, [], ["runtime infrastructure matches applied configuration"])
+plan_case("drift exit 2", 2, [], ["example.changed: update", "::error::runtime infrastructure drift detected"])
+plan_case("drift permission diagnostic", 1, [permission_event], [permission_line, failure])
+compute_resource = "projects/p/global/addresses/a"
+compute_event = diagnostic("Error when reading or editing GlobalAddress", f"googleapi: Error 403: Required 'compute.globalAddresses.get' permission for '{compute_resource}', forbidden", "google_compute_global_address.lb")
+plan_case("drift compute permission form", 1, [compute_event], ["drift plan error: address=google_compute_global_address.lb class=permission http=403 permission=compute.globalAddresses.get", failure], forbidden=(compute_resource,))
+plan_case("drift missing resource", 1, [not_found], ["drift plan error: address=(none) class=not_found http=404 permission=-", failure])
+plan_case("drift validation error", 1, [validation], ["drift plan error: address=(none) class=invalid_config http=- permission=-", failure])
+plan_case("drift two diagnostics", 1, [permission_event, not_found], [permission_line, "drift plan error: address=(none) class=not_found http=404 permission=-", failure])
+plan_case("drift malformed diagnostics", 1, ["{", "[]", '{"type":"diagnostic","diagnostic":null}'], ["drift plan error: address=(none) class=other http=- permission=-", failure])
+plan_case("drift secret and digest withheld", 1, [sensitive], ["drift plan error: address=(none) class=other http=- permission=-", failure], forbidden=(secret, digest))
+plan_case("drift quota", 1, [diagnostic("Error 429", "RESOURCE_EXHAUSTED")], ["drift plan error: address=(none) class=quota http=429 permission=-", failure])
+plan_case("drift auth", 1, [diagnostic("Error 401", "credential expired")], ["drift plan error: address=(none) class=auth http=401 permission=-", failure])
+plan_case("drift invalid address and permission", 1, [diagnostic("Error 403", "Permission 'storage.objects.get1' denied", "x" * 201)], ["drift plan error: address=(none) class=permission http=403 permission=-", failure])
+
+for label, script, lines, expected, forbidden in (
+    ("permission mutation", plan_run.replace('category = "permission"', 'category = "other"', 1), [permission_event], [permission_line, failure], ()),
+    ("secret mutation", plan_run.replace('print(f"drift plan error: address={address} class={category} http={http} permission={permission}")', 'print(diagnostic.get("summary")); print(diagnostic.get("detail"))'), [sensitive], ["drift plan error: address=(none) class=other http=- permission=-", failure], (secret, digest)),
+):
+    try:
+        plan_case(label, 1, lines, expected, script=script, forbidden=forbidden)
+    except AssertionError:
+        passed += 1
+        print(f"ok   [{label} is detected]")
+    else:
+        raise AssertionError(f"{label} escaped detection")
 
 expect("bootstrap cannot use opaque tfvars", "bootstrap-apply.yml", "Materialize reviewed non-secret bootstrap inputs", "Materialize BOOTSTRAP_TFVARS inputs")
 expect("bootstrap cannot target another repository", "bootstrap-apply.yml", "github_repository        = \"hopmesh/hop\"", "github_repository        = \"hopmesh/legacy\"")

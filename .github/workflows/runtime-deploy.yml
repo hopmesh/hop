@@ -757,9 +757,37 @@ jobs:
         if: steps.apply.outputs.applied == 'true'
         run: |
           set -euo pipefail
-          curl -fsS --retry 5 --retry-all-errors --retry-max-time 90 --connect-timeout 10 --max-time 30 https://example.hopme.sh/.well-known/hop >/dev/null
-          curl -fsS --retry 5 --retry-all-errors --retry-max-time 90 --connect-timeout 10 --max-time 30 https://dashboard.hopme.sh/ >/dev/null
+          # Turning relays on or off replaces the listener on the shared addresses. Until the new
+          # one serves, both hosts fail the TLS handshake and then answer 404. On 2026-12-22 that
+          # lasted about two and a half minutes after the apply, and five retries in 31 seconds
+          # failed a good deploy. Wait for each entry point: 60 tries, 10 seconds apart.
+          for entry in https://example.hopme.sh/.well-known/hop https://dashboard.hopme.sh/; do
+            for ((attempt = 1; attempt <= 60; attempt++)); do
+              if curl -fsS --connect-timeout 10 --max-time 10 "$entry" >/dev/null; then break; fi
+              [ "$attempt" -lt 60 ] || { echo "::error::$entry did not answer"; exit 1; }
+              sleep 10
+            done
+          done
           if [ "$RELAYS_ENABLED" = true ]; then
+            # While the relay backend is not live, the load balancer sends the relay host to
+            # hop-example, which also answers /healthz with 200 and completes a WebSocket upgrade.
+            # Only the relay names itself, so wait for its own header before trusting the upgrade.
+            # A new backend can take minutes to reach every front end: 60 tries, 10 seconds apart.
+            for ((attempt = 1; attempt <= 60; attempt++)); do
+              identity="$RUNNER_TEMP/relay-health-headers"
+              status="$(curl -sS --connect-timeout 10 --max-time 10 -D "$identity" -o /dev/null -w '%{http_code}' \
+                https://relay.hopme.sh/healthz || true)"
+              if [ "$status" = 200 ] && python3 - "$identity" <<'PY'
+          import sys
+          headers = open(sys.argv[1], encoding="iso-8859-1").read().splitlines()
+          values = [line.split(":", 1)[1].strip() for line in headers
+                    if ":" in line and line.split(":", 1)[0].lower() == "x-hop-service"]
+          raise SystemExit(0 if values == ["hop-relayd"] else 1)
+          PY
+              then break; fi
+              [ "$attempt" -lt 60 ] || { echo "::error::the relay did not answer at its public address"; exit 1; }
+              sleep 10
+            done
             for attempt in 1 2 3 4 5; do
               headers="$RUNNER_TEMP/relay-upgrade-headers"
               status="$(curl -sS --http1.1 --connect-timeout 10 --max-time 10 -D "$headers" -o /dev/null -w '%{http_code}' \

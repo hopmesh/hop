@@ -1504,7 +1504,7 @@ fn serve_healthz(mut stream: TcpStream) {
         .unwrap_or(0);
     let (status, body) = healthz_status(last, now_ms(), readiness, unreconciled, dropped, failed);
     let resp = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: X-Hop-Service\r\nX-Hop-Service: hop-relayd\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     let _ = stream.write_all(resp.as_bytes());
@@ -5247,6 +5247,40 @@ mod healthz_tests {
         resp
     }
 
+    fn assert_healthz_headers(resp: &str) {
+        let headers = resp.split("\r\n\r\n").next().unwrap();
+        for expected in [
+            "Cache-Control: no-store",
+            "Access-Control-Allow-Origin: *",
+            "Access-Control-Expose-Headers: X-Hop-Service",
+            "X-Hop-Service: hop-relayd",
+        ] {
+            assert!(
+                headers.split("\r\n").any(|line| line == expected),
+                "missing header {expected}: {resp}"
+            );
+        }
+    }
+
+    #[test]
+    fn livez_does_not_allow_cross_origin() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (sock, _) = listener.accept().unwrap();
+            serve_livez(sock);
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        let resp = read_full_response(&mut client);
+        server.join().unwrap();
+        assert!(
+            !resp
+                .to_ascii_lowercase()
+                .contains("access-control-allow-origin:"),
+            "livez must not allow cross-origin access: {resp}"
+        );
+    }
+
     #[test]
     fn healthz_is_503_before_the_first_tick() {
         // F-17: before the driver has ticked once (LAST_TICK_MS == 0) the instance is not yet live,
@@ -5259,6 +5293,7 @@ mod healthz_tests {
             "no tick yet => 503: {resp}"
         );
         assert!(resp.trim_end().ends_with("stale"));
+        assert_healthz_headers(&resp);
     }
 
     #[test]
@@ -5272,6 +5307,7 @@ mod healthz_tests {
             "recent tick => 200: {resp}"
         );
         assert!(resp.trim_end().ends_with("ok"));
+        assert_healthz_headers(&resp);
     }
 
     #[test]

@@ -14,6 +14,7 @@ BILLING = ".github/workflows/billing-catalog.yml"
 DRIFT = ".github/workflows/infra-drift.yml"
 BOOTSTRAP = ".github/workflows/bootstrap-apply.yml"
 BOOTSTRAP_PROOF_SHA256 = "17bcf1cbf80e21485f3bbb3177a49200bd58d18437cefbfae27d5df6e54566cd"
+DRIFT_PLAN_SHA256 = "3c3d15cbb93f46d39e58e4ef2d0acd27faa4c16fc3eb49b2255b67d3a7ea7524"
 
 
 def load(path: Path) -> dict:
@@ -267,9 +268,11 @@ def check_drift(root: Path) -> list[str]:
         if not re.search(r"(?m)^set \+e\n(?:.*\n)*?tofu plan .*?\n(?:.*\n)*?rc=\$\?\nset -e$", plan_text):
             errors.append("drift must capture the plan exit code with errexit disabled")
         normalized = plan_text.replace('>"', '>').replace('"', '')
-        for required in ("-detailed-exitcode -lock=false -out=drift.tfplan", ">$RUNNER_TEMP/runtime-drift.log", "tofu show -json drift.tfplan", "runtime infrastructure drift detected", "detailed output withheld"):
+        for required in ("-json -detailed-exitcode -lock=false -out=drift.tfplan", ">$RUNNER_TEMP/runtime-drift.log", "tofu show -json drift.tfplan", "runtime infrastructure drift detected", "detailed output withheld"):
             if required not in normalized:
-                errors.append(f"drift plan proof missing: {required}")
+                errors.append(f"drift plan check missing: {required}")
+        if hashlib.sha256(plan_text.encode("utf-8")).hexdigest() != DRIFT_PLAN_SHA256:
+            errors.append("drift plan step differs from the reviewed output allowlist")
     except ValueError as error:
         errors.append(str(error))
     return errors

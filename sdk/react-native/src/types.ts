@@ -55,8 +55,18 @@ export interface HopOutgoing {
 /** Which side opened a bearer link (the Noise role). */
 export type HopRole = "dialer" | "acceptor";
 
-/** A native bearer the React Native bridge can manage. */
-export type HopBearer = "ble" | "lan" | "relay";
+/** Native bearers in snapshot order. */
+export const HOP_BEARERS = ["ble", "lan", "relay", "lora"] as const;
+export type HopBearer = (typeof HOP_BEARERS)[number];
+export const HOP_BEARER_TAGS: Readonly<Record<HopBearer, string | null>> = {
+  ble: "BT", lan: "LAN", relay: null, lora: "LoRa",
+};
+
+export interface HopLoraRadio {
+  readonly id: string;
+  readonly name: string | null;
+  readonly bonded: boolean;
+}
 
 /** The complete lifecycle state of one bearer in a native runtime. */
 export type HopBearerState = "disabled" | "enabled" | "active";
@@ -64,7 +74,7 @@ export type HopBearerState = "disabled" | "enabled" | "active";
 /**
  * An authoritative, complete native bearer snapshot.
  *
- * `revision` increases whenever any bearer state changes. Every snapshot carries all three bearer
+ * `revision` increases whenever any bearer state changes. Every snapshot carries all bearer
  * keys, never a delta, so a missed event cannot leave a UI with an invented state for another radio.
  */
 export interface HopBearerSnapshot {

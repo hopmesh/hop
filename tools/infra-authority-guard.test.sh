@@ -106,6 +106,7 @@ def make_price_secret_destroyable(repo):
         raise AssertionError("price secret lifecycle not found")
     path.write_text(text.replace(block, bad, 1))
 expect("clean authority boundary")
+expect("relay request concurrency pinned", lambda r: replace(r, "infra/cloud_run.tf", "max_instance_request_concurrency = 1000", "max_instance_request_concurrency = 80"))
 expect("runtime backend prefix pinned", lambda r: replace(r, "infra/versions.tf", 'prefix = "relay-fleet"', 'prefix = "other"'))
 expect("bootstrap backend prefix pinned", lambda r: replace(r, "infra/bootstrap/versions.tf", 'prefix = "bootstrap"', 'prefix = "other"'))
 expect("bootstrap backend rejects extra credential", lambda r: replace(r, "infra/bootstrap/versions.tf", 'prefix = "bootstrap"', 'prefix = "bootstrap"\n    credentials = "bad"'))
@@ -322,6 +323,34 @@ expect("catalog Resend reader cannot point to runtime key", lambda r: mutate_blo
 expect("catalog Stripe secret container cannot be destroyed", lambda r: mutate_block(r, "infra/bootstrap/billing.tf", "google_secret_manager_secret", "stripe_catalog_api_key", "prevent_destroy = true", "prevent_destroy = false"))
 expect("catalog Resend secret container cannot be destroyed", lambda r: mutate_block(r, "infra/bootstrap/billing.tf", "google_secret_manager_secret", "resend_catalog_api_key", "prevent_destroy = true", "prevent_destroy = false"))
 expect("drift role excludes BigQuery table data", lambda r: mutate_block(r, "infra/bootstrap/ci_apply.tf", "google_project_iam_custom_role", "infra_drift", '"bigquery.tables.get",', '"bigquery.tables.get",\n    "bigquery.tables.getData",'))
+
+def expect_message(label, mutate, needle):
+    global passed
+    with tempfile.TemporaryDirectory() as directory:
+        repo = fixture(pathlib.Path(directory))
+        mutate(repo)
+        errors = guard.check(repo)
+        if not any(needle in error for error in errors):
+            raise AssertionError(f"{label}: no error contains {needle!r}: {errors}")
+        passed += 1
+        print(f"ok   [{label}]")
+
+for drift_type, drift_permission in (
+    ("google_compute_global_address", "compute.globalAddresses.get"),
+    ("google_compute_global_forwarding_rule", "compute.globalForwardingRules.get"),
+    ("google_compute_region_network_endpoint_group", "compute.regionNetworkEndpointGroups.get"),
+):
+    expect_message(
+        f"drift role must be able to read {drift_type}",
+        lambda r, permission=drift_permission: mutate_block(r, "infra/bootstrap/ci_apply.tf", "google_project_iam_custom_role", "infra_drift", f'    "{permission}",\n', ""),
+        f"drift role cannot read {drift_type}: missing {drift_permission}",
+    )
+expect_message(
+    "new runtime resource type needs a mapped drift read permission",
+    lambda r: append(r, "infra/regions.tf", '\nresource "google_storage_bucket" "probe" {\n  name = "probe"\n}\n'),
+    "runtime resource type google_storage_bucket has no drift read permission mapped",
+)
+
 expect("platform rollback WIF remains phase-bound", lambda r: mutate_block(r, "infra/bootstrap/runtime_deploy.tf", "google_service_account_iam_member", "deploy_runtime_wif_platform_rollback", 'count              = var.github_authority_phase == "handoff" ? 1 : 0', "count              = 1"))
 expect("runtime WIF replacement creates before destroy", lambda r: mutate_block(r, "infra/bootstrap/runtime_deploy.tf", "google_service_account_iam_member", "deploy_runtime_wif", "create_before_destroy = true", "create_before_destroy = false"))
 expect("runtime WIF waits for workflow mapping", lambda r: mutate_block(r, "infra/bootstrap/runtime_deploy.tf", "google_service_account_iam_member", "deploy_runtime_wif", "depends_on = [google_iam_workload_identity_pool_provider.github]", "depends_on = []"))

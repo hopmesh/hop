@@ -117,6 +117,10 @@ expect("live reader ignores data sources", 'if resource.get("mode") == "managed"
 expect("runtime readback ignores data sources", 'if resource.get("mode") == "managed" and resource.get("type")', 'if resource.get("type")', last=True)
 expect("runtime readback keeps regional identities", 'services[match.group(1)] = item', 'services[match.group(1).rsplit("/", 1)[-1]] = item')
 expect("runtime readback requires planned services", 'missing = sorted((required - names) | (planned - services.keys()))', 'missing = sorted(required - names)')
+expect("probe waits for the relay identity", 'raise SystemExit(0 if values == ["hop-relayd"] else 1)', 'raise SystemExit(0)')
+expect("probe identity wait cannot be skipped", 'if [ "$status" = 200 ] && python3 - "$identity"', 'if true || python3 - "$identity"')
+expect("probe cannot tolerate failure", "      - name: Probe public runtime entry points\n", "      - name: Probe public runtime entry points\n        continue-on-error: true\n")
+expect("probe waits out a listener swap", '[ "$attempt" -lt 60 ] || { echo "::error::$entry did not answer"; exit 1; }', "break")
 expect("runtime readback pagination required", 'page = data.get("nextPageToken")', 'page = None', last=True)
 expect("switch exemptions reject replacement", 'actions == ("delete",) and address in deletes', 'address in deletes')
 expect("switch must match the plan", 'not (planned is (target == "true") or planned == target)', 'False')
@@ -627,18 +631,132 @@ with tempfile.TemporaryDirectory() as directory:
 passed += 1
 print("ok   [only canonical relay switch values pass preflight]")
 
-probe = guard.named(guard.steps(workflow["jobs"]["deploy"]), "Probe public runtime entry points")["run"]
-assert probe.count("--retry-max-time 90") == 2
-probe_match = re.search(r"(?ms)<<'PY'\n(.*?)\n\s*PY", probe)
-assert probe_match
+probe = guard.named(guard.steps(workflow["jobs"]["deploy"]), guard.PROBE)["run"]
+assert "--retry" not in probe, "the probe waits in its own bounded loops, not in curl's retry"
+assert probe.count("attempt <= 60") == 2, "one bounded wait for the entry points, one for the relay"
+probe_parsers = re.findall(r"(?ms)<<'PY'\n(.*?)\n\s*PY", probe)
+assert len(probe_parsers) == 2, "the probe reads the relay identity, then the upgrade"
 with tempfile.TemporaryDirectory() as directory:
     headers = pathlib.Path(directory) / "headers"
     for value, accepted in (("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", True), ("wrong", False), ("", False)):
         headers.write_text(f"HTTP/1.1 101 Switching Protocols\nSec-WebSocket-Accept: {value}\n")
-        result = subprocess.run([sys.executable, "-c", probe_match.group(1), str(headers)])
+        result = subprocess.run([sys.executable, "-c", probe_parsers[1], str(headers)])
         assert (result.returncode == 0) == accepted
 passed += 1
 print("ok   [websocket accept header checked and retries bounded]")
+
+# Run the whole probe step against a fake curl. While the relay backend is not live, the load
+# balancer sends the relay host to another service that answers /healthz with 200 and completes a
+# WebSocket upgrade, so the step may pass only after the relay named itself. A listener swap leaves
+# the fixed entry points failing the TLS handshake (curl exit 35) and then answering 404 (exit 22
+# under -f) for minutes, so the step must keep trying each of them and give up after 60 tries.
+fake_curl = r'''#!/bin/bash
+url="${@: -1}"
+dump=""
+args=("$@")
+for ((i = 0; i < ${#args[@]}; i++)); do
+  if [ "${args[$i]}" = "-D" ]; then dump="${args[$((i + 1))]}"; fi
+done
+printf '%s\n' "$url" >> "$CALLS_LOG"
+case "$url" in
+  https://relay.hopme.sh/healthz)
+    count=0
+    if [ -f "$COUNT_FILE" ]; then read -r count < "$COUNT_FILE"; fi
+    count=$((count + 1))
+    printf '%s\n' "$count" > "$COUNT_FILE"
+    case "$SCENARIO" in
+      relay) if [ "$count" -le 2 ]; then kind=other; elif [ "$count" -eq 3 ]; then kind=notready; else kind=relay; fi ;;
+      other) kind=other ;;
+      impostor) kind=impostor ;;
+      twice) kind=twice ;;
+      notready) kind=notready ;;
+      down) exit 7 ;;
+    esac
+    case "$kind" in
+      other) printf 'HTTP/2 200\r\ncontent-type: text/plain\r\n\r\n' > "$dump"; printf 200 ;;
+      impostor) printf 'HTTP/2 200\r\nx-hop-service: hop-example\r\n\r\n' > "$dump"; printf 200 ;;
+      twice) printf 'HTTP/2 200\r\nx-hop-service: hop-relayd\r\nx-hop-service: other\r\n\r\n' > "$dump"; printf 200 ;;
+      notready) printf 'HTTP/2 503\r\nx-hop-service: hop-relayd\r\n\r\n' > "$dump"; printf 503 ;;
+      relay) printf 'HTTP/2 200\r\nX-Hop-Service: hop-relayd\r\n\r\n' > "$dump"; printf 200 ;;
+    esac ;;
+  https://relay.hopme.sh/)
+    printf 'HTTP/1.1 101 Switching Protocols\r\nSec-WebSocket-Accept: %s\r\n\r\n' "$ACCEPT" > "$dump"; printf 101 ;;
+  https://example.hopme.sh/.well-known/hop|https://dashboard.hopme.sh/)
+    seen="$(awk -v url="$url" '$0 == url { n++ } END { print n + 0 }' "$CALLS_LOG")"
+    case "$url" in
+      https://example.hopme.sh/*) failures="${EXAMPLE_FAILURES:-0}" ;;
+      *) failures="${DASHBOARD_FAILURES:-0}" ;;
+    esac
+    # The first half of the failures are handshake errors, the rest are 404 under -f.
+    if [ "$seen" -le $((failures / 2)) ]; then exit 35; fi
+    if [ "$seen" -le "$failures" ]; then exit 22; fi
+    exit 0 ;;
+  *) exit 0 ;;
+esac
+'''
+GOOD_ACCEPT = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+NO_RELAY = "::error::the relay did not answer at its public address"
+with tempfile.TemporaryDirectory(prefix="runtime-probe-") as directory:
+    directory = pathlib.Path(directory)
+    (directory / "curl").write_text(fake_curl)
+    (directory / "curl").chmod(0o755)
+    (directory / "sleep").write_text("#!/bin/bash\nexit 0\n")
+    (directory / "sleep").chmod(0o755)
+    calls_log = directory / "calls.log"
+    count_file = directory / "count"
+    for mode, relays, scenario, accept, accepted, message, health_calls, upgrade_calls in (
+        ("relay after the default backend and a not ready reply", "true", "relay", GOOD_ACCEPT, True, "", 4, 1),
+        ("another service answers", "true", "other", GOOD_ACCEPT, False, NO_RELAY, 60, 0),
+        ("another service names itself", "true", "impostor", GOOD_ACCEPT, False, NO_RELAY, 60, 0),
+        ("two identity headers", "true", "twice", GOOD_ACCEPT, False, NO_RELAY, 60, 0),
+        ("relay never ready", "true", "notready", GOOD_ACCEPT, False, NO_RELAY, 60, 0),
+        ("relay address down", "true", "down", GOOD_ACCEPT, False, NO_RELAY, 60, 0),
+        ("relay with a wrong upgrade answer", "true", "relay", "wrong", False, "::error::relay WebSocket upgrade failed", 4, 5),
+        ("relays off", "false", "other", GOOD_ACCEPT, True, "", 0, 0),
+    ):
+        calls_log.write_text("")
+        count_file.unlink(missing_ok=True)
+        env = dict(os.environ, PATH=f"{directory}:{os.environ['PATH']}", RUNNER_TEMP=str(directory),
+                   RELAYS_ENABLED=relays, SCENARIO=scenario, ACCEPT=accept,
+                   CALLS_LOG=str(calls_log), COUNT_FILE=str(count_file))
+        result = subprocess.run(["bash", "-c", probe], env=env, capture_output=True, text=True)
+        output = result.stdout + result.stderr
+        calls = calls_log.read_text().split()
+        if (result.returncode == 0) != accepted or message not in output:
+            raise AssertionError(f"probe {mode}: exit {result.returncode}: {output}")
+        if calls[:2] != ["https://example.hopme.sh/.well-known/hop", "https://dashboard.hopme.sh/"]:
+            raise AssertionError(f"probe {mode}: the fixed entry points were not probed first: {calls[:2]}")
+        if calls.count("https://relay.hopme.sh/healthz") != health_calls or calls.count("https://relay.hopme.sh/") != upgrade_calls:
+            raise AssertionError(f"probe {mode}: unexpected relay calls: {calls[2:]}")
+        if upgrade_calls and health_calls and calls.index("https://relay.hopme.sh/") < len(calls) - upgrade_calls:
+            raise AssertionError(f"probe {mode}: the upgrade ran before the relay named itself")
+        passed += 1
+        print(f"ok   [probe {mode}]")
+    EXAMPLE = "https://example.hopme.sh/.well-known/hop"
+    DASHBOARD = "https://dashboard.hopme.sh/"
+    for mode, example_failures, dashboard_failures, accepted, message, example_calls, dashboard_calls in (
+        ("entry points answer after a listener swap", 16, 3, True, "", 17, 4),
+        ("entry points answer on the last try", 59, 59, True, "", 60, 60),
+        ("example never answers", 60, 0, False, f"::error::{EXAMPLE} did not answer", 60, 0),
+        ("dashboard never answers", 0, 60, False, f"::error::{DASHBOARD} did not answer", 1, 60),
+    ):
+        calls_log.write_text("")
+        count_file.unlink(missing_ok=True)
+        env = dict(os.environ, PATH=f"{directory}:{os.environ['PATH']}", RUNNER_TEMP=str(directory),
+                   RELAYS_ENABLED="false", SCENARIO="other", ACCEPT=GOOD_ACCEPT,
+                   CALLS_LOG=str(calls_log), COUNT_FILE=str(count_file),
+                   EXAMPLE_FAILURES=str(example_failures), DASHBOARD_FAILURES=str(dashboard_failures))
+        result = subprocess.run(["bash", "-c", probe], env=env, capture_output=True, text=True)
+        output = result.stdout + result.stderr
+        calls = calls_log.read_text().split()
+        if (result.returncode == 0) != accepted or message not in output:
+            raise AssertionError(f"probe {mode}: exit {result.returncode}: {output}")
+        if calls.count(EXAMPLE) != example_calls or calls.count(DASHBOARD) != dashboard_calls:
+            raise AssertionError(f"probe {mode}: unexpected entry point calls: example {calls.count(EXAMPLE)}, dashboard {calls.count(DASHBOARD)}")
+        if DASHBOARD in calls and calls.index(DASHBOARD) < calls.count(EXAMPLE):
+            raise AssertionError(f"probe {mode}: the dashboard was probed before the example endpoint answered")
+        passed += 1
+        print(f"ok   [probe {mode}]")
 
 # Execute the inline parser against gcloud's real JSON array shape and a stale REST envelope.
 workflow = guard.load(root / ".github/workflows/runtime-deploy.yml")
