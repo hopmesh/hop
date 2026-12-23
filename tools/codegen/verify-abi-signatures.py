@@ -1584,6 +1584,8 @@ internal interface CHop : Library {
             # A second file that only CALLS the natives. Read after Hop.kt or before it, it must never
             # replace the declarations, or every check on those symbols is switched off.
             caller = "fun relayAdd(u: String) = C.hop_relay_add(handle, u, 1) + C.hop_relay_report(handle, u, 0)\n"
+            # An ordinary function that happens to carry a native's name is read as a declaration too.
+            twin = "fun hop_relay_add(node: Pointer?, url: String, configured: Byte): Byte = 0\n"
             arg_error = "hop_relay_add declares a Kotlin Boolean for param #3 (configured)"
             cb_error = "hop_poll_inbox param #2 callback InboxSink declares a Kotlin Boolean for the return value"
             jna_cases = [
@@ -1601,6 +1603,7 @@ internal interface CHop : Library {
                 ("a caller read after the declarations", {"arg": "Boolean"}, {"zz/Caller.kt": caller}, arg_error),
                 ("a caller read before the declarations", {"arg": "Boolean"}, {"aa/Caller.kt": caller}, arg_error),
                 ("a caller does not disturb a good surface", {}, {"aa/Caller.kt": caller, "zz/Caller.kt": caller}, None),
+                ("a second declaration cannot hide a Boolean", {"arg": "Boolean"}, {"aa/Twin.kt": twin, "zz/Twin.kt": twin}, arg_error),
             ]
             for case_idx, (label, change, extra_files, want) in enumerate(jna_cases):
                 jna_dir = os.path.join(tmpdir, f"jna_wrapper_{case_idx}")
