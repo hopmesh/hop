@@ -14,9 +14,12 @@
 //    per binary frame, and the link's Noise handshake happens inside the node. This is what lets a
 //    node on ANOTHER device reach this one, and it is how a two-device message actually travels.
 //
-// What is still missing, stated plainly rather than implied away: there is no radio bearer in the
-// React Native SDK, no BLE and no LAN, so nothing here DISCOVERS a peer. A peer is reached by knowing
-// its address, which is why this screen lets you paste one.
+// What this screen still does not do, stated plainly rather than implied away: it shows no discovery.
+// The React Native SDK starts its BLE and LAN bearers itself when the host app is allowed to use them.
+// On iOS this app declares the Info.plist keys for both. On Android the LAN bearer needs no permission
+// below API 37, and BLE stays off because this app never requests the runtime permission it needs.
+// Nothing here lists the peers those bearers find. A peer is added by knowing its address, which is
+// why this screen lets you paste one.
 
 import React, {useCallback, useEffect, useRef, useState} from 'react';
 import {
@@ -366,9 +369,9 @@ export default function App(): React.JSX.Element {
 
         <Text style={styles.h2}>People nearby</Text>
         <Text style={styles.dim} testID="bearer-note">
-          No radio bearer in the React Native SDK, so nothing here is discovered: no BLE, no LAN. The
-          first peer is an in-process node, and a peer on another device is reached by pasting its
-          address below and carrying the bundle over the relay.
+          The Hop SDK starts its Bluetooth and local network bearers on its own wherever this app is
+          allowed to use them. This screen does not list who they find. The first peer is an
+          in-process node, and a peer on another device is added by pasting its address below.
         </Text>
         {peers.length === 0 ? (
           <Text style={styles.dim} testID="peers-empty">
@@ -407,8 +410,8 @@ export default function App(): React.JSX.Element {
 
         <Text style={styles.h2}>Reach another device</Text>
         <Text style={styles.dim} testID="add-peer-note">
-          Paste the full address shown under "This device" on the other phone. Without a radio bearer
-          there is nothing to discover, so an address is how a peer is found.
+          Paste the full address shown under "This device" on the other phone. This screen has no
+          discovery list, so an address is how a peer is added.
         </Text>
         <TextInput
           testID="peer-address-input"
