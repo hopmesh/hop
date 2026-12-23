@@ -77,6 +77,11 @@ Every byte on the wire is attacker-controlled, so the relay assumes hostility:
 - **Bounded before allocation.** Frame length is capped at 1 MiB on both bearer paths before any
   allocation; total inbound connections are capped, with a separate small budget for public log-stream
   viewers so idle observers can never camp the slots a mesh peer needs.
+- **Bounded on the way out.** A peer that connects is owed every bundle the relay holds, which is
+  more frames than a link's hand-off queue of 32 takes. The driver keeps the rest in order and hands
+  them over as the writer drains, so the link stays up. A link is dropped when it holds more than
+  8 MiB there, when its writer takes no frame for 10 seconds, or, largest first, while all links
+  together hold more than 64 MiB.
 - **Panic isolation.** Every core call on hostile bytes runs under `catch_unwind`, so a panic on a
   malformed bundle becomes a logged skip, not a process kill.
 - **Clean shutdown.** A `SIGTERM` handler drains the durable-store queue before the instance is reaped.
