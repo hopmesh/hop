@@ -277,6 +277,54 @@ python3 tools/apple-pin-guard.py
 Until that pin lands, the mirror's `main` names the new URL with the previous checksum, so a
 consumer that tracks the branch instead of a tag cannot resolve the binary target.
 
+The wire baseline moves after the release is public too, in one more pull request. Two files name
+the previous release and they move together:
+
+- `core/hop-core/vectors/stable-wire.json` holds the bundles and adverts of the newest release.
+  `previous_stable_wire_is_accepted` decodes and verifies every one with the current code, and a
+  patch release is refused when its wire version differs from this file.
+- `core/hop/examples/interop-previous.json` names the newest release's native archives. The
+  `contract` job runs them against the current tree in both directions.
+
+Write the first from the tag. The command copies the release's own committed corpus, cut down to
+names and bytes, and keeps the two explanatory fields as they are:
+
+```bash
+tag=vX.Y.Z
+source=$(git rev-parse "$tag^{commit}")
+bundle=$(git show "$tag:core/hop-core/src/bundle.rs" |
+  sed -n 's/^pub const BUNDLE_VERSION: u8 = \([0-9]*\);$/\1/p')
+advert=$(git show "$tag:core/hop-core/src/discover.rs" |
+  sed -n 's/^pub const ADVERT_VERSION: u8 = \([0-9]*\);$/\1/p')
+git show "$tag:core/hop-core/vectors/bundle-v$bundle.json" | jq \
+  --arg release "$tag" --arg source "$source" --argjson bundle "$bundle" --argjson advert "$advert" \
+  --arg provenance "$(jq -r .corpus_provenance core/hop-core/vectors/stable-wire.json)" \
+  --arg next "$(jq -r .next_release core/hop-core/vectors/stable-wire.json)" \
+  '{release: $release, bundle_version: $bundle, advert_version: $advert, corpus_source: $source,
+    corpus_provenance: $provenance, next_release: $next,
+    bundles: [.bundles[] | {name, bytes_hex}], adverts: [.adverts[] | {name, bytes_hex}]}' \
+  > stable-wire.next.json
+mv stable-wire.next.json core/hop-core/vectors/stable-wire.json
+```
+
+Run against `v0.0.4`, that command reproduces the committed file byte for byte.
+
+Then set `tag` in `interop-previous.json` to the new tag, and each `sha256` to the digest GitHub
+records for the Go mirror's archive of the same name:
+
+```bash
+gh release view "$tag" --repo hopmesh/hop-sdk-go --json assets \
+  --jq '.assets[] | select(.name | test("^libhop-.*\\.tar\\.gz$")) | [.name, .digest] | @tsv'
+```
+
+Prove both before pushing. The second command prints `delivered` for all eight legs and then
+`Interop expectations met`:
+
+```bash
+cargo test -p hop-core previous_stable_wire_is_accepted
+bash core/hop/examples/interop.sh
+```
+
 The mirror-side release and `sync-back.yml` workflows are retired. Contributions from mirrors
 use the canonical sync workflow's import dispatch path. Mirror branch protection must still
 permit the component sync App's fast-forward exports.
