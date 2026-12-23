@@ -1251,6 +1251,12 @@ jobs:
         shell: stoop sh --allow-network {0}
         run: bash core/hop/examples/interop.sh
 
+      - name: Store upgrade from previous release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: stoop sh --allow-network {0}
+        run: bash core/hop/examples/store_upgrade.sh
+
       # quality-net-r2-06: the "libhop is a first-class client from embedded C" claim (apps/esp32/
       # hop-sensor/main.c) had NO compile check at all. The on-device ESP-IDF build needs hardware, but
       # the host-runnable example binds ONLY sdk/hop.h, so compile + run it here against the generated

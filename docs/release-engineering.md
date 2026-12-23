@@ -288,6 +288,13 @@ the previous release and they move together:
 - `core/hop/examples/interop-previous.json` names the newest release's native archives. The
   `contract` job runs them against the current tree in both directions.
 
+The same job runs `store_upgrade.sh` against the archive named by this baseline. It opens a database
+written by that release with the same host-saved identity secret, checks the address, decrypts a
+peer message using the saved session, delivers a queued message that the release stored as an
+encrypted bundle, and checks for dropped records. It does not cover a message kept back until the
+peer's prekey arrives. The store upgrade test moves with `interop-previous.json` when the baseline
+changes.
+
 Write the first from the tag. The command copies the release's own committed corpus, cut down to
 names and bytes, and keeps the two explanatory fields as they are:
 
@@ -325,6 +332,7 @@ Prove both before pushing. The second command prints `delivered` for all eight l
 ```bash
 cargo test -p hop-core previous_stable_wire_is_accepted
 bash core/hop/examples/interop.sh
+bash core/hop/examples/store_upgrade.sh
 ```
 
 The mirror-side release and `sync-back.yml` workflows are retired. Contributions from mirrors
