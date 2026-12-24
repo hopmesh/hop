@@ -330,6 +330,8 @@ static SHUTDOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 static MIRROR_DROPPED: OnceLock<std::sync::Arc<AtomicU64>> = OnceLock::new();
 static MIRROR_FAILED: OnceLock<std::sync::Arc<AtomicU64>> = OnceLock::new();
 static DURABILITY: OnceLock<DurabilityHandle> = OnceLock::new();
+#[cfg(feature = "firestore")]
+static WRITE_FENCE_TIME: OnceLock<String> = OnceLock::new();
 
 extern "C" fn on_sigterm(_sig: libc::c_int) {
     SHUTDOWN.store(true, Ordering::SeqCst);
@@ -645,7 +647,7 @@ fn hms(ms: u64) -> String {
 // RESIDUAL, recorded rather than papered over (SVC-001). SVC-001's invariant is worded "the identity
 // header and aggregate counters ONLY", and that literal wording is NOT met. Two lines on the
 // always-public channel are neither identity nor a counter: `relay up: region=.. node=..` at startup
-// and `SIGTERM: durable-store flush .., exiting` at exit. A viewer holding a flag-off connection
+// and `shutdown: durable-store flush .., exiting` at exit. A viewer holding a flag-off connection
 // across this process's start or its shutdown receives them. What IS met is the substantive half of
 // the invariant, the half the finding was actually about: no line emitted per network event reaches an
 // anonymous visitor, because both of these fire exactly ONCE per process and therefore carry no
@@ -2201,7 +2203,7 @@ fn driver_step<S: Store>(
         flush_usage_now(node, now_ms());
         let flushed = node.store.flush(Duration::from_secs(8));
         netlog(format!(
-            "SIGTERM: durable-store flush {}, exiting",
+            "shutdown: durable-store flush {}, exiting",
             if flushed { "drained" } else { "timed out" }
         ));
         return false;
@@ -2494,7 +2496,10 @@ fn main() {
             advertise,
             addr.to_vec(),
             known_relays.clone(),
-            mesh_fanout,
+            backbone::SpawnOptions {
+                fanout: mesh_fanout,
+                fenced_at: WRITE_FENCE_TIME.get().cloned(),
+            },
             tx.clone(),
         );
     }
@@ -3180,6 +3185,9 @@ fn build_store(
         println!("store: firestore (project {project})");
         let _ = MIRROR_DROPPED.set(s.mirror_dropped_handle());
         let _ = MIRROR_FAILED.set(s.mirror_failed_handle());
+        if let Some(fenced_at) = s.fence_time() {
+            let _ = WRITE_FENCE_TIME.set(fenced_at);
+        }
         return Ok(Box::new(s));
     }
     SqliteStore::open(db)
@@ -3388,13 +3396,59 @@ mod backbone {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use hop_store_firestore::Registry;
+    use hop_store_firestore::{Registry, ServingProcess};
 
     use super::now_ms;
+
+    pub(super) trait ServingRegistry {
+        fn serving(&self) -> Result<Option<ServingProcess>, String>;
+        fn claim_serving(&self, process: &ServingProcess) -> Result<(), String>;
+    }
+
+    impl ServingRegistry for Registry {
+        fn serving(&self) -> Result<Option<ServingProcess>, String> {
+            Registry::serving(self)
+        }
+
+        fn claim_serving(&self, process: &ServingProcess) -> Result<(), String> {
+            Registry::claim_serving(self, process)
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub(super) enum Takeover {
+        Hold,
+        StandDown,
+    }
+
+    pub(super) fn takeover_step(
+        registry: &impl ServingRegistry,
+        me: &ServingProcess,
+        active: usize,
+    ) -> Result<Takeover, String> {
+        if active == 0 {
+            return Ok(Takeover::Hold);
+        }
+        let serving = registry.serving()?;
+        match &serving {
+            Some(current) if current == me => Ok(Takeover::Hold),
+            Some(current) if current > me => Ok(Takeover::StandDown),
+            _ => {
+                registry.claim_serving(me)?;
+                Ok(Takeover::Hold)
+            }
+        }
+    }
 
     const HEARTBEAT_SECS: u64 = 30;
     const OBSERVE_SECS: u64 = 30;
     const TTL_MS: u64 = 90_000; // a peer silent longer than this is treated as offline
+    const TAKEOVER_EXIT_DEADLINE: Duration = Duration::from_secs(10);
+
+    pub(super) struct SpawnOptions {
+        pub fanout: usize,
+        pub fenced_at: Option<String>,
+    }
 
     /// Start the heartbeat + registry-observe threads, and (if `fanout > 0`) the online-only
     /// relay-to-relay dialer. `ev_tx` is the driver's event channel; a dialed peer link bridges
@@ -3405,9 +3459,10 @@ mod backbone {
         advertise: String,
         addr: Vec<u8>,
         known_relays: Arc<Mutex<HashSet<String>>>,
-        fanout: usize,
+        options: SpawnOptions,
         ev_tx: super::EventTx,
     ) {
+        let SpawnOptions { fanout, fenced_at } = options;
         let reg = Arc::new(Registry::new(&project, &addr));
         let me = bs58::encode(&addr).into_string();
         known_relays.lock().unwrap().insert(me.clone());
@@ -3419,6 +3474,42 @@ mod backbone {
                 " (online-only epidemic)"
             }
         );
+
+        // A replacement claims the partition only once it has a mesh connection.
+        if let Some(fenced_at) = fenced_at {
+            let reg = reg.clone();
+            let process = ServingProcess {
+                fenced_at,
+                process: super::ledger_writer_id().to_owned(),
+            };
+            std::thread::spawn(move || {
+                let mut error_streak = false;
+                while !super::SHUTDOWN.load(std::sync::atomic::Ordering::SeqCst) {
+                    let active = super::ACTIVE_CONNS.load(std::sync::atomic::Ordering::SeqCst);
+                    match takeover_step(reg.as_ref(), &process, active) {
+                        Ok(Takeover::StandDown) => {
+                            eprintln!("takeover: a newer relay process is serving; closing {active} connection(s)");
+                            super::SHUTDOWN.store(true, std::sync::atomic::Ordering::SeqCst);
+                            // Cloud Run allows ten seconds after SIGTERM; bound stand-down the same
+                            // way because the usage flush preceding the store flush has no deadline.
+                            std::thread::sleep(TAKEOVER_EXIT_DEADLINE);
+                            eprintln!("takeover: drain exceeded 10 s; exiting");
+                            std::process::exit(0);
+                        }
+                        Ok(Takeover::Hold) => error_streak = false,
+                        Err(_) => {
+                            if !error_streak {
+                                eprintln!("takeover: registry unavailable");
+                                error_streak = true;
+                            }
+                        }
+                    }
+                    std::thread::sleep(Duration::from_secs(2));
+                }
+            });
+        } else {
+            eprintln!("takeover: no write fence, handover off");
+        }
 
         // Announce our liveness so tooling/handoff can see which regions are warm.
         {
@@ -3471,6 +3562,10 @@ mod backbone {
         });
     }
 }
+
+#[cfg(all(test, feature = "firestore"))]
+#[path = "main_takeover_tests.rs"]
+mod takeover_tests;
 
 /// The durable blind-spool mailbox logic (§39 P5) plus the dedup-map age-eviction (services-r2-04),
 /// kept store-agnostic and free of any Firestore dependency so it compiles and is unit-tested in the
@@ -7784,7 +7879,7 @@ mod log_stream_flag_off_tests {
         const SOURCE: &str = include_str!("main.rs");
         // Prefixes of the ALWAYS-PUBLIC vocabulary. Extend this list only with a line that is
         // emitted once per process or on a fixed timer and names no peer, link, bundle or address.
-        const ALLOWED: &[&str] = &["relay up:", "stats:", "SIGTERM:"];
+        const ALLOWED: &[&str] = &["relay up:", "stats:", "shutdown:"];
 
         // The token, assembled at runtime so this test's own source cannot match it.
         let call = format!("netlog{}", "(");

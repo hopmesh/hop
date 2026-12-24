@@ -76,6 +76,7 @@ cloud relay backbone (`FirestoreStore`) rests on six core durability claims.
   - `mailboxes/{mailbox-tag}/bundles`: blind mailbox spool keyed by rotating pseudonyms.
   - `relays/{node}/operations` and `relays/{node}/control/critical-operation-fence`:
     batch idempotency journal.
+  - `relays/{node}/control/serving`: process id and fence time for relay handover.
   - `registry/{node}`: relay liveness registry.
   - `tenants/{tenant-hex}`: tenant commercial registry.
 

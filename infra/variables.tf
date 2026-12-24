@@ -158,6 +158,8 @@ variable "max_instances_per_region" {
     429s. The 429/wake-churn cause is already mitigated by the handoff-only default
     (mesh_fanout = 0) so regions don't full-mesh-dial each other; the real unlock for
     a higher ceiling is cross-instance directory/store sharing, a separate project.
+    The serving-process handover also assumes one instance per region; remove that
+    mechanism before raising this limit.
 
     Metering, stated plainly (services-r19-05 / SVC-005): a second instance also means
     a second writer of the same Firestore partition's usage ledger. Rows are now
