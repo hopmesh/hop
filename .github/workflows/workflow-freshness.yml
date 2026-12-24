@@ -11,10 +11,8 @@
 #   freshness  For jobs that fire on EVERY merge to main, "has this genuinely executed lately" is a real
 #              signal, and a skipped job is indistinguishable from a working one without asking.
 #
-#   drift      Deleted here. The drift half ran `tofu plan -detailed-exitcode` against the bootstrap
-#              root under the infra tree, which moved to hopmesh/platform; platform's own copy of this
-#              workflow carries that job now. Keeping a tofu job here would point at a tree that does
-#              not exist.
+#   drift      Not here. `infra-drift.yml` plans the runtime root under `infra/` every day with a
+#              read-only identity and fails on a difference.
 #
 # Scheduled rather than per-merge on purpose: the question is not about the commit under test, and the
 # check costs API calls.

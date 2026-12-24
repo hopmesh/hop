@@ -40,7 +40,7 @@ shorter mechanisms tour, `MECHANISMS.md`.
 | Bearers | `bearers/` | One isolated package per transport (BLE, LAN, relay). Apple Multipeer (Wi-Fi P2P) is a live transport but stays in-driver, not an extracted package. |
 | Drivers | `drivers/` | The per-platform host layer. |
 | Services | `services/` | The relay (`hop-relayd`), gateway, endpoint, and example origin. |
-| Infra | `hopmesh/platform/infra/` | OpenTofu for the cloud relay fleet. See `docs/runbooks/`. |
+| Infra | `infra/` | OpenTofu for the hosted relay and its services, deployed from this repository's `main`. See `infra/README.md` and `docs/runbooks/`. |
 | Apps | `apps/` | Every app: `apps/apple/HopDemo`, `apps/android/HopDemo`, `apps/web/site`, `apps/ble-lab`, `apps/esp32`. |
 | Sim | `sim/` | The browser swarm sim (real `hop-core` compiled to wasm) plus the scenario checks. |
 

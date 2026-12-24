@@ -82,6 +82,9 @@ def load_manifest(path: pathlib.Path = MANIFEST) -> list[dict]:
         for key in ("file", "job", "max_age_days", "why"):
             if key not in entry:
                 raise GuardError(f"{path}: entry {entry!r} is missing {key!r}")
+        event = entry.get("event")
+        if event is not None and not (isinstance(event, str) and event.replace("_", "").isalpha() and event.islower()):
+            raise GuardError(f"{path}: entry {entry['file']!r} has an event that is not an event name: {event!r}")
     return entries
 
 
@@ -92,11 +95,20 @@ def last_real_run(entry: dict, fetch=_get) -> tuple[datetime.datetime | None, st
     conclusion all mean the job did not execute, which is the whole point: those are the states that
     render as a green run while doing nothing. Deploy-critical automation must reach success.
     """
-    runs = fetch(f"{API}/repos/{REPO}/actions/workflows/{entry['file']}/runs?per_page={RUNS_PER_WORKFLOW}")
+    # An entry may name the one event whose runs count. runtime-deploy also runs for every pull
+    # request, where its deploy job is skipped, and by hand with a plan only operation, where the
+    # same job succeeds and applies nothing. Only a run that CI on main started is a deploy. The
+    # event goes into the request, so the 60 runs are 60 such runs, and each run is checked again
+    # here, so a list that came back unfiltered cannot pass a plan off as a deploy.
+    event = entry.get("event")
+    query = f"event={event}&per_page={RUNS_PER_WORKFLOW}" if event else f"per_page={RUNS_PER_WORKFLOW}"
+    runs = fetch(f"{API}/repos/{REPO}/actions/workflows/{entry['file']}/runs?{query}")
     if "workflow_runs" not in runs:
         raise GuardError(f"{entry['file']}: response has no workflow_runs key; refusing to guess")
     examined = skipped = 0
     for run in runs["workflow_runs"]:
+        if event and run.get("event") != event:
+            continue
         examined += 1
         jobs = fetch(f"{API}/repos/{REPO}/actions/runs/{run['id']}/jobs?per_page=100")
         if "jobs" not in jobs:

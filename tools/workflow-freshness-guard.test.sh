@@ -21,9 +21,9 @@ trap 'rm -rf "$tmp"' EXIT
 fails=0
 NOW="2026-08-16T12:00:00+00:00"
 
-# The manifest names two workflows (sync-components and native-artifacts; runtime-deploy moved to
-# hopmesh/platform). Fixtures must answer for all of them, so the builder emits a complete set and the
-# case under test overrides just one.
+# The manifest names three workflows (runtime-deploy, sync-components and native-artifacts). Fixtures
+# must answer for all of them, so the builder emits a complete set and the case under test overrides
+# just one.
 
 build_fixture() {
   # $1 = path, $2 = python dict body overriding specific URL fragments
@@ -35,9 +35,14 @@ base = {}
 # match tools/workflow-freshness.json exactly: the guard reads the real manifest, so a fixture keyed
 # to a workflow the manifest does not list proves nothing, and a listed workflow with no fixture
 # errors out (fails closed) for the wrong reason.
-for wf, job, rid in (("native-artifacts.yml", "Sign and attest native release bundle", 1),
-                     ("sync-components.yml", "Auto-export changed components", 3)):
-    base[f"workflows/{wf}/runs"] = {"workflow_runs": [{"id": rid, "updated_at": "2026-08-15T12:00:00Z"}]}
+# The deploy entry reads only runs that CI started. Its fixture is keyed to the filtered request, so a
+# guard that asked for every run would find no answer and fail every case that expects a pass.
+for wf, job, rid, key, event in (
+        ("native-artifacts.yml", "Sign and attest native release bundle", 1, "workflows/native-artifacts.yml/runs", "push"),
+        ("sync-components.yml", "Auto-export changed components", 3, "workflows/sync-components.yml/runs", "push"),
+        ("runtime-deploy.yml", "Deploy runtime from canonical hop main", 5,
+         "workflows/runtime-deploy.yml/runs?event=workflow_run&", "workflow_run")):
+    base[key] = {"workflow_runs": [{"id": rid, "event": event, "updated_at": "2026-08-15T12:00:00Z"}]}
     base[f"runs/{rid}/jobs"] = {"jobs": [{"name": job, "conclusion": "success",
                                           "completed_at": "2026-08-15T12:00:00Z"}]}
 base.update(json.loads(override))
@@ -134,16 +139,94 @@ build_fixture "$tmp/failure-after-success.json" '{
 }'
 expect "failure after success is REJECTED" 1 "$tmp/failure-after-success.json"
 
+# --- 9. the runtime deploy ---------------------------------------------------------------------------
+# A run that CI started for a commit whose CI did not succeed validates and skips the deploy job. Such
+# a run reports success when its validation passes. With nothing real behind it that is the nine dead
+# days of 2026-08.
+deploy_runs='"workflows/runtime-deploy.yml/runs?event=workflow_run&"'
+deploy_skipped='{"name": "Runtime deployment authority validation", "conclusion": "success", "completed_at": "2026-08-15T12:00:00Z"},
+                {"name": "Deploy runtime from canonical hop main", "conclusion": "skipped", "completed_at": "2026-08-15T12:00:00Z"}'
+deploy_ran='{"name": "Deploy runtime from canonical hop main", "conclusion": "success", "completed_at": "2026-08-15T12:00:00Z"}'
+build_fixture "$tmp/deploy-only-skipped.json" '{
+  '"$deploy_runs"': {"workflow_runs": [{"id": 30, "event": "workflow_run", "updated_at": "2026-08-15T12:00:00Z"},
+                                       {"id": 31, "event": "workflow_run", "updated_at": "2026-08-15T11:00:00Z"}]},
+  "runs/30/jobs": {"jobs": ['"$deploy_skipped"']},
+  "runs/31/jobs": {"jobs": ['"$deploy_skipped"']}
+}'
+expect "deploy job only ever skipped is REJECTED" 1 "$tmp/deploy-only-skipped.json"
+
+build_fixture "$tmp/deploy-stale.json" '{
+  "runs/5/jobs": {"jobs": [{"name": "Deploy runtime from canonical hop main", "conclusion": "success",
+                             "completed_at": "2026-08-07T12:00:00Z"}]}
+}'
+expect "deploy nine days old is REJECTED" 1 "$tmp/deploy-stale.json"
+
+# 2026-12-23: every deploy failed for twelve hours. The newest real run is what counts.
+build_fixture "$tmp/deploy-failed.json" '{
+  '"$deploy_runs"': {"workflow_runs": [{"id": 32, "event": "workflow_run", "updated_at": "2026-08-16T08:13:00Z"},
+                                       {"id": 5,  "event": "workflow_run", "updated_at": "2026-08-15T12:00:00Z"}]},
+  "runs/32/jobs": {"jobs": [{"name": "Deploy runtime from canonical hop main", "conclusion": "failure",
+                              "completed_at": "2026-08-16T08:13:00Z"}]}
+}'
+expect "latest deploy failure is REJECTED" 1 "$tmp/deploy-failed.json"
+
+build_fixture "$tmp/deploy-behind-skips.json" '{
+  '"$deploy_runs"': {"workflow_runs": [{"id": 30, "event": "workflow_run", "updated_at": "2026-08-15T12:00:00Z"},
+                                       {"id": 31, "event": "workflow_run", "updated_at": "2026-08-15T11:00:00Z"},
+                                       {"id": 5,  "event": "workflow_run", "updated_at": "2026-08-15T10:00:00Z"}]},
+  "runs/30/jobs": {"jobs": ['"$deploy_skipped"']},
+  "runs/31/jobs": {"jobs": ['"$deploy_skipped"']}
+}'
+expect "a deploy behind skipped runs is ACCEPTED" 0 "$tmp/deploy-behind-skips.json"
+
+# A dispatch with the plan operation runs the same job to success and applies nothing. It is newer
+# than the failed deploy here, and it must not be read as a deploy. The list is what a request that
+# lost its filter would return, so this pins the check made on each run as well.
+build_fixture "$tmp/deploy-plan-ahead-of-failure.json" '{
+  '"$deploy_runs"': {"workflow_runs": [{"id": 33, "event": "workflow_dispatch", "updated_at": "2026-08-16T09:00:00Z"},
+                                       {"id": 32, "event": "workflow_run", "updated_at": "2026-08-16T08:13:00Z"}]},
+  "runs/33/jobs": {"jobs": ['"$deploy_ran"']},
+  "runs/32/jobs": {"jobs": [{"name": "Deploy runtime from canonical hop main", "conclusion": "failure",
+                              "completed_at": "2026-08-16T08:13:00Z"}]}
+}'
+expect "a plan dispatch ahead of a failed deploy is REJECTED" 1 "$tmp/deploy-plan-ahead-of-failure.json"
+
+# The same for the other way a plan could hide a dead deploy: nothing but plans and pull request runs.
+build_fixture "$tmp/deploy-only-other-events.json" '{
+  '"$deploy_runs"': {"workflow_runs": [{"id": 33, "event": "workflow_dispatch", "updated_at": "2026-08-16T09:00:00Z"},
+                                       {"id": 34, "event": "pull_request", "updated_at": "2026-08-16T08:00:00Z"},
+                                       {"id": 35, "updated_at": "2026-08-16T07:00:00Z"}]},
+  "runs/33/jobs": {"jobs": ['"$deploy_ran"']},
+  "runs/34/jobs": {"jobs": ['"$deploy_ran"']},
+  "runs/35/jobs": {"jobs": ['"$deploy_ran"']}
+}'
+expect "runs of other events never count as a deploy" 1 "$tmp/deploy-only-other-events.json"
+
 # --- 8. the manifest itself must be non-empty and complete ------------------------------------------
 python3 - <<'PY'
 import json, pathlib, sys
+import yaml
 p = pathlib.Path("tools/workflow-freshness.json")
 d = json.loads(p.read_text())
 assert d.get("workflows"), "manifest declares no workflows"
+# The production deploy is the first thing this file exists for. It was once left out on the belief
+# that another repository covered it.
+assert "runtime-deploy.yml" in [e.get("file") for e in d["workflows"]], "runtime-deploy.yml is not listed"
 for e in d["workflows"]:
     for k in ("file", "job", "max_age_days", "why"):
         assert k in e, f"{e} missing {k}"
     assert pathlib.Path(".github/workflows", e["file"]).is_file(), f"{e['file']} does not exist"
+    # The guard finds the job by its name in a run. A job renamed in the workflow would read as a
+    # job that never ran, a day later and for the wrong reason. A matrix job's run names carry the
+    # matrix values, so it could never be found.
+    doc = yaml.load(pathlib.Path(".github/workflows", e["file"]).read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+    named = [job for job in doc.get("jobs", {}).values() if isinstance(job, dict) and job.get("name") == e["job"]]
+    assert len(named) == 1, f"{e['file']}: {len(named)} jobs are named {e['job']!r}"
+    assert "matrix" not in (named[0].get("strategy") or {}), f"{e['file']}: {e['job']!r} is a matrix job"
+    # An event narrows the runs to the ones that can do the work. The deploy must have it: its job
+    # also succeeds for a plan only dispatch.
+    if e["file"] == "runtime-deploy.yml":
+        assert e.get("event") == "workflow_run", "runtime-deploy.yml must read only runs that CI started"
     assert len(e["why"]) > 40, f"{e['file']}: 'why' must say why, not just restate the name"
     # The first version of this manifest carried windows wider than the outages they were written for
     # (14d for a 9d outage, 120d for a 25d drift), which would have stayed green throughout. Every job
