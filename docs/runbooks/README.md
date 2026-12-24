@@ -20,8 +20,10 @@ Prerequisites shared by all runbooks:
   apply from a checkout that is behind plans a partial destroy of everything in
   remote state that your files no longer declare. `infra/bootstrap` is applied
   only by dispatching `.github/workflows/bootstrap-apply.yml`, and the billing catalog
-  only by `.github/workflows/billing-catalog.yml`. The commercial source those workflows build is in
-  the private `hopmesh/platform` repository, pinned by `infra/private-source.lock`.
+  only by `.github/workflows/billing-catalog.yml`. The bootstrap root is public and in this
+  repository. The deploy builds the account and console images from the private
+  `hopmesh/platform` repository, and the billing catalog's root comes from there too, both at the
+  commit pinned in `infra/private-source.lock`.
 
 Ground truth for what the fleet is doing right now:
 
