@@ -206,11 +206,15 @@ def _parse_time(value: str | None) -> datetime.datetime | None:
     return parsed if parsed.tzinfo is not None else None
 
 
-def read_covers_event(read_updated_at: str | None, event_updated_at: str | None) -> bool:
-    """True when the read of the pull request is provably at least as new as the event."""
+def read_supersedes_event(read_updated_at: str | None, event_updated_at: str | None) -> bool:
+    """True when the read of the pull request is provably newer than the event.
+
+    GitHub's update times have one second resolution. Equal times prove nothing: the event's
+    edit and an earlier state can share a second, so a tie keeps the event's text.
+    """
     read_time = _parse_time(read_updated_at)
     event_time = _parse_time(event_updated_at)
-    return read_time is not None and event_time is not None and read_time >= event_time
+    return read_time is not None and event_time is not None and read_time > event_time
 
 
 def _fetch_pr_data(pr_number: str, gh_token: str | None) -> tuple[dict, str | None]:
@@ -350,7 +354,7 @@ def main() -> int:
     # Runs are not ordered: one started by an earlier event can execute after a later event has
     # been handled. So the title and body that decide are the ones the pull request has NOW, and
     # text that has since been corrected no longer refuses it. The event's copy still counts when
-    # it differs from the read and the read is not provably at least as new as the event
+    # it differs from the read and the read is not provably newer than the event
     # (EVENT_UPDATED_AT): a lagging read must never drop a hold marker that the event carried.
     event_text_counts = False
     if pr_number:
@@ -360,7 +364,7 @@ def main() -> int:
         else:
             title, body = pr["title"], pr["body"]
             event_text_counts = (event_title, event_body) != (title, body) and not (
-                read_covers_event(pr["updated_at"], os.environ.get("EVENT_UPDATED_AT"))
+                read_supersedes_event(pr["updated_at"], os.environ.get("EVENT_UPDATED_AT"))
             )
             if files_raw is None:
                 if not pr["files"]:

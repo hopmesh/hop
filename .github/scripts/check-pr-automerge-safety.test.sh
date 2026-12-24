@@ -468,18 +468,52 @@ test_case_env "superseded_event_marker_allowed" \
   EVENT_UPDATED_AT="2026-09-05T10:00:00Z" \
   MOCK_GH_JSON='{"title":"fix(core): storage","body":"Clean body","updatedAt":"2026-09-05T10:05:00Z",'"$clean_rest"'}'
 
-# An edit in the same second as the event still counts as covered by the read.
-test_case_env "same_second_read_covers_event" \
+# The event's marker is dropped ONLY when the read is provably newer than the event. GitHub's times
+# have one second resolution, so equal times prove nothing: the edit that added a marker and the
+# clean state before it can share a second. A tie, a read that is older than the event (a lagging
+# API), an event without a time, a read without a time and a time without a zone all keep it.
+test_case_env "same_second_read_keeps_event_marker" \
   "WIP: fix(core): storage" \
   "Clean body" \
-  "true" \
+  "false" \
   PR_NUMBER="999" \
   EVENT_UPDATED_AT="2026-09-05T10:05:00Z" \
   MOCK_GH_JSON='{"title":"fix(core): storage","body":"Clean body","updatedAt":"2026-09-05T10:05:00Z",'"$clean_rest"'}'
 
-# The event's marker is dropped ONLY when the read is provably at least as new as the event. A read
-# that is older than the event (a lagging API), an event without a time and a read without a time
-# all keep it.
+test_case_env "zoneless_read_time_keeps_event_marker" \
+  "WIP: fix(core): storage" \
+  "Clean body" \
+  "false" \
+  PR_NUMBER="999" \
+  EVENT_UPDATED_AT="2026-09-05T10:00:00Z" \
+  MOCK_GH_JSON='{"title":"fix(core): storage","body":"Clean body","updatedAt":"2026-09-05T10:05:00",'"$clean_rest"'}'
+
+test_case_env "zoneless_event_time_keeps_event_marker" \
+  "WIP: fix(core): storage" \
+  "Clean body" \
+  "false" \
+  PR_NUMBER="999" \
+  EVENT_UPDATED_AT="2026-09-05T10:00:00" \
+  MOCK_GH_JSON='{"title":"fix(core): storage","body":"Clean body","updatedAt":"2026-09-05T10:05:00Z",'"$clean_rest"'}'
+
+# Two clean copies that differ are still clean, whichever is newer.
+test_case_env "older_read_both_clean_allowed" \
+  "fix(core): storage engine" \
+  "Clean body" \
+  "true" \
+  PR_NUMBER="999" \
+  EVENT_UPDATED_AT="2026-09-05T10:10:00Z" \
+  MOCK_GH_JSON='{"title":"fix(core): storage","body":"Clean body","updatedAt":"2026-09-05T10:05:00Z",'"$clean_rest"'}'
+
+# A stale approval claim in the body as it is now refuses, although the event's body was clean.
+test_case_env "live_body_stale_approval_refuses" \
+  "fix(core): storage" \
+  "Clean body" \
+  "false" \
+  PR_NUMBER="999" \
+  CURRENT_DATE="2026-09-05" \
+  EVENT_UPDATED_AT="2026-09-05T10:00:00Z" \
+  MOCK_GH_JSON='{"title":"fix(core): storage","body":"Owner approval of 2026-09-01 covers this","updatedAt":"2026-09-05T10:05:00Z",'"$clean_rest"'}'
 test_case_env "older_read_keeps_event_marker" \
   "WIP: fix(core): storage" \
   "Clean body" \
