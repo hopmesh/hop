@@ -63,6 +63,10 @@ SENSITIVE_PREFIXES = (
 )
 
 
+# `gh pr view --json files,commits` returns at most this many of each, in one page (#500).
+GH_PAGE_SIZE = 100
+
+
 def _is_cf(c: str) -> bool:
     """Unicode category 'Cf' (format characters, including bidi controls and zero-width spaces)."""
     return unicodedata.category(c) == "Cf" or c in ("\xad", "\ufeff")
@@ -227,6 +231,7 @@ def _fetch_pr_data(pr_number: str, gh_token: str | None) -> tuple[dict, str | No
     pr: dict = {
         "title": "",
         "body": "",
+        "head_sha": "",
         "updated_at": "",
         "files": [],
         "reviews": [],
@@ -243,7 +248,7 @@ def _fetch_pr_data(pr_number: str, gh_token: str | None) -> tuple[dict, str | No
         "view",
         pr_number,
         "--json",
-        "title,body,updatedAt,files,reviews,commits",
+        "title,body,updatedAt,headRefOid,changedFiles,files,reviews,commits",
     ]
     try:
         proc = subprocess.run(
@@ -279,6 +284,12 @@ def _fetch_pr_data(pr_number: str, gh_token: str | None) -> tuple[dict, str | No
         return pr, f"gh pr view {pr_number} response missing 'body' field"
     pr["title"] = title
     pr["body"] = body
+    # The head this read describes. The workflow arms auto-merge for exactly this commit, so a
+    # push that lands after the read is never armed on the strength of it.
+    head_sha = data.get("headRefOid")
+    if not isinstance(head_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", head_sha):
+        return pr, f"gh pr view {pr_number} response missing 'headRefOid' field"
+    pr["head_sha"] = head_sha
     updated_at = data.get("updatedAt")
     if isinstance(updated_at, str):
         pr["updated_at"] = updated_at
@@ -286,6 +297,16 @@ def _fetch_pr_data(pr_number: str, gh_token: str | None) -> tuple[dict, str | No
     raw_files = data.get("files")
     if raw_files is None:
         return pr, f"gh pr view {pr_number} response missing 'files' field"
+    # The list is one page. A sensitive path beyond it would never be seen, so a list that is
+    # shorter than the pull request's own count of changed files is a failed read (#500).
+    changed_files = data.get("changedFiles")
+    if not isinstance(changed_files, int) or isinstance(changed_files, bool):
+        return pr, f"gh pr view {pr_number} response missing 'changedFiles' field"
+    if len(raw_files) != changed_files:
+        return pr, (
+            f"gh pr view {pr_number} returned {len(raw_files)} of {changed_files} changed files; "
+            "the list is incomplete"
+        )
     for f in raw_files:
         if isinstance(f, dict) and "path" in f:
             pr["files"].append(f["path"])
@@ -297,7 +318,16 @@ def _fetch_pr_data(pr_number: str, gh_token: str | None) -> tuple[dict, str | No
         if isinstance(r, dict):
             pr["reviews"].append(r)
 
-    for c in data.get("commits", []):
+    raw_commits = data.get("commits")
+    if raw_commits is None:
+        return pr, f"gh pr view {pr_number} response missing 'commits' field"
+    # No count comes with the commits, so a full page cannot be told from a cut one.
+    if len(raw_commits) >= GH_PAGE_SIZE:
+        return pr, (
+            f"gh pr view {pr_number} returned {len(raw_commits)} commits, a full page; "
+            "the list may be incomplete"
+        )
+    for c in raw_commits:
         if isinstance(c, dict):
             headline = c.get("messageHeadline", "")
             message_body = c.get("messageBody", "")
@@ -357,12 +387,14 @@ def main() -> int:
     # it differs from the read and the read is not provably newer than the event
     # (EVENT_UPDATED_AT): a lagging read must never drop a hold marker that the event carried.
     event_text_counts = False
+    head_sha = ""
     if pr_number:
         pr, fetch_err = _fetch_pr_data(pr_number, gh_token)
         if fetch_err:
             fetch_error = fetch_err
         else:
             title, body = pr["title"], pr["body"]
+            head_sha = pr["head_sha"]
             event_text_counts = (event_title, event_body) != (title, body) and not (
                 read_supersedes_event(pr["updated_at"], os.environ.get("EVENT_UPDATED_AT"))
             )
@@ -403,6 +435,8 @@ def main() -> int:
     if output_path:
         with open(output_path, "a", encoding="utf-8") as f:
             f.write("arm_automerge=true\n")
+            if head_sha:
+                f.write(f"head_sha={head_sha}\n")
     return 0
 
 
