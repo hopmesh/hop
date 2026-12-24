@@ -58,7 +58,8 @@ drained_call = 'python3 tools/runtime-rollout.py drained --state "$RUNNER_TEMP/r
 drained_head = ("      - name: Check that replaced relay revisions have stopped\n"
                 "        if: steps.apply.outputs.applied == 'true'\n"
                 "        working-directory: public\n")
-drained_step = (drained_head
+drained_limit = "        timeout-minutes: 20\n"
+drained_step = (drained_head + drained_limit
                 + "        env:\n"
                 "          ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}\n"
                 "        run: |\n"
@@ -76,6 +77,8 @@ expect("replaced relay check cannot be switched off", drained_head, drained_head
 expect("replaced relay check uses the deployer's token", "          ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}\n        run: |\n          set -euo pipefail\n          " + drained_call,
        "          ACCESS_TOKEN: ''\n        run: |\n          set -euo pipefail\n          " + drained_call)
 expect("replaced relay check must be the last step", drained_step, drained_step + "      - name: Report\n        run: echo done\n")
+expect("replaced relay check keeps its time limit", drained_head + drained_limit, drained_head)
+expect("replaced relay check's time limit cannot be cut", drained_head + drained_limit, drained_head + "        timeout-minutes: 1\n")
 expect("nothing runs between the revision check and the replaced relay check", drained_head,
        "      - name: Rewrite the state\n        run: echo '{\"values\":{\"root_module\":{}}}' > \"$RUNNER_TEMP/runtime-state.json\"\n" + drained_head)
 # A pinned script is only as good as the shell that reads it. `true {0}` succeeds without reading
@@ -94,6 +97,11 @@ expect("apply step keeps its id", apply_head, apply_head.replace("id: apply", "i
 expect("apply step writes the output the later steps read", '          echo "applied=true" >> "$GITHUB_OUTPUT"\n', "")
 expect("apply output cannot be renamed", 'echo "applied=true" >> "$GITHUB_OUTPUT"', 'echo "apply=true" >> "$GITHUB_OUTPUT"')
 expect("apply output cannot be written as false", 'echo "applied=true" >> "$GITHUB_OUTPUT"', 'echo "applied=false" >> "$GITHUB_OUTPUT"')
+# Three ways to skip the apply, and every step after it, with a run that still ends green.
+expect("apply step cannot set its own operation", apply_head, apply_head + "        env:\n          DEPLOY_OPERATION: plan\n")
+expect("deploy operation cannot be fixed to plan", "DEPLOY_OPERATION: ${{ github.event_name == 'workflow_run' && 'apply' || inputs.operation }}", "DEPLOY_OPERATION: plan")
+expect("deploy job condition cannot gain a term", "github.event.workflow_run.head_repository.full_name == 'hopmesh/hop') ||",
+       "github.event.workflow_run.head_repository.full_name == 'hopmesh/hop' && false) ||")
 kept_step_head = "      - name: Check that unchanged services kept their revision\n"
 if source.count(kept_step_head) != 1 or not source.endswith(drained_step):
     raise AssertionError("the replaced relay check is not the text this test expects at the end of the workflow")

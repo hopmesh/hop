@@ -39,6 +39,12 @@ PLAN_LOCATIONS = (
     'plan.get("planned_values")',
     "/locations/{location}/services",
 )
+# The deploy job's whole condition with its spaces folded. Its parts are checked one by one below,
+# for the message; this holds the rest, so nothing can be added to it either. `&& false` on the
+# branch for a CI run would skip every deploy and leave the run green.
+DEPLOY_IF = "bdab024d3f0a304958ac76888d9064f531a1273c0c71c6f9494c06c8c16ded26"
+# Apply, and with it every step after it, runs on this value.
+DEPLOY_OPERATION = "${{ github.event_name == 'workflow_run' && 'apply' || inputs.operation }}"
 RUN_PINS = {
     CANONICAL: "5d145e6cea6718dd057e167a593e359d81354ec9931b9660f47e89b1ad65f909",
     LIVE: "4ede5cccce44ab09a0e3f793a9c1dff98a9763fbc12b52e9d62d4256f80cf611",
@@ -142,6 +148,8 @@ def check(root: Path) -> list[str]:
     ):
         if required not in condition:
             errors.append(f"runtime deploy eligibility missing: {required}")
+    if hashlib.sha256(" ".join(str(condition).split()).encode()).hexdigest() != DEPLOY_IF:
+        errors.append("runtime deploy eligibility changed")
     if "vars." in condition or "secrets." in condition:
         errors.append("missing deploy configuration must fail inside the job, not skip the job")
     if deploy.get("continue-on-error", "false") not in (None, "false"):
@@ -149,6 +157,8 @@ def check(root: Path) -> list[str]:
     job_env = deploy.get("env", {})
     if any("HOP_SYNC" in str(value) for value in job_env.values()):
         errors.append("private source credential is exposed at job scope")
+    if job_env.get("DEPLOY_OPERATION") != DEPLOY_OPERATION:
+        errors.append("runtime deploy operation must be apply for a CI run and the typed choice otherwise")
 
     deploy_steps = steps(deploy)
     names = [step.get("name") for step in deploy_steps]
@@ -237,6 +247,10 @@ def check(root: Path) -> list[str]:
             errors.append(f"runtime step tolerates failure: {step.get('name', step.get('id'))}")
         if "shell" in step:
             errors.append(f"runtime step names its own shell: {step.get('name', step.get('id'))}")
+        # A step's own value would win over the job's in that step's condition: apply would be
+        # skipped, and every step after it with it.
+        if "DEPLOY_OPERATION" in (step.get("env") or {}):
+            errors.append(f"runtime step sets its own deploy operation: {step.get('name', step.get('id'))}")
     checkout = named(deploy_steps, PRIVATE_CHECKOUT).get("with", {})
     expected_checkout = {
         "repository": "${{ steps.pin.outputs.repository }}",
@@ -358,6 +372,9 @@ def check(root: Path) -> list[str]:
                 or drained.get("continue-on-error", "false") not in (None, "false")
                 or drained.get("env") != {"ACCESS_TOKEN": "${{ steps.auth.outputs.access_token }}"}):
             errors.append("replaced relay check must run after every apply in the public checkout, with the deployer's token, and fail the deploy")
+        # The command stops by itself after 17 minutes. This is the stop for a read that never ends.
+        if drained.get("timeout-minutes") != "20":
+            errors.append("replaced relay check must keep its 20 minute limit")
     except ValueError as error:
         errors.append(str(error))
         return errors

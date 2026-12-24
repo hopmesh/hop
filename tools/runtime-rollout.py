@@ -4,6 +4,7 @@ import argparse
 import base64
 import http.client
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -24,6 +25,7 @@ LOCATION = re.compile(r"[a-z]+-[a-z]+[0-9]+\Z")
 ADVERTISE = re.compile(r"wss://[a-z0-9]([a-z0-9.-]*[a-z0-9])?/\Z")
 LOOPBACK_WS = re.compile(r"ws://127\.0\.0\.1:[0-9]{1,5}/\Z")
 RELAY_SERVICE = re.compile(r"hop-relay-[a-z0-9-]{1,40}\Z")
+DIAL_TIMEOUT = 10  # seconds a relay gets, at most, to answer the connection `drained` opens
 
 
 def load(path):
@@ -234,12 +236,17 @@ def relay_services(state):
             rf"projects/[^/]+/locations/{location}/services/{name}/revisions/({name}-[a-z0-9-]+)", applied)
         if not revision:
             raise ValueError(f"{name}: no applied revision in the state")
-        args = values["template"][0]["containers"][0]["args"]
+        try:
+            args = values["template"][0]["containers"][0]["args"]
+        except (KeyError, IndexError, TypeError):
+            args = None
         if not isinstance(args, list) or args.count("--advertise") != 1 or args[-1] == "--advertise":
             raise ValueError(f"{name}: no advertised address in the state")
         advertise = args[args.index("--advertise") + 1]
         if not isinstance(advertise, str) or not (ADVERTISE.fullmatch(advertise) or LOOPBACK_WS.fullmatch(advertise)):
             raise ValueError(f"{name}: invalid advertised address")
+        if (location, name) in found:
+            raise ValueError(f"{name}: listed twice in the state")
         found[(location, name)] = (revision.group(1), advertise)
     return [(location, name, *found[(location, name)]) for location, name in sorted(found)]
 
@@ -254,14 +261,15 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect)
 
 
-def list_revisions(api, project, location, service, token, timeout):
+def list_revisions(api, project, location, service, token, deadline):
     base = (f"{api}/v2/projects/{urllib.parse.quote(project, safe='')}"
             f"/locations/{location}/services/{service}/revisions")
     revisions, page, seen = [], None, set()
     while True:
         url = base if page is None else base + "?" + urllib.parse.urlencode({"pageToken": page})
         request = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
-        with DIRECT.open(request, timeout=timeout) as response:
+        # No page may wait longer than the time that is left; one second is the least it gets.
+        with DIRECT.open(request, timeout=min(30, max(1, deadline - time.monotonic()))) as response:
             data = json.load(response)
         if not isinstance(data, dict) or not isinstance(data.get("revisions", []), list):
             raise ValueError("invalid revision list")
@@ -275,13 +283,13 @@ def list_revisions(api, project, location, service, token, timeout):
 
 
 def condition(revision, kind):
-    for item in revision.get("conditions", []):
-        if isinstance(item, dict) and item.get("type") == kind:
-            return item
-    return {}
+    found = [item for item in revision.get("conditions") or [] if isinstance(item, dict) and item.get("type") == kind]
+    if len(found) > 1:
+        raise ValueError(f"more than one {kind} condition on a revision")
+    return found[0] if found else {}
 
 
-def still_running(revisions, applied):
+def still_running(revisions, applied, location, service):
     """How many revisions are listed besides the applied one, and which of them still have an instance.
 
     `Ready` is the condition that follows the instances: it gains the reason RETIRED once the last
@@ -289,12 +297,16 @@ def still_running(revisions, applied):
     up. Any other shape counts as running. `Active` is no use here: it says RETIRED as soon as
     traffic moves, while the old instance can go on holding the peers that were connected to it.
     """
+    own = re.compile(rf"projects/[^/]+/locations/{location}/services/{service}/revisions/([a-z0-9-]+)\Z")
     names, running = [], []
     for revision in revisions:
-        name = revision.get("name")
-        if not isinstance(name, str):
-            raise ValueError("invalid revision")
-        name = name.rsplit("/", 1)[-1]
+        name = revision.get("name") if isinstance(revision, dict) else None
+        name = isinstance(name, str) and own.match(name)
+        if not name:
+            raise ValueError("a listed revision does not belong to this service")
+        name = name.group(1)
+        if name in names:
+            raise ValueError(f"{name} is listed twice")
         names.append(name)
         ready, active = condition(revision, "Ready"), condition(revision, "Active")
         if name != applied and ready.get("revisionReason") != "RETIRED" and ready.get("state") != "CONDITION_FAILED":
@@ -306,7 +318,7 @@ def still_running(revisions, applied):
     return len(names) - 1, running
 
 
-def dial(url, keep):
+def dial(url, keep, timeout):
     """Open a WebSocket to a relay's own address and keep it for `keep` seconds.
 
     A new relay process takes over its region only once it serves a connection, and the process it
@@ -316,9 +328,9 @@ def dial(url, keep):
     """
     target = urllib.parse.urlsplit(url)
     if target.scheme == "wss":
-        connection = http.client.HTTPSConnection(target.hostname, target.port or 443, timeout=10)
+        connection = http.client.HTTPSConnection(target.hostname, target.port or 443, timeout=timeout)
     else:
-        connection = http.client.HTTPConnection(target.hostname, target.port, timeout=10)
+        connection = http.client.HTTPConnection(target.hostname, target.port, timeout=timeout)
     response = None
     try:
         connection.request("GET", "/", headers={
@@ -342,22 +354,23 @@ def drained_command(args):
     # The token goes to Cloud Run, or to this machine for the self-test, and nowhere else.
     if args.api != CLOUD_RUN and not re.fullmatch(r"http://127\.0\.0\.1:[0-9]{1,5}", args.api):
         raise ValueError("invalid api address")
-    if args.within <= 0 or args.every <= 0 or args.keep < 0:
+    if (not all(math.isfinite(value) for value in (args.within, args.every, args.keep))
+            or args.within <= 0 or args.every <= 0 or args.keep < 0):
         raise ValueError("invalid time")
     services = relay_services(load(args.state))
     if not services:
         print("no relay service in the applied state")
         return
     started = time.monotonic()
-    connected, said = set(), None
+    deadline = started + args.within
+    told, said = set(), None
     while True:
         stopped, waiting = [], []
         for location, service, applied, advertise in services:
             identity = f"locations/{location}/services/{service}"
-            left = args.within - (time.monotonic() - started)
             try:
                 older, running = still_running(
-                    list_revisions(args.api, args.project, location, service, token, min(30, max(1, left))), applied)
+                    list_revisions(args.api, args.project, location, service, token, deadline), applied, location, service)
             except urllib.error.HTTPError as error:
                 # A refused token or a redirect will not get better within this step.
                 if error.code in (401, 403) or 300 <= error.code < 400:
@@ -371,13 +384,18 @@ def drained_command(args):
                 stopped.append(f"{identity}: {applied} serves; {older} older revisions have stopped")
                 continue
             waiting.append(f"{identity}: still running: {', '.join(running)}")
-            if identity not in connected:
-                try:
-                    dial(advertise, args.keep)
-                    connected.add(identity)
-                    print(f"{identity}: kept a connection to {advertise} for {args.keep:g} s", file=sys.stderr)
-                except (OSError, ValueError, http.client.HTTPException) as error:
-                    print(f"{identity}: could not connect to {advertise}: {error}", file=sys.stderr)
+            # Every round gives the region a connection, so one that failed or was cut short is
+            # made up for by the next. None is started that the time left could not finish.
+            left = deadline - time.monotonic() - args.keep
+            if left <= 0:
+                continue
+            try:
+                dial(advertise, args.keep, min(DIAL_TIMEOUT, left))
+                if identity not in told:
+                    print(f"{identity}: kept a connection to {advertise} for {args.keep:g} s; one more each round", file=sys.stderr)
+                    told.add(identity)
+            except (OSError, ValueError, http.client.HTTPException) as error:
+                print(f"{identity}: could not connect to {advertise}: {error}", file=sys.stderr)
         if not waiting:
             print("\n".join(stopped))
             return

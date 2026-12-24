@@ -837,12 +837,14 @@ jobs:
       # takes the serving record once it has a connection, and the old one exits when it sees
       # that; this step is where a deploy finds out it did not. For each relay region it reads the
       # `Ready` condition of every revision except the one just applied. While one of them still
-      # runs it opens one connection on that region's own address, then waits, 17 minutes at
-      # most: an old instance that holds no client does not exit by itself, and Cloud Run keeps an
-      # idle instance for up to 15 minutes.
+      # runs it opens a connection on that region's own address every round, and it waits 17
+      # minutes at most: an old instance that holds no client does not exit by itself, and Cloud
+      # Run keeps an idle instance for up to 15 minutes. The step's own limit is the hard stop
+      # for a read that never ends.
       - name: Check that replaced relay revisions have stopped
         if: steps.apply.outputs.applied == 'true'
         working-directory: public
+        timeout-minutes: 20
         env:
           ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
         run: |
