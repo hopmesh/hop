@@ -84,7 +84,7 @@ jobs:
           queued="$(gh api graphql -f query='query($id: ID!) { node(id: $id) { ... on PullRequest { id mergeQueueEntry { id } } } }' -f id="$PR_ID" \
             --jq 'if .data.node.id == null then error("PR not found") else .data.node.mergeQueueEntry != null end')"
           if [ "$queued" = true ]; then
-            gh api graphql -f query='mutation($id: ID!) { dequeuePullRequest(input: {pullRequestId: $id}) { clientMutationId } }' -f id="$PR_ID" >/dev/null
+            gh api graphql -f query='mutation($id: ID!) { dequeuePullRequest(input: {id: $id}) { clientMutationId } }' -f id="$PR_ID" >/dev/null
           elif [ "$queued" != false ]; then
             echo "::error:: unable to determine merge queue state"; exit 1
           fi

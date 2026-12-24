@@ -280,6 +280,12 @@ native artifacts run and the push CI run both belong to the tip. A version pull 
 inside such an update has no run of its own, so the release is cut from that update's tip, with
 the other pull requests in it.
 
+The version pull request touches paths that `pr-automerge.yml` will not merge without an approved
+review, so a maintainer puts it in the queue by hand. The same workflow takes a pull request it
+refuses back out of the queue whenever it runs: when the pull request is marked ready, and on every
+edit of its title or body. Mark it ready, wait for that run to finish, then queue it, and do not
+edit it while it is queued.
+
 After it merges, add nothing to the queue until CI for its commit is running. CI on `main` runs one
 commit at a time and holds one waiting run. A push that arrives while a run is waiting replaces it,
 and GitHub cancels the replaced run. The native run for a commit ends by requiring one successful

@@ -345,7 +345,14 @@ set -eu
 printf '%s\\n' "$*" >> "$CALLS"
 case "$*" in
   *'query($id:'*) printf '%s\\n' "$QUEUED" ;;
-  *dequeuePullRequest*) [ "$FAIL_DEQUEUE" != 1 ] ;;
+  *dequeuePullRequest*)
+    # GitHub's DequeuePullRequestInput takes the pull request as `id`. `pullRequestId` is the
+    # enqueue input's field: the step shipped with it and never dequeued anything (#497).
+    case "$*" in
+      *'dequeuePullRequest(input: {id: $id})'*) ;;
+      *) echo "InputObject 'DequeuePullRequestInput' takes 'id'" >&2; exit 1 ;;
+    esac
+    [ "$FAIL_DEQUEUE" != 1 ] ;;
 esac
 """)
     gh.chmod(0o755)
