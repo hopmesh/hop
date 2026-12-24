@@ -5,6 +5,7 @@ on:
     paths:
       - infra/private-source.lock
       - .github/workflows/billing-catalog.yml
+      - .github/workflows/billing-publish.yml
       - tools/private-source-pin.py
       - tools/secondary-deploy-authority-guard.py
       - tools/secondary-deploy-authority-guard.test.sh
@@ -24,8 +25,11 @@ permissions:
   contents: read
   id-token: write
 
+# Dispatched runs share one group, so one at a time reaches the price id publication. A run that
+# arrives while another waits in a group replaces the waiting one, so a pull request's validation run
+# gets a group of its own: it must never take the place of a waiting publish.
 concurrency:
-  group: hop-billing-catalog
+  group: ${{ github.event_name == 'pull_request' && format('hop-billing-catalog-pr-{0}', github.run_id) || 'hop-billing-catalog' }}
   cancel-in-progress: false
 
 jobs:
@@ -52,7 +56,8 @@ jobs:
       github.event_name == 'workflow_dispatch' &&
       github.repository == 'hopmesh/hop' &&
       github.ref == 'refs/heads/main' &&
-      inputs.confirm == 'deploy billing from hop main'
+      inputs.confirm == 'deploy billing from hop main' &&
+      (inputs.operation == 'publish' || github.actor != 'github-actions[bot]')
     runs-on: ubuntu-latest
     environment: component-sync
     env:
@@ -70,13 +75,26 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      # Plan and apply run only from main's tip. The offline publish takes three things from this
+      # tree: the lock, the pin tool and this workflow. It is held to those instead of to the tip, so
+      # it may start after an unrelated merge, and it stops when main's tip differs in any of the
+      # three (billing-publish.yml dispatches it at a pin move, and two merges can land within its
+      # first minute). Both checks read the operation from the dispatch input in their own
+      # environment, so nothing an earlier step writes can send plan or apply down the publish branch.
       - id: pin
         name: Validate and read private source pin
         working-directory: public
+        env:
+          OPERATION: ${{ inputs.operation }}
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
-          test "$EXPECTED_SHA" = "$(git ls-remote origin refs/heads/main | cut -f1)"
+          if [ "$OPERATION" = publish ]; then
+            python3 tools/private-source-pin.py current-on-main --lock infra/private-source.lock --expected "$EXPECTED_SHA" \
+              --unchanged tools/private-source-pin.py --unchanged .github/workflows/billing-catalog.yml
+          else
+            test "$EXPECTED_SHA" = "$(git ls-remote origin refs/heads/main | cut -f1)"
+          fi
           python3 tools/private-source-pin.py verify-lock --lock infra/private-source.lock
           echo "repository=$(python3 tools/private-source-pin.py get --lock infra/private-source.lock repository)" >> "$GITHUB_OUTPUT"
           echo "commit=$(python3 tools/private-source-pin.py get --lock infra/private-source.lock commit)" >> "$GITHUB_OUTPUT"
@@ -210,13 +228,23 @@ jobs:
           echo "read=true" >> "$GITHUB_OUTPUT"
 
       - name: Refuse a superseded billing apply
-        if: env.OPERATION == 'apply' || env.OPERATION == 'publish'
+        if: inputs.operation == 'apply' || inputs.operation == 'publish'
         working-directory: public
+        env:
+          OPERATION: ${{ inputs.operation }}
         run: |
           set -euo pipefail
-          tip="$(git ls-remote origin refs/heads/main | cut -f1)"
           test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
-          test "$tip" = "$EXPECTED_SHA" || { echo "::error::billing apply superseded by $tip"; exit 1; }
+          if [ "$OPERATION" = publish ]; then
+            python3 tools/private-source-pin.py current-on-main --lock infra/private-source.lock --expected "$EXPECTED_SHA" \
+              --unchanged tools/private-source-pin.py --unchanged .github/workflows/billing-catalog.yml || {
+              echo "::error::billing publish refused: main could not be read or no longer carries what this run read"
+              exit 1
+            }
+          else
+            tip="$(git ls-remote origin refs/heads/main | cut -f1)"
+            test "$tip" = "$EXPECTED_SHA" || { echo "::error::billing apply superseded by $tip"; exit 1; }
+          fi
 
       - id: apply
         name: Apply the saved private billing plan

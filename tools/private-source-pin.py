@@ -123,9 +123,69 @@ def verify_checkout(lock: dict[str, str], checkout: Path) -> None:
             fail(f"private source contract file escapes checkout: {relative}")
 
 
+def git_bytes(checkout: Path, *args: str) -> bytes:
+    result = subprocess.run(
+        ["git", "-C", str(checkout), *args],
+        check=False,
+        capture_output=True,
+    )
+    if result.returncode != 0:
+        fail(f"git {' '.join(args)} failed for {checkout}")
+    return result.stdout
+
+
+def current_on_main(lock_path: Path, expected: str, remote: str, branch: str, unchanged: list[str]) -> str:
+    """Accept a commit that main has left behind only while main still carries the same inputs.
+
+    The offline price id publish takes three things from the public tree: the lock, this tool and
+    the workflow that runs it. A commit that is still on main, and whose lock and `unchanged` files
+    are byte-identical at main's tip, publishes exactly what a run at the tip would publish, so it
+    need not be refused because an unrelated merge landed meanwhile.
+    """
+    if not SHA_RE.fullmatch(expected):
+        fail("expected commit must be exactly 40 lowercase hexadecimal characters")
+    lock_file = lock_path.resolve(strict=True)
+    top = Path(git(lock_file.parent, "rev-parse", "--show-toplevel")).resolve(strict=True)
+    try:
+        relative = lock_file.relative_to(top).as_posix()
+    except ValueError:
+        fail(f"private source lock is outside the checkout: {lock_path}")
+    head = git(top, "rev-parse", "HEAD").lower()
+    if head != expected:
+        fail(f"checked out commit must equal {expected}; got {head}")
+    lock_bytes = lock_file.read_bytes()
+    if git_bytes(top, "show", f"{expected}:{relative}") != lock_bytes:
+        fail("private source lock differs from the checked out commit")
+    inputs = {path: git_bytes(top, "show", f"{expected}:{path}") for path in unchanged}
+    git(top, "fetch", "--quiet", "--no-tags", remote, branch)
+    tip = git(top, "rev-parse", "--verify", "FETCH_HEAD^{commit}").lower()
+    if tip == expected:
+        return f"main is at {expected[:8]}"
+    ancestor = subprocess.run(
+        ["git", "-C", str(top), "merge-base", "--is-ancestor", expected, tip],
+        check=False,
+        capture_output=True,
+    )
+    if ancestor.returncode != 0:
+        fail(f"{expected} is not on main; main is at {tip}")
+    if git_bytes(top, "show", f"{tip}:{relative}") != lock_bytes:
+        fail(f"main moved to {tip} and no longer carries this private source lock")
+    for path, before in inputs.items():
+        if git_bytes(top, "show", f"{tip}:{path}") != before:
+            fail(f"main moved to {tip} and changed {path}")
+    also = f" and {len(inputs)} other inputs" if inputs else ""
+    return f"main moved to {tip[:8]} with the same private source lock{also} as {expected[:8]}"
+
+
 def parser() -> argparse.ArgumentParser:
     result = argparse.ArgumentParser(description=__doc__)
     sub = result.add_subparsers(dest="command", required=True)
+    current = sub.add_parser("current-on-main")
+    current.add_argument("--lock", required=True, type=Path)
+    current.add_argument("--expected", required=True)
+    current.add_argument("--remote", default="origin")
+    current.add_argument("--branch", default="refs/heads/main")
+    current.add_argument("--unchanged", action="append", default=[], metavar="PATH")
     verify = sub.add_parser("verify-lock")
     verify.add_argument("--lock", required=True, type=Path)
     get = sub.add_parser("get")
@@ -142,6 +202,8 @@ def main() -> int:
     lock = load_lock(args.lock)
     if args.command == "get":
         print(lock[args.field])
+    elif args.command == "current-on-main":
+        print(f"private source pin current: {current_on_main(args.lock, args.expected, args.remote, args.branch, args.unchanged)}")
     elif args.command == "verify-checkout":
         verify_checkout(lock, args.checkout)
         print(f"private source checkout OK: {lock['repository']}@{lock['commit'][:8]}")

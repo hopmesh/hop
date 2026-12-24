@@ -145,6 +145,22 @@ expect("private source token remains read-only", "permission-contents: read", "p
 expect("private checkout uses minted App token", "token: ${{ steps.private-source-token.outputs.token }}", "token: ${{ github.token }}")
 expect("private build output remains withheld", 'docker push "$tagged" >"$log" 2>&1', 'docker push "$tagged" | tee "$log"')
 expect("price version lookup uses gcloud", "gcloud secrets versions list hop-billing-price-ids", "curl https://secretmanager.googleapis.com")
+# The price step waits for the version that names this deploy's pin, which billing-publish.yml
+# starts publishing when the pin moves. Each of these would let a deploy plan against the previous
+# pin's version while that publish is still running, or would print the payload.
+price_head = "      - id: price_version\n        name: Resolve the highest enabled billing price id version\n"
+price_env = "        env:\n          PRIVATE_SOURCE_SHA: ${{ steps.pin.outputs.commit }}\n        run: |\n          set -euo pipefail\n          highest() {\n"
+expect("price version wait is pinned: the rounds cannot be cut", "for attempt in $(seq 1 40); do", "for attempt in $(seq 1 1); do")
+expect("price version wait is pinned: the pause cannot be cut", '            sleep 15\n            version="$(highest)"\n', '            sleep 0\n            version="$(highest)"\n')
+expect("price version wait is pinned: the compare cannot be dropped", 'data.get("private_source_sha") == sys.argv[1]', "True")
+expect("price version wait is pinned: the payload cannot be printed", '          version="$(highest)"\n          for attempt',
+       '          gcloud secrets versions access latest --secret hop-billing-price-ids --project "$PROJECT_ID"\n          version="$(highest)"\n          for attempt')
+expect("price version step compares against this deploy's pin", price_head + price_env,
+       price_head + price_env.replace("${{ steps.pin.outputs.commit }}", "${{ github.sha }}"))
+expect("price version step cannot lose its pin", price_head + price_env, price_head + price_env.replace("        env:\n          PRIVATE_SOURCE_SHA: ${{ steps.pin.outputs.commit }}\n", ""))
+expect("price version step keeps its id", price_head, price_head.replace("id: price_version", "id: price"))
+expect("price version step cannot be skipped", price_head, price_head + "        if: false\n")
+expect("price version step cannot be cut short", price_head, price_head + "        timeout-minutes: 1\n")
 
 expect("canonical ancestry required", 'git merge-base --is-ancestor "$DEPLOY_SHA" "$tip"', 'true', first=True)
 expect("canonical ancestry cannot ignore failure", 'not on canonical main"; exit 1; }', 'not on canonical main"; exit 1; } || true')
@@ -518,6 +534,95 @@ with tempfile.TemporaryDirectory(prefix="runtime-readback-") as directory:
             raise AssertionError(f"readback {mode}: called the API without a valid plan: {calls}")
         passed += 1
         print(f"ok   [readback {mode}]")
+
+# Run the price version step as a whole shell. gcloud answers from a scenario and sleep only
+# counts, so a case shows which versions the step read and how many times it waited. The step must
+# end on the version that names this deploy's pin when one appears, wait only while a version it
+# can read names another commit, and never print a payload.
+price_run = guard.named(deploy_steps, guard.PRICE)["run"]
+PRICE_LIST = "/tmp/price-versions.json"
+assert price_run.count(PRICE_LIST) == 2, "price version step must name its list file twice"
+fake_gcloud = '''#!/usr/bin/env python3
+import json, os, sys
+path = os.environ["PRICE_STATE"]
+with open(path, encoding="utf-8") as handle:
+    state = json.load(handle)
+args = sys.argv[1:]
+def answer(key):
+    index = state.get(key + "_calls", 0)
+    state[key + "_calls"] = index + 1
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump(state, handle)
+    return state[key][min(index, len(state[key]) - 1)]
+if args[:4] == ["secrets", "versions", "list", "hop-billing-price-ids"] and "--filter=state=ENABLED" in args and "--format=json" in args:
+    versions = answer("lists")
+    if versions is None:
+        sys.exit("PERMISSION_DENIED")
+    print(json.dumps([{"name": f"projects/p/secrets/hop-billing-price-ids/versions/{value}"} for value in versions]))
+elif args[:3] == ["secrets", "versions", "access"] and args[4:6] == ["--secret", "hop-billing-price-ids"]:
+    state.setdefault("read", []).append(args[3])
+    payload = answer("reads")
+    if payload is None:
+        sys.exit("PERMISSION_DENIED")
+    sys.stdout.write(payload)
+else:
+    sys.exit(f"a call the price version step does not make: {args}")
+'''
+PRICE_PIN, PRICE_OTHER = "b" * 40, "c" * 40
+def price_payload(sha):
+    return json.dumps({"base": "price_payloadA", "reach": "price_payloadB", "observability": "price_payloadC",
+                       "private_source_sha": sha})
+with tempfile.TemporaryDirectory(prefix="runtime-price-") as directory:
+    directory = pathlib.Path(directory)
+    bin_dir = directory / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "gcloud").write_text(fake_gcloud)
+    (bin_dir / "gcloud").chmod(0o755)
+    state_path, output_path, sleep_log = (directory / name for name in ("state.json", "output", "sleeps"))
+    # A function wins over a sleep on PATH and over a shell that has sleep built in.
+    script = ('sleep() { printf "%s\\n" "$1" >> "$SLEEP_LOG"; }\n'
+              + price_run.replace(PRICE_LIST, str(directory / "price-versions.json")))
+    for label, lists, reads, value, read_versions, waits, message in (
+        ("names the pin at once", [[2, 3]], [price_payload(PRICE_PIN)], "3", ["3"], 0, ""),
+        ("publish adds a version", [[2], [2, 3]], [price_payload(PRICE_OTHER), price_payload(PRICE_PIN)], "3", ["2", "3"], 1,
+         "price id version 2 is for another private source commit; waiting for the offline publish (1 of 40)"),
+        ("publish adds a version after two rounds", [[2], [2], [2, 3]],
+         [price_payload(PRICE_OTHER), price_payload(PRICE_OTHER), price_payload(PRICE_PIN)], "3", ["2", "2", "3"], 2,
+         "waiting for the offline publish (2 of 40)"),
+        ("no version names the pin", [[2, 3]], [price_payload(PRICE_OTHER)], "3", ["3"] * 40, 39,
+         "::warning::no enabled price id version names the pinned private source commit after ten minutes; the plan decides"),
+        ("payload that is not JSON is not the pin", [[2], [2, 3]], ["price_payloadA", price_payload(PRICE_PIN)], "3", ["2", "3"], 1,
+         "waiting for the offline publish (1 of 40)"),
+        ("payload that is not an object is not the pin", [[2], [2, 3]], [json.dumps([PRICE_PIN, "price_payloadA"]), price_payload(PRICE_PIN)],
+         "3", ["2", "3"], 1, "waiting for the offline publish (1 of 40)"),
+        ("version cannot be read", [[2, 3]], [None], "3", ["3"], 0,
+         "::warning::price id version 3 could not be read; not waiting for the offline publish"),
+        ("versions cannot be listed", [None], [price_payload(PRICE_PIN)], None, [], 0,
+         "::error::enabled billing price versions could not be listed"),
+        ("list fails during the wait", [[2, 3], None], [price_payload(PRICE_OTHER)], None, ["3"], 1,
+         "::error::enabled billing price versions could not be listed"),
+        ("no enabled version", [[]], [price_payload(PRICE_PIN)], None, [], 0, "hop-billing-price-ids has no enabled numeric version"),
+    ):
+        state_path.write_text(json.dumps({"lists": lists, "reads": reads}))
+        output_path.write_text("")
+        sleep_log.write_text("")
+        env = dict(os.environ, PATH=f"{bin_dir}{os.pathsep}{os.environ['PATH']}", PROJECT_ID="test",
+                   RUNNER_TEMP=str(directory), GITHUB_OUTPUT=str(output_path), PRIVATE_SOURCE_SHA=PRICE_PIN,
+                   PRICE_STATE=str(state_path), SLEEP_LOG=str(sleep_log))
+        result = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, timeout=300)
+        output = result.stdout + result.stderr
+        made = json.loads(state_path.read_text()).get("read", [])
+        waited = sleep_log.read_text().split()
+        if (result.returncode == 0) != (value is not None) or message not in output:
+            raise AssertionError(f"price version {label}: exit {result.returncode}: {output}")
+        if output_path.read_text() != (f"value={value}\n" if value is not None else ""):
+            raise AssertionError(f"price version {label}: wrote {output_path.read_text()!r}")
+        if made != read_versions or waited != ["15"] * waits:
+            raise AssertionError(f"price version {label}: read {made}, waited {waited}")
+        if "price_payload" in output or any("price_payload" in log.read_text() for log in directory.glob("*.log")):
+            raise AssertionError(f"price version {label}: printed a payload: {output}")
+        passed += 1
+        print(f"ok   [price version {label}]")
 
 # Run the actual saved-plan policy with prior state and a proposed change.
 workflow = guard.load(root / ".github/workflows/runtime-deploy.yml")

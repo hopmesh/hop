@@ -29,6 +29,7 @@ PROBE = "Probe public runtime entry points"
 RECORD = "Read the last applied images"
 KEPT = "Check that unchanged services kept their revision"
 DRAINED = "Check that replaced relay revisions have stopped"
+PRICE = "Resolve the highest enabled billing price id version"
 # The two steps that read live Cloud Run services take their locations from the saved plan. Cloud
 # Run v2 does not support one list across every location: the "-" wildcard answers in part and
 # names what it skipped under "unreachable", which is how the first deploy on this rail stopped.
@@ -55,6 +56,7 @@ RUN_PINS = {
     PUBLIC_BUILD: "dbaebbe9152af52bb2bf32abf6e3b7c855ad6e421d5da2f8181d904ee26f45d6",
     KEPT: "153be22a2af441cc82a8235653717ba65e2a34f42bcaf5632358775d9c8cd171",
     DRAINED: "a395afd77704194df55ad1385f3f900f2bb9011399fb7730116428af12246596",
+    PRICE: "e890b5b2a75528f8c340e21eeac037028e1cc6f4f6d76d18de8961bda3869909",
     APPLY: "c86a476110f1f6c4fd5330be974786ff5596c9acdc68d3541ca3d11b27dced46",
 }
 
@@ -417,9 +419,25 @@ def check(root: Path) -> list[str]:
             errors.append(f"runtime provenance readback missing exact check: {required}")
     if "locations/-" in readback:
         errors.append("runtime provenance readback lists every location at once, which Cloud Run v2 answers only in part")
-    price = named(deploy_steps, "Resolve the highest enabled billing price id version").get("run", "")
+    # billing-publish.yml starts the offline price id publish when the pin moves on main. This step
+    # waits, for up to ten minutes, for the version that names this deploy's pin, so a publish that
+    # is still running does not leave the plan reading the previous pin's version. The script is
+    # pinned: the wait cannot be cut, the compare cannot be dropped and the payload cannot be
+    # printed. The fields are held: it compares against this deploy's pin, it always runs, and it
+    # keeps the id the plan inputs read.
+    try:
+        price_step = named(deploy_steps, PRICE)
+    except ValueError as error:
+        errors.append(str(error))
+        return errors
+    price = price_step.get("run", "")
     if "gcloud secrets versions list hop-billing-price-ids" not in price or "curl " in price:
         errors.append("runtime billing price version lookup bypasses the non-executable gcloud path")
+    if hashlib.sha256(price.encode()).hexdigest() != RUN_PINS[PRICE]:
+        errors.append(f"runtime step script changed: {PRICE}")
+    if (set(price_step) != {"id", "name", "env", "run"} or price_step.get("id") != "price_version"
+            or price_step.get("env") != {"PRIVATE_SOURCE_SHA": "${{ steps.pin.outputs.commit }}"}):
+        errors.append("runtime billing price version step must always run, keep its id, and compare against this deploy's pin")
     workflow_text = path.read_text(encoding="utf-8")
     if "HOP_SYNC_TOKEN" in workflow_text:
         errors.append("runtime workflow retains the broad organization PAT")

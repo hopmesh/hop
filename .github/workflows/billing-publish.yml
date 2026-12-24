@@ -1,0 +1,45 @@
+# A pin move cannot deploy until the price payload names the new private source commit: the runtime
+# plan has a precondition on it (infra/console.tf). This workflow starts that offline publish from
+# main when the lock changes, so no person has to dispatch it. It dispatches billing-catalog.yml
+# with the workflow token, and the run it starts is the one the owner used to start by hand, with
+# every check that run has. It can ask for `publish` and nothing else: billing-catalog.yml refuses
+# any other operation from the workflow token, and plan and apply stay with the owner.
+# tools/secondary-deploy-authority-guard.py pins all of it.
+#
+# The four paths are the lock and the three files a publish is bound to. A publish that is running
+# stops when one of the pin tool or billing-catalog.yml changes on main, so a change to either has to
+# start a new one. This file is in the list for the same reason, and because running it once is how a
+# change to it is proven on main. A second publish of the same pin only adds a version with the same
+# content.
+#
+# The publish starts at the merge. The runtime deploy for that commit starts after CI and waits for
+# the version that names its pin (runtime-deploy.yml, the price version step).
+name: Billing publish after a pin move
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - infra/private-source.lock
+      - tools/private-source-pin.py
+      - .github/workflows/billing-catalog.yml
+      - .github/workflows/billing-publish.yml
+
+permissions: {}
+
+jobs:
+  dispatch:
+    name: Dispatch the offline price id publish from main
+    if: github.repository == 'hopmesh/hop' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      # Not run through stoop: this starts a publish and has to run every time.
+      - name: Dispatch billing-catalog.yml publish on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh workflow run billing-catalog.yml --repo hopmesh/hop --ref main \
+            -f operation=publish -f confirm='deploy billing from hop main'

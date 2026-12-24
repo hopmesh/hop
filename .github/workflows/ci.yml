@@ -182,6 +182,7 @@ jobs:
               - '.github/workflows/bootstrap-apply.yml'
               - '.github/workflows/infra-drift.yml'
               - '.github/workflows/billing-catalog.yml'
+              - '.github/workflows/billing-publish.yml'
               - '.github/workflows/resend-domain.yml'
               - 'tools/infra-authority-guard.py'
               - 'tools/infra-authority-guard.test.sh'
