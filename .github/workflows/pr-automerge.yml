@@ -68,11 +68,17 @@ jobs:
           repositories: hop
           permission-contents: write
           permission-pull-requests: write
+      # The script decides on the pull request as it is NOW (one `gh pr view` read). Runs of this
+      # workflow are not ordered, and a delayed run must not refuse, and take out of the queue, a
+      # pull request for a title or body that has since been corrected. TITLE, BODY and
+      # EVENT_UPDATED_AT are the event's copy: its text still counts when it differs from the read
+      # and the read is not provably at least as new as the event.
       - name: Inspect PR title, body, commits, and changed files for auto-merge safety (PROC-002, INFRA-018, PROC-012)
         id: review-intent
         env:
           TITLE: ${{ github.event.pull_request.title }}
           BODY: ${{ github.event.pull_request.body }}
+          EVENT_UPDATED_AT: ${{ github.event.pull_request.updated_at }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: python3 .github/scripts/check-pr-automerge-safety.py

@@ -282,9 +282,11 @@ the other pull requests in it.
 
 The version pull request touches paths that `pr-automerge.yml` will not merge without an approved
 review, so a maintainer puts it in the queue by hand. The same workflow takes a pull request it
-refuses back out of the queue whenever it runs: when the pull request is marked ready, and on every
-edit of its title or body. Mark it ready, wait for that run to finish, then queue it, and do not
-edit it while it is queued.
+refuses back out of the queue whenever it runs: when the pull request is opened, reopened or marked
+ready, and on every edit of its title, body or base branch. Those runs are not ordered, and one
+started by an earlier event can still finish after a later one. So finish every edit first, mark it
+ready, wait until no `PR auto-merge` run for that pull request is queued or running, then queue it,
+and do not edit it while it is queued.
 
 After it merges, add nothing to the queue until CI for its commit is running. CI on `main` runs one
 commit at a time and holds one waiting run. A push that arrives while a run is waiting replaces it,

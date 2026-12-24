@@ -25,20 +25,26 @@ if [ -n "${MOCK_GH_INVALID_JSON:-}" ]; then
   echo "not json"
   exit 0
 fi
+# The read carries the pull request's own title, body and update time: the script decides on those.
+live='"title":"fix: clean title","body":"Clean body","updatedAt":"2026-09-05T10:00:00Z"'
+if [ -n "${MOCK_GH_JSON:-}" ]; then
+  printf '%s\n' "$MOCK_GH_JSON"
+  exit 0
+fi
 if [ -n "${MOCK_GH_EMPTY_FILES:-}" ]; then
-  echo '{"files":[],"reviews":[],"commits":[]}'
+  echo "{$live,"'"files":[],"reviews":[],"commits":[]}'
   exit 0
 fi
 if [ -n "${MOCK_GH_SENSITIVE_NO_REVIEW:-}" ]; then
-  echo '{"files":[{"path":".github/workflows/release.yml"}],"reviews":[],"commits":[]}'
+  echo "{$live,"'"files":[{"path":".github/workflows/release.yml"}],"reviews":[],"commits":[]}'
   exit 0
 fi
 if [ -n "${MOCK_GH_SENSITIVE_APPROVED:-}" ]; then
-  echo '{"files":[{"path":".github/workflows/release.yml"}],"reviews":[{"state":"APPROVED"}],"commits":[]}'
+  echo "{$live,"'"files":[{"path":".github/workflows/release.yml"}],"reviews":[{"state":"APPROVED"}],"commits":[]}'
   exit 0
 fi
 if [ -n "${MOCK_GH_CLEAN:-}" ]; then
-  echo '{"files":[{"path":"core/hop/src/lib.rs"}],"reviews":[],"commits":[]}'
+  echo "{$live,"'"files":[{"path":"core/hop/src/lib.rs"}],"reviews":[],"commits":[]}'
   exit 0
 fi
 exec /opt/homebrew/bin/gh "$@" 2>/dev/null || exec gh "$@"
@@ -430,6 +436,129 @@ test_case_env "fetch_pr_data_clean_allowed" \
   "true" \
   PR_NUMBER="999" \
   MOCK_GH_CLEAN="1"
+
+# 40a. The decision is made on the pull request as it is NOW, not on the event's copy of its title
+# and body. Runs are not ordered: one started by an earlier event can execute after a later one.
+clean_rest='"files":[{"path":"core/hop/src/lib.rs"}],"reviews":[],"commits":[]'
+
+# A marker added after the event refuses, although the event's own title and body were clean.
+test_case_env "live_title_marker_refuses" \
+  "fix(core): storage" \
+  "Clean body" \
+  "false" \
+  PR_NUMBER="999" \
+  EVENT_UPDATED_AT="2026-09-05T10:00:00Z" \
+  MOCK_GH_JSON='{"title":"WIP: fix(core): storage","body":"Clean body","updatedAt":"2026-09-05T10:05:00Z",'"$clean_rest"'}'
+
+test_case_env "live_body_marker_refuses" \
+  "fix(core): storage" \
+  "Clean body" \
+  "false" \
+  PR_NUMBER="999" \
+  EVENT_UPDATED_AT="2026-09-05T10:00:00Z" \
+  MOCK_GH_JSON='{"title":"fix(core): storage","body":"Do not merge before Friday.","updatedAt":"2026-09-05T10:05:00Z",'"$clean_rest"'}'
+
+# A delayed run for a marker that has since been removed must not refuse the pull request (a
+# refusal would take a validly queued pull request back out of the merge queue).
+test_case_env "superseded_event_marker_allowed" \
+  "WIP: fix(core): storage" \
+  "Clean body" \
+  "true" \
+  PR_NUMBER="999" \
+  EVENT_UPDATED_AT="2026-09-05T10:00:00Z" \
+  MOCK_GH_JSON='{"title":"fix(core): storage","body":"Clean body","updatedAt":"2026-09-05T10:05:00Z",'"$clean_rest"'}'
+
+# An edit in the same second as the event still counts as covered by the read.
+test_case_env "same_second_read_covers_event" \
+  "WIP: fix(core): storage" \
+  "Clean body" \
+  "true" \
+  PR_NUMBER="999" \
+  EVENT_UPDATED_AT="2026-09-05T10:05:00Z" \
+  MOCK_GH_JSON='{"title":"fix(core): storage","body":"Clean body","updatedAt":"2026-09-05T10:05:00Z",'"$clean_rest"'}'
+
+# The event's marker is dropped ONLY when the read is provably at least as new as the event. A read
+# that is older than the event (a lagging API), an event without a time and a read without a time
+# all keep it.
+test_case_env "older_read_keeps_event_marker" \
+  "WIP: fix(core): storage" \
+  "Clean body" \
+  "false" \
+  PR_NUMBER="999" \
+  EVENT_UPDATED_AT="2026-09-05T10:10:00Z" \
+  MOCK_GH_JSON='{"title":"fix(core): storage","body":"Clean body","updatedAt":"2026-09-05T10:05:00Z",'"$clean_rest"'}'
+
+test_case_env "undated_event_keeps_event_marker" \
+  "WIP: fix(core): storage" \
+  "Clean body" \
+  "false" \
+  PR_NUMBER="999" \
+  MOCK_GH_JSON='{"title":"fix(core): storage","body":"Clean body","updatedAt":"2026-09-05T10:05:00Z",'"$clean_rest"'}'
+
+test_case_env "undated_read_keeps_event_marker" \
+  "WIP: fix(core): storage" \
+  "Clean body" \
+  "false" \
+  PR_NUMBER="999" \
+  EVENT_UPDATED_AT="2026-09-05T10:00:00Z" \
+  MOCK_GH_JSON='{"title":"fix(core): storage","body":"Clean body",'"$clean_rest"'}'
+
+test_case_env "unparseable_read_time_keeps_event_marker" \
+  "WIP: fix(core): storage" \
+  "Clean body" \
+  "false" \
+  PR_NUMBER="999" \
+  EVENT_UPDATED_AT="2026-09-05T10:00:00Z" \
+  MOCK_GH_JSON='{"title":"fix(core): storage","body":"Clean body","updatedAt":"yesterday",'"$clean_rest"'}'
+
+# The event's stale approval claim is kept the same way.
+test_case_env "older_read_keeps_event_stale_approval" \
+  "fix(core): storage" \
+  "Owner approval of 2026-09-01 covers this" \
+  "false" \
+  PR_NUMBER="999" \
+  CURRENT_DATE="2026-09-05" \
+  EVENT_UPDATED_AT="2026-09-05T10:10:00Z" \
+  MOCK_GH_JSON='{"title":"fix(core): storage","body":"Clean body","updatedAt":"2026-09-05T10:05:00Z",'"$clean_rest"'}'
+
+# A read without a title or without a body is a failed read (PROC-012).
+test_case_env "fetch_pr_data_missing_title" \
+  "fix: clean title" \
+  "Clean body" \
+  "false" \
+  PR_NUMBER="999" \
+  MOCK_GH_JSON='{"body":"Clean body","updatedAt":"2026-09-05T10:05:00Z",'"$clean_rest"'}'
+
+test_case_env "fetch_pr_data_empty_title" \
+  "fix: clean title" \
+  "Clean body" \
+  "false" \
+  PR_NUMBER="999" \
+  MOCK_GH_JSON='{"title":"  ","body":"Clean body","updatedAt":"2026-09-05T10:05:00Z",'"$clean_rest"'}'
+
+test_case_env "fetch_pr_data_missing_body" \
+  "fix: clean title" \
+  "Clean body" \
+  "false" \
+  PR_NUMBER="999" \
+  MOCK_GH_JSON='{"title":"fix: clean title","updatedAt":"2026-09-05T10:05:00Z",'"$clean_rest"'}'
+
+# The notice says which copy of the text refused it.
+event_notice="$(env TITLE="WIP: fix(core): storage" BODY="Clean body" PR_NUMBER="999" \
+  EVENT_UPDATED_AT="2026-09-05T10:10:00Z" \
+  MOCK_GH_JSON='{"title":"fix(core): storage","body":"Clean body","updatedAt":"2026-09-05T10:05:00Z",'"$clean_rest"'}' \
+  python3 "$script" 2>&1 || true)"
+if [[ "$event_notice" != *"event payload title matched 'wip'"* ]]; then
+  echo "FAIL: expected the notice to name the event payload's marker, got: $event_notice" >&2
+  exit 1
+fi
+
+# The workflow has to hand the event's update time to the script, or every differing event would
+# keep its text forever and a corrected pull request would still be refused.
+if ! grep -qF 'EVENT_UPDATED_AT: ${{ github.event.pull_request.updated_at }}' "$workflow"; then
+  echo "FAIL: pr-automerge.yml does not pass the event's update time to the safety script" >&2
+  exit 1
+fi
 
 # 40. Verify notice output on fail-closed CLI error
 notice_out="$(env TITLE="clean" BODY="clean" PR_NUMBER="999" MOCK_GH_FAIL="1" python3 "$script" 2>&1 || true)"
