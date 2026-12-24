@@ -93,7 +93,7 @@ NATIVE_COMPONENTS = ["hop-sdk-go", "hop-sdk-apple"]
 # Go uses monorepo-relative header and target paths while it is in this tree. The public module keeps a
 # standalone hop.h contract and resolves the installed header and library through the versioned hop.pc.
 GO_CGO_MONOREPO = """#cgo CFLAGS: -I$${SRCDIR}/..
-#cgo LDFLAGS: -L$${SRCDIR}/../../target/debug -lhop -Wl,-rpath,$${SRCDIR}/../../target/debug -Wl,-rpath,$${SRCDIR}/../../target/debug/deps
+#cgo LDFLAGS: -L$${SRCDIR}/../../target/release -lhop -Wl,-rpath,$${SRCDIR}/../../target/release -Wl,-rpath,$${SRCDIR}/../../target/release/deps
 """
 GO_CGO_EXPORT = """#cgo pkg-config: hop
 """

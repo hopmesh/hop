@@ -4,9 +4,9 @@
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../../.." && pwd)"
-LIBDIR="$ROOT/target/debug"
+LIBDIR="$ROOT/target/release"
 
-cargo build -p hop --manifest-path "$ROOT/Cargo.toml"
+cargo build -p hop --release --locked --manifest-path "$ROOT/Cargo.toml"
 
 clang -std=c11 -Wall -Wextra -Wpedantic -Werror \
   "$HERE/main.c" -I "$ROOT/sdk" -L "$LIBDIR" -lhop \

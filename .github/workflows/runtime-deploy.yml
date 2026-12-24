@@ -11,6 +11,9 @@ on:
       - tools/private-source-pin.test.sh
       - tools/runtime-deploy-guard.py
       - tools/runtime-deploy-guard.test.sh
+      - tools/runtime-images.json
+      - tools/runtime-rollout.py
+      - tools/runtime-rollout.test.sh
   workflow_run:
     workflows: [CI]
     types: [completed]
@@ -194,6 +197,18 @@ jobs:
           test -n "$ACCESS_TOKEN"
           printf '%s' "$ACCESS_TOKEN" | docker login -u oauth2accesstoken --password-stdin "https://${AR_REGION}-docker.pkg.dev"
 
+      - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
+        with:
+          tofu_version: "1.12.3"
+          tofu_wrapper: false
+
+      - name: Read the last applied images
+        run: |
+          set -euo pipefail
+          cp -R public/infra "$RUNNER_TEMP/runtime-record"
+          tofu -chdir="$RUNNER_TEMP/runtime-record" init -input=false
+          tofu -chdir="$RUNNER_TEMP/runtime-record" output -json > "$RUNNER_TEMP/runtime-outputs.json"
+
       # Public images are built before private source enters either checkout or Docker context.
       - id: public_images
         name: Build and push public relay and example images first
@@ -206,6 +221,9 @@ jobs:
           registry="${AR_REGION}-docker.pkg.dev/${PROJECT_ID}/hop"
           build_push() {
             local image="$1" dockerfile="$2" log="$3"
+            local kept
+            kept="$(python3 tools/runtime-rollout.py image "$image" --outputs "$RUNNER_TEMP/runtime-outputs.json" --at "$DEPLOY_SHA" --registry "$registry")"
+            if [ -n "$kept" ]; then printf '%s' "$kept"; return; fi
             local tagged="${registry}/${image}:${DEPLOY_SHA}"
             # Stdout is the image ref only. Progress stays visible on stderr and in the push log.
             docker build --no-cache --pull -f "$dockerfile" -t "$tagged" . >&2
@@ -379,11 +397,6 @@ jobs:
               for key, value in values.items():
                   handle.write(f"TF_VAR_{key}={value}\n")
           PY
-
-      - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
-        with:
-          tofu_version: "1.12.3"
-          tofu_wrapper: false
 
       - name: Create saved runtime plan
         working-directory: public/infra
@@ -809,3 +822,11 @@ jobs:
               sleep 5
             done
           fi
+
+      - name: Check that unchanged services kept their revision
+        if: steps.apply.outputs.applied == 'true'
+        working-directory: public/infra
+        run: |
+          set -euo pipefail
+          tofu show -json > "$RUNNER_TEMP/runtime-state.json"
+          python3 ../tools/runtime-rollout.py kept --plan /tmp/runtime-plan.json --state "$RUNNER_TEMP/runtime-state.json"

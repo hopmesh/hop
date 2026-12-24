@@ -6,7 +6,7 @@ first-class Hop client, not just a bearer host.
 
 ## Build
 
-- Host smoke (what CI runs, proves `hop.h` is consumable from embedded-style C): `apps/esp32/hop-sensor/build.sh`. It builds libhop (`cargo build -p hop`) and compiles `main.c` against the generated header, then runs it end to end (expects `PASS: [sensor] hops:// response status=202`).
+- Host smoke (what CI runs, proves `hop.h` is consumable from embedded-style C): `apps/esp32/hop-sensor/build.sh`. It builds libhop (`cargo build -p hop --release --locked`) and compiles `main.c` against the generated header, then runs it end to end (expects `PASS: [sensor] hops:// response status=202`).
 - Real ESP-IDF firmware build: see the app's `README.md`. `build-libhop-esp.sh` cross-compiles libhop for the chip; the `minimal` cargo feature drops UniFFI + the SQLite store for the embedded target.
 - The host smoke binary (`hop-sensor`) is a build artifact and gitignored.
 - `hop_node_tick` requires plausible, non-regressing Unix epoch milliseconds from synchronized wall

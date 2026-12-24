@@ -19,8 +19,9 @@ builds accountd and console. A platform commit cannot deploy until a reviewed ho
 ## Deployment
 
 A green `CI` run on a push to `main` triggers `.github/workflows/runtime-deploy.yml`. The workflow
-checks out the exact green commit, builds public images before private source enters the workspace,
-then builds commercial images. All image inputs are immutable Artifact Registry digests. Deploys run
+checks out the exact green commit, reuses public image digests when their recorded inputs match, and
+otherwise builds them before private source enters the workspace, then builds commercial images.
+All image references are immutable Artifact Registry digests. Deploys run
 one at a time, and a green commit can deploy after `main` has moved on. Manual runs still require the
 tip of `main`. An apply that would move a live service to an older commit is refused; a service with
 unverifiable provenance can be replaced only by the tip. The runtime apply records both

@@ -8,7 +8,7 @@ the stdlib HTTP::WebSocket / HTTP::Server / HTTP::Client / OpenSSL / JSON).
 
 ```
 src/hop/ffi.cr        the `lib LibHop` C bindings + thin Hop::FFI helpers (one-to-one with hop_*, incl.
-                      sign/verify_reach); links libhop via -L in @[Link] (default target/debug)
+                      sign/verify_reach); links libhop via -L in @[Link] (default target/release)
 src/hop/endpoint.cr   Hop::Endpoint (pump FIBER + handler dispatch) + Request + the Reply struct; the
                       `on` block surface AND the idiomatic `channel` surface (Channel({Request, Reply}))
 src/hop/wss_bearer.cr the WSS bearer on stdlib HTTP::WebSocket (server + client) + HTTP::Server; also
@@ -31,9 +31,9 @@ examples/ spec/       raw_roundtrip, echo, tcp, server (channel surface), client
 - **Pointers valid only during a call.** Sinks copy immediately: `read_bytes` does `Slice.new(ptr,
   len).dup` and guards `ptr.null? || len == 0`; `read_cstr` guards null.
 - **`out` is a reserved word.** Local buffers are named `buf`, never `out`.
-- **libhop is found via `-L#{__DIR__}/../../../../target/debug` in `@[Link]`** (`#{__DIR__}` resolves at
+- **libhop is found via `-L#{__DIR__}/../../../../target/release` in `@[Link]`** (`#{__DIR__}` resolves at
   compile time; `{{ }}` macros do NOT work in an annotation string). libhop's install_name is absolute,
-  so the binary finds the dylib at runtime with no rpath/env. Point at a release build by adding its dir
+  so the binary finds the dylib at runtime with no rpath/env. Point at a custom build by adding its dir
   to `CRYSTAL_LIBRARY_PATH` (an extra `-L`).
 - **Teardown is use-after-free-safe.** core is poll-model, so `Hop::Endpoint` runs a pump fiber AND the
   bearers run their own accept/read fibers, all holding the node. `close` sets `@closed` under a
@@ -48,6 +48,6 @@ examples/ spec/       raw_roundtrip, echo, tcp, server (channel surface), client
 
 ## Verify
 
-`cargo build -p hop` (or set `HOP_LIBDIR`), then from `sdk/crystal`: `crystal spec` (in-process, reach
+`cargo build -p hop --release --locked` (or set `HOP_LIBDIR`), then from `sdk/crystal`: `crystal spec` (in-process, reach
 record, and the full WSS discovery round trip) and the six `examples/*.cr`. Toolchain: Crystal 1.15+.
 Prototype: not yet a required CI job.

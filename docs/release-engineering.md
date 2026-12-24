@@ -343,13 +343,6 @@ encrypted bundle, and checks for dropped records. It does not cover a message ke
 peer's prekey arrives. The store upgrade test moves with `interop-previous.json` when the baseline
 changes.
 
-The same job runs `store_upgrade.sh` against the archive named by this baseline. It opens a database
-written by that release with the same host-saved identity secret, checks the address, decrypts a
-peer message using the saved session, delivers a queued message that the release stored as an
-encrypted bundle, and checks for dropped records. It does not cover a message kept back until the
-peer's prekey arrives. The store upgrade test moves with `interop-previous.json` when the baseline
-changes.
-
 Write the first from the tag. The command copies the release's own committed corpus, cut down to
 names and bytes, and keeps the two explanatory fields as they are:
 

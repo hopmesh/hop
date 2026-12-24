@@ -47,12 +47,13 @@ with tempfile.TemporaryDirectory(prefix="hop-interop-") as temp:
         # Match hop-install: release dylibs carry their build machine's install name.
         subprocess.run(["install_name_tool", "-id", "@rpath/libhop.dylib", str(work / "lib" / libname)], check=True)
     print("Building tree libhop", flush=True)
-    subprocess.run(["cargo", "build", "-p", "hop"], cwd=root, check=True, timeout=600)
+    # The release profile is what ships, and what the previous artifact was built with.
+    subprocess.run(["cargo", "build", "-p", "hop", "--release", "--locked"], cwd=root, check=True, timeout=600)
     # Ask cargo where it built: CARGO_TARGET_DIR or a config file can move the output out of ./target,
     # and a fixed path then fails at link with `library 'hop' not found`.
     metadata = subprocess.run(["cargo", "metadata", "--no-deps", "--format-version", "1"], cwd=root,
                               check=True, stdout=subprocess.PIPE, timeout=120)
-    built = Path(json.loads(metadata.stdout)["target_directory"]) / "debug"
+    built = Path(json.loads(metadata.stdout)["target_directory"]) / "release"
     cc = os.environ.get("CC", "cc")
     for label, include, libdir in (("previous", work / "include", work / "lib"),
                                    ("head", root / "core/hop/include", built)):

@@ -159,6 +159,7 @@ export async function connectRelay(
   ws.binaryType = 'arraybuffer';
 
   let outgoing: Subscription | null = null;
+  let teardownPromise: Promise<void> | null = null;
 
   const timer = setTimeout(() => {
     void teardown(`no open within ${CONNECT_TIMEOUT_MS} ms`);
@@ -167,9 +168,13 @@ export async function connectRelay(
   // The single exit. Every failure and every close funnels through here, so the core never keeps a
   // link whose socket is gone, and so `close()` is idempotent.
   function teardown(detail: string): Promise<void> {
-    if (finished) {
-      return Promise.resolve();
+    if (teardownPromise != null) {
+      return teardownPromise;
     }
+    let complete!: () => void;
+    teardownPromise = new Promise<void>((resolve) => {
+      complete = resolve;
+    });
     finished = true;
     clearTimeout(timer);
     outgoing?.remove();
@@ -185,7 +190,12 @@ export async function connectRelay(
     // A no-op once `opened` has settled, which is exactly right: a drop after open is a state
     // transition, a drop before open is the reason connectRelay rejects.
     failOpen?.(new Error(`relay ${url}: ${detail}`));
-    return carrying ? node.linkDown(link) : Promise.resolve();
+    if (carrying) {
+      void node.linkDown(link).then(complete, () => complete());
+    } else {
+      complete();
+    }
+    return teardownPromise;
   }
 
   // Inbound frames always queue and then drain here, so there is ONE place that hands bytes to the
@@ -258,7 +268,13 @@ export async function connectRelay(
   });
 
   await opened;
-  await node.linkUp(link, 'dialer');
+  try {
+    await node.linkUp(link, 'dialer');
+  } catch (error) {
+    await teardown('link up failed');
+    await node.linkDown(link).catch(() => {});
+    throw error;
+  }
   if (finished) {
     // The socket died while the core was bringing the link up. Take the link back down before
     // failing, or the core keeps driving a link with nothing behind it.

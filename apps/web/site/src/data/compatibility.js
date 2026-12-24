@@ -1,5 +1,5 @@
 // Repository-relative evidence is checked by test/compatibility.test.mjs, not imported by the site.
-export const tested = { release: 'v0.0.5', bundle: 16, advert: 3 };
+export const tested = { release: 'v0.0.6', bundle: 16, advert: 3 };
 
 export const items = [
   {
@@ -33,8 +33,8 @@ export const items = [
     id: 'W5', section: 'Wire compatibility',
     text: `The current code is tested against ${tested.release}, which writes bundle version ${tested.bundle} and advert version ${tested.advert}.`,
     limit: false, evidence: [
-      { file: 'core/hop-core/vectors/stable-wire.json', has: '"release": "v0.0.5"' },
-      { file: 'core/hop/examples/interop-previous.json', has: '"tag": "v0.0.5"' },
+      { file: 'core/hop-core/vectors/stable-wire.json', has: '"release": "v0.0.6"' },
+      { file: 'core/hop/examples/interop-previous.json', has: '"tag": "v0.0.6"' },
     ],
   },
   {

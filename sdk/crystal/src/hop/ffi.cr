@@ -3,10 +3,10 @@
 # located at link time via CRYSTAL_LIBRARY_PATH or HOP_LIBDIR; see shard.yml / CLAUDE.md.
 
 # Link libhop. `#{__DIR__}` resolves at compile time to this file's dir, so the default `-L` points at
-# the repo's target/debug without any env. libhop's install_name is an absolute path (cargo bakes it),
-# so the binary finds the dylib at runtime with no rpath. To link a release or custom build, add its
+# the repo's target/release without any env. libhop's install_name is an absolute path (cargo bakes it),
+# so the binary finds the dylib at runtime with no rpath. To link a custom build, add its
 # dir to CRYSTAL_LIBRARY_PATH (an extra `-L`); the linker searches all of them.
-@[Link("hop", ldflags: "-L#{__DIR__}/../../../../target/debug")]
+@[Link("hop", ldflags: "-L#{__DIR__}/../../../../target/release")]
 lib LibHop
   # `const struct HopNode *` is an opaque handle; a Void* is the honest binding.
   fun abi_version = hop_abi_version : UInt32 # the C ABI returns uint32_t; keep the binding's sign honest

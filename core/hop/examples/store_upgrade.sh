@@ -66,10 +66,10 @@ with tempfile.TemporaryDirectory(prefix="hop-store-upgrade-") as temp:
     if system == "apple-darwin":
         subprocess.run(["install_name_tool", "-id", "@rpath/libhop.dylib", str(work / "lib" / libname)], check=True)
     print("Building tree libhop", flush=True)
-    subprocess.run(["cargo", "build", "-p", "hop"], cwd=root, check=True, timeout=600)
+    subprocess.run(["cargo", "build", "-p", "hop", "--release", "--locked"], cwd=root, check=True, timeout=600)
     metadata = subprocess.run(["cargo", "metadata", "--no-deps", "--format-version", "1"], cwd=root,
                               check=True, stdout=subprocess.PIPE, timeout=120)
-    built = Path(json.loads(metadata.stdout)["target_directory"]) / "debug"
+    built = Path(json.loads(metadata.stdout)["target_directory"]) / "release"
     for label, include, libdir in (("previous", work / "include", work / "lib"),
                                    ("head", root / "core/hop/include", built)):
         subprocess.run([os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror",

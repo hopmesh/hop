@@ -47,7 +47,7 @@ let package = Package(
         // change must bump the workspace version and update whatever depends on it.
         //
         // Measured, not inferred, from the native-release bundle of the `Native artifacts` run
-        // 51361075015, attempt 1, for source 1b8e51f81bd4f4366518e29f85277a40c9e258bf (the v0.0.5 tag):
+        // 51480286357, attempt 1, for source 9c6f5027ba8b0ebf43d4e2fec6d51e83bd7f3185 (the v0.0.6 tag):
         // the bundle the release rail published. Verified with `native-artifacts.py verify-provenance`
         // against tools/native-artifacts-public.pem before this value was committed (ABI-008). It equals
         // the sha256 GitHub reports for the published archive and the value the rail wrote into the
@@ -60,7 +60,7 @@ let package = Package(
             name: "CHop",
             url:
                 "https://github.com/hopmesh/hop-sdk-apple/releases/download/v0.0.6/libhop.xcframework.zip",
-            checksum: "e30dbd6f1e80234ea7388ee1ec4a3b9fe44c4989d6d13bec72107f4b73976b2a"
+            checksum: "8d2dcf67e1748b5298d4065b795d4d85b2db450c1d0938a6ba7880bf084b1f90"
         ),
         .target(name: "Hop", dependencies: ["CHop", "HopContract"]),
         .executableTarget(name: "HopSmoke", dependencies: ["Hop"]),

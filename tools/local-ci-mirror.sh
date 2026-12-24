@@ -253,6 +253,8 @@ step "infra authority guard"            python3 tools/infra-authority-guard.py
 step "private source pin self-test"      bash tools/private-source-pin.test.sh
 step "private source pin"                python3 tools/private-source-pin.py verify-lock --lock infra/private-source.lock
 step "runtime deploy self-test"          bash tools/runtime-deploy-guard.test.sh
+step "runtime rollout self-test"         bash tools/runtime-rollout.test.sh
+step "runtime image inputs"              python3 tools/runtime-rollout.py check
 step "runtime deploy guard"              python3 tools/runtime-deploy-guard.py
 step "secondary deploy self-test"        bash tools/secondary-deploy-authority-guard.test.sh
 step "secondary deploy guard"            python3 tools/secondary-deploy-authority-guard.py
@@ -269,7 +271,7 @@ android_env() {
   [ -n "$ANDROID_HOME" ] || return 1
   export ANDROID_SDK_ROOT="$ANDROID_HOME"
   export ANDROID_NDK_HOME="$(ls -d "$ANDROID_HOME"/ndk/* 2>/dev/null | head -1)"
-  export HOP_LIBDIR="$ROOT/target/debug"     # JNA + Robolectric call the real libhop
+  export HOP_LIBDIR="$ROOT/target/release"     # JNA + Robolectric call the release libhop
   have gradle
 }
 
@@ -278,14 +280,8 @@ if [ "${SKIP_PLATFORMS:-0}" = "1" ]; then
   skip "Apple package suites" "SKIP_PLATFORMS=1"
 else
   if android_env; then
-    # REBUILD the host cdylib here, unconditionally, and never earlier. The feature-matrix steps above
-    # end with `cargo build -p hop --no-default-features --features minimal`, which writes the SAME
-    # target/debug/libhop.{dylib,so} with the SQLite store COMPILED OUT (minimal backs the node with
-    # hop-core's in-memory store). JNA then loads that minimal library, `isPersistent()` answers false,
-    # and two Kotlin persistence tests fail with what looks exactly like a product defect. CI never sees
-    # this because its Kotlin job is a separate runner with its own target dir; running the whole matrix
-    # in ONE tree is what creates the clobber, so the mirror has to undo it.
-    step "rebuild host libhop (default feats)" cargo build -p hop --locked
+    # Match CI's optimized, default-feature library. The earlier minimal dev build is a separate profile.
+    step "rebuild host libhop (default feats)" cargo build -p hop --release --locked
     # The driver reads these generated bindings; without them it does not compile at all.
     if [ ! -f apps/android/HopDemo/generated/kotlin/uniffi/hop/hop.kt ]; then
       step "generate UniFFI Kotlin bindings" bash tools/build-aar.sh

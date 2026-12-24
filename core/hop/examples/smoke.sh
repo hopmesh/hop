@@ -6,9 +6,9 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 CRATE="$(cd "$HERE/.." && pwd)"
 ROOT="$(cd "$CRATE/../.." && pwd)"
 
-cargo build -p hop --manifest-path "$ROOT/Cargo.toml"
+cargo build -p hop --release --locked --manifest-path "$ROOT/Cargo.toml"
 "$CRATE/regen-header.sh"
 
-LIBDIR="$ROOT/target/debug"
+LIBDIR="$ROOT/target/release"
 clang "$HERE/smoke.c" -I "$CRATE/include" -L "$LIBDIR" -lhop -Wl,-rpath,"$LIBDIR" -o "$HERE/smoke"
 "$HERE/smoke"
