@@ -832,11 +832,14 @@ jobs:
           python3 ../tools/runtime-rollout.py kept --plan /tmp/runtime-plan.json --state "$RUNNER_TEMP/runtime-state.json"
 
       # A relay that was replaced has to be gone, not only out of the traffic split. A client the
-      # old process still holds cannot reach a client on the new one, and Cloud Run lets an idle
-      # instance live for up to an hour. The new process takes the serving record and the old one
-      # exits when it sees that (#487); this step is where a deploy finds out it did not. It reads
-      # the `Ready` condition of every relay revision, 18 times at most, 10 seconds apart, and
-      # fails while any revision but the newest lacks the reason RETIRED.
+      # old process still holds cannot reach a client on the new one, and Cloud Run kept such an
+      # instance for as long as its connections lasted, up to an hour (#487). The new process
+      # takes the serving record once it has a connection, and the old one exits when it sees
+      # that; this step is where a deploy finds out it did not. For each relay region it reads the
+      # `Ready` condition of every revision except the one just applied. While one of them still
+      # runs it opens one connection on that region's own address, then waits, 17 minutes at
+      # most: an old instance that holds no client does not exit by itself, and Cloud Run keeps an
+      # idle instance for up to 15 minutes.
       - name: Check that replaced relay revisions have stopped
         if: steps.apply.outputs.applied == 'true'
         working-directory: public
@@ -844,4 +847,4 @@ jobs:
           ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
         run: |
           set -euo pipefail
-          python3 tools/runtime-rollout.py drained --plan /tmp/runtime-plan.json --project "$PROJECT_ID"
+          python3 tools/runtime-rollout.py drained --state "$RUNNER_TEMP/runtime-state.json" --project "$PROJECT_ID"

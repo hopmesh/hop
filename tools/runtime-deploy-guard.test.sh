@@ -54,7 +54,7 @@ expect("record read is pinned", 'tofu -chdir="$RUNNER_TEMP/runtime-record" outpu
 expect("revision check is pinned", 'tofu show -json > "$RUNNER_TEMP/runtime-state.json"', 'true')
 # The last step: the relay that was replaced has stopped. Each of these would let a deploy that left
 # two relay processes alive end green.
-drained_call = 'python3 tools/runtime-rollout.py drained --plan /tmp/runtime-plan.json --project "$PROJECT_ID"'
+drained_call = 'python3 tools/runtime-rollout.py drained --state "$RUNNER_TEMP/runtime-state.json" --project "$PROJECT_ID"'
 drained_head = ("      - name: Check that replaced relay revisions have stopped\n"
                 "        if: steps.apply.outputs.applied == 'true'\n"
                 "        working-directory: public\n")
@@ -65,7 +65,8 @@ drained_step = (drained_head
                 "          set -euo pipefail\n"
                 f"          {drained_call}\n")
 expect("replaced relay check required", drained_step, "")
-expect("replaced relay check is pinned: one try", drained_call, drained_call + " --tries 1")
+expect("replaced relay check is pinned: no time to wait", drained_call, drained_call + " --within 1")
+expect("replaced relay check is pinned: no connection kept", drained_call, drained_call + " --keep 0")
 expect("replaced relay check is pinned: another api", drained_call, drained_call + " --api http://127.0.0.1:1")
 expect("replaced relay check cannot be a comment", drained_call, "true # " + drained_call)
 expect("replaced relay check cannot tolerate failure by shell", drained_call, drained_call + " || true")
@@ -75,6 +76,24 @@ expect("replaced relay check cannot be switched off", drained_head, drained_head
 expect("replaced relay check uses the deployer's token", "          ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}\n        run: |\n          set -euo pipefail\n          " + drained_call,
        "          ACCESS_TOKEN: ''\n        run: |\n          set -euo pipefail\n          " + drained_call)
 expect("replaced relay check must be the last step", drained_step, drained_step + "      - name: Report\n        run: echo done\n")
+expect("nothing runs between the revision check and the replaced relay check", drained_head,
+       "      - name: Rewrite the state\n        run: echo '{\"values\":{\"root_module\":{}}}' > \"$RUNNER_TEMP/runtime-state.json\"\n" + drained_head)
+# A pinned script is only as good as the shell that reads it. `true {0}` succeeds without reading
+# a line, and the script, the condition and every other checked field stay as they were.
+no_shell = "        shell: 'true {0}'\n"
+expect("replaced relay check cannot run in another shell", drained_head, drained_head + no_shell)
+expect("revision check cannot run in another shell", "      - name: Check that unchanged services kept their revision\n",
+       "      - name: Check that unchanged services kept their revision\n" + no_shell)
+expect("an unpinned deploy step cannot run in another shell", "      - name: Report plan-only result\n", "      - name: Report plan-only result\n" + no_shell)
+expect("deploy job cannot set a default shell", "    environment: component-sync\n",
+       "    environment: component-sync\n    defaults:\n      run:\n        shell: 'true {0}'\n")
+expect("workflow cannot set a default shell", "jobs:\n  validate:", "defaults:\n  run:\n    shell: 'true {0}'\njobs:\n  validate:")
+# Every step after the apply runs on the output the apply step writes under its id.
+apply_head = "      - id: apply\n        name: Apply the saved runtime plan\n"
+expect("apply step keeps its id", apply_head, apply_head.replace("id: apply", "id: applied"))
+expect("apply step writes the output the later steps read", '          echo "applied=true" >> "$GITHUB_OUTPUT"\n', "")
+expect("apply output cannot be renamed", 'echo "applied=true" >> "$GITHUB_OUTPUT"', 'echo "apply=true" >> "$GITHUB_OUTPUT"')
+expect("apply output cannot be written as false", 'echo "applied=true" >> "$GITHUB_OUTPUT"', 'echo "applied=false" >> "$GITHUB_OUTPUT"')
 kept_step_head = "      - name: Check that unchanged services kept their revision\n"
 if source.count(kept_step_head) != 1 or not source.endswith(drained_step):
     raise AssertionError("the replaced relay check is not the text this test expects at the end of the workflow")

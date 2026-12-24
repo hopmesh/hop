@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Keep public runtime images only when their complete build inputs match."""
 import argparse
-import datetime
+import base64
 import http.client
 import json
 import os
@@ -12,6 +12,7 @@ import subprocess
 import sys
 import time
 import tomllib
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -20,6 +21,8 @@ MANIFEST = "tools/runtime-images.json"
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 CLOUD_RUN = "https://run.googleapis.com"
 LOCATION = re.compile(r"[a-z]+-[a-z]+[0-9]+\Z")
+ADVERTISE = re.compile(r"wss://[a-z0-9]([a-z0-9.-]*[a-z0-9])?/\Z")
+LOOPBACK_WS = re.compile(r"ws://127\.0\.0\.1:[0-9]{1,5}/\Z")
 RELAY_SERVICE = re.compile(r"hop-relay-[a-z0-9-]{1,40}\Z")
 
 
@@ -210,29 +213,55 @@ def kept_command(args):
         print(f"{address}: {'kept' if old == new else 'replaced'} {new}")
 
 
-def relay_services(plan):
-    """(location, name) of every relay service the saved plan leaves in place."""
-    found = set()
-    for resource in resources((plan.get("planned_values") or {}).get("root_module") or {}):
+def relay_services(state):
+    """Every relay service in the applied state: (location, name, applied revision, own address).
+
+    The applied revision is the one the apply left serving. The address is the one the region
+    advertises (`--advertise`), which reaches that region and no other.
+    """
+    found = {}
+    for resource in resources(state["values"]["root_module"]):
         if resource.get("mode") != "managed" or resource.get("type") != "google_cloud_run_v2_service":
             continue
-        name, location = resource["values"]["name"], resource["values"]["location"]
+        values = resource["values"]
+        name, location = values["name"], values["location"]
         if not isinstance(name, str) or not name.startswith("hop-relay-"):
             continue
         if not RELAY_SERVICE.fullmatch(name) or not isinstance(location, str) or not LOCATION.fullmatch(location):
-            raise ValueError("invalid planned relay service")
-        found.add((location, name))
-    return sorted(found)
+            raise ValueError("invalid relay service in the applied state")
+        applied = values["latest_created_revision"]
+        revision = isinstance(applied, str) and re.fullmatch(
+            rf"projects/[^/]+/locations/{location}/services/{name}/revisions/({name}-[a-z0-9-]+)", applied)
+        if not revision:
+            raise ValueError(f"{name}: no applied revision in the state")
+        args = values["template"][0]["containers"][0]["args"]
+        if not isinstance(args, list) or args.count("--advertise") != 1 or args[-1] == "--advertise":
+            raise ValueError(f"{name}: no advertised address in the state")
+        advertise = args[args.index("--advertise") + 1]
+        if not isinstance(advertise, str) or not (ADVERTISE.fullmatch(advertise) or LOOPBACK_WS.fullmatch(advertise)):
+            raise ValueError(f"{name}: invalid advertised address")
+        found[(location, name)] = (revision.group(1), advertise)
+    return [(location, name, *found[(location, name)]) for location, name in sorted(found)]
 
 
-def list_revisions(api, project, location, service, token):
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+# The deployer's token travels with these requests. No redirect is followed and no proxy from the
+# environment is used, so the token reaches the address this command was given and nothing else.
+DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect)
+
+
+def list_revisions(api, project, location, service, token, timeout):
     base = (f"{api}/v2/projects/{urllib.parse.quote(project, safe='')}"
             f"/locations/{location}/services/{service}/revisions")
     revisions, page, seen = [], None, set()
     while True:
         url = base if page is None else base + "?" + urllib.parse.urlencode({"pageToken": page})
         request = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
-        with urllib.request.urlopen(request, timeout=30) as response:
+        with DIRECT.open(request, timeout=timeout) as response:
             data = json.load(response)
         if not isinstance(data, dict) or not isinstance(data.get("revisions", []), list):
             raise ValueError("invalid revision list")
@@ -252,30 +281,58 @@ def condition(revision, kind):
     return {}
 
 
-def still_running(revisions):
-    """The newest revision, how many are older, and which of the older ones Cloud Run has not retired.
+def still_running(revisions, applied):
+    """How many revisions are listed besides the applied one, and which of them still have an instance.
 
     `Ready` is the condition that follows the instances: it gains the reason RETIRED once the last
-    instance of a replaced revision is gone. `Active` gains it as soon as traffic moves, while the
-    old instance can go on holding the peers that were connected to it.
+    instance of a replaced revision is gone. A revision whose `Ready` condition failed never came
+    up. Any other shape counts as running. `Active` is no use here: it says RETIRED as soon as
+    traffic moves, while the old instance can go on holding the peers that were connected to it.
     """
-    rows = []
+    names, running = [], []
     for revision in revisions:
-        name, created = revision.get("name"), revision.get("createTime")
-        if not isinstance(name, str) or not isinstance(created, str):
+        name = revision.get("name")
+        if not isinstance(name, str):
             raise ValueError("invalid revision")
-        rows.append((datetime.datetime.fromisoformat(created), name.rsplit("/", 1)[-1], revision))
-    if not rows:
-        raise ValueError("no revisions")
-    rows.sort(key=lambda row: row[:2])
-    running = []
-    for _, name, revision in rows[:-1]:
+        name = name.rsplit("/", 1)[-1]
+        names.append(name)
         ready, active = condition(revision, "Ready"), condition(revision, "Active")
-        if ready.get("revisionReason") != "RETIRED":
+        if name != applied and ready.get("revisionReason") != "RETIRED" and ready.get("state") != "CONDITION_FAILED":
             states = [" ".join(str(item[key]) for key in ("state", "revisionReason") if key in item) or "absent"
                       for item in (ready, active)]
             running.append(f"{name} (Ready: {states[0]}; Active: {states[1]})")
-    return rows[-1][1], len(rows) - 1, running
+    if applied not in names:
+        raise ValueError(f"the applied revision {applied} is not in the list")
+    return len(names) - 1, running
+
+
+def dial(url, keep):
+    """Open a WebSocket to a relay's own address and keep it for `keep` seconds.
+
+    A new relay process takes over its region only once it serves a connection, and the process it
+    replaced exits when it sees that. The deploy's probe uses the shared address, which reaches one
+    region. So every region that still shows a replaced revision gets a connection of its own.
+    Nothing but the upgrade request is sent, and no token.
+    """
+    target = urllib.parse.urlsplit(url)
+    if target.scheme == "wss":
+        connection = http.client.HTTPSConnection(target.hostname, target.port or 443, timeout=10)
+    else:
+        connection = http.client.HTTPConnection(target.hostname, target.port, timeout=10)
+    response = None
+    try:
+        connection.request("GET", "/", headers={
+            "Connection": "Upgrade", "Upgrade": "websocket", "Sec-WebSocket-Version": "13",
+            "Sec-WebSocket-Key": base64.b64encode(os.urandom(16)).decode()})
+        # The answer is kept until the end: for an HTTP/1.0 answer it is what holds the socket open.
+        response = connection.getresponse()
+        if response.status != 101:
+            raise ValueError(f"the upgrade was answered with {response.status}")
+        time.sleep(keep)
+    finally:
+        if response is not None:
+            response.close()
+        connection.close()
 
 
 def drained_command(args):
@@ -285,33 +342,54 @@ def drained_command(args):
     # The token goes to Cloud Run, or to this machine for the self-test, and nowhere else.
     if args.api != CLOUD_RUN and not re.fullmatch(r"http://127\.0\.0\.1:[0-9]{1,5}", args.api):
         raise ValueError("invalid api address")
-    if args.tries < 1:
-        raise ValueError("invalid tries")
-    services = relay_services(load(args.plan))
+    if args.within <= 0 or args.every <= 0 or args.keep < 0:
+        raise ValueError("invalid time")
+    services = relay_services(load(args.state))
     if not services:
-        print("no relay service in the plan")
+        print("no relay service in the applied state")
         return
-    for attempt in range(1, args.tries + 1):
+    started = time.monotonic()
+    connected, said = set(), None
+    while True:
         stopped, waiting = [], []
-        for location, service in services:
+        for location, service, applied, advertise in services:
             identity = f"locations/{location}/services/{service}"
+            left = args.within - (time.monotonic() - started)
             try:
-                newest, older, running = still_running(list_revisions(args.api, args.project, location, service, token))
+                older, running = still_running(
+                    list_revisions(args.api, args.project, location, service, token, min(30, max(1, left))), applied)
+            except urllib.error.HTTPError as error:
+                # A refused token or a redirect will not get better within this step.
+                if error.code in (401, 403) or 300 <= error.code < 400:
+                    raise ValueError(f"{identity}: Cloud Run answered HTTP {error.code}") from None
+                waiting.append(f"{identity}: revisions could not be read: {error}")
+                continue
             except (OSError, ValueError, http.client.HTTPException) as error:
                 waiting.append(f"{identity}: revisions could not be read: {error}")
                 continue
-            if running:
-                waiting.append(f"{identity}: still running: {', '.join(running)}")
-            else:
-                stopped.append(f"{identity}: {newest} serves; {older} older revisions have stopped")
+            if not running:
+                stopped.append(f"{identity}: {applied} serves; {older} older revisions have stopped")
+                continue
+            waiting.append(f"{identity}: still running: {', '.join(running)}")
+            if identity not in connected:
+                try:
+                    dial(advertise, args.keep)
+                    connected.add(identity)
+                    print(f"{identity}: kept a connection to {advertise} for {args.keep:g} s", file=sys.stderr)
+                except (OSError, ValueError, http.client.HTTPException) as error:
+                    print(f"{identity}: could not connect to {advertise}: {error}", file=sys.stderr)
         if not waiting:
             print("\n".join(stopped))
             return
-        for line in waiting:
-            print(f"try {attempt} of {args.tries}: {line}", file=sys.stderr)
-        if attempt < args.tries:
-            time.sleep(args.interval)
-    raise ValueError("replaced relay revisions did not stop: " + "; ".join(waiting))
+        elapsed = time.monotonic() - started
+        if waiting != said:
+            for line in waiting:
+                print(f"after {elapsed:.0f} s: {line}", file=sys.stderr)
+            said = waiting
+        if elapsed + args.every > args.within:
+            break
+        time.sleep(args.every)
+    raise ValueError(f"replaced relay revisions did not stop within {args.within:g} s: " + "; ".join(waiting))
 
 
 def main():
@@ -327,11 +405,15 @@ def main():
     kept.add_argument("--plan", required=True)
     kept.add_argument("--state", required=True)
     drained = commands.add_parser("drained")
-    drained.add_argument("--plan", required=True)
+    drained.add_argument("--state", required=True)
     drained.add_argument("--project", required=True)
     drained.add_argument("--api", default=CLOUD_RUN)
-    drained.add_argument("--tries", type=int, default=18)
-    drained.add_argument("--interval", type=float, default=10)
+    # Seconds. A replaced relay that had clients is gone about a minute after the new one serves a
+    # connection. One that had none cannot see that it was replaced (it has no CPU without a
+    # request), and Cloud Run keeps an idle instance for up to 15 minutes.
+    drained.add_argument("--within", type=float, default=1020)
+    drained.add_argument("--every", type=float, default=10)
+    drained.add_argument("--keep", type=float, default=6)
     args = parser.parse_args()
     try:
         images = load(ROOT / MANIFEST)["images"]

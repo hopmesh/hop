@@ -71,7 +71,9 @@ workflow-if-guard.py       fails if any workflow `if:` kept a literal newline in
 runtime-rollout.py          keeps unchanged public runtime image digests from the applied state and
                            checks compiled inputs, rejects untracked build scripts, and checks revisions.
                            `drained` is the deploy's last step: it reads Cloud Run and fails while a
-                           relay revision other than the newest has not stopped.
+                           relay revision other than the applied one has not stopped. It opens one
+                           connection per region that still shows one, on that region's own address,
+                           and sends the deployer's token to Cloud Run only (no redirect, no proxy).
                            `check` reads the debug dependency file, so a file only the release build
                            reads outside every listed crate directory is not seen; keep such files
                            inside the crate or name them in `files`.

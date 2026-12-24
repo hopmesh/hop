@@ -52,9 +52,12 @@ the two commercial images, resolves immutable digests, plans
 against the `relay-fleet` state, rejects unintended deletion or replacement, applies the saved plan,
 and reads back both source labels from every live Cloud Run service. Its last two steps read the
 revisions: a service whose template did not change must have kept its revision, and every relay
-revision but the newest must have stopped (its `Ready` condition carries the reason `RETIRED`). A
-replaced relay that is still running fails the deploy, because the clients it holds cannot reach
-the clients on the new one.
+revision except the one just applied must have stopped (its `Ready` condition carries the reason
+`RETIRED`, or it failed and never came up). While one still runs, the step opens one connection on
+that region's own address, because a new relay process takes over only once it has a connection,
+and then waits up to 17 minutes. A replaced relay that is still running after that fails the
+deploy, because the clients it holds cannot reach the clients on the new one. The step reads
+revisions, so it cannot see a second instance of the revision that was applied.
 
 The relay fleet stays disabled unless the owner explicitly sets `RELAYS_ENABLED=true` after the
 preconditions in `docs/runbooks/relay-enable-disable.md` are satisfied. The example, account backend,

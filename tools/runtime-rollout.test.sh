@@ -9,8 +9,10 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import socket
 import tempfile
 import threading
+import time
 
 source = Path(sys.argv[1])
 with tempfile.TemporaryDirectory(prefix="runtime-rollout-test-") as temp:
@@ -240,23 +242,42 @@ with tempfile.TemporaryDirectory(prefix="runtime-rollout-test-") as temp:
     kept("rev-1", False)
     print("ok   [planned removal accepted; a service still present is rejected]")
 
-    # `drained` reads Cloud Run. Here a server on this machine stands in for it: each path has a
-    # list of answers, served in order, and the last one repeats.
+    # `drained` reads Cloud Run and connects to each relay's own address. Servers on this machine
+    # stand in for both. Each path has a list of answers, served in order; the last one repeats.
     class CloudRun(http.server.BaseHTTPRequestHandler):
         answers = {}
-        calls = []
+        calls = []  # [port, path, Authorization header] of every read
+        dials = []  # [port, Authorization header, seconds the connection was kept] of every upgrade
 
         def do_GET(self):
-            CloudRun.calls.append((self.path, self.headers.get("Authorization")))
+            port = self.server.server_address[1]
+            if self.headers.get("Upgrade") == "websocket":
+                record = [port, self.headers.get("Authorization"), None]
+                CloudRun.dials.append(record)
+                opened = time.monotonic()
+                self.send_response(101)
+                self.send_header("Connection", "Upgrade")
+                self.send_header("Upgrade", "websocket")
+                self.end_headers()
+                self.wfile.flush()
+                self.rfile.read(1)  # returns when the caller closes the connection
+                record[2] = time.monotonic() - opened
+                self.close_connection = True
+                return
+            CloudRun.calls.append([port, self.path, self.headers.get("Authorization")])
             queue = CloudRun.answers.get(self.path)
+            headers = {}
             if self.headers.get("Authorization") != "Bearer test-token":
                 status, body = 401, {"error": "unauthorized"}
             elif not queue:
                 status, body = 404, {"error": "not found"}
             else:
-                status, body = queue[0] if len(queue) == 1 else queue.pop(0)
+                status, body, *more = queue[0] if len(queue) == 1 else queue.pop(0)
+                headers = more[0] if more else {}
             payload = json.dumps(body).encode()
             self.send_response(status)
+            for key, value in headers.items():
+                self.send_header(key, value)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
@@ -265,18 +286,20 @@ with tempfile.TemporaryDirectory(prefix="runtime-rollout-test-") as temp:
         def log_message(self, *args):
             pass
 
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), CloudRun)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    api = f"http://127.0.0.1:{server.server_address[1]}"
+    servers = [http.server.ThreadingHTTPServer(("127.0.0.1", 0), CloudRun) for _ in range(2)]
+    for item in servers:
+        threading.Thread(target=item.serve_forever, daemon=True).start()
+    port, west_port = (item.server_address[1] for item in servers)
+    api = f"http://127.0.0.1:{port}"
     central = ("us-central1", "hop-relay-us-central1")
     west = ("europe-west1", "hop-relay-europe-west1")
+    own = {central: f"ws://127.0.0.1:{port}/", west: f"ws://127.0.0.1:{west_port}/"}
 
     def revisions_path(service):
         return f"/v2/projects/hop-mesh/locations/{service[0]}/services/{service[1]}/revisions"
 
-    def revision(service, number, created, ready, active):
+    def revision(service, number, ready, active):
         return {"name": f"projects/hop-mesh/locations/{service[0]}/services/{service[1]}/revisions/{service[1]}-{number:05d}-abc",
-                "createTime": created,
                 "conditions": [{"type": "ResourcesAvailable", "state": "CONDITION_SUCCEEDED"},
                                *([{"type": "Ready", **ready}] if ready is not None else []),
                                *([{"type": "Active", **active}] if active is not None else [])]}
@@ -287,84 +310,134 @@ with tempfile.TemporaryDirectory(prefix="runtime-rollout-test-") as temp:
     # Revision 00015 on 2026-12-23: out of the traffic split since 23:31:57Z, its instance still
     # serving a peer at 23:57Z. `Active` already said RETIRED; `Ready` carried no reason yet.
     holding = ({"state": "CONDITION_SUCCEEDED"}, {"state": "CONDITION_FAILED", "revisionReason": "RETIRED"})
-    old = revision(central, 14, "2026-12-23T22:16:17.100000Z", *retired)
-    held = revision(central, 15, "2026-12-23T22:57:33.123456Z", *holding)
-    gone = revision(central, 15, "2026-12-23T22:57:33.123456Z", *retired)
-    new = revision(central, 16, "2026-12-23T23:31:45Z", *serving)
+    old = revision(central, 14, *retired)
+    held = revision(central, 15, *holding)
+    gone = revision(central, 15, *retired)
+    new = revision(central, 16, *serving)
 
-    def drained(services, answers, ok, tries=2, token="test-token", extra=()):
+    def drained(services, answers, ok, applied=16, within=0.6, token="test-token", extra=(), environment=None,
+                advertise=None, args=None):
         CloudRun.answers = {path: list(queue) for path, queue in answers.items()}
-        CloudRun.calls = []
-        plan_file = root / "relay-plan.json"
-        plan_file.write_text(json.dumps({"planned_values": {"root_module": {
+        CloudRun.calls, CloudRun.dials = [], []
+        state_file = root / "relay-state.json"
+        state_file.write_text(json.dumps({"values": {"root_module": {
             "resources": [{"mode": "managed", "type": "google_cloud_run_v2_service",
                            "values": {"name": "hop-example", "location": "us-central1"}}],
             "child_modules": [{"resources": [
-                {"mode": "managed", "type": "google_cloud_run_v2_service", "values": {"name": name, "location": location}}
+                {"mode": "managed", "type": "google_cloud_run_v2_service",
+                 "values": {"name": name, "location": location,
+                            "latest_created_revision":
+                                f"projects/hop-mesh/locations/{location}/services/{name}/revisions/{name}-{applied:05d}-abc",
+                            "template": [{"containers": [{"args": args if args is not None else [
+                                "--ws", "0.0.0.0:8080", "--region", location,
+                                "--advertise", advertise or own[(location, name)]]}]}]}}
                 for location, name in services]}]}}}))
-        environment = {key: value for key, value in os.environ.items() if key != "ACCESS_TOKEN"}
+        env = {key: value for key, value in os.environ.items() if key != "ACCESS_TOKEN"}
+        env.update(environment or {})
         if token is not None:
-            environment["ACCESS_TOKEN"] = token
-        result = run("drained", "--plan", str(plan_file), "--project", "hop-mesh", "--api", api,
-                     "--tries", str(tries), "--interval", "0", *extra, env=environment)
+            env["ACCESS_TOKEN"] = token
+        result = run("drained", "--state", str(state_file), "--project", "hop-mesh", "--api", api,
+                     "--within", str(within), "--every", "0.1", "--keep", "0.2", *extra, env=env)
         assert (result.returncode == 0) == ok, (result.returncode, result.stdout, result.stderr)
-        assert all(header == f"Bearer {token}" for _, header in CloudRun.calls), CloudRun.calls
+        assert all(header == f"Bearer {token}" for _, _, header in CloudRun.calls), CloudRun.calls
+        # A connection is recorded when it opens; how long it was kept is known once its thread ends.
+        limit = time.monotonic() + 5
+        while any(kept is None for _, _, kept in CloudRun.dials) and time.monotonic() < limit:
+            time.sleep(0.01)
+        assert all(header is None and kept is not None for _, header, kept in CloudRun.dials), CloudRun.dials
         return result
 
     page = lambda *items, **more: [(200, {"revisions": list(items), **more})]
     path = revisions_path(central)
-    for label, listing in (("newest listed last", (old, gone, new)), ("newest listed first", (new, gone, old))):
+    for label, listing in (("listed last", (old, gone, new)), ("listed first", (new, gone, old))):
         result = drained([central], {path: page(*listing)}, True)
         assert "hop-relay-us-central1-00016-abc serves; 2 older revisions have stopped" in result.stdout, result.stdout
-        assert len(CloudRun.calls) == 1, CloudRun.calls
-        print(f"ok   [drained passes when every older revision is retired, {label}]")
+        assert len(CloudRun.calls) == 1 and not CloudRun.dials, (CloudRun.calls, CloudRun.dials)
+        print(f"ok   [drained passes at the first read when every other revision is retired, applied one {label}]")
     result = drained([central], {path: page(old, held, new)}, False)
     assert "hop-relay-us-central1-00015-abc (Ready: CONDITION_SUCCEEDED; Active: CONDITION_FAILED RETIRED)" in result.stderr, result.stderr
-    assert "try 2 of 2" in result.stderr and "hop-relay-us-central1-00014-abc" not in result.stderr, result.stderr
-    assert len(CloudRun.calls) == 2, CloudRun.calls
-    print("ok   [a revision out of the traffic split whose instance still runs fails drained after every try]")
-    result = drained([central], {path: page(old, held, new) + page(old, gone, new)}, True)
-    assert len(CloudRun.calls) == 2 and "try 1 of 2" in result.stderr and "2 older revisions have stopped" in result.stdout, (result.stdout, result.stderr)
-    print("ok   [drained waits and passes once the older revision retires]")
-    for label, ready in (("no Ready condition", None), ("a Ready condition that failed for another reason",
-                                                         {"state": "CONDITION_FAILED", "revisionReason": "HEALTH_CHECK_CONTAINER_ERROR"})):
-        odd = revision(central, 15, "2026-12-23T22:57:33Z", ready, retired[1])
-        drained([central], {path: page(old, odd, new)}, False)
-        print(f"ok   [an older revision with {label} counts as not stopped]")
+    assert "did not stop within 0.6 s" in result.stderr and "hop-relay-us-central1-00014-abc" not in result.stderr, result.stderr
+    assert len(CloudRun.calls) >= 2, CloudRun.calls
+    print("ok   [a revision out of the traffic split whose instance still runs fails drained when the time is up]")
+    assert [dialed for dialed, _, _ in CloudRun.dials] == [port] and CloudRun.dials[0][2] >= 0.15, CloudRun.dials
+    print("ok   [a region that still shows a replaced revision gets one connection, kept open, without the token]")
+    result = drained([central], {path: page(old, held, new) + page(old, gone, new)}, True, within=5)
+    assert len(CloudRun.calls) == 2 and len(CloudRun.dials) == 1 and "2 older revisions have stopped" in result.stdout, (result.stdout, result.stderr)
+    print("ok   [drained waits and passes once the replaced revision retires]")
+    never_up = revision(central, 15, {"state": "CONDITION_FAILED", "revisionReason": "HEALTH_CHECK_CONTAINER_ERROR"}, None)
+    drained([central], {path: page(old, never_up, new)}, True)
+    assert not CloudRun.dials, CloudRun.dials
+    print("ok   [a revision that never came up does not count as running]")
+    for label, ready in (("no Ready condition", None), ("a Ready condition still reconciling", {"state": "CONDITION_RECONCILING"}),
+                         ("a Ready condition that says RETIRING", {"state": "CONDITION_SUCCEEDED", "revisionReason": "RETIRING"})):
+        drained([central], {path: page(old, revision(central, 15, ready, retired[1]), new)}, False)
+        print(f"ok   [another revision with {label} counts as running]")
+    result = drained([central], {path: page(old, held, new)}, False, applied=15)
+    assert "hop-relay-us-central1-00016-abc" in result.stderr and "00015-abc (" not in result.stderr, result.stderr
+    print("ok   [a serving revision that is not the applied one fails drained]")
+    result = drained([central], {path: page(old, gone)}, False)
+    assert "the applied revision hop-relay-us-central1-00016-abc is not in the list" in result.stderr, result.stderr
+    print("ok   [a list without the applied revision fails]")
     result = drained([central], {path: page(old, new, nextPageToken="next"), path + "?pageToken=next": page(held)}, False)
     assert "hop-relay-us-central1-00015-abc" in result.stderr, result.stderr
     print("ok   [a revision on the second page is read]")
-    drained([central], {path: page(old, new, nextPageToken="next"), path + "?pageToken=next": page(gone, nextPageToken="next")}, False)
+    result = drained([central], {path: page(old, new, nextPageToken="next"), path + "?pageToken=next": page(gone, nextPageToken="next")}, False)
+    assert "invalid page token" in result.stderr, result.stderr
     print("ok   [a page token that repeats fails]")
-    result = drained([central], {path: [(500, {"error": "backend"})] + page(old, gone, new)}, True)
-    assert "could not be read: HTTP Error 500" in result.stderr, result.stderr
+    result = drained([central], {path: [(500, {"error": "backend"})] + page(old, gone, new)}, True, within=5)
+    assert "could not be read: HTTP Error 500" in result.stderr and len(CloudRun.calls) == 2, result.stderr
     print("ok   [a failed read is tried again]")
-    result = drained([central], {path: [(403, {"error": "denied"})]}, False)
-    assert "could not be read: HTTP Error 403" in result.stderr and len(CloudRun.calls) == 2, result.stderr
-    print("ok   [a read that keeps failing fails drained]")
+    for status in (401, 403):
+        result = drained([central], {path: [(status, {"error": "denied"})]}, False, within=5)
+        assert f"Cloud Run answered HTTP {status}" in result.stderr and len(CloudRun.calls) == 1, (result.stderr, CloudRun.calls)
+        print(f"ok   [a refused token (HTTP {status}) fails at once]")
+    # A redirect is not followed. The place it points to has a good answer waiting, so a command
+    # that followed it would pass, and would have sent the token there.
+    result = drained([central], {path: [(302, {}, {"Location": f"{api}/elsewhere{path}"})],
+                                 "/elsewhere" + path: page(old, gone, new)}, False, within=5)
+    assert "Cloud Run answered HTTP 302" in result.stderr and len(CloudRun.calls) == 1, (result.stderr, CloudRun.calls)
+    print("ok   [a redirect is not followed and fails at once]")
+    # A proxy named in the environment is not used: through one, the request line would carry the
+    # whole address and no answer would match.
+    proxied = {name: api for name in ("http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY")} | {"no_proxy": "", "NO_PROXY": ""}
+    drained([central], {path: page(old, gone, new)}, True, environment=proxied)
+    assert [called for _, called, _ in CloudRun.calls] == [path], CloudRun.calls
+    print("ok   [a proxy in the environment is not used]")
     drained([central], {path: page()}, False)
     print("ok   [a relay service without revisions fails]")
+    west_path = revisions_path(west)
     result = drained([central, west], {path: page(old, gone, new),
-                                       revisions_path(west): page(revision(west, 3, "2026-12-23T10:00:00Z", *holding),
-                                                                  revision(west, 4, "2026-12-23T11:00:00Z", *serving))}, False)
-    assert "hop-relay-europe-west1-00003-abc" in result.stderr and "us-central1" not in result.stderr, result.stderr
-    print("ok   [each region is checked; only the one still running is named]")
+                                       west_path: page(revision(west, 15, *holding), revision(west, 16, *serving))}, False)
+    assert "hop-relay-europe-west1-00015-abc" in result.stderr and "us-central1" not in result.stderr, result.stderr
+    assert [dialed for dialed, _, _ in CloudRun.dials] == [west_port], CloudRun.dials
+    print("ok   [each region is read; only the one still running is named and connected to]")
+    closed = socket.socket()
+    closed.bind(("127.0.0.1", 0))
+    refused = f"ws://127.0.0.1:{closed.getsockname()[1]}/"
+    closed.close()
+    result = drained([central], {path: page(old, held, new) * 3 + page(old, gone, new)}, True, within=5, advertise=refused)
+    assert result.stderr.count(f"could not connect to {refused}") >= 2 and not CloudRun.dials, result.stderr
+    print("ok   [a connection that fails is tried again and does not decide the result]")
     result = drained([], {}, True)
-    assert "no relay service in the plan" in result.stdout and not CloudRun.calls, (result.stdout, CloudRun.calls)
-    print("ok   [a plan without relay services passes without a read]")
+    assert "no relay service in the applied state" in result.stdout and not CloudRun.calls, (result.stdout, CloudRun.calls)
+    print("ok   [a state without relay services passes without a read]")
     # The other host is this same stand-in under another name, with a good answer waiting: if the
     # command sent the token anywhere but Cloud Run or 127.0.0.1, the call would arrive and pass.
-    elsewhere = f"http://localhost:{server.server_address[1]}"
+    elsewhere = f"http://localhost:{port}"
     for label, kwargs in (("no token", {"token": None}), ("an empty token", {"token": ""}),
-                          ("no tries", {"tries": 0}),
+                          ("no time", {"within": 0}),
                           ("an api address on another host", {"extra": ("--api", elsewhere)}),
-                          ("an api address with a path", {"extra": ("--api", api + "/elsewhere")})):
+                          ("an api address with a path", {"extra": ("--api", api + "/elsewhere")}),
+                          ("an advertised address that is not a WebSocket address", {"advertise": "https://example.invalid/"}),
+                          ("an advertised address with a path", {"advertise": "wss://relay.example.invalid/elsewhere"}),
+                          ("no advertised address", {"args": ["--ws", "0.0.0.0:8080"]})):
         drained([central], {path: page(old, gone, new), "/elsewhere" + path: page(old, gone, new)}, False, **kwargs)
-        assert not CloudRun.calls, (label, CloudRun.calls)
+        assert not CloudRun.calls and not CloudRun.dials, (label, CloudRun.calls, CloudRun.dials)
         print(f"ok   [drained refuses {label} before any read]")
-    drained([("us-central1", "hop-relay-UPPER")], {}, False)
+    drained([("us-central1", "hop-relay-UPPER")], {}, False, advertise=own[central])
     assert not CloudRun.calls, CloudRun.calls
     print("ok   [a relay service name outside the expected form is refused]")
-    server.shutdown()
+    for item in servers:
+        item.shutdown()
 print("runtime rollout tests passed")
 PY
