@@ -3709,6 +3709,13 @@ fn cached_token(
 // Liveness registry (DESIGN.md §28): the passive discovery plane for the backbone.
 // ---------------------------------------------------------------------------
 
+/// A relay process serving clients, ordered by start time and then process id.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ServingProcess {
+    pub started_at_ms: u64,
+    pub process: String,
+}
+
 /// An online peer relay discovered via the registry.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PeerInfo {
@@ -3773,6 +3780,69 @@ impl Registry {
             Ok(())
         } else {
             Err(format!("heartbeat {}", resp.status()))
+        }
+    }
+
+    fn serving_url(&self) -> String {
+        let documents = self
+            .collection_url
+            .strip_suffix("/registry")
+            .expect("registry URL");
+        format!("{documents}/relays/{}/control/serving", self.me)
+    }
+
+    /// Read the process serving this relay's partition. Missing or malformed documents are empty.
+    pub fn serving(&self) -> Result<Option<ServingProcess>, String> {
+        let resp = self
+            .http
+            .get(self.serving_url())
+            .bearer_auth(self.token()?)
+            .send()
+            .map_err(|e| e.to_string())?;
+        if resp.status().as_u16() == 404 {
+            return Ok(None);
+        }
+        if !resp.status().is_success() {
+            return Err(format!("serving read {}", resp.status()));
+        }
+        let doc: serde_json::Value = match resp.json() {
+            Ok(doc) => doc,
+            Err(_) => return Ok(None),
+        };
+        let fields = &doc["fields"];
+        Ok(fields["startedAt"]["integerValue"]
+            .as_str()
+            .and_then(|value| value.parse::<u64>().ok())
+            .zip(
+                fields["process"]["stringValue"]
+                    .as_str()
+                    .filter(|value| !value.is_empty()),
+            )
+            .map(|(started_at_ms, process)| ServingProcess {
+                started_at_ms,
+                process: process.to_owned(),
+            }))
+    }
+
+    /// Announce that this process is serving clients.
+    pub fn claim_serving(&self, serving: &ServingProcess) -> Result<(), String> {
+        let body = serde_json::json!({
+            "fields": {
+                "process": { "stringValue": serving.process },
+                "startedAt": { "integerValue": serving.started_at_ms.to_string() }
+            }
+        });
+        let resp = self
+            .http
+            .patch(self.serving_url())
+            .bearer_auth(self.token()?)
+            .json(&body)
+            .send()
+            .map_err(|e| e.to_string())?;
+        if resp.status().is_success() {
+            Ok(())
+        } else {
+            Err(format!("serving write {}", resp.status()))
         }
     }
 
@@ -7565,6 +7635,62 @@ mod tests {
             base: base.to_string(),
             token: seeded_token(),
         }
+    }
+
+    #[test]
+    fn serving_process_round_trip_uses_partition_control_document() {
+        let record = ServingProcess {
+            started_at_ms: 1234,
+            process: "writer".into(),
+        };
+        let doc = serde_json::json!({"fields": {
+            "process": {"stringValue": "writer"},
+            "startedAt": {"integerValue": "1234"}
+        }});
+        let srv = spawn_mock(vec![(200, "{}".into()), (200, doc.to_string())]);
+        let registry = registry_at(&srv.base, "NODE");
+        registry.claim_serving(&record).unwrap();
+        assert_eq!(registry.serving().unwrap(), Some(record));
+        let requests = srv.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].method, "PATCH");
+        assert_eq!(requests[1].method, "GET");
+        for request in requests.iter() {
+            assert_eq!(request.target, "/documents/relays/NODE/control/serving");
+        }
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&requests[0].body).unwrap(),
+            doc
+        );
+    }
+
+    #[test]
+    fn serving_process_missing_malformed_and_server_errors() {
+        for (status, body) in [
+            (404, "{}"),
+            (200, "{}"),
+            (200, "not-json"),
+            (
+                200,
+                r#"{"fields":{"process":{"stringValue":""},"startedAt":{"integerValue":"1"}}}"#,
+            ),
+            (
+                200,
+                r#"{"fields":{"process":{"stringValue":"p"},"startedAt":{"integerValue":"bad"}}}"#,
+            ),
+        ] {
+            let srv = spawn_mock(vec![(status, body.into())]);
+            assert_eq!(registry_at(&srv.base, "NODE").serving().unwrap(), None);
+        }
+        let srv = spawn_mock(vec![(500, "{}".into()), (500, "{}".into())]);
+        let registry = registry_at(&srv.base, "NODE");
+        assert!(registry.serving().is_err());
+        assert!(registry
+            .claim_serving(&ServingProcess {
+                started_at_ms: 1,
+                process: "p".into()
+            })
+            .is_err());
     }
 
     #[test]

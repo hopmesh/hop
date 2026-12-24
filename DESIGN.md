@@ -1610,6 +1610,14 @@ traffic and goes dark when idle. *Only end-user devices bring cloud nodes online
   empty, they drop out. The backbone's shape at any instant is just "which regions have a
   device attached right now."
 
+- **Process handover.** When a newer relay process for the same region starts serving a
+  connection, it claims `relays/{node}/control/serving`. An older process with connections
+  observes the claim, drains its durable store and exits so its clients reconnect. This
+  assumes one serving instance per region; processes do not share live links. The serving
+  record has no liveness check. A backwards clock step of less than 60 seconds between hosts
+  can make a lone relay repeatedly restart until its clock passes the stale record; this is
+  an accepted limit.
+
 - **Prioritize and flush (§27).** While online, each region node ranks what it holds by
   learned utility and, under cache pressure, **flushes low-utility / unknown-destination
   bundles first**. A node relays what it can, evicts what it must; what survives is what's
@@ -2101,6 +2109,8 @@ surfaces are **not** equal under GDPR:
   `relays/{node}/control/critical-operation-fence` document). Idempotency markers for durable batches.
   The `mutations` field is the serialized batch, so it transitively holds the same kv keys (and thus
   the same device addresses) as an opaque `bytesValue` rather than as an indexed string. TTL-bounded.
+- **Serving process** (`relays/{node}/control/serving`, §28). The relay process id and its
+  start time coordinate handover between processes in the same region. No device identifiers.
 - **Liveness registry** (`registry/{node}` = endpoint + heartbeat, §28). Relay node identities and
   addresses, not user devices. TTL-bounded.
 - **Tenant registry** (`tenants/{tenant-hex}`, written by hop-accountd, read by the fleet). Commercial
