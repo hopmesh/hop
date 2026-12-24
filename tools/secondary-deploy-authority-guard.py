@@ -22,9 +22,27 @@ BOOTSTRAP_PROOF_SHA256 = "17bcf1cbf80e21485f3bbb3177a49200bd58d18437cefbfae27d5d
 DRIFT_PLAN_SHA256 = "8a566a62f3cae671b871cba4c8aee765368ab4e7b3d338349d1725629e11bf1b"
 
 
+class UniqueKeyLoader(yaml.BaseLoader):
+    """BaseLoader keeps the last of two equal keys. GitHub refuses such a workflow, so the last value
+    could satisfy every pin here while the workflow never runs."""
+
+
+def _unique_mapping(loader: yaml.BaseLoader, node: yaml.MappingNode, deep: bool = False) -> dict:
+    seen: set[str] = set()
+    for key_node, _ in node.value:
+        key = str(loader.construct_object(key_node, deep=True))
+        if key in seen:
+            raise yaml.constructor.ConstructorError(None, None, f"duplicate key {key!r}", key_node.start_mark)
+        seen.add(key)
+    return yaml.BaseLoader.construct_mapping(loader, node, deep=deep)
+
+
+UniqueKeyLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _unique_mapping)
+
+
 def load(path: Path) -> dict:
     try:
-        value = yaml.load(path.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+        value = yaml.load(path.read_text(encoding="utf-8"), Loader=UniqueKeyLoader)
     except (OSError, yaml.YAMLError) as error:
         raise ValueError(f"{path.name} is not valid YAML: {error}") from error
     if not isinstance(value, dict):
@@ -74,7 +92,12 @@ def check_billing(root: Path) -> list[str]:
         errors.append("billing workflow must be PR-static and manual-dispatch only")
     if doc.get("permissions") != {"contents": "read", "id-token": "write"}:
         errors.append("billing workflow permissions drifted")
-    if doc.get("concurrency", {}).get("cancel-in-progress") != "false":
+    # Dispatched runs share one group. A pull request's validation run gets its own, because a run
+    # that arrives while another waits in a group replaces the waiting one.
+    if doc.get("concurrency") != {
+        "group": "${{ github.event_name == 'pull_request' && format('hop-billing-catalog-pr-{0}', github.run_id) || 'hop-billing-catalog' }}",
+        "cancel-in-progress": "false",
+    }:
         errors.append("billing workflow must serialize through price-id publication")
     jobs = doc.get("jobs", {})
     if set(jobs) != {"validate", "catalog"}:
@@ -92,9 +115,13 @@ def check_billing(root: Path) -> list[str]:
         "github.repository == 'hopmesh/hop'",
         "github.ref == 'refs/heads/main'",
         "inputs.confirm == 'deploy billing from hop main'",
+        # billing-publish.yml dispatches with the workflow token. That token may ask for publish only.
+        "(inputs.operation == 'publish' || github.actor != 'github-actions[bot]')",
     ):
         if required not in condition:
             errors.append(f"billing eligibility missing: {required}")
+    if "||" in condition.replace("(inputs.operation == 'publish' || github.actor != 'github-actions[bot]')", ""):
+        errors.append("billing eligibility may not offer an alternative to its required terms")
     if "vars." in condition or "secrets." in condition:
         errors.append("missing billing configuration must fail inside the job")
     workflow_text = path.read_text(encoding="utf-8")
@@ -137,11 +164,15 @@ def check_billing(root: Path) -> list[str]:
                 errors.append(f"billing initial main check missing: {required}")
         if hashlib.sha256(pin_text.encode("utf-8")).hexdigest() != BILLING_PIN_SHA256:
             errors.append("billing initial main check differs from the reviewed text: only publish may follow the lock")
-        # Both main checks branch on OPERATION, so it has one source and no step may replace it.
+        # Both main checks branch on OPERATION. Each reads it from the dispatch input in its own
+        # environment, which nothing an earlier step writes to GITHUB_ENV can replace.
         if catalog.get("env", {}).get("OPERATION") != "${{ inputs.operation }}":
             errors.append("billing operation must come from the dispatch input")
-        if set(pin) != {"id", "name", "working-directory", "run"} or set(stale) != {"name", "if", "working-directory", "run"}:
-            errors.append("billing main checks may not define their own environment or shell")
+        operation_env = {"OPERATION": "${{ inputs.operation }}"}
+        if set(pin) != {"id", "name", "working-directory", "env", "run"} or set(stale) != {"name", "if", "working-directory", "env", "run"}:
+            errors.append("billing main checks may not define their own shell or other keys")
+        if pin.get("env") != operation_env or stale.get("env") != operation_env:
+            errors.append("billing main checks must read the operation from the dispatch input and nothing else")
         if token.get("uses") != "actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1" or token.get("with") != {
             "app-id": "${{ secrets.HOP_SYNC_APP_ID }}", "private-key": "${{ secrets.HOP_SYNC_APP_PRIVATE_KEY }}",
             "owner": "hopmesh", "repositories": "platform", "permission-contents": "read",
@@ -195,7 +226,7 @@ def check_billing(root: Path) -> list[str]:
         if 'echo "read=true" >> "$GITHUB_OUTPUT"' not in publish_plan_text:
             errors.append("billing publish plan must set read=true step output")
         stale_text = stale.get("run", "")
-        if stale.get("if") != "env.OPERATION == 'apply' || env.OPERATION == 'publish'" or 'git rev-parse HEAD)" = "$EXPECTED_SHA' not in stale_text or '"$tip" = "$EXPECTED_SHA"' not in stale_text:
+        if stale.get("if") != "inputs.operation == 'apply' || inputs.operation == 'publish'" or 'git rev-parse HEAD)" = "$EXPECTED_SHA' not in stale_text or '"$tip" = "$EXPECTED_SHA"' not in stale_text:
             errors.append("billing apply and publish must be rejected when hop main is superseded")
         if hashlib.sha256(stale_text.encode("utf-8")).hexdigest() != BILLING_STALE_SHA256:
             errors.append("billing supersession check differs from the reviewed text: only publish may follow the lock")
@@ -232,13 +263,22 @@ def check_billing_publish(root: Path) -> list[str]:
     errors = common_errors(path, doc)
     if set(doc) != {"name", "on", "permissions", "jobs"}:
         errors.append(f"billing publish dispatcher top-level keys drifted: {sorted(doc)}")
-    expected_triggers = {"push": {"branches": ["main"], "paths": ["infra/private-source.lock", BILLING_PUBLISH]}}
+    # The lock, and the three files a running publish is bound to: a change to any of them on main
+    # has to start a new publish, because it stops the one that is running.
+    expected_triggers = {"push": {"branches": ["main"], "paths": [
+        "infra/private-source.lock", "tools/private-source-pin.py", BILLING, BILLING_PUBLISH,
+    ]}}
     if doc.get("on") != expected_triggers:
-        errors.append("billing publish dispatcher must run only for a pin move or its own change on main")
+        errors.append("billing publish dispatcher must run only for a change to the pin or to a publish input on main")
     if doc.get("permissions") != {}:
         errors.append("billing publish dispatcher must start with no token permission")
-    if "secrets." in path.read_text(encoding="utf-8"):
+    text = path.read_text(encoding="utf-8")
+    if "secrets" in text:
         errors.append("billing publish dispatcher may not read a secret")
+    if text.count("${{") != 1:
+        errors.append("billing publish dispatcher may hold one expression, the workflow token")
+    if doc.get("name") != "Billing publish after a pin move":
+        errors.append("billing publish dispatcher name drifted")
     jobs = doc.get("jobs", {})
     if not isinstance(jobs, dict) or set(jobs) != {"dispatch"}:
         errors.append(f"billing publish dispatcher jobs drifted: {sorted(jobs) if isinstance(jobs, dict) else jobs}")
@@ -249,6 +289,8 @@ def check_billing_publish(root: Path) -> list[str]:
         return errors
     if job.get("if") != "github.repository == 'hopmesh/hop' && github.ref == 'refs/heads/main'":
         errors.append("billing publish dispatcher must run only for hopmesh/hop main")
+    if job.get("name") != "Dispatch the offline price id publish from main":
+        errors.append("billing publish dispatcher job name drifted")
     if job.get("runs-on") != "ubuntu-latest":
         errors.append("billing publish dispatcher must use the hosted Linux runner")
     if job.get("permissions") != {"actions": "write"}:
@@ -260,6 +302,8 @@ def check_billing_publish(root: Path) -> list[str]:
     step = steps[0]
     if set(step) != {"name", "env", "run"} or step.get("env") != {"GH_TOKEN": "${{ github.token }}"}:
         errors.append("billing publish dispatcher step may use the workflow token and nothing else")
+    if step.get("name") != "Dispatch billing-catalog.yml publish on main":
+        errors.append("billing publish dispatcher step name drifted")
     if hashlib.sha256(str(step.get("run", "")).encode("utf-8")).hexdigest() != BILLING_PUBLISH_DISPATCH_SHA256:
         errors.append("billing publish dispatcher may only dispatch billing-catalog.yml publish on main")
     return errors

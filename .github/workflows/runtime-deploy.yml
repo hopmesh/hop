@@ -329,17 +329,26 @@ jobs:
           echo "accountd=$accountd" >> "$GITHUB_OUTPUT"
           echo "console=$console" >> "$GITHUB_OUTPUT"
 
+      # A pin move starts the offline price id publish at the merge (billing-publish.yml). This step
+      # waits for the version that names this deploy's pin, for up to ten minutes, so a publish that
+      # is still running does not leave the plan reading the previous pin's version. Waiting can only
+      # delay: when the version cannot be read it does not wait, and when no version names the pin in
+      # time the highest one is used as before and the plan's precondition decides. The payload is
+      # compared and never printed.
       - id: price_version
         name: Resolve the highest enabled billing price id version
+        env:
+          PRIVATE_SOURCE_SHA: ${{ steps.pin.outputs.commit }}
         run: |
           set -euo pipefail
-          gcloud secrets versions list hop-billing-price-ids --project "$PROJECT_ID" \
-            --filter='state=ENABLED' --format=json \
-            > /tmp/price-versions.json 2>"$RUNNER_TEMP/price-version-list.log" || {
-              echo "::error::enabled billing price versions could not be listed"
-              exit 1
-            }
-          version="$(python3 - /tmp/price-versions.json <<'PY'
+          highest() {
+            gcloud secrets versions list hop-billing-price-ids --project "$PROJECT_ID" \
+              --filter='state=ENABLED' --format=json \
+              > /tmp/price-versions.json 2>"$RUNNER_TEMP/price-version-list.log" || {
+                echo "::error::enabled billing price versions could not be listed" >&2
+                return 1
+              }
+            python3 - /tmp/price-versions.json <<'PY'
           import json, re, sys
           data = json.load(open(sys.argv[1], encoding="utf-8"))
           if not isinstance(data, list):
@@ -356,7 +365,30 @@ jobs:
               raise SystemExit("hop-billing-price-ids has no enabled numeric version")
           print(max(versions))
           PY
-          )"
+          }
+          # 0: the version names this deploy's pin. 1: it names another commit. 2: it could not be read.
+          names_pin() {
+            local payload
+            payload="$(gcloud secrets versions access "$1" --secret hop-billing-price-ids --project "$PROJECT_ID" 2>"$RUNNER_TEMP/price-version-read.log")" || return 2
+            printf '%s' "$payload" | python3 -c 'import json, sys; data = json.load(sys.stdin); sys.exit(0 if isinstance(data, dict) and data.get("private_source_sha") == sys.argv[1] else 1)' "$PRIVATE_SOURCE_SHA" >/dev/null 2>&1 || return 1
+          }
+          version="$(highest)"
+          for attempt in $(seq 1 40); do
+            rc=0
+            names_pin "$version" || rc=$?
+            if [ "$rc" -eq 0 ]; then break; fi
+            if [ "$rc" -eq 2 ]; then
+              echo "::warning::price id version $version could not be read; not waiting for the offline publish"
+              break
+            fi
+            if [ "$attempt" -eq 40 ]; then
+              echo "::warning::no enabled price id version names the pinned private source commit after ten minutes; the plan decides"
+              break
+            fi
+            echo "price id version $version is for another private source commit; waiting for the offline publish ($attempt of 40)"
+            sleep 15
+            version="$(highest)"
+          done
           echo "value=$version" >> "$GITHUB_OUTPUT"
 
       - name: Assemble immutable OpenTofu inputs

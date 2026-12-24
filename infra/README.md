@@ -30,22 +30,38 @@ A commercial source change requires two reviewed merges: the private source chan
 updating `private-source.lock`. Only the second merge can deploy.
 
 The second merge cannot deploy until the price payload names the new pinned commit: the runtime plan
-has a precondition on it (`infra/console.tf`). `billing-publish.yml` supplies that payload. When
-`private-source.lock` changes on `main` it dispatches `billing-catalog.yml` with `operation=publish`,
-at the merge, while the deploy for that commit still waits for CI. The publish makes no vendor call,
-refuses when the pinned billing root differs from applied state, and writes a new numeric version of
+has a precondition on it (`infra/console.tf`). `billing-publish.yml` supplies that payload. It runs
+on `main` when one of four files changes there: `private-source.lock`, `tools/private-source-pin.py`,
+`billing-catalog.yml`, or `billing-publish.yml` itself. At the merge it dispatches
+`billing-catalog.yml` with `operation=publish`. The workflow token can ask for `publish` and nothing
+else: `billing-catalog.yml` refuses `plan` and `apply` from it, and those are dispatched by the owner
+and still run only from the tip of `main`. The publish makes no vendor call, refuses when the pinned
+billing root differs from applied state, and writes a new numeric version of
 `hop-billing-price-ids`. It does not stop because an unrelated merge landed after it started. It
 stops when the tip of `main` differs from the commit it runs at in any of the three files it takes
-from this repository: the lock, `tools/private-source-pin.py` and `billing-catalog.yml`. `plan` and
-`apply` are dispatched by the owner and still run only from the tip of `main`.
+from this repository: the lock, `tools/private-source-pin.py` and `billing-catalog.yml`. A change to
+one of those starts a new publish, which is why they are in the dispatcher's list. A second publish
+of the same pin adds a version with the same content.
 
-If the publish fails, the deploy resolves all four images and then stops at `Create saved runtime
-plan` with `hop-billing-price-ids must contain the three Stripe price ids produced from the pinned
-private source commit`. Read the failed `Billing catalog and Resend` run. When it says the pinned
-billing root differs from applied state, the owner dispatches a keyed `apply`, which publishes as its
-last step. For any other failure, re-run the `Billing publish after a pin move` run from the Actions
-page: it dispatches a new publish at the tip. The next runtime deploy reads the highest enabled
-version: re-run the failed deploy, or let the next merge start one.
+The deploy for the pin move starts after CI. Its step `Resolve the highest enabled billing price id
+version` waits for the version that names the deploy's pinned commit: it reads the highest enabled
+version every 15 seconds, for up to ten minutes. When it cannot read that version it does not wait.
+When no version names the pin in time it goes on with the highest one and the plan's precondition
+refuses the deploy, as it did before the wait existed. So a deploy whose pin the highest enabled
+version does not name, because its publish failed or because a later pin move was published first,
+stops about ten minutes later than it used to.
+
+Dispatched catalog runs share one concurrency group, so one at a time reaches the publication. A
+pull request's validation run has a group of its own, so it cannot take the place of a waiting
+publish.
+
+If the publish fails, the deploy resolves all four images, waits those ten minutes, and then stops
+at `Create saved runtime plan` with `hop-billing-price-ids must contain the three Stripe price ids
+produced from the pinned private source commit`. Read the failed `Billing catalog and Resend` run.
+When it says the pinned billing root differs from applied state, the owner dispatches a keyed
+`apply`, which publishes as its last step. For any other failure, re-run the `Billing publish after
+a pin move` run from the Actions page: it dispatches a new publish at the tip. The next runtime
+deploy reads the highest enabled version: re-run the failed deploy, or let the next merge start one.
 
 A failed private image build names the image and withholds its output, because that output is
 commercial source. To read the real error, reproduce the build where `hopmesh/platform` is readable:

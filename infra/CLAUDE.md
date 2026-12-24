@@ -41,11 +41,16 @@ Billing and Resend changes use workflows in hop and source from the pinned priva
 vendor credentials from Secret Manager after WIF authentication. They never use GitHub repository
 secrets for Stripe or Resend. The publish dispatch operation proves the pinned private root matches
 applied state using offline placeholder credentials and republishes existing price identifiers without
-reading vendor secrets. `billing-publish.yml` dispatches it from `main` when `private-source.lock`
-changes there, so a pin move needs no dispatch by a person. The publish is held to its three inputs
-on `main` (the lock, `tools/private-source-pin.py`, `billing-catalog.yml`), not to the tip: an
-unrelated merge does not stop it, a merge that changes one of the three does. `plan` and `apply` are
-dispatched by the owner and run only from the tip.
+reading vendor secrets. `billing-publish.yml` dispatches it from `main` when `private-source.lock`,
+`tools/private-source-pin.py`, `billing-catalog.yml` or `billing-publish.yml` changes there, so a pin
+move needs no dispatch by a person. The workflow token can ask for `publish` only: `plan` and `apply`
+are refused from it, are dispatched by the owner, and run only from the tip. The publish is held to
+its three inputs on `main` (the lock, `tools/private-source-pin.py`, `billing-catalog.yml`), not to
+the tip: an unrelated merge does not stop it, a merge that changes one of the three does, and that
+merge starts a new publish. The runtime deploy's price version step waits up to ten minutes for the
+version that names its pin, then goes on and lets the plan's precondition decide. Do not shorten that
+wait or drop the compare: `tools/runtime-deploy-guard.py` pins the step. A pull request's catalog
+validation run has its own concurrency group, so it cannot replace a waiting publish.
 
 ## Rules
 
