@@ -83,7 +83,7 @@ with tempfile.TemporaryDirectory(prefix="hop-package-export-test-") as temporary
     (go_checkout / ".hg/store").mkdir(parents=True)
     (go_checkout / ".svn").mkdir()
     (go_checkout / ".build").mkdir()
-    (go_checkout / "target/debug").mkdir(parents=True)
+    (go_checkout / "target/release").mkdir(parents=True)
     (go_checkout / "native/lib").mkdir(parents=True)
     (go_checkout / "go.mod").write_text("module example.invalid/checkout\n")
     (go_checkout / "hop.go").write_text("package hop\n")
@@ -93,7 +93,7 @@ with tempfile.TemporaryDirectory(prefix="hop-package-export-test-") as temporary
         ".hg/store/fixture",
         ".svn/entries",
         ".build/cache",
-        "target/debug/libhop.a",
+        "target/release/libhop.a",
         "native/lib/libhop.dylib",
     ):
         (go_checkout / metadata).write_text("excluded\n")

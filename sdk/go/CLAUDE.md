@@ -30,7 +30,7 @@ The reach cgo bindings reuse the trampoline + `runtime/cgo.Handle` pattern from 
   `runtime/cgo.Handle` in the `ctx` arg (encoded as `uintptr_t`, not `void*`, to keep cgo happy), and
   decoded via `cgo.Handle(ctx).Value()`. Each call makes + deletes its own handle.
 - **Copybara rewrites cgo paths for the public module.** In the monorepo, `hop.go` reaches the canonical
-  `sdk/hop.h` and `target/debug`. The exact export keeps a root-level standalone `hop.h` in the module
+  `sdk/hop.h` and `target/release`. The exact export keeps a root-level standalone `hop.h` in the module
   archive but rewrites cgo to `pkg-config: hop`. `go run github.com/hopmesh/hop-sdk-go/cmd/hop-install@VERSION`
   verifies and installs one signed target under a stable user prefix, then emits the exact
   `PKG_CONFIG_PATH` and loader environment. It never writes the Go module cache.
@@ -44,6 +44,6 @@ The reach cgo bindings reuse the trampoline + `runtime/cgo.Handle` pattern from 
 
 ## Verify
 
-`cargo build -p hop`, then from `sdk/go`: `gofmt -l .` (clean), `go vet ./...`, `go test ./...` (raw +
+`cargo build -p hop --release --locked`, then from `sdk/go`: `gofmt -l .` (clean), `go vet ./...`, `go test ./...` (raw +
 in-process + TCP), `go run ./examples/tcp`. The first cgo build is slow (~1 min). Prototype: not yet a
 required CI job.

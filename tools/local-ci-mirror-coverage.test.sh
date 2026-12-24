@@ -117,6 +117,23 @@ open(destination, "w", encoding="utf-8").write(replaced)
 PY
 expect "full job missing a ci.yml cargo pass" fail "$ROOT/.github/workflows/ci.yml" "$TMP/mirror-noclippy.sh"
 
+# A release build cannot be satisfied by a dev build with the same package and features.
+python3 - "$ROOT/.github/workflows/ci.yml" "$ROOT/tools/local-ci-mirror.sh" "$TMP" <<'PY'
+import pathlib, sys
+ci, mirror = (pathlib.Path(path).read_text() for path in sys.argv[1:3])
+out = pathlib.Path(sys.argv[3])
+ci_command = "run: cargo build -p hop --release --locked"
+mirror_command = 'step "rebuild host libhop (default feats)" cargo build -p hop --release --locked'
+assert ci_command in ci and mirror_command in mirror
+ci = ci.replace(ci_command, ci_command + " --features profile-fixture", 1)
+mirror = mirror.replace(mirror_command, mirror_command + " --features profile-fixture", 1)
+(out / "ci-profile.yml").write_text(ci)
+(out / "mirror-profile.sh").write_text(mirror)
+(out / "mirror-dev-profile.sh").write_text(mirror.replace(mirror_command + " --features profile-fixture", mirror_command.replace(" --release", "") + " --features profile-fixture", 1))
+PY
+expect "release profile matched" pass "$TMP/ci-profile.yml" "$TMP/mirror-profile.sh"
+expect "dev profile cannot satisfy release" fail "$TMP/ci-profile.yml" "$TMP/mirror-dev-profile.sh"
+
 # Every command behind the infrastructure `full` claim must be load-bearing.
 python3 - "$ROOT/tools/local-ci-mirror.sh" "$TMP" <<'PY'
 import pathlib, sys

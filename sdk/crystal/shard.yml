@@ -12,5 +12,5 @@ crystal: ">= 1.15.0"
 
 # No shard dependencies: Crystal binds libhop via `lib` (see src/hop/ffi.cr), and the WSS bearer +
 # discovery ride the stdlib (HTTP::WebSocket, HTTP::Server, HTTP::Client, OpenSSL, JSON). libhop itself
-# is a native library located at link time via `-L` in src/hop/ffi.cr (default target/debug) or
-# CRYSTAL_LIBRARY_PATH; build it with `cargo build -p hop` from the repo root.
+# is a native library located at link time via `-L` in src/hop/ffi.cr (default target/release) or
+# CRYSTAL_LIBRARY_PATH; build it with `cargo build -p hop --release --locked` from the repo root.

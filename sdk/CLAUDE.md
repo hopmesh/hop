@@ -50,5 +50,5 @@ Multiplatform rather than a language FFI. See `sdk/compose/CLAUDE.md`.
 ## Verify
 
 Kotlin: `gradle test jacocoTestReport jacocoTestCoverageVerification` with `HOP_LIBDIR` pointing at a
-built libhop (`cargo build -p hop`); without the lib the JNA tests self-skip and the 80% gate fails,
+built libhop (`cargo build -p hop --release --locked`); without the lib the JNA tests self-skip and the 80% gate fails,
 keeping the grade honest. Swift: `swift test` in `sdk/apple`.

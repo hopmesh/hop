@@ -513,19 +513,19 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: cargo-kotlin-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: cargo-kotlin-${{ runner.os }}-
+          key: cargo-kotlin-release-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: cargo-kotlin-release-${{ runner.os }}-
       - name: Build libhop (host cdylib for the JNA integration tests)
         # The next step loads this shared library through JNA.
-        shell: stoop sh --restore target/debug/libhop.so {0}
-        run: cargo build -p hop --locked
+        shell: stoop sh --restore target/release/libhop.so {0}
+        run: cargo build -p hop --release --locked
       # F-34 + cov/kotlin: the radio-free transport-multiplexer tests AND the native HopNode/HopRuntime
       # integration tests, then the JaCoCo 80%-line floor (jacocoTestCoverageVerification) that locks
       # the grade. Plain JVM module, no Android SDK needed.
       - name: Test Kotlin SDK (+ 80% coverage gate)
         working-directory: sdk/android
         env:
-          HOP_LIBDIR: ${{ github.workspace }}/target/debug
+          HOP_LIBDIR: ${{ github.workspace }}/target/release
         shell: stoop sh {0}
         run: gradle test jacocoTestReport jacocoTestCoverageVerification --no-daemon
 
@@ -613,8 +613,8 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: cargo-android-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: cargo-android-${{ runner.os }}-
+          key: cargo-android-release-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: cargo-android-release-${{ runner.os }}-
       # :hop-driver compiles against the UniFFI Kotlin bindings (uniffi.hop.*), which are GITIGNORED
       # generated output (drivers/android/hop-driver reads ../../../apps/android/HopDemo/generated/kotlin).
       # Generate them from the host libhop cdylib before gradle - the same bindings tools/build-aar.sh
@@ -622,9 +622,9 @@ jobs:
       # JVM unit tests; an empty dir keeps AGP's srcDir happy.
       - name: Generate the UniFFI Kotlin bindings
         run: |
-          cargo build -p hop
+          cargo build -p hop --release --locked
           cargo run -p hop --features cli --bin uniffi-bindgen -- \
-            generate --library target/debug/libhop.so --language kotlin \
+            generate --library target/release/libhop.so --language kotlin \
             --out-dir apps/android/HopDemo/generated/kotlin
           mkdir -p apps/android/HopDemo/generated/jniLibs
       # quality-net-01 / android-08 / infra-03: build the whole bearers/android gradle project
@@ -658,7 +658,7 @@ jobs:
       - name: Test Android bearers + driver (+ per-module coverage floors)
         working-directory: bearers/android
         env:
-          HOP_LIBDIR: ${{ github.workspace }}/target/debug
+          HOP_LIBDIR: ${{ github.workspace }}/target/release
         shell: stoop sh {0}
         run: >-
           ./gradlew :bearer-ble:testDebugUnitTest test
@@ -1263,11 +1263,11 @@ jobs:
       # header (identical to core/hop/include/hop.h, enforced by the header-drift step above). This
       # guards the embedded C example against ABI drift on every push (compounds quality-net-r2-01's
       # minimal build check: that proves libhop compiles for embedded; this proves the C consumer still
-      # binds it). smoke.sh already built target/debug/libhop above.
+      # binds it). smoke.sh already built target/release/libhop above.
       - name: ESP32 host example compiles + runs against sdk/hop.h
         run: |
-          clang apps/esp32/hop-sensor/main.c -I sdk -L target/debug -lhop \
-            -Wl,-rpath,target/debug -o /tmp/hop-sensor-host
+          clang apps/esp32/hop-sensor/main.c -I sdk -L target/release -lhop \
+            -Wl,-rpath,target/release -o /tmp/hop-sensor-host
           /tmp/hop-sensor-host
 
   # The infra job (tofu fmt/validate/plan, plus the infra-authority guard) is deleted: the infra
@@ -1584,7 +1584,7 @@ jobs:
   # Each SDK builds a host libhop and runs its own proofs (the runnable examples + tests that complete a
   # real hops round trip, incl. the WSS + WebPKI discovery chain against an in-process dev cert). This is
   # what keeps the SDKs from rotting, since an ABI bump, a wire change, or a sdk/hop.h regen that breaks
-  # a binding now reddens CI instead of being found by hand. `cargo build -p hop` is cached per SDK.
+  # a binding now reddens CI instead of being found by hand. Release libhop builds are cached per SDK.
   node-sdk:
     name: Node endpoint SDK (proofs)
     runs-on: ubuntu-latest
@@ -1641,12 +1641,12 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: cargo-python-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: cargo-python-${{ runner.os }}-
+          key: cargo-python-release-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: cargo-python-release-${{ runner.os }}-
       - name: Build libhop
-        # The SDK test loads this shared library from target/debug.
-        shell: stoop sh --restore target/debug/libhop.so {0}
-        run: cargo build -p hop --locked
+        # The SDK test loads this shared library from target/release.
+        shell: stoop sh --restore target/release/libhop.so {0}
+        run: cargo build -p hop --release --locked
       # Install dependencies even when the test is skipped; the graph report reads them.
       - name: Install Python SDK dependencies
         working-directory: sdk/python
@@ -1655,7 +1655,7 @@ jobs:
       - name: Test Python SDK (in-process + TCP + reach + WSS discovery)
         working-directory: sdk/python
         env:
-          HOP_LIBDIR: ${{ github.workspace }}/target/debug
+          HOP_LIBDIR: ${{ github.workspace }}/target/release
         shell: stoop sh {0}
         run: |
           python -m unittest discover -s tests
@@ -1700,17 +1700,17 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: cargo-go-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: cargo-go-${{ runner.os }}-
+          key: cargo-go-release-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: cargo-go-release-${{ runner.os }}-
       - name: Build libhop
-        # The SDK test loads this shared library from target/debug.
-        shell: stoop sh --restore target/debug/libhop.so {0}
-        run: cargo build -p hop --locked
+        # The SDK test loads this shared library from target/release.
+        shell: stoop sh --restore target/release/libhop.so {0}
+        run: cargo build -p hop --release --locked
       - name: Test Go SDK (gofmt + vet + race)
         working-directory: sdk/go
         env:
-          HOP_LIBDIR: ${{ github.workspace }}/target/debug
-          LD_LIBRARY_PATH: ${{ github.workspace }}/target/debug
+          HOP_LIBDIR: ${{ github.workspace }}/target/release
+          LD_LIBRARY_PATH: ${{ github.workspace }}/target/release
         shell: stoop sh {0}
         run: |
           test -z "$(gofmt -l . | grep -v _test || true)"
@@ -1718,8 +1718,8 @@ jobs:
           go test -race ./...
       - name: Go SDK acceptance against in-tree relay
         env:
-          HOP_LIBDIR: ${{ github.workspace }}/target/debug
-          LD_LIBRARY_PATH: ${{ github.workspace }}/target/debug
+          HOP_LIBDIR: ${{ github.workspace }}/target/release
+          LD_LIBRARY_PATH: ${{ github.workspace }}/target/release
         shell: stoop sh --allow-network {0}
         run: |
           cargo build -p hop-relayd --locked
@@ -1766,16 +1766,16 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: cargo-ruby-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: cargo-ruby-${{ runner.os }}-
+          key: cargo-ruby-release-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: cargo-ruby-release-${{ runner.os }}-
       - name: Build libhop
-        # The SDK test loads this shared library from target/debug.
-        shell: stoop sh --restore target/debug/libhop.so {0}
-        run: cargo build -p hop --locked
+        # The SDK test loads this shared library from target/release.
+        shell: stoop sh --restore target/release/libhop.so {0}
+        run: cargo build -p hop --release --locked
       - name: Test Ruby SDK (in-process + reach + WSS discovery)
         working-directory: sdk/ruby
         env:
-          HOP_LIBDIR: ${{ github.workspace }}/target/debug
+          HOP_LIBDIR: ${{ github.workspace }}/target/release
         shell: stoop sh {0}
         run: ruby -Ilib test/test_hop.rb
       # INFRA-013: Report resolved dependency graph. The gem has no runtime dependencies beyond
@@ -1826,16 +1826,16 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: cargo-crystal-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: cargo-crystal-${{ runner.os }}-
+          key: cargo-crystal-release-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: cargo-crystal-release-${{ runner.os }}-
       - name: Build libhop
-        # The SDK test loads this shared library from target/debug.
-        shell: stoop sh --restore target/debug/libhop.so {0}
-        run: cargo build -p hop --locked
+        # The SDK test loads this shared library from target/release.
+        shell: stoop sh --restore target/release/libhop.so {0}
+        run: cargo build -p hop --release --locked
       - name: Format check + spec (in-process + reach + WSS discovery)
         working-directory: sdk/crystal
         env:
-          LD_LIBRARY_PATH: ${{ github.workspace }}/target/debug
+          LD_LIBRARY_PATH: ${{ github.workspace }}/target/release
         shell: stoop sh {0}
         run: |
           crystal tool format --check
@@ -1946,17 +1946,17 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: cargo-flutter-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: cargo-flutter-${{ runner.os }}-
+          key: cargo-flutter-release-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: cargo-flutter-release-${{ runner.os }}-
       - name: Build libhop
-        # The SDK test loads this shared library from target/debug.
-        shell: stoop sh --restore target/debug/libhop.so {0}
-        run: cargo build -p hop --locked
+        # The SDK test loads this shared library from target/release.
+        shell: stoop sh --restore target/release/libhop.so {0}
+        run: cargo build -p hop --release --locked
       - name: Analyze + format + test (in-process + TCP + reach + WSS discovery)
         working-directory: sdk/flutter
         env:
-          HOP_LIBDIR: ${{ github.workspace }}/target/debug
-          LD_LIBRARY_PATH: ${{ github.workspace }}/target/debug
+          HOP_LIBDIR: ${{ github.workspace }}/target/release
+          LD_LIBRARY_PATH: ${{ github.workspace }}/target/release
         shell: stoop sh {0}
         run: |
           dart pub get
@@ -2107,18 +2107,18 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: cargo-lowest-bounds-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: cargo-lowest-bounds-${{ runner.os }}-
+          key: cargo-lowest-bounds-release-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: cargo-lowest-bounds-release-${{ runner.os }}-
       - name: Build libhop
-        # The SDK test loads this shared library from target/debug.
-        shell: stoop sh --restore target/debug/libhop.so {0}
-        run: cargo build -p hop --locked
+        # The SDK test loads this shared library from target/release.
+        shell: stoop sh --restore target/release/libhop.so {0}
+        run: cargo build -p hop --release --locked
       # Go: go.mod minimally requires gorilla/websocket v1.5.3 (its lowest bound); tidy with -compat pins the minimum version set
       - name: Test Go SDK lowest supported bounds (go mod tidy -compat + go test)
         working-directory: sdk/go
         env:
-          HOP_LIBDIR: ${{ github.workspace }}/target/debug
-          LD_LIBRARY_PATH: ${{ github.workspace }}/target/debug
+          HOP_LIBDIR: ${{ github.workspace }}/target/release
+          LD_LIBRARY_PATH: ${{ github.workspace }}/target/release
         shell: stoop sh {0}
         run: |
           go mod tidy -compat=1.21
@@ -2143,7 +2143,7 @@ jobs:
       - name: Test Python SDK lowest supported bounds (uv lowest-direct resolution)
         working-directory: sdk/python
         env:
-          HOP_LIBDIR: ${{ github.workspace }}/target/debug
+          HOP_LIBDIR: ${{ github.workspace }}/target/release
         shell: stoop sh {0}
         run: |
           uv pip install --system --resolution lowest-direct ".[dev]"

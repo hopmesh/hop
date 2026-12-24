@@ -10,6 +10,6 @@ A SwiftUI-equivalent Compose app that consumes `drivers/android/hop-driver` + `b
 
 ## Build + test
 
-See the "Android bearers + driver" and "android/HopDemo" steps in `.github/workflows/ci.yml` for the exact task list. Locally: build libhop (`cargo build -p hop`), generate the UniFFI Kotlin bindings, then run the app's gradle tasks. Java is per-repo via mise; export `JAVA_HOME` if gradlew cannot find it.
+See the "Android bearers + driver" and "android/HopDemo" steps in `.github/workflows/ci.yml` for the exact task list. Locally: build libhop (`cargo build -p hop --release --locked`), generate the UniFFI Kotlin bindings, then run the app's gradle tasks. Java is per-repo via mise; export `JAVA_HOME` if gradlew cannot find it.
 
 The demo app's pure logic is unit-tested + coverage-gated; the SwiftUI/Compose views + Keystore/radio glue are device-bound and excluded from the coverage denominator (covered by the on-device workflow).
