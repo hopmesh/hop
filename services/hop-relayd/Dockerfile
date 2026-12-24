@@ -11,12 +11,15 @@ COPY Cargo.toml Cargo.lock ./
 COPY core ./core
 COPY services ./services
 COPY examples ./examples
-RUN cargo build --release -p hop-relayd --features firestore
+# --locked: the build fails if Cargo.lock does not already answer every dependency, so the
+# committed lock file is what gets compiled.
+RUN cargo build --release --locked -p hop-relayd --features firestore
 
+# Nothing is installed into the final image. The relay checks TLS against the roots compiled into
+# it (webpki-roots) and links only libc, libm and libgcc_s, which the base image carries. An apt
+# layer was the one input of this image that no commit pinned: what it installed depended on the
+# Debian archive on the day of the build.
 FROM debian:bookworm-slim@sha256:7b140f374b289a7c2befc338f42ebe6441b7ea838a042bbd5acbfca6ec875818
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates=20230311+deb12u1 \
-    && rm -rf /var/lib/apt/lists/*
 COPY --from=build /src/target/release/hop-relayd /usr/local/bin/hop-relayd
 
 # Cloud Run sets $PORT; the relay serves its WebSocket bearer there. HOP_* come
