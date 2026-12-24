@@ -43,7 +43,8 @@ import {
   toBase64,
 } from '@hop-mesh/react-native';
 import {connectLoopback, Loopback} from './src/loopback';
-import {connectRelay, RelayLink, RelayState} from './src/relayBearer';
+import {RelayState} from './src/relayBearer';
+import {keepRelay, KeptRelay} from './src/relayRedial';
 import {
   messageMeta,
   platformLabel,
@@ -101,39 +102,34 @@ export default function App(): React.JSX.Element {
   const self = useRef<HopNode | null>(null);
   const peer = useRef<HopNode | null>(null);
   const wire = useRef<Loopback | null>(null);
-  const relay = useRef<RelayLink | null>(null);
+  const relay = useRef<KeptRelay | null>(null);
+  const relayQueue = useRef<Promise<void>>(Promise.resolve());
+  const relayGeneration = useRef(0);
 
-  const dialRelay = useCallback(async (url: string) => {
-    const node = self.current;
-    if (node == null) {
-      return;
-    }
-    // Drop any previous link first. Two relay links on one node would both be dialer links, and the
-    // old socket would keep draining packets meant for the new one.
-    const previous = relay.current;
-    relay.current = null;
-    if (previous != null) {
-      await previous.close().catch(() => {});
-    }
-    setRelayNote(null);
-    setRelayState('connecting');
-    // The URL shown is the one being used, including while a dial is failing: leaving the previous
-    // URL on screen after tearing its link down would name a link that no longer exists.
-    setRelayUrl(url);
-    try {
-      const link = await connectRelay(node, url, (state, detail) => {
+  const dialRelay = useCallback((url: string) => {
+    const generation = ++relayGeneration.current;
+    relayQueue.current = relayQueue.current.then(async () => {
+      const previous = relay.current;
+      relay.current = null;
+      if (previous != null) {
+        await previous.close();
+      }
+      const node = self.current;
+      if (generation !== relayGeneration.current || node == null) {
+        return;
+      }
+      setRelayNote(null);
+      setRelayUrl(url);
+      relay.current = keepRelay(node, url, (state, detail) => {
         setRelayState(state);
         if (detail != null) {
           setRelayNote(detail);
+        } else if (state === 'up') {
+          setRelayNote(null);
         }
       });
-      relay.current = link;
-      setRelayState(link.state());
-    } catch (e) {
-      // A relay that is not there is visible here rather than a spinner that never resolves.
-      setRelayState('down');
-      setRelayNote(String(e));
-    }
+    });
+    return relayQueue.current;
   }, []);
 
   useEffect(() => {
@@ -216,11 +212,18 @@ export default function App(): React.JSX.Element {
     return () => {
       cancelled = true;
       wire.current?.stop();
-      void relay.current?.close();
-      void self.current?.stop();
-      void peer.current?.stop();
-      void self.current?.close();
-      void peer.current?.close();
+      relayGeneration.current += 1;
+      const previousRelay = relay.current;
+      relay.current = null;
+      const mine = self.current;
+      const other = peer.current;
+      void relayQueue.current.then(async () => {
+        await previousRelay?.close();
+        // Both pumps stop before either node closes. Each call settles on its own, so one that
+        // rejects cannot leave the other node running or open.
+        await Promise.allSettled([mine?.stop(), other?.stop()]);
+        await Promise.allSettled([mine?.close(), other?.close()]);
+      });
     };
   }, [dialRelay]);
 

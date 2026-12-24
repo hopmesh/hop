@@ -49,6 +49,10 @@ carrying `NODE_ENV` only, and Metro's inline plugin substitutes exactly `process
 `__DEV__`, so an arbitrary environment variable is undefined in a device build. Pointing two phones at a
 relay on a LAN address therefore has to be doable at runtime, and it is.
 
+A disconnected relay is redialed automatically, starting at one second and doubling to 30 seconds
+plus up to one second of jitter. A link that stays up for 20 seconds resets the delay. Changing the
+URL or closing the app stops the previous connection before starting another.
+
 Two helpers are deliberately absent rather than stubbed: `makeQrBitmap` and `jpegDownscale` are platform
 graphics APIs with no bundled React Native equivalent, and the UI states the QR code is unavailable
 instead of rendering an empty box.

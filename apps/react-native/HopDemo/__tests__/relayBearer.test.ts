@@ -205,6 +205,44 @@ test('a close takes the core link down and reports state down', async () => {
   expect(last.detail).toContain('relay went away');
 });
 
+test('close after a remote close waits for core teardown', async () => {
+  const {node, socket, relay} = await dial();
+  let release = (): void => {};
+  node.linkDown = () => new Promise<void>(resolve => { release = resolve; });
+  socket.onclose?.({code: 1006});
+
+  let closed = false;
+  const pending = relay.close().then(() => { closed = true; });
+  await Promise.resolve();
+  expect(closed).toBe(false);
+  release();
+  await pending;
+  expect(closed).toBe(true);
+});
+
+test('close settles when core linkDown rejects', async () => {
+  const {node, socket, relay} = await dial();
+  node.linkDown = () => Promise.reject(new Error('link already gone'));
+  socket.onclose?.({code: 1006});
+  await expect(relay.close()).resolves.toBeUndefined();
+});
+
+test('a rejected linkUp closes the socket and removes its subscription', async () => {
+  const node = new FakeNode();
+  const error = new Error('core refused link');
+  node.linkUp = () => Promise.reject(error);
+  const pending = connectRelay(node as unknown as HopNode, 'ws://relay.test/');
+  const socket = FakeSocket.last;
+  if (socket == null) {
+    throw new Error('connectRelay did not construct a socket');
+  }
+  socket.onopen?.();
+  await expect(pending).rejects.toBe(error);
+  expect(socket.closes).toBe(1);
+  expect(node.linkDowns).toHaveLength(1);
+  expect(node.emitOutgoing({link: node.linkDowns[0], bytes: new Uint8Array([1])})).toBe(0);
+});
+
 test('a send attempted after the link is down is reported, never dropped quietly', async () => {
   const {node, socket, relay, states} = await dial();
 
