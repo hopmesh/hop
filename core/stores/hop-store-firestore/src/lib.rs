@@ -432,6 +432,11 @@ pub trait BundleMirror: Send + Sync + 'static {
     fn confirm_critical_operation_fence(&self) -> Result<(), String> {
         Ok(())
     }
+
+    /// The normalized Firestore time at which this process took its write fence.
+    fn critical_operation_fence_time(&self) -> Option<String> {
+        None
+    }
 }
 
 impl BundleMirror for FirestoreClient {
@@ -498,6 +503,10 @@ impl BundleMirror for FirestoreClient {
     }
     fn confirm_critical_operation_fence(&self) -> Result<(), String> {
         FirestoreClient::confirm_critical_operation_fence(self)
+    }
+    fn critical_operation_fence_time(&self) -> Option<String> {
+        let fence = self.operation_fence.lock().ok()?;
+        fence_order_key(&fence.as_ref()?.update_time)
     }
     fn get_kv(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
         FirestoreClient::get_kv(self, key)
@@ -618,6 +627,11 @@ impl FirestoreStore {
     /// memory. Carrier chunks remain remote for bounded rehydrate. Spawns the writer thread.
     pub fn open(project: &str, node_addr: &[u8]) -> Result<Self, String> {
         Self::open_with_mirror(FirestoreClient::new(project, node_addr))
+    }
+
+    /// The normalized server time of this store's write fence, if available.
+    pub fn fence_time(&self) -> Option<String> {
+        self.mirror.critical_operation_fence_time()
     }
 
     /// stores-09: how many durable ops have been shed because the mirror backlog hit its cap. `0`
@@ -3709,12 +3723,46 @@ fn cached_token(
 // Liveness registry (DESIGN.md §28): the passive discovery plane for the backbone.
 // ---------------------------------------------------------------------------
 
-/// A relay process serving clients, ordered by start time and then process id.
+/// A relay process serving clients, ordered by fence time and then process id.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ServingProcess {
-    pub started_at_ms: u64,
+    pub fenced_at: String,
     pub process: String,
 }
+
+/// Normalize a Firestore UTC timestamp to fixed-width nanoseconds for chronological ordering.
+fn fence_order_key(update_time: &str) -> Option<String> {
+    let bytes = update_time.as_bytes();
+    if bytes.len() < 20 || bytes.last() != Some(&b'Z') {
+        return None;
+    }
+    for (i, byte) in bytes[..19].iter().enumerate() {
+        let expected = match i {
+            4 | 7 => Some(b'-'),
+            10 => Some(b'T'),
+            13 | 16 => Some(b':'),
+            _ => None,
+        };
+        if expected.map_or(!byte.is_ascii_digit(), |value| *byte != value) {
+            return None;
+        }
+    }
+    let fraction = if bytes.len() == 20 {
+        ""
+    } else {
+        if bytes[19] != b'.' || !(22..=30).contains(&bytes.len()) {
+            return None;
+        }
+        let digits = &bytes[20..bytes.len() - 1];
+        if !digits.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        std::str::from_utf8(digits).ok()?
+    };
+    Some(format!("{}.{:0<9}Z", &update_time[..19], fraction))
+}
+
+const SERVING_REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// An online peer relay discovered via the registry.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3796,6 +3844,7 @@ impl Registry {
         let resp = self
             .http
             .get(self.serving_url())
+            .timeout(SERVING_REQUEST_TIMEOUT)
             .bearer_auth(self.token()?)
             .send()
             .map_err(|e| e.to_string())?;
@@ -3805,21 +3854,22 @@ impl Registry {
         if !resp.status().is_success() {
             return Err(format!("serving read {}", resp.status()));
         }
-        let doc: serde_json::Value = match resp.json() {
+        let body = resp.bytes().map_err(|e| e.to_string())?;
+        let doc: serde_json::Value = match serde_json::from_slice(&body) {
             Ok(doc) => doc,
             Err(_) => return Ok(None),
         };
         let fields = &doc["fields"];
-        Ok(fields["startedAt"]["integerValue"]
+        Ok(fields["fencedAt"]["stringValue"]
             .as_str()
-            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|value| fence_order_key(value).as_deref() == Some(*value))
             .zip(
                 fields["process"]["stringValue"]
                     .as_str()
                     .filter(|value| !value.is_empty()),
             )
-            .map(|(started_at_ms, process)| ServingProcess {
-                started_at_ms,
+            .map(|(fenced_at, process)| ServingProcess {
+                fenced_at: fenced_at.to_owned(),
                 process: process.to_owned(),
             }))
     }
@@ -3829,12 +3879,13 @@ impl Registry {
         let body = serde_json::json!({
             "fields": {
                 "process": { "stringValue": serving.process },
-                "startedAt": { "integerValue": serving.started_at_ms.to_string() }
+                "fencedAt": { "stringValue": serving.fenced_at }
             }
         });
         let resp = self
             .http
             .patch(self.serving_url())
+            .timeout(SERVING_REQUEST_TIMEOUT)
             .bearer_auth(self.token()?)
             .json(&body)
             .send()
@@ -7462,6 +7513,10 @@ mod tests {
     /// recording each request. Beyond the scripted list it replies `200 {}`. Each response closes the
     /// connection (`Connection: close`) so there is no keep-alive bookkeeping.
     fn spawn_mock(responses: Vec<(u16, String)>) -> MockServer {
+        spawn_mock_with_truncation(responses, false)
+    }
+
+    fn spawn_mock_with_truncation(responses: Vec<(u16, String)>, truncated: bool) -> MockServer {
         use std::io::{BufRead, BufReader, Read, Write};
         use std::net::TcpListener;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -7506,7 +7561,7 @@ mod tests {
                 idx += 1;
                 let resp = format!(
                     "HTTP/1.1 {code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
-                    resp_body.len()
+                    resp_body.len() + usize::from(truncated)
                 );
                 let _ = stream.write_all(resp.as_bytes());
                 let _ = stream.flush();
@@ -7640,12 +7695,12 @@ mod tests {
     #[test]
     fn serving_process_round_trip_uses_partition_control_document() {
         let record = ServingProcess {
-            started_at_ms: 1234,
+            fenced_at: "2026-12-23T12:34:56.123000000Z".into(),
             process: "writer".into(),
         };
         let doc = serde_json::json!({"fields": {
             "process": {"stringValue": "writer"},
-            "startedAt": {"integerValue": "1234"}
+            "fencedAt": {"stringValue": "2026-12-23T12:34:56.123000000Z"}
         }});
         let srv = spawn_mock(vec![(200, "{}".into()), (200, doc.to_string())]);
         let registry = registry_at(&srv.base, "NODE");
@@ -7672,11 +7727,11 @@ mod tests {
             (200, "not-json"),
             (
                 200,
-                r#"{"fields":{"process":{"stringValue":""},"startedAt":{"integerValue":"1"}}}"#,
+                r#"{"fields":{"process":{"stringValue":""},"fencedAt":{"stringValue":"2026-12-23T12:34:56.000000000Z"}}}"#,
             ),
             (
                 200,
-                r#"{"fields":{"process":{"stringValue":"p"},"startedAt":{"integerValue":"bad"}}}"#,
+                r#"{"fields":{"process":{"stringValue":"p"},"fencedAt":{"stringValue":"2026-12-23T12:34:56.1Z"}}}"#,
             ),
         ] {
             let srv = spawn_mock(vec![(status, body.into())]);
@@ -7687,10 +7742,73 @@ mod tests {
         assert!(registry.serving().is_err());
         assert!(registry
             .claim_serving(&ServingProcess {
-                started_at_ms: 1,
+                fenced_at: "2026-12-23T12:34:56.000000000Z".into(),
                 process: "p".into()
             })
             .is_err());
+    }
+
+    #[test]
+    fn serving_process_body_transport_error_is_not_an_empty_record() {
+        let srv = spawn_mock_with_truncation(vec![(200, "{}".into())], true);
+        assert!(registry_at(&srv.base, "NODE").serving().is_err());
+    }
+
+    #[test]
+    fn fence_order_key_normalizes_and_sorts_server_timestamps() {
+        let inputs = [
+            ("2026-12-23T12:34:29Z", "2026-12-23T12:34:29.000000000Z"),
+            ("2026-12-23T12:34:29.1Z", "2026-12-23T12:34:29.100000000Z"),
+            ("2026-12-23T12:34:29.123Z", "2026-12-23T12:34:29.123000000Z"),
+            (
+                "2026-12-23T12:34:29.123456Z",
+                "2026-12-23T12:34:29.123456000Z",
+            ),
+            (
+                "2026-12-23T12:34:29.123456789Z",
+                "2026-12-23T12:34:29.123456789Z",
+            ),
+            ("2026-12-23T12:34:30Z", "2026-12-23T12:34:30.000000000Z"),
+        ];
+        let keys: Vec<_> = inputs
+            .iter()
+            .map(|(input, expected)| {
+                let key = fence_order_key(input).unwrap();
+                assert_eq!(&key, expected);
+                key
+            })
+            .collect();
+        assert!(keys.windows(2).all(|pair| pair[0] < pair[1]));
+        for input in [
+            "garbage",
+            "2026-12-23T12:34:29+00:00",
+            "2026-12-23T12:34:29.Z",
+            "2026-12-23T12:34:29.1234567890Z",
+            "2026-12-23T12:34:2xZ",
+            "2026-1-23T12:34:29Z",
+        ] {
+            assert_eq!(fence_order_key(input), None, "{input}");
+        }
+    }
+
+    #[test]
+    fn store_fence_time_reads_rotated_firestore_fence() {
+        let old = fence_document([9; 32], "2026-12-23T12:34:29Z");
+        let new = fence_document([7; 32], "2026-12-23T12:34:30.123Z");
+        let srv = spawn_mock(vec![
+            (200, old.to_string()),
+            (200, "{}".into()),
+            (200, new.to_string()),
+        ]);
+        let client = firestore_client_at(&srv.base);
+        client.rotate_operation_fence([7; 32]).unwrap();
+        let mut store = FirestoreStore::open_with_mirror(FakeMirror::default()).unwrap();
+        assert_eq!(store.fence_time(), None);
+        store.mirror = Arc::new(client);
+        assert_eq!(
+            store.fence_time().as_deref(),
+            Some("2026-12-23T12:34:30.123000000Z")
+        );
     }
 
     #[test]

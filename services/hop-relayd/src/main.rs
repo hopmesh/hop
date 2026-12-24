@@ -330,6 +330,8 @@ static SHUTDOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 static MIRROR_DROPPED: OnceLock<std::sync::Arc<AtomicU64>> = OnceLock::new();
 static MIRROR_FAILED: OnceLock<std::sync::Arc<AtomicU64>> = OnceLock::new();
 static DURABILITY: OnceLock<DurabilityHandle> = OnceLock::new();
+#[cfg(feature = "firestore")]
+static WRITE_FENCE_TIME: OnceLock<String> = OnceLock::new();
 
 extern "C" fn on_sigterm(_sig: libc::c_int) {
     SHUTDOWN.store(true, Ordering::SeqCst);
@@ -2356,8 +2358,6 @@ fn dispatch_ws_accept(stream: TcpStream, ev_tx: &EventTx) {
 }
 
 fn main() {
-    #[cfg(feature = "firestore")]
-    let started_at_ms = now_ms();
     install_shutdown_handler(); // F-21: drain the durable store on SIGTERM before the instance is reaped
     let Config {
         listen,
@@ -2498,7 +2498,7 @@ fn main() {
             known_relays.clone(),
             backbone::SpawnOptions {
                 fanout: mesh_fanout,
-                started_at_ms,
+                fenced_at: WRITE_FENCE_TIME.get().cloned(),
             },
             tx.clone(),
         );
@@ -3185,6 +3185,9 @@ fn build_store(
         println!("store: firestore (project {project})");
         let _ = MIRROR_DROPPED.set(s.mirror_dropped_handle());
         let _ = MIRROR_FAILED.set(s.mirror_failed_handle());
+        if let Some(fenced_at) = s.fence_time() {
+            let _ = WRITE_FENCE_TIME.set(fenced_at);
+        }
         return Ok(Box::new(s));
     }
     SqliteStore::open(db)
@@ -3421,7 +3424,6 @@ mod backbone {
     pub(super) fn takeover_step(
         registry: &impl ServingRegistry,
         me: &ServingProcess,
-        now: u64,
         active: usize,
     ) -> Result<Takeover, String> {
         if active == 0 {
@@ -3430,11 +3432,7 @@ mod backbone {
         let serving = registry.serving()?;
         match &serving {
             Some(current) if current == me => Ok(Takeover::Hold),
-            Some(current)
-                if current.started_at_ms <= now.saturating_add(60_000) && current > me =>
-            {
-                Ok(Takeover::StandDown)
-            }
+            Some(current) if current > me => Ok(Takeover::StandDown),
             _ => {
                 registry.claim_serving(me)?;
                 Ok(Takeover::Hold)
@@ -3445,10 +3443,11 @@ mod backbone {
     const HEARTBEAT_SECS: u64 = 30;
     const OBSERVE_SECS: u64 = 30;
     const TTL_MS: u64 = 90_000; // a peer silent longer than this is treated as offline
+    const TAKEOVER_EXIT_DEADLINE: Duration = Duration::from_secs(10);
 
     pub(super) struct SpawnOptions {
         pub fanout: usize,
-        pub started_at_ms: u64,
+        pub fenced_at: Option<String>,
     }
 
     /// Start the heartbeat + registry-observe threads, and (if `fanout > 0`) the online-only
@@ -3463,10 +3462,7 @@ mod backbone {
         options: SpawnOptions,
         ev_tx: super::EventTx,
     ) {
-        let SpawnOptions {
-            fanout,
-            started_at_ms,
-        } = options;
+        let SpawnOptions { fanout, fenced_at } = options;
         let reg = Arc::new(Registry::new(&project, &addr));
         let me = bs58::encode(&addr).into_string();
         known_relays.lock().unwrap().insert(me.clone());
@@ -3480,21 +3476,25 @@ mod backbone {
         );
 
         // A replacement claims the partition only once it has a mesh connection.
-        {
+        if let Some(fenced_at) = fenced_at {
             let reg = reg.clone();
             let process = ServingProcess {
-                started_at_ms,
+                fenced_at,
                 process: super::ledger_writer_id().to_owned(),
             };
             std::thread::spawn(move || {
                 let mut error_streak = false;
                 while !super::SHUTDOWN.load(std::sync::atomic::Ordering::SeqCst) {
                     let active = super::ACTIVE_CONNS.load(std::sync::atomic::Ordering::SeqCst);
-                    match takeover_step(reg.as_ref(), &process, now_ms(), active) {
+                    match takeover_step(reg.as_ref(), &process, active) {
                         Ok(Takeover::StandDown) => {
                             eprintln!("takeover: a newer relay process is serving; closing {active} connection(s)");
                             super::SHUTDOWN.store(true, std::sync::atomic::Ordering::SeqCst);
-                            break;
+                            // Cloud Run allows ten seconds after SIGTERM; bound stand-down the same
+                            // way because the usage flush preceding the store flush has no deadline.
+                            std::thread::sleep(TAKEOVER_EXIT_DEADLINE);
+                            eprintln!("takeover: drain exceeded 10 s; exiting");
+                            std::process::exit(0);
                         }
                         Ok(Takeover::Hold) => error_streak = false,
                         Err(_) => {
@@ -3507,6 +3507,8 @@ mod backbone {
                     std::thread::sleep(Duration::from_secs(2));
                 }
             });
+        } else {
+            eprintln!("takeover: no write fence, handover off");
         }
 
         // Announce our liveness so tooling/handoff can see which regions are warm.

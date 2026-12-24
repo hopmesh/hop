@@ -87,10 +87,11 @@ Every byte on the wire is attacker-controlled, so the relay assumes hostility:
 - **Panic isolation.** Every core call on hostile bytes runs under `catch_unwind`, so a panic on a
   malformed bundle becomes a logged skip, not a process kill.
 - **Clean shutdown.** A `SIGTERM` handler drains the durable-store queue before the instance is reaped.
-  With Firestore enabled, an older process also drains and exits when a newer process for the same
-  relay starts serving a connection. Clients must reconnect after the old process exits. The serving
-  record has no liveness check. A backwards clock step of less than 60 seconds between hosts can make
-  a lone relay repeatedly restart until its clock passes the stale record; this is an accepted limit.
+  For a regional Firestore relay (`--firestore` with `--region` and `--advertise`), an older process
+  also drains and exits within 10 seconds of standing down when a newer process starts serving a
+  connection. Order follows the partition's write fence using Firestore's clock, not host clocks:
+  the newest process to open the store wins. Clients must reconnect after the old process exits.
+  This assumes one serving instance per region; processes do not share live links.
 
 ## Store-and-forward
 
