@@ -124,6 +124,8 @@ source = pathlib.Path(sys.argv[1]).read_text()
 out = pathlib.Path(sys.argv[2])
 cases = {
     "runtime-guard": 'step "runtime deploy guard"              python3 tools/runtime-deploy-guard.py\n',
+    "runtime-rollout-test": 'step "runtime rollout self-test"         bash tools/runtime-rollout.test.sh\n',
+    "runtime-image-check": 'step "runtime image inputs"              python3 tools/runtime-rollout.py check\n',
     "secondary-guard": 'step "secondary deploy guard"            python3 tools/secondary-deploy-authority-guard.py\n',
     "tofu-runtime-validate": 'step "tofu validate runtime"          tofu -chdir=infra validate\n',
     "private-pin-live": 'step "private source pin"                python3 tools/private-source-pin.py verify-lock --lock infra/private-source.lock\n',
@@ -133,7 +135,7 @@ for name, command in cases.items():
         raise SystemExit(f"mirror command not found exactly once: {name}")
     (out / f"mirror-no-{name}.sh").write_text(source.replace(command, "", 1))
 PY
-for name in runtime-guard secondary-guard tofu-runtime-validate private-pin-live; do
+for name in runtime-guard runtime-rollout-test runtime-image-check secondary-guard tofu-runtime-validate private-pin-live; do
   expect "full infrastructure job missing $name" fail "$ROOT/.github/workflows/ci.yml" "$TMP/mirror-no-$name.sh"
 done
 
@@ -160,6 +162,15 @@ case "$summary" in
   *'for u in "${uncovered[@]}"'*) pass=$((pass + 1)) ;;
   *) fail=$((fail + 1)); echo "FAIL: the mirror summary does not enumerate the uncovered CI jobs" ;;
 esac
+
+python3 - "$ROOT/.github/workflows/ci.yml" "$TMP/ci-no-runtime-image-check.yml" <<'PY'
+import pathlib, sys
+source = pathlib.Path(sys.argv[1]).read_text()
+command = "python3 tools/runtime-rollout.py check"
+assert source.count(command) == 1
+pathlib.Path(sys.argv[2]).write_text(source.replace(command, "true", 1))
+PY
+expect "ci.yml missing runtime image check" fail "$TMP/ci-no-runtime-image-check.yml" "$ROOT/tools/local-ci-mirror.sh"
 
 # Archive readiness step parity: dropping, commenting, or no-oping either command must FAIL.
 

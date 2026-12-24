@@ -18,7 +18,10 @@ boundaries and are pinned by `tools/infra-authority-guard.py`.
 
 ## Source boundary
 
-The public repository builds relay and example images before checking out private source. It then
+The public repository keeps unchanged relay and example image digests, or builds them before checking
+out private source. A kept digest must still exist in the registry. The registry has no cleanup policy;
+do not add one that removes a recorded digest. If a recorded digest is gone, bump `rebuild` in
+`tools/runtime-images.json` so the next deploy builds the image. The workflow then
 checks out `hopmesh/platform` at the full commit in `private-source.lock`, verifies the repository,
 commit, cleanliness, regular-file contract, and 57-file source manifest, and stages accountd,
 billingd, and console into the exact public commit. No branch or short SHA is accepted.
@@ -27,7 +30,7 @@ A commercial source change requires two reviewed merges: the private source chan
 updating `private-source.lock`. Only the second merge can deploy.
 
 The second merge cannot deploy until the price payload names the new pinned commit. The runtime plan
-has a precondition on it (`infra/console.tf`), so a deploy after a pin move builds all four images and
+has a precondition on it (`infra/console.tf`), so a deploy after a pin move resolves all four images and
 then stops at `Create saved runtime plan` with `hop-billing-price-ids must contain the three Stripe
 price ids produced from the pinned private source commit`. The owner then runs `billing-catalog.yml`
 from hop `main` with `operation=publish`. That operation makes no vendor call, refuses when the pinned
@@ -44,7 +47,8 @@ check out the pinned commit, stage it into a checkout of the same hop commit the
 ## Runtime apply
 
 `runtime-deploy.yml` runs after the required `CI gate` succeeds on a push to hop `main`, or by a typed
-manual dispatch from hop `main`. It builds all four runtime images, resolves immutable digests, plans
+manual dispatch from hop `main`. It reuses unchanged public image digests or builds new ones, builds
+the two commercial images, resolves immutable digests, plans
 against the `relay-fleet` state, rejects unintended deletion or replacement, applies the saved plan,
 and reads back both source labels from every live Cloud Run service.
 

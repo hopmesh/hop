@@ -114,6 +114,7 @@ jobs:
               - 'tools/release/**'
             rust:
               - 'services/**'
+              - 'examples/**'
               - 'fuzz/**'
               - 'fuzz/Cargo.toml'
               - '**/*.rs'
@@ -367,6 +368,10 @@ jobs:
       - name: Test relayd (firestore feature)
         shell: stoop sh {0}
         run: cargo test -p hop-relayd --features firestore
+
+      - name: Check runtime image inputs
+        shell: stoop sh {0}
+        run: python3 tools/runtime-rollout.py check
 
       # GT-01: hop-gateway's BIN sets required-features = ["reqwest"], and 15 lib regions are
       # cfg'd on it, so the DEFAULT workspace run compiles NEITHER. Measured: 13 tests run without
@@ -2279,6 +2284,7 @@ jobs:
         run: |
           python3 tools/runtime-deploy-guard.py
           bash tools/runtime-deploy-guard.test.sh
+          bash tools/runtime-rollout.test.sh
 
       - name: Enforce bootstrap, drift, and billing deploy authority
         run: |

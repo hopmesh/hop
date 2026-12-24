@@ -291,6 +291,17 @@ for line in mirror_text.splitlines():
         continue
     if len(tokens) >= 3:
         mirror_commands.append(tuple(tokens[2:]))
+if "rust" in full:
+    rust_steps = ci_doc.get("jobs", {}).get("rust", {}).get("steps", [])
+    command = ("python3", "tools/runtime-rollout.py", "check")
+    if not any(
+        isinstance(step, dict) and step.get("run") == " ".join(command)
+        and "if" not in step and step.get("continue-on-error", False) is False
+        for step in rust_steps
+    ):
+        problems.append("rust is declared full but CI no longer checks runtime image inputs")
+    if command not in mirror_commands:
+        problems.append("rust is declared full but the mirror never checks runtime image inputs")
 infra_required = (
     ("tofu", "-chdir=infra", "fmt", "-check", "-recursive"),
     ("tofu", "-chdir=infra", "init", "-backend=false", "-input=false"),
@@ -302,6 +313,7 @@ infra_required = (
     ("bash", "tools/private-source-pin.test.sh"),
     ("python3", "tools/private-source-pin.py", "verify-lock", "--lock", "infra/private-source.lock"),
     ("bash", "tools/runtime-deploy-guard.test.sh"),
+    ("bash", "tools/runtime-rollout.test.sh"),
     ("python3", "tools/runtime-deploy-guard.py"),
     ("bash", "tools/secondary-deploy-authority-guard.test.sh"),
     ("python3", "tools/secondary-deploy-authority-guard.py"),

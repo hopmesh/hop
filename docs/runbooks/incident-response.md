@@ -56,9 +56,10 @@ Likely causes, in order:
   "FAILED" and serve degraded. Check the runtime service account's Firestore permissions
   and project quota. If `ALERT_EMAIL` is unset, these errors will not generate pages
   and must be diagnosed from Cloud Run logs.
-- Defective image: The deploy pins container images to the commit SHA. Roll back by
-  pushing a revert commit to `main` in `hopmesh/hop`, which re-builds and re-applies
-  via `runtime-deploy.yml`. No push or deployment action may target `hopmesh/monorepo`.
+- Defective image: The deploy records immutable container digests and the source commit.
+  Roll back by pushing a revert commit to `main` in `hopmesh/hop`; the deploy builds
+  changed inputs or keeps the recorded digest if they match.
+  No push or deployment action may target `hopmesh/monorepo`.
 
 ### Delivery works region-locally but not cross-region
 
@@ -88,8 +89,8 @@ There are two primary rollback procedures depending on whether the issue is code
    IP addresses and DNS records intact. No operational action may target `hopmesh/monorepo`.
 2. **Code rollback (git revert)**:
    Revert the problematic commit on `main` in `hopmesh/hop` and push. This triggers
-   CI, which upon success triggers `runtime-deploy.yml` to build from the reverted source
-   and re-apply OpenTofu with the reverted image digest. Because state is stored in
+   CI, which upon success triggers `runtime-deploy.yml` to build changed image inputs
+   or keep matching recorded digests, and re-apply OpenTofu. Because state is stored in
    `gs://hop-mesh-tfstate/relay-fleet`, the apply reconciles the fleet cleanly.
 
 ## After the incident
