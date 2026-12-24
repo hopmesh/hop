@@ -231,6 +231,7 @@ def _fetch_pr_data(pr_number: str, gh_token: str | None) -> tuple[dict, str | No
     pr: dict = {
         "title": "",
         "body": "",
+        "head_sha": "",
         "updated_at": "",
         "files": [],
         "reviews": [],
@@ -247,7 +248,7 @@ def _fetch_pr_data(pr_number: str, gh_token: str | None) -> tuple[dict, str | No
         "view",
         pr_number,
         "--json",
-        "title,body,updatedAt,changedFiles,files,reviews,commits",
+        "title,body,updatedAt,headRefOid,changedFiles,files,reviews,commits",
     ]
     try:
         proc = subprocess.run(
@@ -283,6 +284,12 @@ def _fetch_pr_data(pr_number: str, gh_token: str | None) -> tuple[dict, str | No
         return pr, f"gh pr view {pr_number} response missing 'body' field"
     pr["title"] = title
     pr["body"] = body
+    # The head this read describes. The workflow arms auto-merge for exactly this commit, so a
+    # push that lands after the read is never armed on the strength of it.
+    head_sha = data.get("headRefOid")
+    if not isinstance(head_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", head_sha):
+        return pr, f"gh pr view {pr_number} response missing 'headRefOid' field"
+    pr["head_sha"] = head_sha
     updated_at = data.get("updatedAt")
     if isinstance(updated_at, str):
         pr["updated_at"] = updated_at
@@ -380,12 +387,14 @@ def main() -> int:
     # it differs from the read and the read is not provably newer than the event
     # (EVENT_UPDATED_AT): a lagging read must never drop a hold marker that the event carried.
     event_text_counts = False
+    head_sha = ""
     if pr_number:
         pr, fetch_err = _fetch_pr_data(pr_number, gh_token)
         if fetch_err:
             fetch_error = fetch_err
         else:
             title, body = pr["title"], pr["body"]
+            head_sha = pr["head_sha"]
             event_text_counts = (event_title, event_body) != (title, body) and not (
                 read_supersedes_event(pr["updated_at"], os.environ.get("EVENT_UPDATED_AT"))
             )
@@ -426,6 +435,8 @@ def main() -> int:
     if output_path:
         with open(output_path, "a", encoding="utf-8") as f:
             f.write("arm_automerge=true\n")
+            if head_sha:
+                f.write(f"head_sha={head_sha}\n")
     return 0
 
 

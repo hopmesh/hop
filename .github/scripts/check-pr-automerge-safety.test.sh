@@ -25,8 +25,20 @@ if [ -n "${MOCK_GH_INVALID_JSON:-}" ]; then
   echo "not json"
   exit 0
 fi
+# Every answer below stands for one read of the pull request. A read that does not ask for the
+# count of changed files and the head commit cannot be checked for a cut list or bound to a head.
+if [ -n "${MOCK_GH_JSON:-}${MOCK_GH_EMPTY_FILES:-}${MOCK_GH_SENSITIVE_NO_REVIEW:-}${MOCK_GH_SENSITIVE_APPROVED:-}${MOCK_GH_CLEAN:-}" ]; then
+  case "$*" in
+    *changedFiles*) ;;
+    *) echo "gh stand-in: the read does not ask for changedFiles: $*" >&2; exit 1 ;;
+  esac
+  case "$*" in
+    *headRefOid*) ;;
+    *) echo "gh stand-in: the read does not ask for headRefOid: $*" >&2; exit 1 ;;
+  esac
+fi
 # The read carries the pull request's own title, body and update time: the script decides on those.
-live='"title":"fix: clean title","body":"Clean body","updatedAt":"2026-09-05T10:00:00Z"'
+live='"title":"fix: clean title","body":"Clean body","updatedAt":"2026-09-05T10:00:00Z","headRefOid":"1111111111111111111111111111111111111111"'
 if [ -n "${MOCK_GH_JSON:-}" ]; then
   printf '%s\n' "$MOCK_GH_JSON"
   exit 0
@@ -439,7 +451,7 @@ test_case_env "fetch_pr_data_clean_allowed" \
 
 # 40a. The decision is made on the pull request as it is NOW, not on the event's copy of its title
 # and body. Runs are not ordered: one started by an earlier event can execute after a later one.
-clean_rest='"changedFiles":1,"files":[{"path":"core/hop/src/lib.rs"}],"reviews":[],"commits":[]'
+clean_rest='"headRefOid":"1111111111111111111111111111111111111111","changedFiles":1,"files":[{"path":"core/hop/src/lib.rs"}],"reviews":[],"commits":[]'
 
 # A marker added after the event refuses, although the event's own title and body were clean.
 test_case_env "live_title_marker_refuses" \
@@ -604,7 +616,10 @@ fi
 
 # 40b. gh returns one page of files and one page of commits (100 each). A list that is cut is a
 # failed read: a sensitive path or a commit message beyond the page would never be seen (#500).
-live_head='"title":"fix(core): storage","body":"Clean body","updatedAt":"2026-09-05T10:05:00Z"'
+live_head='"title":"fix(core): storage","body":"Clean body","updatedAt":"2026-09-05T10:05:00Z","headRefOid":"1111111111111111111111111111111111111111"'
+files_json() {
+  python3 -c 'import json, sys; print(json.dumps([{"path": "core/hop/src/file%d.rs" % i} for i in range(int(sys.argv[1]))]))' "$1"
+}
 one_file='"files":[{"path":"core/hop/src/lib.rs"}],"reviews":[]'
 commits_json() {
   python3 -c 'import json, sys; print(json.dumps([{"messageHeadline": "fix(core): step %d" % i, "messageBody": ""} for i in range(int(sys.argv[1]))]))' "$1"
@@ -645,6 +660,64 @@ test_case_env "missing_commits_refuses" \
   PR_NUMBER="999" \
   MOCK_GH_JSON="{$live_head,\"changedFiles\":1,$one_file}"
 
+# The count has to be a number, and the list has to match it exactly, in both directions.
+test_case_env "boolean_changed_files_count_refuses" \
+  "fix(core): storage" \
+  "Clean body" \
+  "false" \
+  PR_NUMBER="999" \
+  MOCK_GH_JSON="{$live_head,\"changedFiles\":true,$one_file,\"commits\":[]}"
+
+test_case_env "text_changed_files_count_refuses" \
+  "fix(core): storage" \
+  "Clean body" \
+  "false" \
+  PR_NUMBER="999" \
+  MOCK_GH_JSON="{$live_head,\"changedFiles\":\"1\",$one_file,\"commits\":[]}"
+
+test_case_env "more_files_than_changed_refuses" \
+  "fix(core): storage" \
+  "Clean body" \
+  "false" \
+  PR_NUMBER="999" \
+  MOCK_GH_JSON="{$live_head,\"changedFiles\":1,\"files\":$(files_json 2),\"reviews\":[],\"commits\":[]}"
+
+# A full page of files that IS the whole pull request is not a cut list.
+test_case_env "exactly_a_page_of_files_allowed" \
+  "fix(core): storage" \
+  "Clean body" \
+  "true" \
+  PR_NUMBER="999" \
+  MOCK_GH_JSON="{$live_head,\"changedFiles\":100,\"files\":$(files_json 100),\"reviews\":[],\"commits\":[]}"
+
+# 40c. The run arms auto-merge for the head it inspected and for no other. A read without a head
+# commit is a failed read, and an allowed pull request hands its head to the workflow.
+no_head='"title":"fix(core): storage","body":"Clean body","updatedAt":"2026-09-05T10:05:00Z"'
+test_case_env "missing_head_commit_refuses" \
+  "fix(core): storage" \
+  "Clean body" \
+  "false" \
+  PR_NUMBER="999" \
+  MOCK_GH_JSON="{$no_head,\"changedFiles\":1,$one_file,\"commits\":[]}"
+
+test_case_env "malformed_head_commit_refuses" \
+  "fix(core): storage" \
+  "Clean body" \
+  "false" \
+  PR_NUMBER="999" \
+  MOCK_GH_JSON="{$no_head,\"headRefOid\":\"main\",\"changedFiles\":1,$one_file,\"commits\":[]}"
+
+test_case_env "clean_pull_request_reports_its_head" \
+  "fix(core): storage" \
+  "Clean body" \
+  "true" \
+  PR_NUMBER="999" \
+  MOCK_GH_JSON="{$live_head,\"changedFiles\":1,$one_file,\"commits\":[]}"
+if ! grep -qx 'head_sha=1111111111111111111111111111111111111111' "$tmp/output"; then
+  echo "FAIL: an allowed pull request did not hand its inspected head to the workflow" >&2
+  exit 1
+fi
+
 cut_notice="$(env TITLE="fix(core): storage" BODY="Clean body" PR_NUMBER="999" \
   MOCK_GH_JSON="{$live_head,\"changedFiles\":162,$one_file,\"commits\":[]}" \
   python3 "$script" 2>&1 || true)"
@@ -653,11 +726,73 @@ if [[ "$cut_notice" != *"returned 1 of 162 changed files; the list is incomplete
   exit 1
 fi
 
-# Every push to the branch is inspected, not only the head that existed at the last edit (#499).
-if ! grep -qE '^    types: \[[^]]*[ ,[]synchronize[],][^]]*' "$workflow"; then
-  echo "FAIL: pr-automerge.yml does not run on synchronize, so a pushed commit is never inspected" >&2
-  exit 1
-fi
+# Every push to the branch is inspected, not only the head that existed at the last edit (#499),
+# and arming is bound to the inspected head and never done for a push. Read from the workflow's
+# own text: the trigger list of the `pull_request_target` stanza, and the arming step run against
+# a stand-in for `gh`.
+python3 - "$workflow" <<'PY'
+import os, pathlib, re, subprocess, sys, tempfile
+
+text = pathlib.Path(sys.argv[1]).read_text()
+stanza = re.search(r"(?m)^  pull_request_target:\n((?:    [^\n]*\n)+)", text)
+if not stanza:
+    raise SystemExit("FAIL: pr-automerge.yml has no pull_request_target stanza")
+types = None
+for line in stanza.group(1).splitlines():
+    entry = line.strip()
+    if entry.startswith("#"):
+        continue
+    found = re.fullmatch(r"types:\s*\[([^\]#]*)\]", entry)
+    if found:
+        types = [name.strip() for name in found.group(1).split(",")]
+wanted = ["opened", "reopened", "ready_for_review", "edited", "synchronize"]
+if types is None or sorted(types) != sorted(wanted):
+    raise SystemExit(f"FAIL: pull_request_target types are {types}, expected {wanted}: "
+                     "a pushed commit is inspected only when synchronize is among them")
+
+step = re.search(r"(?m)^      - name: Enable merge-commit auto-merge\n((?:        [^\n]*\n|          [^\n]*\n|[ \t]*\n)+)", text)
+if not step:
+    raise SystemExit("FAIL: arming step missing")
+block = step.group(1)
+condition = re.search(r"(?m)^        if: (.*)$", block)
+if not condition or "steps.review-intent.outputs.arm_automerge == 'true'" not in condition.group(1) \
+        or "github.event.action != 'synchronize'" not in condition.group(1):
+    raise SystemExit("FAIL: the arming step is not limited to allowed pull requests on events other than a push")
+if "HEAD_SHA: ${{ steps.review-intent.outputs.head_sha }}" not in block:
+    raise SystemExit("FAIL: the arming step does not take the inspected head from the safety script")
+run = re.search(r"(?m)^        run: \|\n((?:          [^\n]*\n)+)", block)
+if not run:
+    raise SystemExit("FAIL: arming step has no run block")
+script = "\n".join(line[10:] for line in run.group(1).splitlines())
+with tempfile.TemporaryDirectory() as directory:
+    root = pathlib.Path(directory)
+    gh = root / "gh"
+    gh.write_text("#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> \"$CALLS\"\nexit \"$GH_EXIT\"\n")
+    gh.chmod(0o755)
+    inspected = "2222222222222222222222222222222222222222"
+    wanted_call = f"pr merge --auto --merge --match-head-commit {inspected} https://example.invalid/pull/1"
+    # (name, the head the script handed over, how the stand-in for gh answers)
+    for name, head, gh_exit in (("armed", inspected, "0"), ("no-head", "", "0"), ("refused", inspected, "1")):
+        calls = root / f"calls-{name}"
+        calls.write_text("")
+        env = dict(os.environ, PATH=str(root) + os.pathsep + os.environ["PATH"], CALLS=str(calls),
+                   GH_EXIT=gh_exit, HEAD_SHA=head, PR_URL="https://example.invalid/pull/1")
+        result = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True)
+        commands = calls.read_text()
+        if name == "armed":
+            if result.returncode != 0 or commands.strip() != wanted_call:
+                raise SystemExit(f"FAIL: arming is not bound to the inspected head: {commands!r} {result.stderr!r}")
+        elif name == "no-head":
+            if result.returncode == 0 or commands:
+                raise SystemExit("FAIL: the arming step ran without an inspected head")
+        # GitHub refuses the call when the head moved after the read. The step has to fail, and
+        # say that nothing arms the new head.
+        elif result.returncode == 0 or commands.strip() != wanted_call \
+                or "::error::Auto-merge was not armed for " + inspected not in result.stdout:
+            raise SystemExit(f"FAIL: a refused arming call did not fail the step with its message: "
+                             f"{result.returncode} {result.stdout!r}")
+print("ok: pushes are inspected, and arming is bound to the inspected head and never done for a push")
+PY
 
 # 40. Verify notice output on fail-closed CLI error
 notice_out="$(env TITLE="clean" BODY="clean" PR_NUMBER="999" MOCK_GH_FAIL="1" python3 "$script" 2>&1 || true)"

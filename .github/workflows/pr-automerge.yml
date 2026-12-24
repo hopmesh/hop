@@ -23,6 +23,7 @@ on:
   pull_request_target:
     # `edited` is the title, the body and the base branch. `synchronize` is every push to the
     # branch: a commit pushed after auto-merge was armed is inspected like the first one (#499).
+    # A run for a push never arms anything; see the last step.
     types: [opened, reopened, ready_for_review, edited, synchronize]
 
 permissions: {}
@@ -113,9 +114,25 @@ jobs:
           PR_URL: ${{ github.event.pull_request.html_url }}
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
 
+      # Arming is bound to the head the script inspected (`--match-head-commit`). If a push landed
+      # after the read, GitHub refuses the call and this step fails; the run for that push then
+      # decides about the new head. A run for a push itself never arms: it inspects the new head
+      # and can only take the pull request out. So a push cannot put back a pull request that a
+      # maintainer, or GitHub, took out of the queue or disarmed. Auto-merge that is already armed
+      # stays armed across a push, because GitHub keeps it. Until the run for that push ends, the
+      # new head is armed and not yet inspected. GitHub can queue it in that time only if the
+      # required check is already green on it, and that check takes minutes where this run takes
+      # seconds. A run that is delayed past the check does not hold the merge back.
       - name: Enable merge-commit auto-merge
-        if: steps.review-intent.outputs.arm_automerge == 'true'
-        run: gh pr merge --auto --merge "$PR_URL"
+        if: steps.review-intent.outputs.arm_automerge == 'true' && github.event.action != 'synchronize'
+        run: |
+          set -euo pipefail
+          : "${HEAD_SHA:?the safety script reported no inspected head}"
+          if ! gh pr merge --auto --merge --match-head-commit "$HEAD_SHA" "$PR_URL"; then
+            echo "::error::Auto-merge was not armed for $HEAD_SHA. If the head moved after it was inspected, nothing arms the new head: a run for a push only takes a pull request out. Edit the pull request, mark it ready again, or queue it by hand."
+            exit 1
+          fi
         env:
+          HEAD_SHA: ${{ steps.review-intent.outputs.head_sha }}
           PR_URL: ${{ github.event.pull_request.html_url }}
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
