@@ -6,6 +6,11 @@ collapse whitespace) and matches review markers before allowing auto-merge.
 Enforces that modifications to workflows, export tooling, and security-sensitive paths
 require an explicit approved PR review.
 Refuses PRs that rely on stale approval dates or blanket verbal approvals.
+
+With a pull request number the checks read the pull request as it is now, in one GitHub CLI
+call, instead of trusting the event's copy of its title and body. Runs are not ordered, and a
+delayed run must not refuse (and take out of the merge queue) a pull request for text that has
+since been corrected.
 """
 import datetime
 import json
@@ -191,17 +196,42 @@ def check_sensitive_files(files: list[str], reviews: list[dict]) -> list[str]:
     return []
 
 
-def _fetch_pr_data(
-    pr_number: str, gh_token: str | None
-) -> tuple[list[str], list[dict], list[str], str | None]:
-    """Fetch changed files, reviews, and commit messages for PR via GitHub CLI.
+def _parse_time(value: str | None) -> datetime.datetime | None:
+    if not value:
+        return None
+    try:
+        parsed = datetime.datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else None
 
+
+def read_supersedes_event(read_updated_at: str | None, event_updated_at: str | None) -> bool:
+    """True when the read of the pull request is provably newer than the event.
+
+    GitHub's update times have one second resolution. Equal times prove nothing: the event's
+    edit and an earlier state can share a second, so a tie keeps the event's text.
+    """
+    read_time = _parse_time(read_updated_at)
+    event_time = _parse_time(event_updated_at)
+    return read_time is not None and event_time is not None and read_time > event_time
+
+
+def _fetch_pr_data(pr_number: str, gh_token: str | None) -> tuple[dict, str | None]:
+    """Read the pull request as it is now, in one GitHub CLI call.
+
+    Returns its title, body, last update time, changed files, reviews and commit messages.
     Fails CLOSED (PROC-012): returns an explicit error string on any failure,
     timeout, invalid JSON, or empty output from the GitHub CLI.
     """
-    files: list[str] = []
-    reviews: list[dict] = []
-    commits: list[str] = []
+    pr: dict = {
+        "title": "",
+        "body": "",
+        "updated_at": "",
+        "files": [],
+        "reviews": [],
+        "commits": [],
+    }
 
     env = dict(os.environ)
     if gh_token:
@@ -213,60 +243,75 @@ def _fetch_pr_data(
         "view",
         pr_number,
         "--json",
-        "files,reviews,commits",
+        "title,body,updatedAt,files,reviews,commits",
     ]
     try:
         proc = subprocess.run(
             cmd, env=env, capture_output=True, text=True, check=False, timeout=30
         )
     except FileNotFoundError:
-        return files, reviews, commits, "gh CLI not found in PATH"
+        return pr, "gh CLI not found in PATH"
     except subprocess.TimeoutExpired:
-        return files, reviews, commits, f"gh pr view {pr_number} timed out after 30s"
+        return pr, f"gh pr view {pr_number} timed out after 30s"
     except Exception as e:
-        return files, reviews, commits, f"gh pr view {pr_number} execution failed: {e}"
+        return pr, f"gh pr view {pr_number} execution failed: {e}"
 
     if proc.returncode != 0:
         err = proc.stderr.strip() if proc.stderr else f"exit code {proc.returncode}"
-        return files, reviews, commits, f"gh pr view {pr_number} failed: {err}"
+        return pr, f"gh pr view {pr_number} failed: {err}"
 
     if not proc.stdout or not proc.stdout.strip():
-        return files, reviews, commits, f"gh pr view {pr_number} returned empty output"
+        return pr, f"gh pr view {pr_number} returned empty output"
 
     try:
         data = json.loads(proc.stdout)
     except Exception as e:
-        return files, reviews, commits, f"gh pr view {pr_number} returned invalid JSON: {e}"
+        return pr, f"gh pr view {pr_number} returned invalid JSON: {e}"
 
     if not isinstance(data, dict):
-        return files, reviews, commits, f"gh pr view {pr_number} returned non-dict JSON"
+        return pr, f"gh pr view {pr_number} returned non-dict JSON"
+
+    title = data.get("title")
+    if not isinstance(title, str) or not title.strip():
+        return pr, f"gh pr view {pr_number} response missing 'title' field"
+    body = data.get("body")
+    if not isinstance(body, str):
+        return pr, f"gh pr view {pr_number} response missing 'body' field"
+    pr["title"] = title
+    pr["body"] = body
+    updated_at = data.get("updatedAt")
+    if isinstance(updated_at, str):
+        pr["updated_at"] = updated_at
 
     raw_files = data.get("files")
     if raw_files is None:
-        return files, reviews, commits, f"gh pr view {pr_number} response missing 'files' field"
+        return pr, f"gh pr view {pr_number} response missing 'files' field"
     for f in raw_files:
         if isinstance(f, dict) and "path" in f:
-            files.append(f["path"])
+            pr["files"].append(f["path"])
 
     raw_reviews = data.get("reviews")
     if raw_reviews is None:
-        return files, reviews, commits, f"gh pr view {pr_number} response missing 'reviews' field"
+        return pr, f"gh pr view {pr_number} response missing 'reviews' field"
     for r in raw_reviews:
         if isinstance(r, dict):
-            reviews.append(r)
+            pr["reviews"].append(r)
 
     for c in data.get("commits", []):
         if isinstance(c, dict):
             headline = c.get("messageHeadline", "")
-            body = c.get("messageBody", "")
-            commits.append(f"{headline}\n{body}".strip())
+            message_body = c.get("messageBody", "")
+            pr["commits"].append(f"{headline}\n{message_body}".strip())
 
-    return files, reviews, commits, None
+    return pr, None
 
 
 def main() -> int:
-    title = os.environ.get("TITLE", "")
-    body = os.environ.get("BODY", "")
+    # TITLE and BODY are the event's copy. With a pull request number the checks run on the pull
+    # request as it is now (read below); without one (unit tests) the event's copy is all there is.
+    event_title = os.environ.get("TITLE", "")
+    event_body = os.environ.get("BODY", "")
+    title, body = event_title, event_body
 
     # Optional overrides from environment (for unit testing)
     current_date_str = os.environ.get("CURRENT_DATE")
@@ -306,27 +351,39 @@ def main() -> int:
     pr_number = os.environ.get("PR_NUMBER")
     gh_token = os.environ.get("GH_TOKEN")
     fetch_error = None
-    if pr_number and (files_raw is None or reviews_raw is None or commits_raw is None):
-        fetched_files, fetched_reviews, fetched_commits, fetch_err = _fetch_pr_data(
-            pr_number, gh_token
-        )
+    # Runs are not ordered: one started by an earlier event can execute after a later event has
+    # been handled. So the title and body that decide are the ones the pull request has NOW, and
+    # text that has since been corrected no longer refuses it. The event's copy still counts when
+    # it differs from the read and the read is not provably newer than the event
+    # (EVENT_UPDATED_AT): a lagging read must never drop a hold marker that the event carried.
+    event_text_counts = False
+    if pr_number:
+        pr, fetch_err = _fetch_pr_data(pr_number, gh_token)
         if fetch_err:
             fetch_error = fetch_err
         else:
+            title, body = pr["title"], pr["body"]
+            event_text_counts = (event_title, event_body) != (title, body) and not (
+                read_supersedes_event(pr["updated_at"], os.environ.get("EVENT_UPDATED_AT"))
+            )
             if files_raw is None:
-                if not fetched_files:
+                if not pr["files"]:
                     fetch_error = f"gh pr view {pr_number} returned empty changed files list"
                 else:
-                    files = fetched_files
+                    files = pr["files"]
             if reviews_raw is None:
-                reviews = fetched_reviews
+                reviews = pr["reviews"]
             if commits_raw is None:
-                commits = fetched_commits
+                commits = pr["commits"]
 
     reasons: list[str] = []
     reasons.extend(check_review_intent(title, body))
     reasons.extend(check_commit_messages(commits))
     reasons.extend(check_stale_approval(body, current_date))
+    if event_text_counts:
+        event_reasons = check_review_intent(event_title, event_body)
+        event_reasons.extend(check_stale_approval(event_body, current_date))
+        reasons.extend(f"event payload {reason}" for reason in event_reasons)
     if fetch_error:
         reasons.append(
             f"GitHub CLI metadata query failed or returned empty data ({fetch_error}); refusing auto-merge (PROC-012)"

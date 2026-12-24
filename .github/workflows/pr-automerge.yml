@@ -53,6 +53,17 @@ jobs:
       ${{ !github.event.pull_request.draft && (contains(fromJSON('["OWNER","MEMBER"]'), github.event.pull_request.author_association) || contains(fromJSON('["jwaldrip","dependabot[bot]"]'), github.event.pull_request.user.login) || (github.event.pull_request.user.login == 'hop-component-sync[bot]' && startsWith(github.event.pull_request.head.ref, 'chore/changelog-') && github.event.pull_request.title == 'docs(changelog): regenerate from conventional commits')) }}
     runs-on: ubuntu-latest
     environment: component-sync
+    # One run at a time for a pull request. The safety script decides on the pull request as it is
+    # when it reads it, and the steps after it act on that decision a moment later. Two runs that
+    # overlapped could act in the opposite order of their reads: a run that read the pull request
+    # before a marker was added could arm it after a later run had refused it. Serialized, the run
+    # that acts last has also read last. This does not order the runs by event: they enter the group
+    # as they arrive, and a run that arrives while another is waiting replaces the waiting one. The
+    # replaced run's own event text is then never checked. What stands in for it is the read that
+    # every later run makes of the pull request.
+    concurrency:
+      group: pr-automerge-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -68,11 +79,17 @@ jobs:
           repositories: hop
           permission-contents: write
           permission-pull-requests: write
+      # The script decides on the pull request as it is NOW (one `gh pr view` read). Runs of this
+      # workflow are not ordered, and a delayed run must not refuse, and take out of the queue, a
+      # pull request for a title or body that has since been corrected. TITLE, BODY and
+      # EVENT_UPDATED_AT are the event's copy: its text still counts when it differs from the read
+      # and the read is not provably newer than the event.
       - name: Inspect PR title, body, commits, and changed files for auto-merge safety (PROC-002, INFRA-018, PROC-012)
         id: review-intent
         env:
           TITLE: ${{ github.event.pull_request.title }}
           BODY: ${{ github.event.pull_request.body }}
+          EVENT_UPDATED_AT: ${{ github.event.pull_request.updated_at }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: python3 .github/scripts/check-pr-automerge-safety.py
@@ -84,7 +101,7 @@ jobs:
           queued="$(gh api graphql -f query='query($id: ID!) { node(id: $id) { ... on PullRequest { id mergeQueueEntry { id } } } }' -f id="$PR_ID" \
             --jq 'if .data.node.id == null then error("PR not found") else .data.node.mergeQueueEntry != null end')"
           if [ "$queued" = true ]; then
-            gh api graphql -f query='mutation($id: ID!) { dequeuePullRequest(input: {pullRequestId: $id}) { clientMutationId } }' -f id="$PR_ID" >/dev/null
+            gh api graphql -f query='mutation($id: ID!) { dequeuePullRequest(input: {id: $id}) { clientMutationId } }' -f id="$PR_ID" >/dev/null
           elif [ "$queued" != false ]; then
             echo "::error:: unable to determine merge queue state"; exit 1
           fi
