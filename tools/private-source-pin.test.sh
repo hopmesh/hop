@@ -80,6 +80,88 @@ rm "$checkout/tools/commercial-source-manifest.txt"
 ln -s /etc/hosts "$checkout/tools/commercial-source-manifest.txt"
 expect fail contract_symlink python3 "$CHECK" verify-checkout --lock "$TMP/checkout.lock" --checkout "$checkout"
 
+# current-on-main: the offline price id publish may run from a commit main has left behind only
+# while main still carries the same lock and the same named input files.
+identity() {
+  git -C "$1" config user.name test
+  git -C "$1" config user.email test@example.invalid
+  git -C "$1" config commit.gpgsign false
+}
+pin_a='{"repository":"hopmesh/platform","commit":"0123456789abcdef0123456789abcdef01234567"}'
+pin_b='{"repository":"hopmesh/platform","commit":"89abcdef0123456789abcdef0123456789abcdef"}'
+remote="$TMP/hop.git"
+git init -q --bare --initial-branch=main "$remote"
+git -C "$remote" config maintenance.auto false
+git -C "$remote" config gc.auto 0
+work="$TMP/work"
+git init -q --initial-branch=main "$work"
+git -C "$work" config maintenance.auto false
+git -C "$work" config gc.auto 0
+identity "$work"
+mkdir -p "$work/infra" "$work/tools"
+printf '%s\n' "$pin_a" > "$work/infra/private-source.lock"
+printf 'one\n' > "$work/tools/input.txt"
+git -C "$work" add .
+git -C "$work" commit -q -m pin
+git -C "$work" remote add origin "$remote"
+git -C "$work" push -q origin main
+dispatched="$(git -C "$work" rev-parse HEAD)"
+current_bare() { python3 "$CHECK" current-on-main --lock "$work/infra/private-source.lock" --expected "$1" --remote origin; }
+current() { python3 "$CHECK" current-on-main --lock "$work/infra/private-source.lock" --expected "$1" --remote origin --unchanged tools/input.txt; }
+expect pass main_at_dispatched_commit current "$dispatched"
+expect fail unknown_input_path python3 "$CHECK" current-on-main --lock "$work/infra/private-source.lock" --expected "$dispatched" --remote origin --unchanged tools/absent.txt
+
+other="$TMP/other"
+git clone -q "$remote" "$other"
+git -C "$other" config maintenance.auto false
+git -C "$other" config gc.auto 0
+identity "$other"
+printf 'unrelated\n' > "$other/unrelated.txt"
+git -C "$other" add .
+git -C "$other" commit -q -m unrelated
+git -C "$other" push -q origin main
+expect pass main_moved_same_lock current "$dispatched"
+case "$(current "$dispatched")" in
+  *'with the same private source lock'*) ;;
+  *) echo "FAIL moved main is not reported" >&2; exit 1 ;;
+esac
+
+expect fail expected_is_not_head current "$(git -C "$other" rev-parse HEAD)"
+expect fail short_expected current "${dispatched:0:12}"
+expect fail uppercase_expected current "$(printf '%s' "$dispatched" | tr 'a-f' 'A-F')"
+expect fail unreachable_remote python3 "$CHECK" current-on-main --lock "$work/infra/private-source.lock" --expected "$dispatched" --remote "$TMP/absent.git"
+
+printf '%s\n' "$pin_b" > "$work/infra/private-source.lock"
+expect fail working_lock_edited current "$dispatched"
+printf '%s\n' "$pin_a" > "$work/infra/private-source.lock"
+expect pass working_lock_restored current "$dispatched"
+
+offmain="$TMP/offmain"
+git clone -q "$remote" "$offmain"
+git -C "$offmain" config maintenance.auto false
+git -C "$offmain" config gc.auto 0
+identity "$offmain"
+printf 'local\n' > "$offmain/local.txt"
+git -C "$offmain" add .
+git -C "$offmain" commit -q -m local-only
+expect fail commit_not_on_main python3 "$CHECK" current-on-main --lock "$offmain/infra/private-source.lock" --expected "$(git -C "$offmain" rev-parse HEAD)" --remote origin
+
+printf 'two\n' > "$other/tools/input.txt"
+git -C "$other" commit -q -am input
+git -C "$other" push -q origin main
+expect fail main_changed_named_input current "$dispatched"
+expect pass main_changed_unnamed_file current_bare "$dispatched"
+
+printf '%s\n' "$pin_b" > "$other/infra/private-source.lock"
+git -C "$other" commit -q -am repin
+git -C "$other" push -q origin main
+expect fail main_moved_other_pin current_bare "$dispatched"
+
+git -C "$other" rm -q infra/private-source.lock
+git -C "$other" commit -q -m unpin
+git -C "$other" push -q origin main
+expect fail main_dropped_lock current_bare "$dispatched"
+
 if [ "$fail" -ne 0 ]; then
   echo "private-source-pin.test.sh: $fail failed, $pass passed" >&2
   exit 1

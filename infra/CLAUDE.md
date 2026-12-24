@@ -41,7 +41,11 @@ Billing and Resend changes use workflows in hop and source from the pinned priva
 vendor credentials from Secret Manager after WIF authentication. They never use GitHub repository
 secrets for Stripe or Resend. The publish dispatch operation proves the pinned private root matches
 applied state using offline placeholder credentials and republishes existing price identifiers without
-reading vendor secrets.
+reading vendor secrets. `billing-publish.yml` dispatches it from `main` when `private-source.lock`
+changes there, so a pin move needs no dispatch by a person. The publish is held to its three inputs
+on `main` (the lock, `tools/private-source-pin.py`, `billing-catalog.yml`), not to the tip: an
+unrelated merge does not stop it, a merge that changes one of the three does. `plan` and `apply` are
+dispatched by the owner and run only from the tip.
 
 ## Rules
 

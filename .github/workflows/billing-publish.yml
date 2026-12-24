@@ -1,0 +1,39 @@
+# A pin move cannot deploy until the price payload names the new private source commit: the runtime
+# plan has a precondition on it (infra/console.tf). This workflow starts that offline publish from
+# main when the lock changes, so no person has to dispatch it. It dispatches billing-catalog.yml
+# with the workflow token, and the run it starts is the one the owner used to start by hand, with
+# every check that run has. It can ask for `publish` and nothing else: plan and apply stay with the
+# owner. tools/secondary-deploy-authority-guard.py pins all of it.
+#
+# The publish runs at the merge and the deploy for that commit waits for CI, so the payload is in
+# place before the deploy plans.
+#
+# A change to this file runs it once too. That is how a change to it is proven on main, and a
+# second publish of the same pin only adds a version with the same content.
+name: Billing publish after a pin move
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - infra/private-source.lock
+      - .github/workflows/billing-publish.yml
+
+permissions: {}
+
+jobs:
+  dispatch:
+    name: Dispatch the offline price id publish from main
+    if: github.repository == 'hopmesh/hop' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      # Not run through stoop: this starts a publish and has to run every time.
+      - name: Dispatch billing-catalog.yml publish on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh workflow run billing-catalog.yml --repo hopmesh/hop --ref main \
+            -f operation=publish -f confirm='deploy billing from hop main'

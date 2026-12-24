@@ -70,13 +70,23 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      # Plan and apply run only from main's tip. The offline publish takes three things from this
+      # tree: the lock, the pin tool and this workflow. It is held to those instead of to the tip, so
+      # it may start after an unrelated merge, and it stops when main's tip differs in any of the
+      # three (billing-publish.yml dispatches it at a pin move, and two merges can land within its
+      # first minute).
       - id: pin
         name: Validate and read private source pin
         working-directory: public
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
-          test "$EXPECTED_SHA" = "$(git ls-remote origin refs/heads/main | cut -f1)"
+          if [ "$OPERATION" = publish ]; then
+            python3 tools/private-source-pin.py current-on-main --lock infra/private-source.lock --expected "$EXPECTED_SHA" \
+              --unchanged tools/private-source-pin.py --unchanged .github/workflows/billing-catalog.yml
+          else
+            test "$EXPECTED_SHA" = "$(git ls-remote origin refs/heads/main | cut -f1)"
+          fi
           python3 tools/private-source-pin.py verify-lock --lock infra/private-source.lock
           echo "repository=$(python3 tools/private-source-pin.py get --lock infra/private-source.lock repository)" >> "$GITHUB_OUTPUT"
           echo "commit=$(python3 tools/private-source-pin.py get --lock infra/private-source.lock commit)" >> "$GITHUB_OUTPUT"
@@ -214,9 +224,17 @@ jobs:
         working-directory: public
         run: |
           set -euo pipefail
-          tip="$(git ls-remote origin refs/heads/main | cut -f1)"
           test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
-          test "$tip" = "$EXPECTED_SHA" || { echo "::error::billing apply superseded by $tip"; exit 1; }
+          if [ "$OPERATION" = publish ]; then
+            python3 tools/private-source-pin.py current-on-main --lock infra/private-source.lock --expected "$EXPECTED_SHA" \
+              --unchanged tools/private-source-pin.py --unchanged .github/workflows/billing-catalog.yml || {
+              echo "::error::billing publish refused: main could not be read or no longer carries what this run read"
+              exit 1
+            }
+          else
+            tip="$(git ls-remote origin refs/heads/main | cut -f1)"
+            test "$tip" = "$EXPECTED_SHA" || { echo "::error::billing apply superseded by $tip"; exit 1; }
+          fi
 
       - id: apply
         name: Apply the saved private billing plan
