@@ -106,7 +106,7 @@ $covered
 EOF
 
 # A `full` entry has to be backed by the commands the mirror actually runs. Gradle tasks are compared by
-# name (`:module:task` and every jacoco* task); cargo invocations by (subcommand, package, feature set),
+# name (`:module:task` and every jacoco* task); cargo invocations by (subcommand, package, feature set, profile),
 # which is what decides whether a feature-gated region is compiled at all. The haystack is the mirror
 # plus every in-repo script it invokes, because `bash tools/build-aar.sh` really does run those cargo
 # commands; a package named by a shell variable in such a script matches any package.
@@ -134,7 +134,7 @@ def uncommented(text):
 
 
 def cargo_signatures(text):
-    """{(subcommand, package, features)}; package '*' means 'any' (a shell variable in a script)."""
+    """{(subcommand, package, features, release)}; package '*' means a shell variable."""
     found = set()
     for line in text.splitlines():
         for fragment in re.findall(r"\bcargo\s+[^\n&|;]+", line):
@@ -154,7 +154,7 @@ def cargo_signatures(text):
                     features = ",".join(sorted(words[index + 1].split(",")))
             if "$" in package:
                 package = "*"
-            found.add((words[1], package, features))
+            found.add((words[1], package, features, "--release" in words))
     return found
 
 
@@ -198,13 +198,14 @@ for job in full:
         continue  # the job-table check above already reports a stale entry
     body = uncommented(body)
     for signature in sorted(cargo_signatures(body)):
-        subcommand, package, features = signature
-        if signature in mirror_cargo or (subcommand, "*", features) in mirror_cargo:
+        subcommand, package, features, release = signature
+        if signature in mirror_cargo or (subcommand, "*", features, release) in mirror_cargo:
             continue
         problems.append(
             f"{job} is declared full but the mirror never runs cargo {subcommand}"
             + (f" -p {package}" if package else "")
             + (f" --features {features}" if features else "")
+            + (" --release" if release else "")
         )
     for task in sorted(gradle_tasks(body) - mirror_gradle):
         problems.append(f"{job} is declared full but the mirror never runs the gradle task {task}")

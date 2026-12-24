@@ -3,10 +3,9 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../../.." && pwd)"
-# The minimal (embedded, in-memory store) build gets its OWN target dir. Built into the shared
-# target/debug it replaces the default-feature libhop.dylib that every SDK suite and smoke.sh loads,
-# so a later `is_persistent` check silently reads an ephemeral node and the SDK persistence tests
-# fail for a reason that has nothing to do with the SDK under test.
+# Keep the minimal (embedded, in-memory store) build separate from default-feature development
+# builds. Some local SDK runners still fall back to target/debug; overwriting that library makes
+# their persistence checks exercise an ephemeral node instead.
 LIBDIR="$ROOT/target/minimal/debug"
 BIN="$(mktemp "${TMPDIR:-/tmp}/hop-wire-vectors.XXXXXX")"
 trap 'rm -f "$BIN"' EXIT

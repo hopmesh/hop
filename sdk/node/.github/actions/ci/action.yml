@@ -26,8 +26,8 @@ runs:
           ~/.cargo/registry
           ~/.cargo/git
           target
-        key: cargo-hopsdk-node-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
-        restore-keys: cargo-hopsdk-node-${{ runner.os }}-
+        key: cargo-hopsdk-node-release-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+        restore-keys: cargo-hopsdk-node-release-${{ runner.os }}-
 
     # The crux: get a libhop for THIS runner. The Rust core (core/hop) is a sibling in this repo, so we
     # build it here. HOP_LIBDIR is the escape hatch: point it at a prebuilt libhop and the build is skipped.
@@ -47,7 +47,7 @@ runs:
           exit 1
         fi
         echo "build=true" >> "$GITHUB_OUTPUT"
-        echo "dir=$GITHUB_WORKSPACE/target/debug" >> "$GITHUB_OUTPUT"
+        echo "dir=$GITHUB_WORKSPACE/target/release" >> "$GITHUB_OUTPUT"
 
     # Install the toolchain before the build check, even when the latter is reused.
     - name: Install Rust toolchain
@@ -57,9 +57,9 @@ runs:
 
     - name: Build libhop
       if: steps.libhop.outputs.build == 'true'
-      # The test loads this shared library from target/debug.
-      shell: stoop sh --restore target/debug/libhop.so {0}
-      run: cargo build -p hop --locked
+      # The test loads this shared library from target/release.
+      shell: stoop sh --restore target/release/libhop.so {0}
+      run: cargo build -p hop --release --locked
 
     - name: Test
       shell: stoop sh {0}

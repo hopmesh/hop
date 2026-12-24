@@ -20,7 +20,7 @@ from pathlib import Path, PurePosixPath
 
 
 GO_CGO_MONOREPO = """#cgo CFLAGS: -I${SRCDIR}/..
-#cgo LDFLAGS: -L${SRCDIR}/../../target/debug -lhop -Wl,-rpath,${SRCDIR}/../../target/debug -Wl,-rpath,${SRCDIR}/../../target/debug/deps
+#cgo LDFLAGS: -L${SRCDIR}/../../target/release -lhop -Wl,-rpath,${SRCDIR}/../../target/release -Wl,-rpath,${SRCDIR}/../../target/release/deps
 """
 GO_CGO_EXPORT = """#cgo pkg-config: hop
 """
