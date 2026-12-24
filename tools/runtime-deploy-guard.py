@@ -28,6 +28,7 @@ CANONICAL = "Verify exact canonical source"
 PROBE = "Probe public runtime entry points"
 RECORD = "Read the last applied images"
 KEPT = "Check that unchanged services kept their revision"
+DRAINED = "Check that replaced relay revisions have stopped"
 # The two steps that read live Cloud Run services take their locations from the saved plan. Cloud
 # Run v2 does not support one list across every location: the "-" wildcard answers in part and
 # names what it skipped under "unreachable", which is how the first deploy on this rail stopped.
@@ -38,6 +39,12 @@ PLAN_LOCATIONS = (
     'plan.get("planned_values")',
     "/locations/{location}/services",
 )
+# The deploy job's whole condition with its spaces folded. Its parts are checked one by one below,
+# for the message; this holds the rest, so nothing can be added to it either. `&& false` on the
+# branch for a CI run would skip every deploy and leave the run green.
+DEPLOY_IF = "bdab024d3f0a304958ac76888d9064f531a1273c0c71c6f9494c06c8c16ded26"
+# Apply, and with it every step after it, runs on this value.
+DEPLOY_OPERATION = "${{ github.event_name == 'workflow_run' && 'apply' || inputs.operation }}"
 RUN_PINS = {
     CANONICAL: "5d145e6cea6718dd057e167a593e359d81354ec9931b9660f47e89b1ad65f909",
     LIVE: "4ede5cccce44ab09a0e3f793a9c1dff98a9763fbc12b52e9d62d4256f80cf611",
@@ -47,6 +54,8 @@ RUN_PINS = {
     RECORD: "f4faa8bb8bc12a544e190817f23dbd392e3c76c388e9a5e639c5422cd30c2857",
     PUBLIC_BUILD: "dbaebbe9152af52bb2bf32abf6e3b7c855ad6e421d5da2f8181d904ee26f45d6",
     KEPT: "153be22a2af441cc82a8235653717ba65e2a34f42bcaf5632358775d9c8cd171",
+    DRAINED: "a395afd77704194df55ad1385f3f900f2bb9011399fb7730116428af12246596",
+    APPLY: "c86a476110f1f6c4fd5330be974786ff5596c9acdc68d3541ca3d11b27dced46",
 }
 
 
@@ -139,6 +148,8 @@ def check(root: Path) -> list[str]:
     ):
         if required not in condition:
             errors.append(f"runtime deploy eligibility missing: {required}")
+    if hashlib.sha256(" ".join(str(condition).split()).encode()).hexdigest() != DEPLOY_IF:
+        errors.append("runtime deploy eligibility changed")
     if "vars." in condition or "secrets." in condition:
         errors.append("missing deploy configuration must fail inside the job, not skip the job")
     if deploy.get("continue-on-error", "false") not in (None, "false"):
@@ -146,6 +157,8 @@ def check(root: Path) -> list[str]:
     job_env = deploy.get("env", {})
     if any("HOP_SYNC" in str(value) for value in job_env.values()):
         errors.append("private source credential is exposed at job scope")
+    if job_env.get("DEPLOY_OPERATION") != DEPLOY_OPERATION:
+        errors.append("runtime deploy operation must be apply for a CI run and the typed choice otherwise")
 
     deploy_steps = steps(deploy)
     names = [step.get("name") for step in deploy_steps]
@@ -222,11 +235,22 @@ def check(root: Path) -> list[str]:
     if token_step.get("with") != expected_token:
         errors.append("private source token is not repository-scoped read-only")
 
+    # A pinned script says what runs only while the default shell reads it: a step that names its
+    # own shell, or a default set above it, can succeed without running a line of it. So no step
+    # of the deploy job names a shell, and neither the workflow nor the job sets a default.
+    if "defaults" in doc or "defaults" in deploy:
+        errors.append("runtime deploy steps must run in the default shell: no workflow or deploy job defaults")
     for index, step in enumerate(deploy_steps):
         if "HOP_SYNC_APP" in yaml.safe_dump(step, sort_keys=False) and index != order[1]:
             errors.append("private source App credential is reachable outside its token-mint step")
         if step.get("continue-on-error", "false") not in (None, "false"):
             errors.append(f"runtime step tolerates failure: {step.get('name', step.get('id'))}")
+        if "shell" in step:
+            errors.append(f"runtime step names its own shell: {step.get('name', step.get('id'))}")
+        # A step's own value would win over the job's in that step's condition: apply would be
+        # skipped, and every step after it with it.
+        if "DEPLOY_OPERATION" in (step.get("env") or {}):
+            errors.append(f"runtime step sets its own deploy operation: {step.get('name', step.get('id'))}")
     checkout = named(deploy_steps, PRIVATE_CHECKOUT).get("with", {})
     expected_checkout = {
         "repository": "${{ steps.pin.outputs.repository }}",
@@ -334,10 +358,27 @@ def check(root: Path) -> list[str]:
             errors.append("public build must keep the recorded image before docker build")
         if "runtime-rollout.py image" in private:
             errors.append("private images may not use the public keep decision")
+        # The new relay process takes the serving record at its first connection, which the probe
+        # gives it; the replaced one exits when it sees that. So the check that it is gone comes
+        # after the probe, and it is the last step: nothing after it can turn a deploy that left
+        # two relay processes alive into a green run. It reads the state file the revision check
+        # writes just before it.
+        drained = named(deploy_steps, DRAINED)
+        if deploy_steps[-1] is not drained:
+            errors.append("replaced relay check must be the last deploy step")
+        if names.index(KEPT) != len(deploy_steps) - 2:
+            errors.append("revision check must come immediately before the replaced relay check, which reads the state file it writes")
+        if (drained.get("if") != "steps.apply.outputs.applied == 'true'" or drained.get("working-directory") != "public"
+                or drained.get("continue-on-error", "false") not in (None, "false")
+                or drained.get("env") != {"ACCESS_TOKEN": "${{ steps.auth.outputs.access_token }}"}):
+            errors.append("replaced relay check must run after every apply in the public checkout, with the deployer's token, and fail the deploy")
+        # The command stops by itself after 17 minutes. This is the stop for a read that never ends.
+        if drained.get("timeout-minutes") != "20":
+            errors.append("replaced relay check must keep its 20 minute limit")
     except ValueError as error:
         errors.append(str(error))
         return errors
-    for step in (canonical, live, ordering, named(deploy_steps, READBACK), probe, record, kept, public_step):
+    for step in (canonical, live, ordering, named(deploy_steps, READBACK), probe, record, kept, drained, public_step, apply):
         text = step.get("run", "")
         if hashlib.sha256(text.encode()).hexdigest() != RUN_PINS[step["name"]]:
             errors.append(f"runtime step script changed: {step['name']}")
@@ -357,6 +398,11 @@ def check(root: Path) -> list[str]:
         errors.append("runtime apply does not consume the saved plan")
     if apply.get("if") != "env.DEPLOY_OPERATION == 'apply'":
         errors.append("runtime apply condition drifted")
+    # Every step after the apply runs on `steps.apply.outputs.applied`. The step's id and the line
+    # that writes that output are what make those steps run at all, so the id is held here and the
+    # script is pinned with the others.
+    if apply.get("id") != "apply":
+        errors.append("runtime apply step must keep the id that the steps after it read")
     readback = named(deploy_steps, READBACK).get("run", "")
     for required in (
         'labels.get("hop-source-sha") != hop_sha',
