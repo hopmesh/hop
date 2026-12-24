@@ -50,7 +50,11 @@ check out the pinned commit, stage it into a checkout of the same hop commit the
 manual dispatch from hop `main`. It reuses unchanged public image digests or builds new ones, builds
 the two commercial images, resolves immutable digests, plans
 against the `relay-fleet` state, rejects unintended deletion or replacement, applies the saved plan,
-and reads back both source labels from every live Cloud Run service.
+and reads back both source labels from every live Cloud Run service. Its last two steps read the
+revisions: a service whose template did not change must have kept its revision, and every relay
+revision but the newest must have stopped (its `Ready` condition carries the reason `RETIRED`). A
+replaced relay that is still running fails the deploy, because the clients it holds cannot reach
+the clients on the new one.
 
 The relay fleet stays disabled unless the owner explicitly sets `RELAYS_ENABLED=true` after the
 preconditions in `docs/runbooks/relay-enable-disable.md` are satisfied. The example, account backend,

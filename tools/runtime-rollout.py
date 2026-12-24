@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Keep public runtime images only when their complete build inputs match."""
 import argparse
+import datetime
+import http.client
 import json
 import os
 from pathlib import Path
@@ -8,11 +10,17 @@ import re
 import shlex
 import subprocess
 import sys
+import time
 import tomllib
+import urllib.parse
+import urllib.request
 
 ROOT = Path(__file__).resolve().parent.parent
 MANIFEST = "tools/runtime-images.json"
 SHA = re.compile(r"[0-9a-f]{40}\Z")
+CLOUD_RUN = "https://run.googleapis.com"
+LOCATION = re.compile(r"[a-z]+-[a-z]+[0-9]+\Z")
+RELAY_SERVICE = re.compile(r"hop-relay-[a-z0-9-]{1,40}\Z")
 
 
 def load(path):
@@ -69,11 +77,21 @@ def image_command(args, images):
     print(ref)
 
 
+def cargo_builds(image):
+    """The build lines a Dockerfile may carry: the manifest's packages, with or without --locked.
+
+    --locked changes whether the build may rewrite Cargo.lock, not which files it compiles, so the
+    manifest does not record it. (The manifest is an input of every image: a field there would
+    rebuild them all.)
+    """
+    return [["RUN", "cargo", "build", "--release", *locked, *image["cargo"]] for locked in ([], ["--locked"])]
+
+
 def check_docker(image):
     text = (ROOT / image["dockerfile"]).read_text(encoding="utf-8")
     lines = [line.strip() for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#")]
     builds = [shlex.split(line) for line in lines if line.startswith("RUN cargo build ")]
-    if builds != [["RUN", "cargo", "build", "--release", *image["cargo"]]]:
+    if len(builds) != 1 or builds[0] not in cargo_builds(image):
         raise ValueError(f"{image['dockerfile']}: cargo command differs from manifest")
     final = False
     builder = False
@@ -90,7 +108,7 @@ def check_docker(image):
             top_copy = re.fullmatch(r"COPY ([A-Za-z0-9_.-]+) \./\1", line)
             allowed = (line in ("WORKDIR /src", "COPY Cargo.toml Cargo.lock ./")
                        or bool(top_copy and top_copy.group(1) not in (".", ".."))
-                       or shlex.split(line) == ["RUN", "cargo", "build", "--release", *image["cargo"]])
+                       or shlex.split(line) in cargo_builds(image))
             if not allowed:
                 raise ValueError(f"{image['dockerfile']}: unsupported builder line: {line!r}")
         elif final:
@@ -192,6 +210,110 @@ def kept_command(args):
         print(f"{address}: {'kept' if old == new else 'replaced'} {new}")
 
 
+def relay_services(plan):
+    """(location, name) of every relay service the saved plan leaves in place."""
+    found = set()
+    for resource in resources((plan.get("planned_values") or {}).get("root_module") or {}):
+        if resource.get("mode") != "managed" or resource.get("type") != "google_cloud_run_v2_service":
+            continue
+        name, location = resource["values"]["name"], resource["values"]["location"]
+        if not isinstance(name, str) or not name.startswith("hop-relay-"):
+            continue
+        if not RELAY_SERVICE.fullmatch(name) or not isinstance(location, str) or not LOCATION.fullmatch(location):
+            raise ValueError("invalid planned relay service")
+        found.add((location, name))
+    return sorted(found)
+
+
+def list_revisions(api, project, location, service, token):
+    base = (f"{api}/v2/projects/{urllib.parse.quote(project, safe='')}"
+            f"/locations/{location}/services/{service}/revisions")
+    revisions, page, seen = [], None, set()
+    while True:
+        url = base if page is None else base + "?" + urllib.parse.urlencode({"pageToken": page})
+        request = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
+        with urllib.request.urlopen(request, timeout=30) as response:
+            data = json.load(response)
+        if not isinstance(data, dict) or not isinstance(data.get("revisions", []), list):
+            raise ValueError("invalid revision list")
+        revisions.extend(data.get("revisions", []))
+        page = data.get("nextPageToken")
+        if page is None or page == "":
+            return revisions
+        if not isinstance(page, str) or page in seen:
+            raise ValueError("invalid page token")
+        seen.add(page)
+
+
+def condition(revision, kind):
+    for item in revision.get("conditions", []):
+        if isinstance(item, dict) and item.get("type") == kind:
+            return item
+    return {}
+
+
+def still_running(revisions):
+    """The newest revision, how many are older, and which of the older ones Cloud Run has not retired.
+
+    `Ready` is the condition that follows the instances: it gains the reason RETIRED once the last
+    instance of a replaced revision is gone. `Active` gains it as soon as traffic moves, while the
+    old instance can go on holding the peers that were connected to it.
+    """
+    rows = []
+    for revision in revisions:
+        name, created = revision.get("name"), revision.get("createTime")
+        if not isinstance(name, str) or not isinstance(created, str):
+            raise ValueError("invalid revision")
+        rows.append((datetime.datetime.fromisoformat(created), name.rsplit("/", 1)[-1], revision))
+    if not rows:
+        raise ValueError("no revisions")
+    rows.sort(key=lambda row: row[:2])
+    running = []
+    for _, name, revision in rows[:-1]:
+        ready, active = condition(revision, "Ready"), condition(revision, "Active")
+        if ready.get("revisionReason") != "RETIRED":
+            states = [" ".join(str(item[key]) for key in ("state", "revisionReason") if key in item) or "absent"
+                      for item in (ready, active)]
+            running.append(f"{name} (Ready: {states[0]}; Active: {states[1]})")
+    return rows[-1][1], len(rows) - 1, running
+
+
+def drained_command(args):
+    token = os.environ.get("ACCESS_TOKEN", "")
+    if not token:
+        raise ValueError("access token is empty")
+    # The token goes to Cloud Run, or to this machine for the self-test, and nowhere else.
+    if args.api != CLOUD_RUN and not re.fullmatch(r"http://127\.0\.0\.1:[0-9]{1,5}", args.api):
+        raise ValueError("invalid api address")
+    if args.tries < 1:
+        raise ValueError("invalid tries")
+    services = relay_services(load(args.plan))
+    if not services:
+        print("no relay service in the plan")
+        return
+    for attempt in range(1, args.tries + 1):
+        stopped, waiting = [], []
+        for location, service in services:
+            identity = f"locations/{location}/services/{service}"
+            try:
+                newest, older, running = still_running(list_revisions(args.api, args.project, location, service, token))
+            except (OSError, ValueError, http.client.HTTPException) as error:
+                waiting.append(f"{identity}: revisions could not be read: {error}")
+                continue
+            if running:
+                waiting.append(f"{identity}: still running: {', '.join(running)}")
+            else:
+                stopped.append(f"{identity}: {newest} serves; {older} older revisions have stopped")
+        if not waiting:
+            print("\n".join(stopped))
+            return
+        for line in waiting:
+            print(f"try {attempt} of {args.tries}: {line}", file=sys.stderr)
+        if attempt < args.tries:
+            time.sleep(args.interval)
+    raise ValueError("replaced relay revisions did not stop: " + "; ".join(waiting))
+
+
 def main():
     parser = argparse.ArgumentParser()
     commands = parser.add_subparsers(dest="command", required=True)
@@ -204,6 +326,12 @@ def main():
     kept = commands.add_parser("kept")
     kept.add_argument("--plan", required=True)
     kept.add_argument("--state", required=True)
+    drained = commands.add_parser("drained")
+    drained.add_argument("--plan", required=True)
+    drained.add_argument("--project", required=True)
+    drained.add_argument("--api", default=CLOUD_RUN)
+    drained.add_argument("--tries", type=int, default=18)
+    drained.add_argument("--interval", type=float, default=10)
     args = parser.parse_args()
     try:
         images = load(ROOT / MANIFEST)["images"]
@@ -211,8 +339,10 @@ def main():
             image_command(args, images)
         elif args.command == "check":
             check_command(images)
-        else:
+        elif args.command == "kept":
             kept_command(args)
+        else:
+            drained_command(args)
     except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError, subprocess.CalledProcessError) as error:
         print(f"runtime rollout: {error}", file=sys.stderr)
         return 1

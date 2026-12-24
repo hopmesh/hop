@@ -52,6 +52,34 @@ def expect(label, old=None, new=None, first=False, last=False):
 expect("clean runtime workflow")
 expect("record read is pinned", 'tofu -chdir="$RUNNER_TEMP/runtime-record" output -json > "$RUNNER_TEMP/runtime-outputs.json"', 'true')
 expect("revision check is pinned", 'tofu show -json > "$RUNNER_TEMP/runtime-state.json"', 'true')
+# The last step: the relay that was replaced has stopped. Each of these would let a deploy that left
+# two relay processes alive end green.
+drained_call = 'python3 tools/runtime-rollout.py drained --plan /tmp/runtime-plan.json --project "$PROJECT_ID"'
+drained_head = ("      - name: Check that replaced relay revisions have stopped\n"
+                "        if: steps.apply.outputs.applied == 'true'\n"
+                "        working-directory: public\n")
+drained_step = (drained_head
+                + "        env:\n"
+                "          ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}\n"
+                "        run: |\n"
+                "          set -euo pipefail\n"
+                f"          {drained_call}\n")
+expect("replaced relay check required", drained_step, "")
+expect("replaced relay check is pinned: one try", drained_call, drained_call + " --tries 1")
+expect("replaced relay check is pinned: another api", drained_call, drained_call + " --api http://127.0.0.1:1")
+expect("replaced relay check cannot be a comment", drained_call, "true # " + drained_call)
+expect("replaced relay check cannot tolerate failure by shell", drained_call, drained_call + " || true")
+expect("replaced relay check cannot tolerate failure by setting", drained_head, drained_head + "        continue-on-error: true\n")
+expect("replaced relay check runs after every apply", drained_head, drained_head.replace("        if: steps.apply.outputs.applied == 'true'\n", ""))
+expect("replaced relay check cannot be switched off", drained_head, drained_head.replace("applied == 'true'", "applied == 'true' && false"))
+expect("replaced relay check uses the deployer's token", "          ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}\n        run: |\n          set -euo pipefail\n          " + drained_call,
+       "          ACCESS_TOKEN: ''\n        run: |\n          set -euo pipefail\n          " + drained_call)
+expect("replaced relay check must be the last step", drained_step, drained_step + "      - name: Report\n        run: echo done\n")
+kept_step_head = "      - name: Check that unchanged services kept their revision\n"
+if source.count(kept_step_head) != 1 or not source.endswith(drained_step):
+    raise AssertionError("the replaced relay check is not the text this test expects at the end of the workflow")
+moved = source.replace(drained_step, "").replace(kept_step_head, drained_step + "\n" + kept_step_head)
+expect("replaced relay check cannot move before the revision check", source, moved)
 expect("public keep decision required", 'python3 tools/runtime-rollout.py image "$image" --outputs "$RUNNER_TEMP/runtime-outputs.json" --at "$DEPLOY_SHA" --registry "$registry"', 'printf ""')
 expect("public image build must be unconditional", "name: Build and push public relay and example images first", "name: Build and push public relay and example images first\n        if: false")
 expect("OpenTofu setup must be unconditional", 'uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2', 'if: false\n        uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2', last=True)

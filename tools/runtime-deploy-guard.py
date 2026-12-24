@@ -28,6 +28,7 @@ CANONICAL = "Verify exact canonical source"
 PROBE = "Probe public runtime entry points"
 RECORD = "Read the last applied images"
 KEPT = "Check that unchanged services kept their revision"
+DRAINED = "Check that replaced relay revisions have stopped"
 # The two steps that read live Cloud Run services take their locations from the saved plan. Cloud
 # Run v2 does not support one list across every location: the "-" wildcard answers in part and
 # names what it skipped under "unreachable", which is how the first deploy on this rail stopped.
@@ -47,6 +48,7 @@ RUN_PINS = {
     RECORD: "f4faa8bb8bc12a544e190817f23dbd392e3c76c388e9a5e639c5422cd30c2857",
     PUBLIC_BUILD: "dbaebbe9152af52bb2bf32abf6e3b7c855ad6e421d5da2f8181d904ee26f45d6",
     KEPT: "153be22a2af441cc82a8235653717ba65e2a34f42bcaf5632358775d9c8cd171",
+    DRAINED: "de0f967ebb1ee7fffaf5ac8e67df341ef39b22ae4a1be07a6e1dda2d7c7b3378",
 }
 
 
@@ -334,10 +336,21 @@ def check(root: Path) -> list[str]:
             errors.append("public build must keep the recorded image before docker build")
         if "runtime-rollout.py image" in private:
             errors.append("private images may not use the public keep decision")
+        # The new relay process starts on the probe's first request and takes the serving record;
+        # the replaced one exits when it sees that. So the check that it is gone comes after the
+        # probe, and it is the last step: nothing after it can turn a deploy that left two relay
+        # processes alive into a green run.
+        drained = named(deploy_steps, DRAINED)
+        if deploy_steps[-1] is not drained:
+            errors.append("replaced relay check must be the last deploy step")
+        if (drained.get("if") != "steps.apply.outputs.applied == 'true'" or drained.get("working-directory") != "public"
+                or drained.get("continue-on-error", "false") not in (None, "false")
+                or drained.get("env") != {"ACCESS_TOKEN": "${{ steps.auth.outputs.access_token }}"}):
+            errors.append("replaced relay check must run after every apply in the public checkout, with the deployer's token, and fail the deploy")
     except ValueError as error:
         errors.append(str(error))
         return errors
-    for step in (canonical, live, ordering, named(deploy_steps, READBACK), probe, record, kept, public_step):
+    for step in (canonical, live, ordering, named(deploy_steps, READBACK), probe, record, kept, drained, public_step):
         text = step.get("run", "")
         if hashlib.sha256(text.encode()).hexdigest() != RUN_PINS[step["name"]]:
             errors.append(f"runtime step script changed: {step['name']}")

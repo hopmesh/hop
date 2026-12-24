@@ -830,3 +830,18 @@ jobs:
           set -euo pipefail
           tofu show -json > "$RUNNER_TEMP/runtime-state.json"
           python3 ../tools/runtime-rollout.py kept --plan /tmp/runtime-plan.json --state "$RUNNER_TEMP/runtime-state.json"
+
+      # A relay that was replaced has to be gone, not only out of the traffic split. A client the
+      # old process still holds cannot reach a client on the new one, and Cloud Run lets an idle
+      # instance live for up to an hour. The new process takes the serving record and the old one
+      # exits when it sees that (#487); this step is where a deploy finds out it did not. It reads
+      # the `Ready` condition of every relay revision, 18 times at most, 10 seconds apart, and
+      # fails while any revision but the newest lacks the reason RETIRED.
+      - name: Check that replaced relay revisions have stopped
+        if: steps.apply.outputs.applied == 'true'
+        working-directory: public
+        env:
+          ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+        run: |
+          set -euo pipefail
+          python3 tools/runtime-rollout.py drained --plan /tmp/runtime-plan.json --project "$PROJECT_ID"
