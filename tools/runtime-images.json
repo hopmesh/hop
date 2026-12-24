@@ -1,0 +1,21 @@
+{
+  "rebuild": 1,
+  "images": {
+    "hop-relayd": {
+      "recorded_as": "relay_image",
+      "dockerfile": "services/hop-relayd/Dockerfile",
+      "cargo": ["-p", "hop-relayd", "--features", "firestore"],
+      "binaries": ["hop-relayd"],
+      "crates": ["core/hop-core", "core/stores/hop-store-firestore", "core/stores/hop-store-sqlite", "services/hop-relayd"],
+      "files": []
+    },
+    "hop-example": {
+      "recorded_as": "example_image",
+      "dockerfile": "services/hop-endpoint/Dockerfile",
+      "cargo": ["-p", "hop-endpoint", "-p", "hop-example-origin"],
+      "binaries": ["hop-endpoint", "hop-example-origin"],
+      "crates": ["core/hop-core", "core/hop-endpoint", "core/stores/hop-store-sqlite", "services/hop-endpoint", "services/hop-gateway", "examples/hop-example-origin"],
+      "files": ["services/hop-endpoint/entrypoint.sh"]
+    }
+  }
+}

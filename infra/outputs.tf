@@ -2,8 +2,8 @@ output "relay_image" {
   value = var.relay_image
 }
 
-# Non-secret applied inputs used by the read-only drift workflow. Keeping these in runtime state lets
-# drift refresh current infrastructure without rebuilding or checking out private source.
+# Non-secret applied inputs used by drift and runtime deployment. Runtime reuses a public image
+# digest when its inputs match the recorded commit; drift refreshes without rebuilding images.
 output "drift_inputs" {
   value = {
     relay_image               = var.relay_image

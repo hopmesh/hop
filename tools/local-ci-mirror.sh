@@ -253,6 +253,8 @@ step "infra authority guard"            python3 tools/infra-authority-guard.py
 step "private source pin self-test"      bash tools/private-source-pin.test.sh
 step "private source pin"                python3 tools/private-source-pin.py verify-lock --lock infra/private-source.lock
 step "runtime deploy self-test"          bash tools/runtime-deploy-guard.test.sh
+step "runtime rollout self-test"         bash tools/runtime-rollout.test.sh
+step "runtime image inputs"              python3 tools/runtime-rollout.py check
 step "runtime deploy guard"              python3 tools/runtime-deploy-guard.py
 step "secondary deploy self-test"        bash tools/secondary-deploy-authority-guard.test.sh
 step "secondary deploy guard"            python3 tools/secondary-deploy-authority-guard.py

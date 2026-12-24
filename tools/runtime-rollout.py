@@ -1,0 +1,201 @@
+#!/usr/bin/env python3
+"""Keep public runtime images only when their complete build inputs match."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import sys
+import tomllib
+
+ROOT = Path(__file__).resolve().parent.parent
+MANIFEST = "tools/runtime-images.json"
+SHA = re.compile(r"[0-9a-f]{40}\Z")
+
+
+def load(path):
+    with open(path, encoding="utf-8") as handle:
+        return json.load(handle)
+
+
+def inputs(image):
+    return ["Cargo.toml", "Cargo.lock", MANIFEST, image["dockerfile"], *image["files"],
+            *(path for crate in image["crates"] for path in (f"{crate}/Cargo.toml", f"{crate}/src"))]
+
+
+def git(*args, check=True):
+    return subprocess.run(["git", *args], cwd=ROOT, text=True, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, check=check)
+
+
+def image_command(args, images):
+    image = images[args.name]
+    if not SHA.fullmatch(args.at):
+        raise ValueError("invalid deploy commit")
+    git("rev-parse", "--verify", f"{args.at}^{{commit}}")
+    record = load(args.outputs)
+    if not isinstance(record, dict):
+        raise ValueError("invalid outputs")
+    if "drift_inputs" not in record:
+        print("build: no applied record", file=sys.stderr)
+        return
+    value = record["drift_inputs"]
+    if not isinstance(value, dict) or not isinstance(value.get("value"), dict):
+        raise ValueError("invalid applied record")
+    value = value["value"]
+    commit = value.get("deployment_source_sha")
+    ref = value.get(image["recorded_as"])
+    if not isinstance(commit, str) or not SHA.fullmatch(commit):
+        raise ValueError("invalid recorded commit")
+    if not isinstance(ref, str) or not re.fullmatch(r"[a-z0-9][a-z0-9.-]*/[a-z0-9._/-]+/" + re.escape(args.name) + r"@sha256:[0-9a-f]{64}", ref):
+        raise ValueError("invalid recorded image ref")
+    exists = subprocess.run(["git", "cat-file", "--batch-check=%(objectname) %(objecttype)"],
+                            input=f"{commit}\n", cwd=ROOT, text=True, capture_output=True, check=True)
+    if exists.stdout.strip() == f"{commit} missing":
+        print("build: recorded commit unavailable", file=sys.stderr)
+        return
+    if exists.stdout.strip() != f"{commit} commit":
+        raise ValueError("recorded object is not a commit")
+    changed = git("diff", "--name-only", "--no-renames", commit, args.at, "--", *inputs(image)).stdout
+    if changed:
+        print("build: inputs changed", file=sys.stderr)
+        return
+    print("keep: inputs unchanged", file=sys.stderr)
+    print(ref)
+
+
+def check_docker(image):
+    text = (ROOT / image["dockerfile"]).read_text(encoding="utf-8")
+    lines = [line.strip() for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+    builds = [shlex.split(line) for line in lines if line.startswith("RUN cargo build ")]
+    if builds != [["RUN", "cargo", "build", "--release", *image["cargo"]]]:
+        raise ValueError(f"{image['dockerfile']}: cargo command differs from manifest")
+    final = False
+    copies = []
+    for line in lines:
+        if line.upper().startswith("FROM "):
+            final = " AS " not in line.upper()
+        elif final and line.upper().startswith("COPY "):
+            parts = shlex.split(line)
+            copies.append(parts[1:])
+    expected = [["--from=build", f"/src/target/release/{binary}", f"/usr/local/bin/{binary}"] for binary in image["binaries"]]
+    # Non-binary sources must be explicitly covered by files, not just present in the build stage.
+    for source in image["files"]:
+        if not any(len(parts) == 2 and parts[0] == source for parts in copies):
+            raise ValueError(f"{image['dockerfile']}: file is not copied in final stage: {source}")
+    for parts in copies:
+        if parts not in expected and not (len(parts) == 2 and parts[0] in image["files"]):
+            raise ValueError(f"{image['dockerfile']}: uncovered final-stage COPY: {parts}")
+    if any(parts not in copies for parts in expected):
+        raise ValueError(f"{image['dockerfile']}: missing binary COPY")
+
+
+def check_command(images):
+    target = Path(os.environ.get("CARGO_TARGET_DIR", str(ROOT / "target"))).resolve()
+    for name, image in images.items():
+        check_docker(image)
+        for crate in image["crates"]:
+            manifest = ROOT / crate / "Cargo.toml"
+            with manifest.open("rb") as source:
+                package = tomllib.load(source).get("package", {})
+            build = package.get("build")
+            if isinstance(build, str):
+                raise ValueError(f"{name}: {crate}: build script {build} is not a tracked input")
+            if (ROOT / crate / "build.rs").exists():
+                raise ValueError(f"{name}: {crate}: build script build.rs is not a tracked input")
+        subprocess.run(["cargo", "build", "--locked", *image["cargo"]], cwd=ROOT, check=True)
+        compiled = set()
+        for binary in image["binaries"]:
+            depfile = (target / "debug" / f"{binary}.d").read_text(encoding="utf-8")
+            _, sep, dependencies = depfile.partition(": ")
+            if not sep:
+                raise ValueError(f"{binary}: malformed dependency file")
+            for dep in shlex.split(dependencies.replace("\\\n", " ")):
+                path = Path(dep).resolve()
+                try:
+                    rel = path.relative_to(ROOT).as_posix()
+                except ValueError:
+                    continue
+                matching = [crate for crate in image["crates"] if rel.startswith(f"{crate}/src/")]
+                if not matching:
+                    raise ValueError(f"{name}: compiled file outside inputs: {rel}")
+                compiled.update(matching)
+        missing = set(image["crates"]) - compiled
+        if missing:
+            raise ValueError(f"{name}: listed crate not compiled: {', '.join(sorted(missing))}")
+        print(f"{name}: image inputs cover compiled files")
+
+
+def resources(module):
+    yield from module.get("resources", [])
+    for child in module.get("child_modules", []):
+        yield from resources(child)
+
+
+def kept_command(args):
+    plan, state = load(args.plan), load(args.state)
+    prior_root = (plan.get("prior_state") or {}).get("values", {}).get("root_module", {})
+    prior = {r["address"]: r["values"] for r in resources(prior_root)
+             if r.get("mode") == "managed" and r.get("type") == "google_cloud_run_v2_service"}
+    current = {r["address"]: r["values"] for r in resources(state["values"]["root_module"])
+               if r.get("mode") == "managed" and r.get("type") == "google_cloud_run_v2_service"}
+    changes = {r["address"]: r["change"] for r in plan["resource_changes"]
+               if r.get("mode") == "managed" and r.get("type") == "google_cloud_run_v2_service"}
+    if set(prior) - set(changes):
+        raise ValueError("planned service changes omit prior services")
+    for address, change in sorted(changes.items()):
+        after = change.get("after")
+        if after is None and change.get("actions") == ["delete"]:
+            # A planned removal (relays turned off, a region dropped) has no revision to compare.
+            if address in current:
+                raise ValueError(f"{address}: service still present after a planned removal")
+            print(f"{address}: removed")
+            continue
+        if not isinstance(after, dict) or address not in current:
+            raise ValueError(f"{address}: service missing after apply")
+        new = current[address]["latest_created_revision"]
+        if not isinstance(new, str) or not new:
+            raise ValueError(f"{address}: missing revision")
+        before = prior.get(address)
+        if before is None:
+            print(f"{address}: created {new}")
+            continue
+        unchanged = before["template"] == after["template"]
+        old = before["latest_created_revision"]
+        if not isinstance(old, str) or not old:
+            raise ValueError(f"{address}: missing revision")
+        if unchanged and old != new:
+            raise ValueError(f"{address}: unchanged template created a new revision: {old} -> {new}")
+        print(f"{address}: {'kept' if old == new else 'replaced'} {new}")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    commands = parser.add_subparsers(dest="command", required=True)
+    image = commands.add_parser("image")
+    image.add_argument("name")
+    image.add_argument("--outputs", required=True)
+    image.add_argument("--at", required=True)
+    commands.add_parser("check")
+    kept = commands.add_parser("kept")
+    kept.add_argument("--plan", required=True)
+    kept.add_argument("--state", required=True)
+    args = parser.parse_args()
+    try:
+        images = load(ROOT / MANIFEST)["images"]
+        if args.command == "image":
+            image_command(args, images)
+        elif args.command == "check":
+            check_command(images)
+        else:
+            kept_command(args)
+    except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError, subprocess.CalledProcessError) as error:
+        print(f"runtime rollout: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

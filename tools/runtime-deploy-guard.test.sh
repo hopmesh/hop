@@ -50,6 +50,12 @@ def expect(label, old=None, new=None, first=False, last=False):
 
 
 expect("clean runtime workflow")
+expect("record read is pinned", 'tofu -chdir="$RUNNER_TEMP/runtime-record" output -json > "$RUNNER_TEMP/runtime-outputs.json"', 'true')
+expect("revision check is pinned", 'tofu show -json > "$RUNNER_TEMP/runtime-state.json"', 'true')
+expect("public keep decision required", 'python3 tools/runtime-rollout.py image "$image" --outputs "$RUNNER_TEMP/runtime-outputs.json" --at "$DEPLOY_SHA"', 'printf ""')
+expect("public keep result required", "if [ -n \"$kept\" ]; then printf '%s' \"$kept\"; return; fi", "true")
+expect("image record must be unconditional", "name: Read the last applied images", "name: Read the last applied images\n        if: false")
+expect("private keep decision forbidden", 'local tagged="${registry}/${image}:${DEPLOY_SHA}"', 'local tagged="${registry}/${image}:${DEPLOY_SHA}"\n            python3 tools/runtime-rollout.py image', last=True)
 expect("private build failure line must reach stderr", 'echo "::error::private commercial image build failed for ${image}; detailed output withheld" >&2', 'echo "::error::private commercial image build failed for ${image}; detailed output withheld"')
 expect("private push failure line must reach stderr", 'echo "::error::private commercial image push failed for ${image}; detailed output withheld" >&2', 'echo "::error::private commercial image push failed for ${image}; detailed output withheld"')
 expect("public image step failure line must reach stderr", 'docker build --no-cache --pull -f "$dockerfile" -t "$tagged" . >&2', 'docker build --no-cache --pull -f "$dockerfile" -t "$tagged" . >&2 || { echo "::error::public image build failed"; exit 1; }')
@@ -808,12 +814,13 @@ IMAGE_DIGESTS = {
     "hop-accountd": "sha256:" + ("3" * 64),
     "hop-console": "sha256:" + ("4" * 64),
 }
-DEPLOY_SHA = "ab" * 20
+DEPLOY_SHA = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
 PUBLIC_STEP = "Build and push public relay and example images first"
 PRIVATE_STEP = "Build and push pinned account and console images"
 DOCKER_STUB = r"""#!/usr/bin/env bash
 set -euo pipefail
 cmd="${1:-}"
+if [ -n "${DOCKER_CALLS:-}" ]; then printf '%s %s\n' "$cmd" "$*" >> "$DOCKER_CALLS"; fi
 shift || true
 case "$cmd" in
   build)
@@ -904,7 +911,7 @@ def assert_exact_output(label: str, actual: str, expected: list[str]) -> None:
     )
 
 
-def execute_image_step(script: str, *, push_fail: bool) -> tuple[int, str, str, str, dict[str, str]]:
+def execute_image_step(script: str, *, push_fail: bool, cwd=root, deploy_sha=DEPLOY_SHA, record=None) -> tuple[int, str, str, str, dict[str, str]]:
     arms = "\n".join(
         f'      {name}) digest="{digest}" ;;'
         for name, digest in IMAGE_DIGESTS.items()
@@ -926,15 +933,18 @@ def execute_image_step(script: str, *, push_fail: bool) -> tuple[int, str, str, 
         env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
         env["AR_REGION"] = "us-central1"
         env["PROJECT_ID"] = "hop-mesh"
-        env["DEPLOY_SHA"] = DEPLOY_SHA
+        env["DEPLOY_SHA"] = deploy_sha
         env["GITHUB_OUTPUT"] = str(output)
+        env["RUNNER_TEMP"] = str(directory)
+        env["DOCKER_CALLS"] = str(logs / "docker-calls")
+        (directory / "runtime-outputs.json").write_text(json.dumps(record or {}))
         env.pop("DOCKER_PUSH_FAIL", None)
         if push_fail:
             env["DOCKER_PUSH_FAIL"] = "1"
         result = subprocess.run(
             ["bash", "-c", isolated],
             env=env,
-            cwd=directory,
+            cwd=cwd,
             capture_output=True,
             text=True,
         )
@@ -996,6 +1006,38 @@ if code == 0 or "relay=" in output or "example=" in output:
     )
 passed += 1
 print("ok   [public image step fails closed when docker push fails]")
+
+# A fresh repository makes the real step compare a site-only commit to the applied record.
+with tempfile.TemporaryDirectory(prefix="runtime-image-git-") as name:
+    fixture = pathlib.Path(name)
+    (fixture / "tools").mkdir()
+    for filename in ("runtime-rollout.py", "runtime-images.json"):
+        (fixture / "tools" / filename).write_bytes((root / "tools" / filename).read_bytes())
+    def fixture_git(*args):
+        return subprocess.check_output(["git", *args], cwd=fixture, text=True, stderr=subprocess.PIPE).strip()
+    fixture_git("init", "-q")
+    fixture_git("config", "user.email", "test@example.invalid")
+    fixture_git("config", "user.name", "Runtime Test")
+    fixture_git("add", ".")
+    fixture_git("commit", "-qm", "image inputs")
+    recorded = fixture_git("rev-parse", "HEAD")
+    (fixture / "site.txt").write_text("site only\n")
+    fixture_git("add", "site.txt")
+    fixture_git("commit", "-qm", "site change")
+    tip = fixture_git("rev-parse", "HEAD")
+    record = {"drift_inputs": {"value": {"deployment_source_sha": recorded,
+              "relay_image": image_ref("hop-relayd"), "example_image": image_ref("hop-example")}}}
+    def assert_kept(script):
+        code, output, _, stderr, logs = execute_image_step(script, push_fail=False, cwd=fixture, deploy_sha=tip, record=record)
+        calls = logs.get("docker-calls", "")
+        return code == 0 and f"relay={image_ref('hop-relayd')}\n" in output and "hop-relayd" not in calls
+    if not assert_kept(public_run):
+        raise AssertionError("site-only deploy did not keep the recorded relay without docker")
+    broken = re.sub(r'(?m)^  local kept\n  kept=.*\n  if \[ -n "\$kept" \].*\n', "", public_run)
+    if broken == public_run or assert_kept(broken):
+        raise AssertionError("site-only regression check did not reject removed keep lines")
+    passed += 1
+    print(f"ok   [site-only deploy keeps relay; removed keep lines fail] relay={image_ref('hop-relayd')} docker(hop-relayd)=0")
 
 print(f"runtime deploy guard tests passed: {passed}")
 PY

@@ -26,6 +26,8 @@ APPLY = "Apply the saved runtime plan"
 READBACK = "Prove every live runtime came from these commits"
 CANONICAL = "Verify exact canonical source"
 PROBE = "Probe public runtime entry points"
+RECORD = "Read the last applied images"
+KEPT = "Check that unchanged services kept their revision"
 # The two steps that read live Cloud Run services take their locations from the saved plan. Cloud
 # Run v2 does not support one list across every location: the "-" wildcard answers in part and
 # names what it skipped under "unreachable", which is how the first deploy on this rail stopped.
@@ -42,6 +44,8 @@ RUN_PINS = {
     ORDER: "2a4b24cc9cce83ce1158cd4e86f4f7c0c023c455eb398ac393134dab78607187",
     READBACK: "4db4fe1b1bacfb1640304f828527eabc8b10948b6d06e1395f97f1c09614d70f",
     PROBE: "6ad17d483d4bdec533050ba9db3e84810f73d79432e10c30fdcafac21c5cc820",
+    RECORD: "f4faa8bb8bc12a544e190817f23dbd392e3c76c388e9a5e639c5422cd30c2857",
+    KEPT: "153be22a2af441cc82a8235653717ba65e2a34f42bcaf5632358775d9c8cd171",
 }
 
 
@@ -302,7 +306,33 @@ def check(root: Path) -> list[str]:
         errors.append("public probe tolerates failure")
     if names.index(PROBE) < names.index(READBACK):
         errors.append("public probe must follow the runtime readback")
-    for step in (canonical, live, ordering, named(deploy_steps, READBACK), probe):
+    try:
+        record = named(deploy_steps, RECORD)
+        kept = named(deploy_steps, KEPT)
+        if names.index(RECORD) >= names.index(PUBLIC_BUILD):
+            errors.append("runtime image record must be read before the public build")
+        setup = [index for index, step in enumerate(deploy_steps)
+                 if step.get("uses", "").startswith("opentofu/setup-opentofu@")]
+        if (len(setup) != 1 or not names.index("Authenticate Docker to Artifact Registry") < setup[0] < names.index(RECORD)
+                or record.get("if") is not None or record.get("working-directory") is not None):
+            errors.append("runtime record must follow Docker authentication and OpenTofu setup unconditionally")
+        if names.index(KEPT) <= names.index(PROBE):
+            errors.append("runtime revision check must follow the public probe")
+        if kept.get("if") != "steps.apply.outputs.applied == 'true'" or kept.get("working-directory") != "public/infra":
+            errors.append("runtime revision check must run after apply in public/infra")
+        image_call = 'python3 tools/runtime-rollout.py image "$image" --outputs "$RUNNER_TEMP/runtime-outputs.json" --at "$DEPLOY_SHA"'
+        keep_lines = ('local kept\n'
+                      f'  kept="$({image_call})"\n'
+                      "  if [ -n \"$kept\" ]; then printf '%s' \"$kept\"; return; fi")
+        if (public.count("runtime-rollout.py image") != 1 or public.count(image_call) != 1
+                or public.index(image_call) > public.index("docker build") or keep_lines not in public):
+            errors.append("public build must keep the recorded image before docker build")
+        if "runtime-rollout.py image" in private:
+            errors.append("private images may not use the public keep decision")
+    except ValueError as error:
+        errors.append(str(error))
+        return errors
+    for step in (canonical, live, ordering, named(deploy_steps, READBACK), probe, record, kept):
         text = step.get("run", "")
         if hashlib.sha256(text.encode()).hexdigest() != RUN_PINS[step["name"]]:
             errors.append(f"runtime step script changed: {step['name']}")
