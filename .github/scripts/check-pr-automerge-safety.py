@@ -63,6 +63,10 @@ SENSITIVE_PREFIXES = (
 )
 
 
+# `gh pr view --json files,commits` returns at most this many of each, in one page (#500).
+GH_PAGE_SIZE = 100
+
+
 def _is_cf(c: str) -> bool:
     """Unicode category 'Cf' (format characters, including bidi controls and zero-width spaces)."""
     return unicodedata.category(c) == "Cf" or c in ("\xad", "\ufeff")
@@ -243,7 +247,7 @@ def _fetch_pr_data(pr_number: str, gh_token: str | None) -> tuple[dict, str | No
         "view",
         pr_number,
         "--json",
-        "title,body,updatedAt,files,reviews,commits",
+        "title,body,updatedAt,changedFiles,files,reviews,commits",
     ]
     try:
         proc = subprocess.run(
@@ -286,6 +290,16 @@ def _fetch_pr_data(pr_number: str, gh_token: str | None) -> tuple[dict, str | No
     raw_files = data.get("files")
     if raw_files is None:
         return pr, f"gh pr view {pr_number} response missing 'files' field"
+    # The list is one page. A sensitive path beyond it would never be seen, so a list that is
+    # shorter than the pull request's own count of changed files is a failed read (#500).
+    changed_files = data.get("changedFiles")
+    if not isinstance(changed_files, int) or isinstance(changed_files, bool):
+        return pr, f"gh pr view {pr_number} response missing 'changedFiles' field"
+    if len(raw_files) != changed_files:
+        return pr, (
+            f"gh pr view {pr_number} returned {len(raw_files)} of {changed_files} changed files; "
+            "the list is incomplete"
+        )
     for f in raw_files:
         if isinstance(f, dict) and "path" in f:
             pr["files"].append(f["path"])
@@ -297,7 +311,16 @@ def _fetch_pr_data(pr_number: str, gh_token: str | None) -> tuple[dict, str | No
         if isinstance(r, dict):
             pr["reviews"].append(r)
 
-    for c in data.get("commits", []):
+    raw_commits = data.get("commits")
+    if raw_commits is None:
+        return pr, f"gh pr view {pr_number} response missing 'commits' field"
+    # No count comes with the commits, so a full page cannot be told from a cut one.
+    if len(raw_commits) >= GH_PAGE_SIZE:
+        return pr, (
+            f"gh pr view {pr_number} returned {len(raw_commits)} commits, a full page; "
+            "the list may be incomplete"
+        )
+    for c in raw_commits:
         if isinstance(c, dict):
             headline = c.get("messageHeadline", "")
             message_body = c.get("messageBody", "")

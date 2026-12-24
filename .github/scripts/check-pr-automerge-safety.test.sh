@@ -32,19 +32,19 @@ if [ -n "${MOCK_GH_JSON:-}" ]; then
   exit 0
 fi
 if [ -n "${MOCK_GH_EMPTY_FILES:-}" ]; then
-  echo "{$live,"'"files":[],"reviews":[],"commits":[]}'
+  echo "{$live,"'"changedFiles":0,"files":[],"reviews":[],"commits":[]}'
   exit 0
 fi
 if [ -n "${MOCK_GH_SENSITIVE_NO_REVIEW:-}" ]; then
-  echo "{$live,"'"files":[{"path":".github/workflows/release.yml"}],"reviews":[],"commits":[]}'
+  echo "{$live,"'"changedFiles":1,"files":[{"path":".github/workflows/release.yml"}],"reviews":[],"commits":[]}'
   exit 0
 fi
 if [ -n "${MOCK_GH_SENSITIVE_APPROVED:-}" ]; then
-  echo "{$live,"'"files":[{"path":".github/workflows/release.yml"}],"reviews":[{"state":"APPROVED"}],"commits":[]}'
+  echo "{$live,"'"changedFiles":1,"files":[{"path":".github/workflows/release.yml"}],"reviews":[{"state":"APPROVED"}],"commits":[]}'
   exit 0
 fi
 if [ -n "${MOCK_GH_CLEAN:-}" ]; then
-  echo "{$live,"'"files":[{"path":"core/hop/src/lib.rs"}],"reviews":[],"commits":[]}'
+  echo "{$live,"'"changedFiles":1,"files":[{"path":"core/hop/src/lib.rs"}],"reviews":[],"commits":[]}'
   exit 0
 fi
 exec /opt/homebrew/bin/gh "$@" 2>/dev/null || exec gh "$@"
@@ -439,7 +439,7 @@ test_case_env "fetch_pr_data_clean_allowed" \
 
 # 40a. The decision is made on the pull request as it is NOW, not on the event's copy of its title
 # and body. Runs are not ordered: one started by an earlier event can execute after a later one.
-clean_rest='"files":[{"path":"core/hop/src/lib.rs"}],"reviews":[],"commits":[]'
+clean_rest='"changedFiles":1,"files":[{"path":"core/hop/src/lib.rs"}],"reviews":[],"commits":[]'
 
 # A marker added after the event refuses, although the event's own title and body were clean.
 test_case_env "live_title_marker_refuses" \
@@ -599,6 +599,63 @@ fi
 if ! grep -qF 'group: pr-automerge-${{ github.event.pull_request.number }}' "$workflow" \
   || ! grep -qF 'cancel-in-progress: false' "$workflow"; then
   echo "FAIL: pr-automerge.yml does not serialize its runs per pull request" >&2
+  exit 1
+fi
+
+# 40b. gh returns one page of files and one page of commits (100 each). A list that is cut is a
+# failed read: a sensitive path or a commit message beyond the page would never be seen (#500).
+live_head='"title":"fix(core): storage","body":"Clean body","updatedAt":"2026-09-05T10:05:00Z"'
+one_file='"files":[{"path":"core/hop/src/lib.rs"}],"reviews":[]'
+commits_json() {
+  python3 -c 'import json, sys; print(json.dumps([{"messageHeadline": "fix(core): step %d" % i, "messageBody": ""} for i in range(int(sys.argv[1]))]))' "$1"
+}
+
+test_case_env "fewer_files_than_changed_refuses" \
+  "fix(core): storage" \
+  "Clean body" \
+  "false" \
+  PR_NUMBER="999" \
+  MOCK_GH_JSON="{$live_head,\"changedFiles\":162,$one_file,\"commits\":[]}"
+
+test_case_env "missing_changed_files_count_refuses" \
+  "fix(core): storage" \
+  "Clean body" \
+  "false" \
+  PR_NUMBER="999" \
+  MOCK_GH_JSON="{$live_head,$one_file,\"commits\":[]}"
+
+test_case_env "full_page_of_commits_refuses" \
+  "fix(core): storage" \
+  "Clean body" \
+  "false" \
+  PR_NUMBER="999" \
+  MOCK_GH_JSON="{$live_head,\"changedFiles\":1,$one_file,\"commits\":$(commits_json 100)}"
+
+test_case_env "one_commit_short_of_a_page_allowed" \
+  "fix(core): storage" \
+  "Clean body" \
+  "true" \
+  PR_NUMBER="999" \
+  MOCK_GH_JSON="{$live_head,\"changedFiles\":1,$one_file,\"commits\":$(commits_json 99)}"
+
+test_case_env "missing_commits_refuses" \
+  "fix(core): storage" \
+  "Clean body" \
+  "false" \
+  PR_NUMBER="999" \
+  MOCK_GH_JSON="{$live_head,\"changedFiles\":1,$one_file}"
+
+cut_notice="$(env TITLE="fix(core): storage" BODY="Clean body" PR_NUMBER="999" \
+  MOCK_GH_JSON="{$live_head,\"changedFiles\":162,$one_file,\"commits\":[]}" \
+  python3 "$script" 2>&1 || true)"
+if [[ "$cut_notice" != *"returned 1 of 162 changed files; the list is incomplete"* ]]; then
+  echo "FAIL: expected the notice to say the file list is incomplete, got: $cut_notice" >&2
+  exit 1
+fi
+
+# Every push to the branch is inspected, not only the head that existed at the last edit (#499).
+if ! grep -qE '^    types: \[[^]]*[ ,[]synchronize[],][^]]*' "$workflow"; then
+  echo "FAIL: pr-automerge.yml does not run on synchronize, so a pushed commit is never inspected" >&2
   exit 1
 fi
 
