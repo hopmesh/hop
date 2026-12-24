@@ -6,8 +6,9 @@
     "gated on an `if` that evaluates false is SKIPPED, and a run whose only meaningful job skipped still",
     "shows a green tick, so a dashboard, a required-check list, and a human scanning Actions all read it",
     "as healthy. In the old monorepo, runtime-deploy was dead for nine days that way and sync-components",
-    "for four. runtime-deploy itself is not listed here: it moved to hopmesh/platform with the infra",
-    "tree, and platform's own copy of this manifest covers it.",
+    "for four. runtime-deploy is listed again. For a while this file said it had moved to",
+    "hopmesh/platform and that platform's copy of this manifest covered it. Deploy authority is in this",
+    "repository (infra/ and runtime-deploy.yml) and platform runs no workflows, so nothing covered it.",
     "",
     "`job` is matched against the job NAME as it appears in the run, not the key in the workflow yaml.",
     "Matrix jobs are never listed: their run names carry the matrix values, so an exact match would",
@@ -27,6 +28,12 @@
     "without imposing a time limit on a workflow that has no fixed cadence."
   ],
   "workflows": [
+    {
+      "file": "runtime-deploy.yml",
+      "job": "Deploy runtime from canonical hop main",
+      "max_age_days": 3,
+      "why": "Deploys production after CI passes on every merge to main. Its deploy job is skipped by condition on every pull request run and whenever CI on main did not succeed, so a run list full of green ticks says nothing about it. It was dead for nine days in 2026-08, and on 2026-12-23 every deploy failed from 08:13 to 20:06 UTC while nothing but the failed runs themselves said so."
+    },
     {
       "file": "sync-components.yml",
       "job": "Auto-export changed components",

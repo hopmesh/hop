@@ -21,9 +21,9 @@ trap 'rm -rf "$tmp"' EXIT
 fails=0
 NOW="2026-08-16T12:00:00+00:00"
 
-# The manifest names two workflows (sync-components and native-artifacts; runtime-deploy moved to
-# hopmesh/platform). Fixtures must answer for all of them, so the builder emits a complete set and the
-# case under test overrides just one.
+# The manifest names three workflows (runtime-deploy, sync-components and native-artifacts). Fixtures
+# must answer for all of them, so the builder emits a complete set and the case under test overrides
+# just one.
 
 build_fixture() {
   # $1 = path, $2 = python dict body overriding specific URL fragments
@@ -36,7 +36,8 @@ base = {}
 # to a workflow the manifest does not list proves nothing, and a listed workflow with no fixture
 # errors out (fails closed) for the wrong reason.
 for wf, job, rid in (("native-artifacts.yml", "Sign and attest native release bundle", 1),
-                     ("sync-components.yml", "Auto-export changed components", 3)):
+                     ("sync-components.yml", "Auto-export changed components", 3),
+                     ("runtime-deploy.yml", "Deploy runtime from canonical hop main", 5)):
     base[f"workflows/{wf}/runs"] = {"workflow_runs": [{"id": rid, "updated_at": "2026-08-15T12:00:00Z"}]}
     base[f"runs/{rid}/jobs"] = {"jobs": [{"name": job, "conclusion": "success",
                                           "completed_at": "2026-08-15T12:00:00Z"}]}
@@ -134,16 +135,63 @@ build_fixture "$tmp/failure-after-success.json" '{
 }'
 expect "failure after success is REJECTED" 1 "$tmp/failure-after-success.json"
 
+# --- 9. the runtime deploy ---------------------------------------------------------------------------
+# Every pull request run of runtime-deploy.yml validates and skips the deploy job, and so does a run
+# for a commit whose CI did not succeed. Those runs are green. With nothing real behind them that is
+# the nine dead days of 2026-08.
+deploy_skipped='{"name": "Runtime deployment authority validation", "conclusion": "success", "completed_at": "2026-08-15T12:00:00Z"},
+                {"name": "Deploy runtime from canonical hop main", "conclusion": "skipped", "completed_at": "2026-08-15T12:00:00Z"}'
+build_fixture "$tmp/deploy-only-validated.json" '{
+  "workflows/runtime-deploy.yml/runs": {"workflow_runs": [{"id": 30, "updated_at": "2026-08-15T12:00:00Z"},
+                                                           {"id": 31, "updated_at": "2026-08-15T11:00:00Z"}]},
+  "runs/30/jobs": {"jobs": ['"$deploy_skipped"']},
+  "runs/31/jobs": {"jobs": ['"$deploy_skipped"']}
+}'
+expect "deploy job only ever skipped is REJECTED" 1 "$tmp/deploy-only-validated.json"
+
+build_fixture "$tmp/deploy-stale.json" '{
+  "runs/5/jobs": {"jobs": [{"name": "Deploy runtime from canonical hop main", "conclusion": "success",
+                             "completed_at": "2026-08-07T12:00:00Z"}]}
+}'
+expect "deploy nine days old is REJECTED" 1 "$tmp/deploy-stale.json"
+
+# 2026-12-23: every deploy failed for twelve hours. The newest real run is what counts.
+build_fixture "$tmp/deploy-failed.json" '{
+  "workflows/runtime-deploy.yml/runs": {"workflow_runs": [{"id": 32, "updated_at": "2026-08-16T08:13:00Z"},
+                                                           {"id": 5,  "updated_at": "2026-08-15T12:00:00Z"}]},
+  "runs/32/jobs": {"jobs": [{"name": "Deploy runtime from canonical hop main", "conclusion": "failure",
+                              "completed_at": "2026-08-16T08:13:00Z"}]}
+}'
+expect "latest deploy failure is REJECTED" 1 "$tmp/deploy-failed.json"
+
+build_fixture "$tmp/deploy-behind-validation.json" '{
+  "workflows/runtime-deploy.yml/runs": {"workflow_runs": [{"id": 30, "updated_at": "2026-08-15T12:00:00Z"},
+                                                           {"id": 31, "updated_at": "2026-08-15T11:00:00Z"},
+                                                           {"id": 5,  "updated_at": "2026-08-15T10:00:00Z"}]},
+  "runs/30/jobs": {"jobs": ['"$deploy_skipped"']},
+  "runs/31/jobs": {"jobs": ['"$deploy_skipped"']}
+}'
+expect "a deploy behind pull request runs is ACCEPTED" 0 "$tmp/deploy-behind-validation.json"
+
 # --- 8. the manifest itself must be non-empty and complete ------------------------------------------
 python3 - <<'PY'
-import json, pathlib, sys
+import json, pathlib, re, sys
 p = pathlib.Path("tools/workflow-freshness.json")
 d = json.loads(p.read_text())
 assert d.get("workflows"), "manifest declares no workflows"
+# The production deploy is the first thing this file exists for. It was once left out on the belief
+# that another repository covered it.
+assert "runtime-deploy.yml" in [e.get("file") for e in d["workflows"]], "runtime-deploy.yml is not listed"
 for e in d["workflows"]:
     for k in ("file", "job", "max_age_days", "why"):
         assert k in e, f"{e} missing {k}"
     assert pathlib.Path(".github/workflows", e["file"]).is_file(), f"{e['file']} does not exist"
+    # The guard finds the job by its name in a run. A job renamed in the workflow would read as a
+    # job that never ran, a day later and for the wrong reason.
+    text = pathlib.Path(".github/workflows", e["file"]).read_text(encoding="utf-8")
+    assert re.search(r"(?m)^    name: " + re.escape(e["job"]) + r"\s*$", text), (
+        f"{e['file']}: no job is named {e['job']!r}"
+    )
     assert len(e["why"]) > 40, f"{e['file']}: 'why' must say why, not just restate the name"
     # The first version of this manifest carried windows wider than the outages they were written for
     # (14d for a 9d outage, 120d for a 25d drift), which would have stayed green throughout. Every job
