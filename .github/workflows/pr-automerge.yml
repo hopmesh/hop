@@ -53,6 +53,15 @@ jobs:
       ${{ !github.event.pull_request.draft && (contains(fromJSON('["OWNER","MEMBER"]'), github.event.pull_request.author_association) || contains(fromJSON('["jwaldrip","dependabot[bot]"]'), github.event.pull_request.user.login) || (github.event.pull_request.user.login == 'hop-component-sync[bot]' && startsWith(github.event.pull_request.head.ref, 'chore/changelog-') && github.event.pull_request.title == 'docs(changelog): regenerate from conventional commits')) }}
     runs-on: ubuntu-latest
     environment: component-sync
+    # One run at a time for a pull request. The safety script decides on the pull request as it is
+    # when it reads it, and the steps after it act on that decision a moment later. Two runs that
+    # overlapped could act in the opposite order of their reads: a run that read the pull request
+    # before a marker was added could arm it after a later run had refused it. Serialized, the run
+    # that acts last has also read last. A newer waiting run replaces an older waiting one, and that
+    # loses nothing, because every run reads the pull request as it is.
+    concurrency:
+      group: pr-automerge-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

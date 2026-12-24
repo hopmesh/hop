@@ -560,6 +560,14 @@ if ! grep -qF 'EVENT_UPDATED_AT: ${{ github.event.pull_request.updated_at }}' "$
   exit 1
 fi
 
+# Runs for one pull request are serialized and never cancelled mid-decision, so the run that acts
+# last is also the one that read the pull request last.
+if ! grep -qF 'group: pr-automerge-${{ github.event.pull_request.number }}' "$workflow" \
+  || ! grep -qF 'cancel-in-progress: false' "$workflow"; then
+  echo "FAIL: pr-automerge.yml does not serialize its runs per pull request" >&2
+  exit 1
+fi
+
 # 40. Verify notice output on fail-closed CLI error
 notice_out="$(env TITLE="clean" BODY="clean" PR_NUMBER="999" MOCK_GH_FAIL="1" python3 "$script" 2>&1 || true)"
 if [[ "$notice_out" != *"::notice title=Auto-merge refused::"* ]]; then
