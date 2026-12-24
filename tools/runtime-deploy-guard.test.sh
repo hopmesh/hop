@@ -52,7 +52,13 @@ def expect(label, old=None, new=None, first=False, last=False):
 expect("clean runtime workflow")
 expect("record read is pinned", 'tofu -chdir="$RUNNER_TEMP/runtime-record" output -json > "$RUNNER_TEMP/runtime-outputs.json"', 'true')
 expect("revision check is pinned", 'tofu show -json > "$RUNNER_TEMP/runtime-state.json"', 'true')
-expect("public keep decision required", 'python3 tools/runtime-rollout.py image "$image" --outputs "$RUNNER_TEMP/runtime-outputs.json" --at "$DEPLOY_SHA"', 'printf ""')
+expect("public keep decision required", 'python3 tools/runtime-rollout.py image "$image" --outputs "$RUNNER_TEMP/runtime-outputs.json" --at "$DEPLOY_SHA" --registry "$registry"', 'printf ""')
+expect("public image build must be unconditional", "name: Build and push public relay and example images first", "name: Build and push public relay and example images first\n        if: false")
+expect("OpenTofu setup must be unconditional", 'uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2', 'if: false\n        uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2', last=True)
+keep_block = ('            local kept\n'
+              '            kept="$(python3 tools/runtime-rollout.py image "$image" --outputs "$RUNNER_TEMP/runtime-outputs.json" --at "$DEPLOY_SHA" --registry "$registry")"\n'
+              "            if [ -n \"$kept\" ]; then printf '%s' \"$kept\"; return; fi\n")
+expect("dead branch around keep is rejected", keep_block, "            if false; then\n" + keep_block + "            fi\n")
 expect("public keep result required", "if [ -n \"$kept\" ]; then printf '%s' \"$kept\"; return; fi", "true")
 expect("image record must be unconditional", "name: Read the last applied images", "name: Read the last applied images\n        if: false")
 expect("private keep decision forbidden", 'local tagged="${registry}/${image}:${DEPLOY_SHA}"', 'local tagged="${registry}/${image}:${DEPLOY_SHA}"\n            python3 tools/runtime-rollout.py image', last=True)

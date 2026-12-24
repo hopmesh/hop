@@ -114,6 +114,7 @@ jobs:
               - 'tools/release/**'
             rust:
               - 'services/**'
+              - 'examples/**'
               - 'fuzz/**'
               - 'fuzz/Cargo.toml'
               - '**/*.rs'

@@ -19,7 +19,9 @@ boundaries and are pinned by `tools/infra-authority-guard.py`.
 ## Source boundary
 
 The public repository keeps unchanged relay and example image digests, or builds them before checking
-out private source. It then
+out private source. A kept digest must still exist in the registry. The registry has no cleanup policy;
+do not add one that removes a recorded digest. If a recorded digest is gone, bump `rebuild` in
+`tools/runtime-images.json` so the next deploy builds the image. The workflow then
 checks out `hopmesh/platform` at the full commit in `private-source.lock`, verifies the repository,
 commit, cleanliness, regular-file contract, and 57-file source manifest, and stages accountd,
 billingd, and console into the exact public commit. No branch or short SHA is accepted.

@@ -45,6 +45,7 @@ RUN_PINS = {
     READBACK: "4db4fe1b1bacfb1640304f828527eabc8b10948b6d06e1395f97f1c09614d70f",
     PROBE: "6ad17d483d4bdec533050ba9db3e84810f73d79432e10c30fdcafac21c5cc820",
     RECORD: "f4faa8bb8bc12a544e190817f23dbd392e3c76c388e9a5e639c5422cd30c2857",
+    PUBLIC_BUILD: "dbaebbe9152af52bb2bf32abf6e3b7c855ad6e421d5da2f8181d904ee26f45d6",
     KEPT: "153be22a2af441cc82a8235653717ba65e2a34f42bcaf5632358775d9c8cd171",
 }
 
@@ -178,7 +179,10 @@ def check(root: Path) -> list[str]:
     if 'test "$UPSTREAM_WORKFLOW_PATH" = .github/workflows/ci.yml' not in trusted or deploy.get("env", {}).get("UPSTREAM_WORKFLOW_PATH") != "${{ github.event.workflow_run.path }}":
         errors.append("runtime job does not recheck the canonical upstream workflow path")
 
-    public = named(deploy_steps, PUBLIC_BUILD).get("run", "")
+    public_step = named(deploy_steps, PUBLIC_BUILD)
+    public = public_step.get("run", "")
+    if "if" in public_step:
+        errors.append("public image build must run unconditionally")
     token_step = named(deploy_steps, TOKEN_GATE)
     private = named(deploy_steps, PRIVATE_BUILD).get("run", "")
     public_commands = (
@@ -314,13 +318,14 @@ def check(root: Path) -> list[str]:
         setup = [index for index, step in enumerate(deploy_steps)
                  if step.get("uses", "").startswith("opentofu/setup-opentofu@")]
         if (len(setup) != 1 or not names.index("Authenticate Docker to Artifact Registry") < setup[0] < names.index(RECORD)
-                or record.get("if") is not None or record.get("working-directory") is not None):
+                or "if" in deploy_steps[setup[0]] or record.get("if") is not None
+                or record.get("working-directory") is not None):
             errors.append("runtime record must follow Docker authentication and OpenTofu setup unconditionally")
         if names.index(KEPT) <= names.index(PROBE):
             errors.append("runtime revision check must follow the public probe")
         if kept.get("if") != "steps.apply.outputs.applied == 'true'" or kept.get("working-directory") != "public/infra":
             errors.append("runtime revision check must run after apply in public/infra")
-        image_call = 'python3 tools/runtime-rollout.py image "$image" --outputs "$RUNNER_TEMP/runtime-outputs.json" --at "$DEPLOY_SHA"'
+        image_call = 'python3 tools/runtime-rollout.py image "$image" --outputs "$RUNNER_TEMP/runtime-outputs.json" --at "$DEPLOY_SHA" --registry "$registry"'
         keep_lines = ('local kept\n'
                       f'  kept="$({image_call})"\n'
                       "  if [ -n \"$kept\" ]; then printf '%s' \"$kept\"; return; fi")
@@ -332,7 +337,7 @@ def check(root: Path) -> list[str]:
     except ValueError as error:
         errors.append(str(error))
         return errors
-    for step in (canonical, live, ordering, named(deploy_steps, READBACK), probe, record, kept):
+    for step in (canonical, live, ordering, named(deploy_steps, READBACK), probe, record, kept, public_step):
         text = step.get("run", "")
         if hashlib.sha256(text.encode()).hexdigest() != RUN_PINS[step["name"]]:
             errors.append(f"runtime step script changed: {step['name']}")

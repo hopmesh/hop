@@ -222,7 +222,7 @@ jobs:
           build_push() {
             local image="$1" dockerfile="$2" log="$3"
             local kept
-            kept="$(python3 tools/runtime-rollout.py image "$image" --outputs "$RUNNER_TEMP/runtime-outputs.json" --at "$DEPLOY_SHA")"
+            kept="$(python3 tools/runtime-rollout.py image "$image" --outputs "$RUNNER_TEMP/runtime-outputs.json" --at "$DEPLOY_SHA" --registry "$registry")"
             if [ -n "$kept" ]; then printf '%s' "$kept"; return; fi
             local tagged="${registry}/${image}:${DEPLOY_SHA}"
             # Stdout is the image ref only. Progress stays visible on stderr and in the push log.

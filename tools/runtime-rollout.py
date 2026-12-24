@@ -21,8 +21,8 @@ def load(path):
 
 
 def inputs(image):
-    return ["Cargo.toml", "Cargo.lock", MANIFEST, image["dockerfile"], *image["files"],
-            *(path for crate in image["crates"] for path in (f"{crate}/Cargo.toml", f"{crate}/src"))]
+    return ["Cargo.toml", "Cargo.lock", MANIFEST, ".dockerignore",
+            image["dockerfile"], f'{image["dockerfile"]}.dockerignore', *image["files"], *image["crates"]]
 
 
 def git(*args, check=True):
@@ -49,7 +49,10 @@ def image_command(args, images):
     ref = value.get(image["recorded_as"])
     if not isinstance(commit, str) or not SHA.fullmatch(commit):
         raise ValueError("invalid recorded commit")
-    if not isinstance(ref, str) or not re.fullmatch(r"[a-z0-9][a-z0-9.-]*/[a-z0-9._/-]+/" + re.escape(args.name) + r"@sha256:[0-9a-f]{64}", ref):
+    if (not args.registry or args.registry.endswith("/") or "//" in args.registry
+            or any(char.isspace() for char in args.registry)):
+        raise ValueError("invalid registry prefix")
+    if not isinstance(ref, str) or not re.fullmatch(re.escape(f"{args.registry}/{args.name}@sha256:") + r"[0-9a-f]{64}", ref):
         raise ValueError("invalid recorded image ref")
     exists = subprocess.run(["git", "cat-file", "--batch-check=%(objectname) %(objecttype)"],
                             input=f"{commit}\n", cwd=ROOT, text=True, capture_output=True, check=True)
@@ -73,13 +76,31 @@ def check_docker(image):
     if builds != [["RUN", "cargo", "build", "--release", *image["cargo"]]]:
         raise ValueError(f"{image['dockerfile']}: cargo command differs from manifest")
     final = False
+    builder = False
+    builder_count = 0
     copies = []
     for line in lines:
         if line.upper().startswith("FROM "):
+            builder = bool(re.fullmatch(r"FROM \S+ AS build", line))
+            if builder:
+                builder_count += 1
             final = " AS " not in line.upper()
-        elif final and line.upper().startswith("COPY "):
-            parts = shlex.split(line)
-            copies.append(parts[1:])
+            continue
+        if builder:
+            top_copy = re.fullmatch(r"COPY ([A-Za-z0-9_.-]+) \./\1", line)
+            allowed = (line in ("WORKDIR /src", "COPY Cargo.toml Cargo.lock ./")
+                       or bool(top_copy and top_copy.group(1) not in (".", ".."))
+                       or shlex.split(line) == ["RUN", "cargo", "build", "--release", *image["cargo"]])
+            if not allowed:
+                raise ValueError(f"{image['dockerfile']}: unsupported builder line: {line!r}")
+        elif final:
+            if line.upper().startswith("ADD ") or "--mount" in line:
+                raise ValueError(f"{image['dockerfile']}: unsupported final-stage line: {line!r}")
+            if line.upper().startswith("COPY "):
+                parts = shlex.split(line)
+                copies.append(parts[1:])
+    if builder_count != 1:
+        raise ValueError(f"{image['dockerfile']}: expected one build stage")
     expected = [["--from=build", f"/src/target/release/{binary}", f"/usr/local/bin/{binary}"] for binary in image["binaries"]]
     # Non-binary sources must be explicitly covered by files, not just present in the build stage.
     for source in image["files"]:
@@ -117,8 +138,8 @@ def check_command(images):
                 try:
                     rel = path.relative_to(ROOT).as_posix()
                 except ValueError:
-                    continue
-                matching = [crate for crate in image["crates"] if rel.startswith(f"{crate}/src/")]
+                    raise ValueError(f"{name}: compiled file outside inputs: {path}") from None
+                matching = [crate for crate in image["crates"] if rel.startswith(f"{crate}/")]
                 if not matching:
                     raise ValueError(f"{name}: compiled file outside inputs: {rel}")
                 compiled.update(matching)
@@ -162,7 +183,7 @@ def kept_command(args):
         if before is None:
             print(f"{address}: created {new}")
             continue
-        unchanged = before["template"] == after["template"]
+        unchanged = before["template"] == current[address]["template"]
         old = before["latest_created_revision"]
         if not isinstance(old, str) or not old:
             raise ValueError(f"{address}: missing revision")
@@ -178,6 +199,7 @@ def main():
     image.add_argument("name")
     image.add_argument("--outputs", required=True)
     image.add_argument("--at", required=True)
+    image.add_argument("--registry", required=True)
     commands.add_parser("check")
     kept = commands.add_parser("kept")
     kept.add_argument("--plan", required=True)
