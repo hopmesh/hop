@@ -643,7 +643,7 @@ dependencies = [
 
 [[package]]
 name = "hop-mesh-store-firestore"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "base64 0.23.0",
  "blake3",
