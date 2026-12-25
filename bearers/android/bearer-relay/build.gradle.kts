@@ -37,7 +37,7 @@ dependencies {
     // OLD `okhttp3.mockwebserver` package (MockResponse/MockWebServer/WebSocket upgrade helpers unchanged),
     // specifically so callers don't have to migrate immediately. RelayBearerSocketTest still imports
     // okhttp3.mockwebserver.* unmodified.
-    testImplementation("com.squareup.okhttp3:mockwebserver:5.5.0")
+    testImplementation("com.squareup.okhttp3:mockwebserver:5.5.1")
 }
 
 // quality-cov / cov/android-bearers: line-coverage report + 80% floor over the relay bearer's OWN Kotlin.
