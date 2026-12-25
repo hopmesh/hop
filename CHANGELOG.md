@@ -21,11 +21,18 @@ git-cliff. Do not edit by hand.
 - take a refused pull request out of the merge queue (7df209f)
 
 ### CI
+- count only deploys that CI started (d52bcec)
+- list the runtime deploy again, and say where infra lives (ba77d19)
+- wait for the publish in the deploy and bind the dispatcher (942c38d)
+- publish price ids from main when the pin moves (8b31da7)
 - test every wrapper against the release library (8cabd33)
 
 ### Chore
 - move the wire baseline and the interop pin to v0.0.6 (e86282b)
 - pin CHop to the published v0.0.6 archive (f6a5e94)
+
+### Documentation
+- regenerate from conventional commits (b5d1bf0)
 ## 0.0.6 (2026-12-24)
 
 ### Bug Fixes
