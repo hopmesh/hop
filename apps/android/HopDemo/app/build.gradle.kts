@@ -104,7 +104,7 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.11.0")
     // Matches :hop-driver (core-ktx must agree across the app's dependency graph); 1.19.0 unblocked by
     // the AGP 9.3 / compileSdk 37 toolchain alignment across both builds.
-    implementation("androidx.core:core-ktx:1.19.0")
+    implementation("androidx.core:core-ktx:1.20.0")
 
     // QR identity exchange: zxing core encodes our address to a QR; zxing-android-embedded is a
     // drop-in camera scanner to add a contact from someone else's QR.
