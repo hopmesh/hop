@@ -6,6 +6,9 @@ git-cliff. Do not edit by hand.
 
 ### CI
 - test every wrapper against the release library (8cabd33)
+
+### Documentation
+- regenerate from conventional commits (b5d1bf0)
 ## 0.0.6 (2026-12-24)
 
 ### Chore

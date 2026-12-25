@@ -6,6 +6,9 @@ git-cliff. Do not edit by hand.
 
 ### Chore
 - pin CHop to the published v0.0.6 archive (f6a5e94)
+
+### Documentation
+- regenerate from conventional commits (b5d1bf0)
 ## 0.0.6 (2026-12-24)
 
 ### Chore
