@@ -1305,29 +1305,81 @@ and the classic 3-DH form when it is not. The DH **count** is folded into the pr
 the two can never collide: a responder that has reaped the referenced OPK derives a
 different root by construction, so there is no silent downgrade.
 
-**Recovery differs by path, and this is the §39 asymmetry, not an oversight.** On a
-traced bundle the responder answers with `SessionReset` and the sender re-opens
-SPK-only, costing a round trip and never a message. On the **private path, which is the
-default, it cannot**: the bundle's `src` is an unauthenticated claim until the AEAD
-succeeds, and when the referenced OPK is missing the AEAD never runs, so replying would
-let anyone holding a victim's address elicit a control message in their name (enforced
-by `an_unauthenticated_private_sender_claim_must_not_receive_a_reflected_SessionReset`).
+**A first message leaves in one copy and can follow in a second.** OPK secrets live in
+memory (below), so only the process that published an advert can open a handshake that
+names one of its OPKs, and on a phone every opening of the app is a new process. A sender
+that names an OPK therefore seals every message of that handshake twice under the one
+ephemeral, until the peer answers. The first copy names the OPK, rests on the 4-DH root
+and leaves at once. The second names none and rests on the 3-DH root of the same
+ephemeral, which any later process of the peer can derive. It is kept back on the
+sender's device as ciphertext, with the ratchet that sealed it.
 
-So the private path heals from the SENDER side instead. When a peer republishes prekeys
-and the OPK our unconfirmed handshake pinned is absent from the new batch, that
-handshake is provably dead and the session is dropped so the next send re-opens against
-the current advert (`heal_sessions_against_refreshed_prekeys`). Deliberately narrow:
-unconfirmed sessions only, OPK-bearing handshakes only, and only when the id is
-demonstrably gone, so a routine republish never disturbs a working conversation.
-Without it the sender resent an identical doomed `SessionInit` until lifetime expiry,
-with `gc_idle_sessions` 30 days away and refreshed by activity: silent loss on the
-default path.
+**Two signals from the peer send the second copies, and neither has to be proof that the
+first copies are lost.**
 
-**What this buys, stated precisely.** Without an OPK, compromising a device exposes the
-SPK secret and with it every session bootstrapped against that SPK generation until it
-rotates (§25 epoch, currently a week). With an OPK, the root also depends on a secret the
-owner destroys within `OPK_RETAIN_AFTER_USE_MS` of first use, so the exposure window for
-that one session shrinks from an SPK epoch to hours.
+- **A later prekey advert that no longer lists the OPK**
+  (`heal_session_against_fresh_prekey`). A restarted app publishes one. So does a running
+  app once it has wiped the secret of a used OPK: it mints a new batch then, so that its
+  advert does not go on listing a key nobody can open (`reap_opks`). Only an advert later
+  than the one the handshake was sealed to counts, so playing an older one again sends
+  nothing.
+- **A `SessionReset`.** A responder answers a handshake it cannot open with one only if
+  the bundle is traced, so that its sender is signed, and only while it holds no session
+  with that sender. On the **private path, which is the default, it says nothing**: the
+  bundle's `src` is an unauthenticated claim until the AEAD succeeds, and when the
+  referenced OPK is missing the AEAD never runs, so replying would let anyone holding a
+  victim's address elicit a control message in their name (enforced by
+  `a_private_first_message_nobody_can_open_draws_no_answer`).
+
+Once a signal has come, second copies leave as they are sealed, until the peer answers.
+The sender does not drop its session for either signal: the peer may hold it and answer
+under it.
+
+**The responder opens one of the two.** It keeps the session of the copy it opened, under
+the handshake's ephemeral, and the other copy of any message then fails its AEAD under
+that session. Such a copy is put aside with no reset and no acknowledgement: a receipt
+would make the sender withdraw the copy that can be read. A responder whose own
+simultaneous handshake won (the arbitration above) opens the other side's copies without
+keeping their session. It remembers each of those messages by sender, ephemeral and
+message number, so the other copy is not shown a second time. The peer's first answer
+opens under either ratchet, and the sender keeps the one it opened under.
+
+**What is kept back, and for how long.** A receipt for either copy of a message ends the
+other: a second copy still kept back is dropped, and a copy already sent is withdrawn
+from the sender's store. An answer under the first ratchet drops whatever is still kept
+back. A first contact whose SPK is past what the peer keeps (the epoch after its own)
+sends nothing more, and the next message starts over against the peer's current advert.
+A sender keeps at most 64 copies and 4 MiB per peer, and 256 copies and 16 MiB in all,
+and drops the oldest first: a message that lost its second copy this way is not recovered
+if its first copy cannot be opened. A session written before first contacts were recorded
+has no second copy. For those the unanswered session is still dropped when a fresher
+advert lacks its OPK, and what was sent under it stays lost.
+
+**What the second copy costs.** A second copy that has left is protected as an SPK-only
+handshake is, and no better (next paragraph), though its message was first sealed to an
+OPK. This is accepted for a message that would otherwise not arrive at all, and it has
+three consequences:
+
+- Whoever can keep first copies from arriving, a relay for one, will see the second
+  copies follow at the peer's next advert. It cannot read them. It then holds ciphertext
+  that the recipient's identity seed opens.
+- A send that asked for no receipt has only the peer's answer to end its second copy, so
+  that copy leaves at the peer's next app start or new OPK batch, whether or not the
+  first was read.
+- After the first signal, second copies go on leaving until the peer answers, also to a
+  peer that reads the first copies and never answers.
+
+**What an OPK buys, stated precisely.** The SPK of every epoch is derived from the
+identity seed, so that a restart can derive it again (`derive_prekey_epoch`). A node
+keeps in memory the SPK secrets of the current epoch and the one before it, and of
+epoch 0. That bounds what one leaked SPK secret opens. It does not bound what the seed
+opens: whoever records an SPK-only handshake and later obtains the recipient's identity
+seed can derive its root, and read what the initiator sent before it had the recipient's
+first answer. With an OPK, the root also depends on a secret that exists only in the
+memory of the process that published it and is wiped within `OPK_RETAIN_AFTER_USE_MS`
+of first use, so a first copy is out of reach of a later compromise within hours. A
+second copy that has left does not have that protection. One that never left was never
+on the wire.
 
 **What it does not buy, and must not be claimed: uniqueness.** With no dispenser, two
 senders can pick the same OPK. Mitigations, both necessary:
@@ -1346,8 +1398,9 @@ It is a forward-secrecy ratchet on the prekey, never a replay defense.
 **OPK secrets are memory-resident and never persisted.** Deriving them from the identity
 seed (the way SPKs are derived, so they survive restarts) would defeat the entire point:
 a compromise re-derives them and DH4 buys nothing. Persisting them to disk is strictly
-weaker than not having them there. The accepted cost is that a restart drops in-flight
-first contacts to a `SessionReset` and one SPK-only retry.
+weaker than not having them there. The accepted cost is that a message sealed to a
+process that has ended is read from its second copy, which is protected as an SPK-only
+handshake is.
 
 **Batch size is a flood-bandwidth knob.** The batch rides a gossiped advert, so each OPK
 costs 36 wire bytes plus a fixed 64-byte batch signature. Measured against the

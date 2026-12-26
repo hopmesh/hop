@@ -1023,8 +1023,8 @@ mod tests {
     #[test]
     fn opk_root_cannot_collide_with_spk_only_root() {
         // The responder cannot silently "fall back" to 3-DH when it has reaped the OPK:
-        // the roots must differ, so a reaped OPK is a dead session (answered with a
-        // SessionReset), never a session that appears to work with weaker material.
+        // the roots must differ, so a copy that names a reaped OPK cannot be opened at
+        // all, never opened with weaker material.
         let alice = Identity::generate();
         let (bob, spk, batch, bundle) = bob_with_opks();
         let opk = bundle.select_opk(&|_| false).unwrap();

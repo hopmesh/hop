@@ -633,7 +633,9 @@ struct PeerSession {
     /// of the bootstrapping `SessionInit` repeats the SAME handshake inputs. Resending
     /// with a different `opk_id` would derive a different root at the responder and the
     /// copies would stop being interchangeable, which is the property that lets ANY
-    /// copy bootstrap the peer.
+    /// copy bootstrap the peer. The second copies of a first contact are the one
+    /// exception, and on purpose: they name no one-time prekey and rest on the other
+    /// root, for a peer that can no longer derive this one (see [`FirstContact`]).
     init_material: Option<(XPubKeyBytes, XPubKeyBytes, Option<u32>)>,
     /// The initiator ephemeral that established this session, remembered so a *new*
     /// `SessionInit` (a peer that reinstalled / lost its ratchet) is recognized as a fresh
@@ -1315,8 +1317,8 @@ pub struct Node<S: Store = MemoryStore> {
     /// disk is a weaker OPK: the entire gain over the SPK is that this secret stops
     /// existing. Deriving them deterministically from the identity (as SPKs are) would
     /// be worse still, since a compromise re-derives them and DH4 buys nothing. The
-    /// cost is that a restart drops pending first-contacts to a `SessionReset` and one
-    /// SPK-only retry, which is exactly what that control message is for.
+    /// cost is that a first message sealed to a process that has ended can only be read
+    /// from its second copy, which rests on the signed prekey alone (see [`FirstContact`]).
     opk_secrets: HashMap<u32, zeroize::Zeroizing<[u8; 32]>>,
     /// First-use time per OPK id, driving the [`OPK_RETAIN_AFTER_USE_MS`] reap.
     opk_used_at: HashMap<u32, u64>,
@@ -5073,6 +5075,9 @@ impl<S: Store> Node<S> {
                 // because Hop's architecture maintains a single canonical PeerSession per peer.
                 // Maintaining a secondary fallback session map with eviction windows and timers would
                 // introduce mutable state, synchronization hazards, and potential desync.
+                // (The one other ratchet a node keeps is of a different kind: the second copies
+                // of its OWN unanswered first contact, see `FirstContact`. It is never a fallback
+                // for a handshake of the peer's.)
                 // Instead, under (a), any in-flight message encrypted by the loser under the losing
                 // chain is contained within that SessionInit. The winner derives the losing root via
                 // x3dh_respond, decrypts the message, and delivers it to the inbox, but DOES NOT
@@ -5290,9 +5295,10 @@ impl<S: Store> Node<S> {
         }))
     }
 
-    /// Tell `peer` our ratchet with them is broken so it drops its session and re-initiates
-    /// (DESIGN.md §25). A control message (statically sealed, no content). Throttled so a
-    /// burst of undecryptable messages can't cause a reset storm.
+    /// Tell `peer` we cannot open what it sends. It then sends the second copies of its own
+    /// unanswered first contact, if that is what we could not open, and otherwise drops its
+    /// session and re-initiates (DESIGN.md §25). A control message (statically sealed, no
+    /// content). Throttled so a burst of undecryptable messages can't cause a reset storm.
     fn request_session_reset(&mut self, peer: PubKeyBytes) {
         let due = match self.last_reset_req.get(&peer) {
             Some(&t) => self.now_ms.saturating_sub(t) >= REACK_MIN_INTERVAL_MS,
@@ -5316,9 +5322,11 @@ impl<S: Store> Node<S> {
         }
     }
 
-    /// Handle an inbound [`Payload::SessionReset`]: drop our (stale) session with `peer` and
-    /// proactively re-establish so the ratchet heals immediately, even before the next user
-    /// message. The next `SessionInit` rebuilds the peer's side too (DESIGN.md §25).
+    /// Handle an inbound [`Payload::SessionReset`]. With an unanswered first contact of our own
+    /// for `peer`, its second copies are what the peer can open, and the session stays.
+    /// Otherwise drop our (stale) session with `peer` and proactively re-establish, so the
+    /// ratchet heals immediately, even before the next user message. The next `SessionInit`
+    /// rebuilds the peer's side too (DESIGN.md §25).
     fn handle_session_reset(&mut self, peer: PubKeyBytes) {
         // The peer could not open what we sent. If that was our own unanswered first contact,
         // the second copies are what it can open: they go out, and the session stays, because
@@ -10362,8 +10370,10 @@ impl<S: Store> Node<S> {
                             }
                         }
                     }
-                    // A peer says our ratchet desynced: drop our session and re-establish so
-                    // a fresh handshake re-syncs it (DESIGN.md §25). Not surfaced to the app.
+                    // A peer says it cannot open what we send. It gets the second copies of our
+                    // own unanswered first contact, if that is what it could not open. Otherwise
+                    // we drop our session and re-establish, so that a fresh handshake re-syncs the
+                    // ratchet (DESIGN.md §25). Not surfaced to the app.
                     Ok(Payload::SessionReset) => self.handle_session_reset(bundle.inner.src),
                     _ => {
                         let item_bytes = bundle
@@ -10888,11 +10898,11 @@ impl<S: Store> Node<S> {
             self.offer_adverts_to_all();
             // A newly-learned prekey may unblock content we were holding to ratchet (§25).
             if is_prekey {
-                // A fresher prekey advert is the ONLY signal that can rescue a handshake pinned to
-                // a one-time prekey the peer no longer has (§39: on the private path the peer
+                // On the private path a fresher prekey advert is the only sign that the peer may
+                // no longer open what we sealed to one of its one-time prekeys (§39: the peer
                 // cannot tell us, since replying to an unauthenticated claimed src is a reflection
-                // vector). Check before flushing, so anything we flush re-opens against the new
-                // material instead of re-sending a doomed SessionInit.
+                // vector). It sends the second copies kept back for that peer. This runs before
+                // the flush, so that what is flushed is sealed with what the advert just told us.
                 self.heal_session_against_fresh_prekey(prekey_publisher);
                 self.flush_pending_content();
             }
