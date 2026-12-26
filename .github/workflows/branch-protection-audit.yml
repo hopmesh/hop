@@ -12,6 +12,8 @@ name: Branch protection audit
 # rejects the whole workflow file if you try, which is exactly what broke this audit, it ran 0 jobs), and
 # the token has no admin access by default regardless. So the live assertion needs a
 # BRANCH_PROTECTION_TOKEN secret (a fine-grained PAT / app token with `administration: read` on this repo).
+# The same token needs `pages: read`: the audit also reads the Pages custom domain's verification, and
+# without that permission GitHub answers 404 for a site that exists, which the check reports as unknown.
 #
 # Without that secret this job FAILS. It used to print a notice and exit 0, which meant the one live
 # assertion of the merge gate's intent half could be disarmed by deleting a single secret, after which

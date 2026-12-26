@@ -35,7 +35,8 @@ check-required-checks.sh   keeps the aggregate `CI gate` honest: it must `needs:
                            nameless job, an anchor/inline job, or a ${{ }}-templated name (any of which
                            could gate merges while hiding from the aggregate). No bootstrap allowlist.
 check-branch-protection.sh asserts the live branch-protection rule on main requires exactly the single
-                           `CI gate` context (needs an admin-read PAT: BRANCH_PROTECTION_TOKEN).
+                           `CI gate` context, and that the Pages custom domain is verified (needs a
+                           token with Administration read and Pages read: BRANCH_PROTECTION_TOKEN).
                            Defaults to hopmesh/hop; override with GH_REPO for a fork or staging repo.
 check-worktree-checkpoints.sh asserts that all active worktrees have clean working trees and that their
                            HEAD commits are reachable from a named branch before pruning (PROC-014).
