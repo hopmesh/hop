@@ -25,6 +25,7 @@ git-cliff. Do not edit by hand.
 - drop the root license, license per-component (FSL-1.1-ALv2) (#146) (570c680)
 
 ### Documentation
+- regenerate from conventional commits (fab215f)
 - regenerate from conventional commits (b5d1bf0)
 - regenerate from conventional commits (f47ea8e)
 - regenerate from conventional commits (c2df742)
