@@ -496,6 +496,17 @@ def check(root):
             errors.append("relay service does not use its dedicated runtime identity")
         if not has_exact_top_level_assignment(relay_template, "max_instance_request_concurrency", "1000"):
             errors.append("relay request concurrency is not pinned to 1000")
+    # /healthz answers 200 "ok" from hop-example too, so a check on it passes with no relay behind the
+    # load balancer. Only /readyz with exactly "ok" is the relay's own answer.
+    outside = resource_block(runtime, "google_monitoring_uptime_check_config", "relay") or ""
+    outside_request = top_level_block(outside, "http_check") or ""
+    outside_answer = top_level_block(outside, "content_matchers") or ""
+    if (
+        not has_exact_top_level_assignment(outside_request, "path", '"/readyz"')
+        or not has_exact_top_level_assignment(outside_answer, "content", '"^ok$"')
+        or not has_exact_top_level_assignment(outside_answer, "matcher", '"MATCHES_REGEX"')
+    ):
+        errors.append("the outside check cannot tell the relay from hop-example")
     console_path = root / "infra" / "console.tf"
     if console_path.is_file():
         console = console_path.read_text(encoding="utf-8")
@@ -586,12 +597,12 @@ def check(root):
 
     resource_manifest = load_manifest(
         "infra/runtime-resource-manifest.txt",
-        74,
-        "98eb0e737ff8c4a9d31cdec98c8c81321402847c5a51a77b7ae1cb9ac117362f",
+        76,
+        "97c0b55c1cde9aaebd7f8cfe0f99299e6320a1130fd65e770e9c0df28fa8dd1c",
     )
     declared_resources = sorted(f"{kind}.{name}" for kind, name in resource_declarations)
     if declared_resources != resource_manifest:
-        errors.append("runtime resource declarations differ from the 74-address authority manifest")
+        errors.append("runtime resource declarations differ from the 76-address authority manifest")
     removed_manifest = load_manifest(
         "infra/runtime-removed-manifest.txt",
         20,

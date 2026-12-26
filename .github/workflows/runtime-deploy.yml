@@ -518,6 +518,9 @@ jobs:
               "google_monitoring_alert_policy.relay_failed[0]",
               "google_monitoring_alert_policy.relay_5xx[0]",
               "google_monitoring_alert_policy.relay_restart_loop[0]",
+              "google_monitoring_alert_policy.relay_429[0]",
+              "google_monitoring_alert_policy.relay_outside[0]",
+              "google_monitoring_uptime_check_config.relay[0]",
           }
           frontend = {
               "google_compute_global_forwarding_rule.https[0]",

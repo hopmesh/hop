@@ -339,6 +339,7 @@ for drift_type, drift_permission in (
     ("google_compute_global_address", "compute.globalAddresses.get"),
     ("google_compute_global_forwarding_rule", "compute.globalForwardingRules.get"),
     ("google_compute_region_network_endpoint_group", "compute.regionNetworkEndpointGroups.get"),
+    ("google_monitoring_uptime_check_config", "monitoring.uptimeCheckConfigs.get"),
 ):
     expect_message(
         f"drift role must be able to read {drift_type}",
@@ -351,6 +352,16 @@ expect_message(
     "runtime resource type google_storage_bucket has no drift read permission mapped",
 )
 
+for outside_label, outside_old, outside_new in (
+    ("path hop-example also answers", 'path         = "/readyz"', 'path         = "/healthz"'),
+    ("unanchored body", 'content = "^ok$"', 'content = "ok"'),
+    ("inverted match", 'matcher = "MATCHES_REGEX"', 'matcher = "NOT_MATCHES_REGEX"'),
+):
+    expect_message(
+        f"outside check rejects: {outside_label}",
+        lambda r, old=outside_old, new=outside_new: replace(r, "infra/observability.tf", old, new),
+        "the outside check cannot tell the relay from hop-example",
+    )
 expect_message(
     "Cloud Run v2 annotation that never settles",
     lambda r: replace(r, "infra/console.tf", '    volumes {\n      name = "cloudsql"\n', '    annotations = {\n      "run.googleapis.com/cloudsql-instances" = var.console_db_connection_name\n    }\n    volumes {\n      name = "cloudsql"\n'),

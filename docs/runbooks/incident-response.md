@@ -26,8 +26,10 @@ incident is about availability and metadata, not message confidentiality.
    or regional Cloud Run instances.
 3. Which regions are unhealthy? Check Cloud Run in the Google Cloud Console (project `hop-mesh`)
    for revisions that are erroring or stuck. More than 20 responses of class 5xx from one relay
-   service in five minutes trigger the "Relay Cloud Run 5xx" alert policy (defined in
-   `observability.tf`). A 429 is class 4xx and triggers no alert.
+   service in five minutes trigger the "Relay Cloud Run 5xx" alert policy. More than 3 responses of
+   429 in ten minutes trigger "Relay refused connections (429)". Two or more of the six places that
+   ask `https://relay.hopme.sh/readyz` every 15 minutes getting no ready answer trigger "Relay fails
+   the outside check". All three are defined in `infra/observability.tf`.
 4. Check the status page, `https://hopme.sh/status/`. It runs the health check above from the
    browser that opens it and says what answered. It shows incident notes only when
    `apps/web/site/src/data/status-notes.js` has entries, so declaring an outage there means
@@ -54,7 +56,7 @@ Likely causes, in order:
   `RELAY_IDENTITY_VERSION`), then trigger deployment. Do not re-seed. No operational command may target `hopmesh/monorepo`.
 - Firestore IAM or quota failure: Handoff, presence, and pull operations log
   "FAILED" and serve degraded. Check the runtime service account's Firestore permissions
-  and project quota. If `ALERT_EMAIL` is unset, these errors will not generate pages
+  and project quota. If the `ALERT_EMAIL` secret is unset, these errors will not generate pages
   and must be diagnosed from Cloud Run logs.
 - Defective image: The deploy records immutable container digests and the source commit.
   Roll back by pushing a revert commit to `main` in `hopmesh/hop`; the deploy builds
@@ -96,7 +98,6 @@ There are two primary rollback procedures depending on whether the issue is code
 ## After the incident
 
 - If alerting was unconfigured and operators were unaware of failures, ensure `ALERT_EMAIL`
-  is set in `hopmesh/hop` repository variables so future incidents generate pages. Prior to the
-  2026-09 cutover, variables historically resided in `hopmesh/monorepo` before that repository was archived.
+  is set in `hopmesh/hop` repository secrets so future incidents generate pages.
 - Capture the timeline and root cause in an incident report.
 - Verify whether CI gates prevented or could have prevented the failure before deployment.

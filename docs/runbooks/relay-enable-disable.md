@@ -21,7 +21,9 @@ A variable change does not itself trigger a deployment.
   it was not the relay.` That sentence shows the page can report a missing relay.
 
 `runtime-deploy.yml` forwards `ALERT_EMAIL` as `TF_VAR_alert_email`. A configured email creates
-the notification channel and three alert policies even while relays are off. The 5xx policy
+the notification channel, the check from outside, and five alert policies even while relays are off.
+While relays are off the check from outside keeps failing, as it should, and its policy is switched
+off so nobody is emailed. The 5xx policy
 sums relay request counts across response codes per service and alerts when more than 20 occur
 in a five-minute window. The short-retention log bucket remains in place when relays are off;
 the sink and exclusion are removed on disable.
@@ -30,10 +32,10 @@ the sink and exclusion are removed on disable.
 
 1. Keep `RELAYS_ENABLED=false`, configure the email and region list, and land an ordinary change
    on `main`. A successful `CI` push triggers `Runtime deploy (hop canonical)`.
-2. Check the runtime deployment and confirm the email notification channel and all three alert
-   policies exist in Cloud Monitoring. A plan that creates the relay frontend and creates or
-   lacks the alert channel or a policy is rejected. This prevents enabling listeners in the
-   same apply that first provisions alerting.
+2. Check the runtime deployment and confirm the email notification channel, the check from outside
+   and all five alert policies exist in Cloud Monitoring. A plan that creates the relay frontend is
+   rejected when it creates or lacks any of the seven. This prevents enabling listeners in the same
+   apply that first provisions alerting.
 3. Check that every runtime deploy run has finished. This must print `0`:
    ```sh
    gh run list --repo hopmesh/hop --workflow runtime-deploy.yml --limit 20 --json status \
