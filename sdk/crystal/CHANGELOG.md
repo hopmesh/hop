@@ -8,6 +8,7 @@ git-cliff. Do not edit by hand.
 - test every wrapper against the release library (8cabd33)
 
 ### Documentation
+- regenerate from conventional commits (fab215f)
 - regenerate from conventional commits (b5d1bf0)
 ## 0.0.6 (2026-12-24)
 

@@ -32,7 +32,16 @@ git-cliff. Do not edit by hand.
 - pin CHop to the published v0.0.6 archive (f6a5e94)
 
 ### Documentation
+- qualify the issue citation for the offline path guard (33df405)
+- say why some PR auto-merge runs fail with no steps (1d3ee1f)
+- regenerate from conventional commits (fab215f)
 - regenerate from conventional commits (b5d1bf0)
+
+### Other
+- keep the outside check and its policy only while relays are on (09de4b8)
+- ask the relay from outside every 15 minutes and email when it stops answering (31fa5d5)
+- act on the review: three more answers that were not answers (db4dba6)
+- arm the branch protection audit and make two of its reads honest (948c287)
 ## 0.0.6 (2026-12-24)
 
 ### Bug Fixes
