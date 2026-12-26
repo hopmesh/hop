@@ -41,8 +41,17 @@ case "$target" in
   repo) printf '%s\n%s\n' "$repo_body" "${FAKE_REPO_CODE:-200}" ;;
   pages) printf '%s\n%s\n' "$pages_body" "${FAKE_PAGES_CODE:-200}" ;;
   graphql)
+    # A request that dies before any HTTP answer, as curl does on a DNS or TLS failure.
+    if [ -n "${FAKE_GRAPHQL_EXIT:-}" ]; then
+      echo "curl: (6) Could not resolve host: api.github.com" >&2
+      exit "$FAKE_GRAPHQL_EXIT"
+    fi
     # No default answer: a case that reaches GraphQL without saying what it returns is a mistake.
-    [ -n "${FAKE_GRAPHQL_BODY:-}" ] || exit 96
+    # The guard reports a failed request as unknown, so the marker is what makes the mistake show.
+    if [ -z "${FAKE_GRAPHQL_BODY:-}" ]; then
+      echo "STUB-UNDECLARED-GRAPHQL" >&2
+      exit 96
+    fi
     printf '%s\n%s\n' "$FAKE_GRAPHQL_BODY" "${FAKE_GRAPHQL_CODE:-200}" ;;
   rules) printf '%s\n%s\n' "${FAKE_RULES_BODY:-[]}" "${FAKE_RULES_CODE:-200}" ;;
   ruleset) printf '%s\n%s\n' "${FAKE_RULESET_BODY:-{\"id\":123,\"enforcement\":\"active\",\"bypass_actors\":[]}}" "${FAKE_RULESET_CODE:-200}" ;;
@@ -60,6 +69,7 @@ run_case() {
       FAKE_REPO_BODY="${CASE_REPO_BODY:-}" FAKE_REPO_CODE="${CASE_REPO_CODE:-}" \
       FAKE_PAGES_BODY="${CASE_PAGES_BODY:-}" FAKE_PAGES_CODE="${CASE_PAGES_CODE:-}" \
       FAKE_GRAPHQL_BODY="${CASE_GRAPHQL_BODY:-}" FAKE_GRAPHQL_CODE="${CASE_GRAPHQL_CODE:-}" \
+      FAKE_GRAPHQL_EXIT="${CASE_GRAPHQL_EXIT:-}" \
       FAKE_ENV_BODY="${CASE_ENV_BODY:-}" FAKE_ENV_CODE="${CASE_ENV_CODE:-}" \
       FAKE_RULES_BODY="${CASE_RULES_BODY:-}" FAKE_RULES_CODE="${CASE_RULES_CODE:-}" \
       FAKE_RULESET_BODY="${CASE_RULESET_BODY:-}" FAKE_RULESET_CODE="${CASE_RULESET_CODE:-}" bash "$guard" 2>&1)"; then
@@ -70,6 +80,10 @@ run_case() {
   if [ "$actual" != "$expected" ]; then
     printf 'branch-protection case %s: expected %s, got %s\n%s\n' \
       "$label" "$expected" "$actual" "$output" >&2
+    exit 1
+  fi
+  if [[ "$output" == *"STUB-UNDECLARED-GRAPHQL"* ]]; then
+    printf 'branch-protection case %s: reached GraphQL without declaring its answer\n%s\n' "$label" "$output" >&2
     exit 1
   fi
   # A failure has to say the right thing. CASE_SAYS must be in the output and CASE_NOT_SAYS must not.
@@ -131,6 +145,14 @@ CASE_REPO_BODY="$hidden" CASE_GRAPHQL_BODY='{"data":{"repository":{"autoMergeAll
 # A body that looks like an answer under a status that is not 200 is not an answer.
 CASE_REPO_BODY="$hidden" CASE_GRAPHQL_BODY='{"data":{"repository":{"autoMergeAllowed":true}}}' CASE_GRAPHQL_CODE=502 \
   CASE_SAYS="could not be read" run_case auto-merge-hidden-graphql-bad-status fail "$good"
+# Nor is one that carries errors next to a value, in either direction.
+CASE_REPO_BODY="$hidden" CASE_GRAPHQL_BODY='{"data":{"repository":{"autoMergeAllowed":true}},"errors":[{"message":"partial"}]}' \
+  CASE_SAYS="could not be read" run_case auto-merge-hidden-graphql-errors-with-on fail "$good"
+CASE_REPO_BODY="$hidden" CASE_GRAPHQL_BODY='{"data":{"repository":{"autoMergeAllowed":false}},"errors":[{"message":"partial"}]}' \
+  CASE_SAYS="could not be read" CASE_NOT_SAYS="DISABLED" run_case auto-merge-hidden-graphql-errors-with-off fail "$good"
+# A request that never gets an HTTP answer still ends in the guard's own sentence.
+CASE_REPO_BODY="$hidden" CASE_GRAPHQL_EXIT=6 \
+  CASE_SAYS="could not be read" CASE_NOT_SAYS="DISABLED" run_case auto-merge-hidden-graphql-no-answer fail "$good"
 # Unable to READ the setting is an unknown, never a pass, matching the protection branches above.
 CASE_REPO_CODE=500 CASE_REPO_BODY='{}'       run_case auto-merge-api-error fail "$good"
 
@@ -146,7 +168,12 @@ CASE_ENV_CODE=500 run_case env-api-error fail "$good"
 # INFRA-021: Pages custom domain must have protected_domain_state == "verified" to prevent domain takeover.
 CASE_PAGES_BODY='{"cname":"hopme.sh","protected_domain_state":"unverified"}' run_case pages-unverified fail "$good"
 CASE_PAGES_BODY='{"cname":"hopme.sh","protected_domain_state":"verified"}'   run_case pages-verified   pass "$good"
-CASE_PAGES_CODE=404 CASE_PAGES_BODY='{}'                                     run_case pages-404-ok     pass "$good"
+# A 404 says "no site" only together with has_pages false. The default repository body here does not
+# say either way, and a text "false" is not a boolean.
+CASE_PAGES_CODE=404 CASE_PAGES_BODY='{}' CASE_SAYS="does not say whether a site exists" \
+  run_case pages-404-site-unknown fail "$good"
+CASE_REPO_BODY='{"allow_auto_merge": true, "has_pages": "false"}' CASE_PAGES_CODE=404 CASE_PAGES_BODY='{}' \
+  CASE_SAYS="does not say whether a site exists" run_case pages-404-has-pages-not-boolean fail "$good"
 # 404 is also what a token without Pages read gets for a site that exists. hopmesh/hop has a site
 # (has_pages is true in the public body), so there a 404 means the verification was not read.
 CASE_REPO_BODY='{"allow_auto_merge": true, "has_pages": true}' CASE_PAGES_CODE=404 CASE_PAGES_BODY='{"message":"Not Found"}' \

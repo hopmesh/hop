@@ -228,23 +228,35 @@ if [ "$auto_merge" = "None" ]; then
   # allow_auto_merge key at all. The first armed audit (run 51902416346) read that as off and
   # reported a setting that was on as DISABLED. GraphQL answers the same question for any caller that
   # can read the repository. An answer that still cannot be read is an unknown and is reported as one.
+  # The request body is built as JSON with the names as variables, so no repository name can change
+  # the query. A request that fails before any HTTP answer counts as status 000.
+  gql_query="$(python3 -c '
+import json, sys
+owner, _, name = sys.argv[1].partition("/")
+print(json.dumps({
+    "query": "query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { autoMergeAllowed } }",
+    "variables": {"owner": owner, "name": name},
+}))
+' "$REPO")"
   gql_resp="$(curl -sSL -w '\n%{http_code}' -X POST \
     -H "Authorization: Bearer $GH_TOKEN" \
     -H "Content-Type: application/json" \
-    -d "{\"query\":\"query { repository(owner: \\\"${REPO%%/*}\\\", name: \\\"${REPO##*/}\\\") { autoMergeAllowed } }\"}" \
-    "https://api.github.com/graphql")"
+    -d "$gql_query" \
+    "https://api.github.com/graphql")" || gql_resp=$'\n000'
   gql_code="$(printf '%s' "$gql_resp" | tail -n1)"
   gql_body="$(printf '%s' "$gql_resp" | sed '$d')"
+  # An answer that carries errors is not an answer, whatever else is in it.
   auto_merge="$(printf '%s' "$gql_body" | python3 -c '
 import sys, json
 try:
-    value = json.load(sys.stdin)["data"]["repository"]["autoMergeAllowed"]
+    answer = json.load(sys.stdin)
+    value = None if answer.get("errors") else answer["data"]["repository"]["autoMergeAllowed"]
 except Exception:
     value = None
 print(value if isinstance(value, bool) else "unreadable")
 ')"
   if [ "$gql_code" != "200" ] || [ "$auto_merge" = "unreadable" ]; then
-    echo "::error:: the 'Allow auto-merge' setting of $REPO could not be read. The REST body has no allow_auto_merge for this token, and GraphQL answered HTTP $gql_code without autoMergeAllowed. That is an unknown, not a pass."
+    echo "::error:: the 'Allow auto-merge' setting of $REPO could not be read. The REST body has no allow_auto_merge for this token, and GraphQL gave no usable answer for autoMergeAllowed (HTTP $gql_code). That is an unknown, not a pass."
     exit 1
   fi
 fi
@@ -314,10 +326,18 @@ else:
   fi
 elif [ "$pages_code" = "404" ]; then
   # 404 is also what a token without the Pages read permission gets for a site that exists, so it is
-  # only "no site" when the repository body agrees. has_pages is in the public body.
-  has_pages="$(printf '%s' "$repo_body" | python3 -c 'import sys, json; print(json.load(sys.stdin).get("has_pages"))')"
+  # "no site" only when the repository body says so with has_pages false. has_pages is in the public
+  # body. A body that does not say either way leaves the question open.
+  has_pages="$(printf '%s' "$repo_body" | python3 -c '
+import sys, json
+value = json.load(sys.stdin).get("has_pages")
+print(value if isinstance(value, bool) else "unreadable")
+')"
   if [ "$has_pages" = "True" ]; then
     echo "::error:: $REPO publishes a GitHub Pages site (has_pages is true), but its Pages settings answered 404 to this token, so the custom domain's verification could not be read (INFRA-021). Give the token the 'Pages: read' repository permission. That is an unknown, not a pass."
+    exit 1
+  elif [ "$has_pages" != "False" ]; then
+    echo "::error:: the Pages settings of $REPO answered 404, and the repository body does not say whether a site exists (has_pages is not a boolean), so the custom domain's verification could not be read (INFRA-021). That is an unknown, not a pass."
     exit 1
   fi
 else
