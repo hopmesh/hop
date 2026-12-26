@@ -24988,3 +24988,7 @@ mod link_desync_tests {
 #[cfg(test)]
 #[path = "node_prekey_gossip_tests.rs"]
 mod prekey_gossip_tests;
+
+#[cfg(test)]
+#[path = "node_first_contact_tests.rs"]
+mod first_contact_tests;
