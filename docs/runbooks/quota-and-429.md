@@ -48,10 +48,13 @@ config, so if you see 429/wake-churn, first confirm the defaults are still in pl
    Firestore quota? Check the region's Cloud Run logs and Firestore quota in the
    console. Firestore throttling shows up as "... FAILED" log lines from handoff /
    presence / §39-P5 pull.
-3. Do NOT add an external uptime check against the region endpoints. An external
-   health probe WAKES the region on every check, which is itself a source of
-   wake-churn (see the note in `hopmesh/platform/infra/cloud_run.tf`). Use the LB / Cloud Run
-   built-in health, not an external pinger.
+3. Leave the check from outside as it is: one check, on the public address
+   `https://relay.hopme.sh/readyz`, every 15 minutes (`google_monitoring_uptime_check_config.relay`
+   in `infra/observability.tf`). It exists only while relays are on. With one region it wakes
+   nothing: `hop-example` holds an open link to the relay, so that instance is already running. With
+   several regions each of the six places reaches the region nearest to it, and a region that nothing
+   else is connected to is woken up to four times an hour by each place that reaches it. Do NOT add a
+   check per region or a faster one. `tools/infra-authority-guard.py` refuses both.
 
 ## If 429s persist with defaults intact
 
@@ -65,9 +68,13 @@ directory/store sharing project.
 
 ## Alerting
 
-No alert policy counts 429 responses. With `ALERT_EMAIL` set, three policies exist: "Relay FAILED
-ops (handoff/spool/presence)", "Relay Cloud Run 5xx", and "Relay crash/restart loop". The 5xx
-policy counts class 5xx only, and a 429 is class 4xx. So 429/wake-churn emails nobody unless it
-also produces 5xx responses, `FAILED` log lines, or restarts. Read the request counts by response
-code in the Cloud Run console. With `ALERT_EMAIL` unset, no policy exists at all. See
-`hopmesh/platform/infra/observability.tf`.
+"Relay refused connections (429)" emails when Cloud Run answers a relay service's requests with 429
+more than 3 times in ten minutes. The number is low on purpose: in each of the eight outages of
+2026-12-22 and 23 nearly every client was refused, and the count was 5 to 12. "Relay fails the
+outside check" emails when two or more of the six places that ask `https://relay.hopme.sh/readyz` get
+no ready answer. It says nothing if the six places stop reporting at all. To silence it without
+removing it, set `enabled = false` on the policy in `infra/observability.tf`; the deploy accepts that
+as a change in place, and refuses to delete the check or the policy while relays are on. The other
+three policies are "Relay FAILED ops (handoff/spool/presence)", "Relay Cloud Run 5xx", which counts
+class 5xx only, and "Relay crash/restart loop". With the `ALERT_EMAIL` secret unset, no policy exists
+at all. See `infra/observability.tf`.

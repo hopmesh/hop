@@ -149,6 +149,88 @@ resource "google_monitoring_alert_policy" "relay_429" {
   notification_channels = [google_monitoring_notification_channel.email[0].id]
 }
 
+# ---- The check from outside ------------------------------------------------------------------------
+#
+# Everything above reads the relay's own metrics and logs, so it is silent when a client cannot reach
+# the relay at all: DNS, the certificate, the load balancer. This asks from outside, every 15 minutes
+# from each of Cloud Monitoring's six places.
+#
+# It asks for /readyz and accepts only the body "ok". Do not change that to /healthz: while the relay
+# backend is not live the load balancer sends this host to hop-example, which answers /healthz with the
+# same 200 and the same "ok". hop-example has no /readyz of its own and answers it with a sentence, so
+# only the relay passes, and only while its driver loop and its durable store are both ready. Cloud
+# Monitoring can match a response body but not a response header, so it cannot read X-Hop-Service.
+#
+# The check and its policy exist only while relays are on. While they are off this host is served by
+# hop-example, so every result would be a failure. Cloud Monitoring judges a policy on the newest
+# results the moment it is switched on, so stored failures from the off time would email at every
+# switch on, whatever the relay did. With no check there is nothing stored, and nothing asks
+# hop-example every few minutes while it could otherwise be at zero. Right after a switch on the first
+# results can still fail until the load balancer serves the relay. Then the email is true.
+#
+# What it wakes: with one region, nothing. While relays are on hop-example holds an open link to the
+# relay (example.tf), so that instance is already running. With several regions each of the six places
+# reaches the region nearest to it, so a region that nothing else is connected to is woken up to four
+# times an hour by each place that reaches it. That is the price of asking the public address, and it
+# is why the period and the number of checks are pinned by tools/infra-authority-guard.py.
+#
+# What it does not tell: if the six places stop reporting at all, no result is false and nobody is
+# emailed. The drift check would show a check that is gone.
+resource "google_monitoring_uptime_check_config" "relay" {
+  count        = var.alert_email != "" && var.relays_enabled ? 1 : 0
+  project      = var.project_id
+  display_name = "Relay outside check"
+  period       = "900s"
+  timeout      = "30s"
+
+  http_check {
+    path         = "/readyz"
+    port         = 443
+    use_ssl      = true
+    validate_ssl = true
+  }
+
+  monitored_resource {
+    type = "uptime_url"
+    labels = {
+      project_id = var.project_id
+      host       = var.domain
+    }
+  }
+
+  content_matchers {
+    content = "^ok$"
+    matcher = "MATCHES_REGEX"
+  }
+}
+
+# Two places must fail, so one bad network path does not send an email. Each place's newest result
+# counts for 20 minutes, which is longer than the 15 minutes between its checks. To silence it without
+# removing it, set enabled = false here: the deploy accepts that as a change in place, and refuses
+# to delete either resource while relays are on.
+resource "google_monitoring_alert_policy" "relay_outside" {
+  count        = var.alert_email != "" && var.relays_enabled ? 1 : 0
+  project      = var.project_id
+  display_name = "Relay fails the outside check"
+  combiner     = "OR"
+  conditions {
+    display_name = "two or more places got no ready answer"
+    condition_threshold {
+      filter          = "resource.type=\"uptime_url\" AND metric.type=\"monitoring.googleapis.com/uptime_check/check_passed\" AND metric.labels.check_id=\"${google_monitoring_uptime_check_config.relay[0].uptime_check_id}\""
+      comparison      = "COMPARISON_GT"
+      threshold_value = 1
+      duration        = "60s"
+      aggregations {
+        alignment_period     = "1200s"
+        per_series_aligner   = "ALIGN_NEXT_OLDER"
+        cross_series_reducer = "REDUCE_COUNT_FALSE"
+        group_by_fields      = ["resource.labels.host"]
+      }
+    }
+  }
+  notification_channels = [google_monitoring_notification_channel.email[0].id]
+}
+
 # ---- F-24 (cont.): the remaining silent failure modes ---------------------------------------------
 #
 # The two alerts above catch FAILED ops (Firestore/handoff/spool) and Cloud Run 5xx. Two more:

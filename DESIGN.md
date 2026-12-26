@@ -1715,8 +1715,9 @@ wake nodes.** So discovery must be *passive*, reading it cannot cause a wake:
 Firestore doc nodes heartbeat into) plus the per-region durable partitions (§27). The per-region
 domains `<region>.relay.hopme.sh` exist as stable public names (the relay's `hop.identify` name,
 §29) and region-specific entrances, not as peer-dial targets (no node-to-node links). Crucially,
-**never probe/health-check region endpoints** to infer liveness (that would wake them), liveness
-comes only from registry heartbeats.
+**nodes never probe/health-check region endpoints** to infer liveness (that would wake them), liveness
+comes only from registry heartbeats. The one outside request is the hosted fleet's monitoring check,
+`GET /readyz` on the public address every 15 minutes while relays are on (`infra/observability.tf`).
 
 ### Device check-in (mailbox pull)
 

@@ -21,7 +21,10 @@ A variable change does not itself trigger a deployment.
   it was not the relay.` That sentence shows the page can report a missing relay.
 
 `runtime-deploy.yml` forwards `ALERT_EMAIL` as `TF_VAR_alert_email`. A configured email creates
-the notification channel and three alert policies even while relays are off. The 5xx policy
+the notification channel and four alert policies even while relays are off. The check from outside
+and its policy, the fifth, exist only while relays are on: with relays off the relay's address is
+served by `hop-example`, every result would be a failure, and stored failures would email at the
+next switch on whatever the relay did. The 5xx policy
 sums relay request counts across response codes per service and alerts when more than 20 occur
 in a five-minute window. The short-retention log bucket remains in place when relays are off;
 the sink and exclusion are removed on disable.
@@ -30,10 +33,13 @@ the sink and exclusion are removed on disable.
 
 1. Keep `RELAYS_ENABLED=false`, configure the email and region list, and land an ordinary change
    on `main`. A successful `CI` push triggers `Runtime deploy (hop canonical)`.
-2. Check the runtime deployment and confirm the email notification channel and all three alert
-   policies exist in Cloud Monitoring. A plan that creates the relay frontend and creates or
-   lacks the alert channel or a policy is rejected. This prevents enabling listeners in the
-   same apply that first provisions alerting.
+2. Check the runtime deployment and confirm the email notification channel and the four alert
+   policies (FAILED ops, 5xx, restart loop, 429) exist in Cloud Monitoring. A plan that creates the
+   relay frontend is rejected when it creates or lacks any of the five. This prevents enabling
+   listeners in the same apply that first provisions alerting. The check from outside and its policy
+   are created by the plan that creates the frontend. In the first minutes after that apply, while
+   the load balancer starts serving the relay, the check can fail from two places and email. That
+   email is true, and the incident closes when the next results pass.
 3. Check that every runtime deploy run has finished. This must print `0`:
    ```sh
    gh run list --repo hopmesh/hop --workflow runtime-deploy.yml --limit 20 --json status \
@@ -107,8 +113,9 @@ plan as an artifact. Production deployment and OpenTofu apply run through GitHub
 workstation.
 
 To roll back, set `RELAYS_ENABLED=false` and land an ordinary change on `main`. Monitor the runtime
-deploy and its revision readback. The relay services, regional backends, NEGs, and relay listener
-chain are removed, while the off-state listener resumes serving the other applications. The shared
+deploy and its revision readback. The relay services, regional backends, NEGs, the relay listener
+chain, and the check from outside with its policy are removed, while the off-state listener resumes
+serving the other applications. The shared
 addresses, certificates, DNS, and relay log bucket remain. If the listener swap fails because an
 address is in use, re-run the failed job. Verify the off-state listener and application endpoints;
 a plain HTTP HEAD request is not evidence that a WebSocket upgrade is unavailable. With relays off,

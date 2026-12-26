@@ -103,9 +103,10 @@ resource "google_cloud_run_v2_service" "relay" {
       # F-17: container-level liveness probes tied only to the driver loop heartbeat. Durable
       # readiness remains on /healthz so a Firestore outage stops traffic without a restart loop.
       # Without these Cloud Run's default TCP check passes for a WEDGED instance forever, and with
-      # one instance per region a wedged instance IS the region. These are internal to Cloud Run;
-      # do NOT add an external uptime check against the region endpoints (DESIGN.md §1436: it wakes
-      # scaled-to-zero instances).
+      # one instance per region a wedged instance IS the region. These are internal to Cloud Run. The
+      # check from outside is google_monitoring_uptime_check_config.relay (observability.tf): one
+      # check, on the public address, every 15 minutes, only while relays are on. Do not add one per
+      # region or a faster one: each request wakes a region that nothing else is connected to.
       startup_probe {
         http_get {
           path = "/livez"

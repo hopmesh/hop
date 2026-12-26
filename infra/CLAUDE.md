@@ -59,7 +59,7 @@ validation run has its own concurrency group, so it cannot replace a waiting pub
 - Never read the private billing state from runtime. Billing publishes only three public Stripe price
   identifiers to the versioned `hop-billing-price-ids` Secret Manager container.
 - Keep all backend bucket and prefix values exact. Changing a prefix creates a second state authority.
-- Keep the 74 runtime resource addresses and 20 removed addresses equal to their manifests. Every
+- Keep the 76 runtime resource addresses and 20 removed addresses equal to their manifests. Every
   removed block keeps `destroy = false`.
 - Runtime images use digest references only. Missing digests are fatal.
 - Run `python3 tools/infra-authority-guard.py` and its self-test for every infra change.

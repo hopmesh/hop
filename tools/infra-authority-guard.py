@@ -496,6 +496,36 @@ def check(root):
             errors.append("relay service does not use its dedicated runtime identity")
         if not has_exact_top_level_assignment(relay_template, "max_instance_request_concurrency", "1000"):
             errors.append("relay request concurrency is not pinned to 1000")
+    # /healthz answers 200 "ok" from hop-example too, so a check on it passes with no relay behind the
+    # load balancer. Only /readyz with exactly "ok" is the relay's own answer.
+    outside = resource_block(runtime, "google_monitoring_uptime_check_config", "relay") or ""
+    outside_request = top_level_block(outside, "http_check") or ""
+    outside_answer = top_level_block(outside, "content_matchers") or ""
+    if (
+        not has_exact_top_level_assignment(outside_request, "path", '"/readyz"')
+        or not has_exact_top_level_assignment(outside_answer, "content", '"^ok$"')
+        or not has_exact_top_level_assignment(outside_answer, "matcher", '"MATCHES_REGEX"')
+    ):
+        errors.append("the outside check cannot tell the relay from hop-example")
+    # One check, every 15 minutes, from every place: a faster one, a second one, or one narrowed to a
+    # few places changes how often regions are woken and how many places a failure needs. Cloud
+    # Monitoring uses only the first matcher, so a second or a generated one could replace this one.
+    if (
+        not has_exact_top_level_assignment(outside, "period", '"900s"')
+        or top_level_assignment_values(outside, "selected_regions")
+        or len(repeated_blocks(outside, "content_matchers")) != 1
+        or re.search(r'^\s*dynamic\s+"', "\n".join(strip_hcl_comment(line) for line in outside.splitlines()), re.MULTILINE)
+    ):
+        errors.append("the outside check is not one check every 15 minutes from every place with one matcher")
+    # While relays are off this host is hop-example and every result would be a failure. A policy is
+    # judged on the newest results the moment it exists, so the check and its policy must not exist then.
+    outside_policy = resource_block(runtime, "google_monitoring_alert_policy", "relay_outside") or ""
+    outside_count = 'var.alert_email != "" && var.relays_enabled ? 1 : 0'
+    if (
+        not has_exact_top_level_assignment(outside, "count", outside_count)
+        or not has_exact_top_level_assignment(outside_policy, "count", outside_count)
+    ):
+        errors.append("the outside check or its policy would exist while relays are off")
     console_path = root / "infra" / "console.tf"
     if console_path.is_file():
         console = console_path.read_text(encoding="utf-8")
@@ -586,12 +616,12 @@ def check(root):
 
     resource_manifest = load_manifest(
         "infra/runtime-resource-manifest.txt",
-        74,
-        "98eb0e737ff8c4a9d31cdec98c8c81321402847c5a51a77b7ae1cb9ac117362f",
+        76,
+        "97c0b55c1cde9aaebd7f8cfe0f99299e6320a1130fd65e770e9c0df28fa8dd1c",
     )
     declared_resources = sorted(f"{kind}.{name}" for kind, name in resource_declarations)
     if declared_resources != resource_manifest:
-        errors.append("runtime resource declarations differ from the 74-address authority manifest")
+        errors.append("runtime resource declarations differ from the 76-address authority manifest")
     removed_manifest = load_manifest(
         "infra/runtime-removed-manifest.txt",
         20,
