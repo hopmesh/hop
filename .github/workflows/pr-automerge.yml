@@ -7,11 +7,12 @@
 # auto-merge requires the PR branch to be fully updated with main before the CI gate passes and
 # auto-merge executes. In addition, step inspection of PR title and body blocks auto-merging PRs with
 # review-intent or hold markers (such as 'do not merge', 'dnm', 'wip', 'rfc', 'research', 'hold', 'review-only'),
-# preventing accidental publishing of unreviewed work (PROC-002). The body of a pull request opened by Dependabot is
-# not inspected: it is upstream release notes, and a word such as 'blocked' in them took a pull request out of
-# auto-merge without telling anyone (#523). Its title, commit messages and changed files are inspected. To keep a
-# Dependabot pull request out of main, edit its title or make it a draft. See the author gate on the job below for
-# why this is not armed for every PR. This replaces dependabot-automerge.yml, which was broken in two ways:
+# preventing accidental publishing of unreviewed work (PROC-002). The body of a pull request that Dependabot opened
+# is not inspected: it is mostly upstream release notes, and a word such as 'blocked' in them took a pull request
+# out of auto-merge without telling anyone (#523). Its title, commit messages and changed files are inspected. To
+# keep a Dependabot pull request out of main, put a marker in its title or make it a draft. See the author gate on
+# the job below for why this is not armed for every PR. This replaces dependabot-automerge.yml, which was broken in
+# two ways:
 #   1. It requested SQUASH auto-merge, but this repo forbids squash merges, so every enablement
 #      failed and Dependabot PRs piled up unmerged.
 #   2. It used GITHUB_TOKEN. Auto-merge performs the merge AS the enabling actor, and pushes made

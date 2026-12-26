@@ -12,7 +12,7 @@ call, instead of trusting the event's copy of its title and body. Runs are not o
 delayed run must not refuse (and take out of the merge queue) a pull request for text that has
 since been corrected.
 
-The body of a pull request opened by Dependabot is not inspected (#523). Its title, its commit
+The body of a pull request that Dependabot opened is not inspected (#523). Its title, its commit
 messages and its changed files are, like anyone's.
 """
 import datetime
@@ -151,11 +151,12 @@ def check_review_intent(title: str, body: str) -> list[str]:
 
 
 def body_is_dependabots(event_author: str, read_author: dict | None) -> bool:
-    """True when the pull request's body is Dependabot's, so no maintainer wrote it.
+    """True when Dependabot opened the pull request, so its body is not inspected.
 
     Dependabot fills the body with the release notes of what it updates. A review word in there
     is a third party's, about their own release, and it used to take the pull request out of
     auto-merge without telling anyone (#523). The title and the commit messages are still read.
+    A maintainer who edits that body is not read either: a marker belongs in the title.
 
     Both the event and the read have to name Dependabot. `read_author` is None only when there is
     no read at all (no pull request number: the unit tests); then the event's author decides.
@@ -442,13 +443,14 @@ def main() -> int:
             if commits_raw is None:
                 commits = pr["commits"]
 
-    # Dependabot's body is release notes it copied, in the read and in the event alike (#523).
+    # The body of a pull request Dependabot opened is left out, in the read and in the event
+    # alike (#523). The notice says that and no more: what else was inspected, and whether the
+    # read was complete, is for the lines below to report.
     if body_is_dependabots(event_author, read_author):
         if body or event_body:
             print(
-                "::notice title=Auto-merge::The body was not inspected: Dependabot wrote it from "
-                "upstream release notes (#523). The title, the commit messages and the changed "
-                "files were inspected."
+                "::notice title=Auto-merge::The body was not inspected: Dependabot opened this "
+                "pull request (#523)."
             )
         body = event_body = ""
 

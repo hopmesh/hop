@@ -36,10 +36,18 @@ if [ -n "${MOCK_GH_JSON:-}${MOCK_GH_EMPTY_FILES:-}${MOCK_GH_SENSITIVE_NO_REVIEW:
     *headRefOid*) ;;
     *) echo "gh stand-in: the read does not ask for headRefOid: $*" >&2; exit 1 ;;
   esac
-  # Without the author the script cannot tell Dependabot's body from a maintainer's (#523).
-  case "$*" in
-    *author*) ;;
-    *) echo "gh stand-in: the read does not ask for the author: $*" >&2; exit 1 ;;
+  # Without the author the script cannot tell a pull request Dependabot opened from anyone
+  # else's (#523). gh returns only the fields it is asked for, so the field has to be asked for
+  # by its exact name: `authorAssociation` is another field.
+  fields=""
+  previous=""
+  for argument in "$@"; do
+    [ "$previous" = "--json" ] && fields="$argument"
+    previous="$argument"
+  done
+  case ",$fields," in
+    *,author,*) ;;
+    *) echo "gh stand-in: the read does not ask for the author field: $*" >&2; exit 1 ;;
   esac
 fi
 # The read carries the pull request's own title, body and update time: the script decides on those.
@@ -884,6 +892,12 @@ test_case_env "the_bots_read_login_on_an_account_that_is_not_a_bot" \
   PR_NUMBER="999" AUTHOR="dependabot[bot]" \
   MOCK_GH_JSON="$(read_of_bump "$notes" '"author":{"is_bot":false,"login":"app/dependabot"}')"
 
+# Another GitHub App is a bot too. Only Dependabot's own login counts.
+test_case_env "event_names_dependabot_but_the_read_names_another_app" \
+  "$bump" "$notes" "false" \
+  PR_NUMBER="999" AUTHOR="dependabot[bot]" \
+  MOCK_GH_JSON="$(read_of_bump "$notes" '"author":{"is_bot":true,"login":"app/renovate"}')"
+
 # The event's copy of the body counts when the read is not provably newer. It is Dependabot's
 # too, so it is not inspected either; a person's still is.
 test_case_env "dependabot_event_body_is_not_inspected_either" \
@@ -910,11 +924,25 @@ if [[ "$person_notice" == *"The body was not inspected"* ]]; then
   exit 1
 fi
 
-# The workflow has to hand the event's author to the script, or no body is ever left out.
-if ! grep -qF 'AUTHOR: ${{ github.event.pull_request.user.login }}' "$workflow"; then
-  echo "FAIL: pr-automerge.yml does not pass the event's author to the safety script" >&2
-  exit 1
-fi
+# The workflow has to hand the event's author to the script, or no body is ever left out. It has
+# to be a live env entry of the step that runs the script: the same text in a comment, or on
+# another step, hands the script nothing.
+python3 - "$workflow" <<'PY'
+import pathlib, re, sys
+
+text = pathlib.Path(sys.argv[1]).read_text()
+step = re.search(r"(?m)^      - name: [^\n]*\n        id: review-intent\n((?:        [^\n]*\n|          [^\n]*\n)+)", text)
+if not step:
+    raise SystemExit("FAIL: pr-automerge.yml has no step with id review-intent")
+block = step.group(1)
+if "run: python3 .github/scripts/check-pr-automerge-safety.py" not in block:
+    raise SystemExit("FAIL: the review-intent step does not run the safety script")
+env = re.search(r"(?m)^        env:\n((?:          [^\n]*\n)+)", block)
+entries = [line.strip() for line in env.group(1).splitlines()] if env else []
+if "AUTHOR: ${{ github.event.pull_request.user.login }}" not in entries:
+    raise SystemExit("FAIL: the step that runs the safety script does not pass it the event's author")
+print("ok: the inspection step hands the event's author to the safety script")
+PY
 
 # 40. Verify notice output on fail-closed CLI error
 notice_out="$(env TITLE="clean" BODY="clean" PR_NUMBER="999" MOCK_GH_FAIL="1" python3 "$script" 2>&1 || true)"
