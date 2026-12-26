@@ -36,6 +36,11 @@ if [ -n "${MOCK_GH_JSON:-}${MOCK_GH_EMPTY_FILES:-}${MOCK_GH_SENSITIVE_NO_REVIEW:
     *headRefOid*) ;;
     *) echo "gh stand-in: the read does not ask for headRefOid: $*" >&2; exit 1 ;;
   esac
+  # Without the author the script cannot tell Dependabot's body from a maintainer's (#523).
+  case "$*" in
+    *author*) ;;
+    *) echo "gh stand-in: the read does not ask for the author: $*" >&2; exit 1 ;;
+  esac
 fi
 # The read carries the pull request's own title, body and update time: the script decides on those.
 live='"title":"fix: clean title","body":"Clean body","updatedAt":"2026-09-05T10:00:00Z","headRefOid":"1111111111111111111111111111111111111111"'
@@ -793,6 +798,123 @@ with tempfile.TemporaryDirectory() as directory:
                              f"{result.returncode} {result.stdout!r}")
 print("ok: pushes are inspected, and arming is bound to the inspected head and never done for a push")
 PY
+
+# 41. A pull request opened by Dependabot carries upstream release notes as its body, so the body
+# is not inspected (#523). On 25 December 2026 Astro's notes ("... blocked it") took #339 out of
+# auto-merge. The title, the commit messages and the changed files are inspected like anyone's.
+notes="A Content-Security-Policy without data: in script-src blocked it"
+bump="chore(deps): bump the web-dependencies group across 1 directory with 5 updates"
+
+test_case_env "dependabot_release_notes_do_not_refuse" \
+  "$bump" "$notes" "true" \
+  AUTHOR="dependabot[bot]"
+
+test_case_env "the_same_body_from_a_person_refuses" \
+  "$bump" "$notes" "false" \
+  AUTHOR="jwaldrip"
+
+test_case "the_same_body_with_no_author_refuses" \
+  "$bump" "$notes" "false"
+
+# Only the exact login counts.
+for lookalike in "dependabot" "Dependabot[bot]" "dependabot[bot] " "dependabot-preview[bot]" "app/dependabot"; do
+  test_case_env "lookalike_author_refuses ($lookalike)" \
+    "$bump" "$notes" "false" \
+    AUTHOR="$lookalike"
+done
+
+test_case_env "dependabot_title_marker_still_refuses" \
+  "WIP: $bump" "Clean body" "false" \
+  AUTHOR="dependabot[bot]"
+
+test_case_env "dependabot_commit_marker_still_refuses" \
+  "$bump" "Clean body" "false" \
+  AUTHOR="dependabot[bot]" \
+  COMMIT_MESSAGES="chore(deps): bump astro"$'\n\n'"do not merge"
+
+test_case_env "dependabot_sensitive_path_still_needs_an_approval" \
+  "$bump" "$notes" "false" \
+  AUTHOR="dependabot[bot]" \
+  CHANGED_FILES=".github/workflows/ci.yml"
+
+# The other check that reads the body: release notes can say "owner approval of <date>" too.
+test_case_env "dependabot_approval_words_in_release_notes_do_not_refuse" \
+  "$bump" "Owner approval of 2026-09-01 covers this" "true" \
+  AUTHOR="dependabot[bot]" \
+  CURRENT_DATE="2026-09-05"
+
+test_case_env "the_same_approval_words_from_a_person_refuse" \
+  "$bump" "Owner approval of 2026-09-01 covers this" "false" \
+  AUTHOR="jwaldrip" \
+  CURRENT_DATE="2026-09-05"
+
+# With a read of the pull request, the event and the read both have to name Dependabot.
+json_string() {
+  python3 -c 'import json, sys; print(json.dumps(sys.argv[1]))' "$1"
+}
+dependabot_read='"author":{"is_bot":true,"login":"app/dependabot"}'
+# $1 = the body, $2 = the author member (or nothing for a read that names nobody).
+read_of_bump() {
+  printf '{"title":%s,"body":%s,%s"updatedAt":"2026-09-05T10:05:00Z","headRefOid":"1111111111111111111111111111111111111111","changedFiles":1,%s,"commits":[]}' \
+    "$(json_string "$bump")" "$(json_string "$1")" "${2:+$2,}" "$one_file"
+}
+
+test_case_env "dependabot_named_by_the_event_and_the_read" \
+  "$bump" "$notes" "true" \
+  PR_NUMBER="999" AUTHOR="dependabot[bot]" \
+  MOCK_GH_JSON="$(read_of_bump "$notes" "$dependabot_read")"
+
+test_case_env "event_names_dependabot_but_the_read_names_a_person" \
+  "$bump" "$notes" "false" \
+  PR_NUMBER="999" AUTHOR="dependabot[bot]" \
+  MOCK_GH_JSON="$(read_of_bump "$notes" '"author":{"is_bot":false,"login":"mallory"}')"
+
+test_case_env "read_names_dependabot_but_the_event_names_a_person" \
+  "$bump" "$notes" "false" \
+  PR_NUMBER="999" AUTHOR="mallory" \
+  MOCK_GH_JSON="$(read_of_bump "$notes" "$dependabot_read")"
+
+test_case_env "a_read_that_names_nobody_keeps_the_body_inspected" \
+  "$bump" "$notes" "false" \
+  PR_NUMBER="999" AUTHOR="dependabot[bot]" \
+  MOCK_GH_JSON="$(read_of_bump "$notes" "")"
+
+test_case_env "the_bots_read_login_on_an_account_that_is_not_a_bot" \
+  "$bump" "$notes" "false" \
+  PR_NUMBER="999" AUTHOR="dependabot[bot]" \
+  MOCK_GH_JSON="$(read_of_bump "$notes" '"author":{"is_bot":false,"login":"app/dependabot"}')"
+
+# The event's copy of the body counts when the read is not provably newer. It is Dependabot's
+# too, so it is not inspected either; a person's still is.
+test_case_env "dependabot_event_body_is_not_inspected_either" \
+  "$bump" "$notes" "true" \
+  PR_NUMBER="999" AUTHOR="dependabot[bot]" \
+  EVENT_UPDATED_AT="2026-09-05T10:10:00Z" \
+  MOCK_GH_JSON="$(read_of_bump "Clean body" "$dependabot_read")"
+
+test_case_env "a_persons_event_body_is_still_inspected" \
+  "$bump" "$notes" "false" \
+  PR_NUMBER="999" AUTHOR="jwaldrip" \
+  EVENT_UPDATED_AT="2026-09-05T10:10:00Z" \
+  MOCK_GH_JSON="$(read_of_bump "Clean body" '"author":{"is_bot":false,"login":"jwaldrip"}')"
+
+# A run that left the body out says so, where a reader of the run looks.
+skip_notice="$(env TITLE="$bump" BODY="$notes" AUTHOR="dependabot[bot]" python3 "$script" 2>&1 || true)"
+if [[ "$skip_notice" != *"::notice title=Auto-merge::The body was not inspected"* ]]; then
+  echo "FAIL: expected a notice that Dependabot's body was not inspected, got: $skip_notice" >&2
+  exit 1
+fi
+person_notice="$(env TITLE="$bump" BODY="Clean body" AUTHOR="jwaldrip" python3 "$script" 2>&1 || true)"
+if [[ "$person_notice" == *"The body was not inspected"* ]]; then
+  echo "FAIL: a person's pull request was reported as not inspected: $person_notice" >&2
+  exit 1
+fi
+
+# The workflow has to hand the event's author to the script, or no body is ever left out.
+if ! grep -qF 'AUTHOR: ${{ github.event.pull_request.user.login }}' "$workflow"; then
+  echo "FAIL: pr-automerge.yml does not pass the event's author to the safety script" >&2
+  exit 1
+fi
 
 # 40. Verify notice output on fail-closed CLI error
 notice_out="$(env TITLE="clean" BODY="clean" PR_NUMBER="999" MOCK_GH_FAIL="1" python3 "$script" 2>&1 || true)"

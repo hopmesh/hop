@@ -11,6 +11,9 @@ With a pull request number the checks read the pull request as it is now, in one
 call, instead of trusting the event's copy of its title and body. Runs are not ordered, and a
 delayed run must not refuse (and take out of the merge queue) a pull request for text that has
 since been corrected.
+
+The body of a pull request opened by Dependabot is not inspected (#523). Its title, its commit
+messages and its changed files are, like anyone's.
 """
 import datetime
 import json
@@ -65,6 +68,11 @@ SENSITIVE_PREFIXES = (
 
 # `gh pr view --json files,commits` returns at most this many of each, in one page (#500).
 GH_PAGE_SIZE = 100
+
+# Dependabot as the event names it (`pull_request.user.login`) and as `gh pr view --json author`
+# names it. Neither can be a person's login: a login holds no bracket and no slash.
+DEPENDABOT_EVENT_LOGIN = "dependabot[bot]"
+DEPENDABOT_READ_LOGIN = "app/dependabot"
 
 
 def _is_cf(c: str) -> bool:
@@ -140,6 +148,24 @@ def check_review_intent(title: str, body: str) -> list[str]:
         elif any(re.search(pat, form) for form in body_forms):
             found.append(f"body matched '{label}'")
     return found
+
+
+def body_is_dependabots(event_author: str, read_author: dict | None) -> bool:
+    """True when the pull request's body is Dependabot's, so no maintainer wrote it.
+
+    Dependabot fills the body with the release notes of what it updates. A review word in there
+    is a third party's, about their own release, and it used to take the pull request out of
+    auto-merge without telling anyone (#523). The title and the commit messages are still read.
+
+    Both the event and the read have to name Dependabot. `read_author` is None only when there is
+    no read at all (no pull request number: the unit tests); then the event's author decides.
+    A read that names nobody, or anybody else, keeps the body inspected.
+    """
+    if event_author != DEPENDABOT_EVENT_LOGIN:
+        return False
+    if read_author is None:
+        return True
+    return read_author.get("login") == DEPENDABOT_READ_LOGIN and read_author.get("is_bot") is True
 
 
 def check_commit_messages(messages: list[str]) -> list[str]:
@@ -231,6 +257,7 @@ def _fetch_pr_data(pr_number: str, gh_token: str | None) -> tuple[dict, str | No
     pr: dict = {
         "title": "",
         "body": "",
+        "author": {},
         "head_sha": "",
         "updated_at": "",
         "files": [],
@@ -248,7 +275,7 @@ def _fetch_pr_data(pr_number: str, gh_token: str | None) -> tuple[dict, str | No
         "view",
         pr_number,
         "--json",
-        "title,body,updatedAt,headRefOid,changedFiles,files,reviews,commits",
+        "title,body,author,updatedAt,headRefOid,changedFiles,files,reviews,commits",
     ]
     try:
         proc = subprocess.run(
@@ -284,6 +311,10 @@ def _fetch_pr_data(pr_number: str, gh_token: str | None) -> tuple[dict, str | No
         return pr, f"gh pr view {pr_number} response missing 'body' field"
     pr["title"] = title
     pr["body"] = body
+    # Who opened it. A read without an author names nobody, and then the body is inspected.
+    author = data.get("author")
+    if isinstance(author, dict):
+        pr["author"] = author
     # The head this read describes. The workflow arms auto-merge for exactly this commit, so a
     # push that lands after the read is never armed on the strength of it.
     head_sha = data.get("headRefOid")
@@ -341,6 +372,7 @@ def main() -> int:
     # request as it is now (read below); without one (unit tests) the event's copy is all there is.
     event_title = os.environ.get("TITLE", "")
     event_body = os.environ.get("BODY", "")
+    event_author = os.environ.get("AUTHOR", "")
     title, body = event_title, event_body
 
     # Optional overrides from environment (for unit testing)
@@ -388,8 +420,10 @@ def main() -> int:
     # (EVENT_UPDATED_AT): a lagging read must never drop a hold marker that the event carried.
     event_text_counts = False
     head_sha = ""
+    read_author: dict | None = None
     if pr_number:
         pr, fetch_err = _fetch_pr_data(pr_number, gh_token)
+        read_author = pr["author"]
         if fetch_err:
             fetch_error = fetch_err
         else:
@@ -407,6 +441,16 @@ def main() -> int:
                 reviews = pr["reviews"]
             if commits_raw is None:
                 commits = pr["commits"]
+
+    # Dependabot's body is release notes it copied, in the read and in the event alike (#523).
+    if body_is_dependabots(event_author, read_author):
+        if body or event_body:
+            print(
+                "::notice title=Auto-merge::The body was not inspected: Dependabot wrote it from "
+                "upstream release notes (#523). The title, the commit messages and the changed "
+                "files were inspected."
+            )
+        body = event_body = ""
 
     reasons: list[str] = []
     reasons.extend(check_review_intent(title, body))
