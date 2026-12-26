@@ -685,15 +685,22 @@ The cost problem: if everyone relays everything, relay storage is unbounded. So:
   (Future: link-layer frame compression for bulk transfers too.)
 - **Supersession & expiry.** `seq` lets a publisher supersede an edited listing;
   TTL + tombstones bound lifetime; `Directory::expire` GCs both stores.
-  A prekey advert replaces the one before it: a directory holds only the newest per
-  publisher, since an older one opens nothing and hosts re-publish on a timer.
+  A prekey advert replaces the one before it: of the adverts it keeps in full, a
+  directory holds only the newest per publisher (by time, then the publisher's `seq`,
+  then id), because hosts re-publish on a timer and the newest is the one a sender
+  should use. One that is only carried in the relay cache replaces nothing.
 - **Paced offers, remembered per peer.** A receiver admits a limited number of
-  adverts per second and drops the rest without a word, so a link carries at most
-  `MAX_ADVERT_OFFERS_PER_WINDOW` per `ADVERT_OFFER_WINDOW_MS`: our own prekey first,
-  then the prekeys of peers linked to us, then other prekeys, then everything else.
-  What a peer has had from us, or gave us, is remembered across reconnects and not
-  offered again. It is forgotten once the peer publishes a one-time prekey batch that
-  does not continue its last one: its process restarted, and its directory went with it.
+  adverts per second and drops the rest without a word, so the offer on a link is
+  paced: at most `MAX_ADVERT_OFFERS_PER_WINDOW` per `ADVERT_OFFER_WINDOW_MS`, except
+  that an advert this node publishes itself is sent at once. When more are waiting than
+  fit, they go in this order: our own prekey, our other adverts, the prekeys of peers
+  linked to us, other prekeys, the rest. What we have put on a link to a peer, or the
+  peer gave us, is remembered across reconnects and not offered again. Our own adverts
+  are the exception: they are offered again on every link-up and every
+  `REGOSSIP_INTERVAL_MS`. The memory is dropped once the peer sends us a prekey advert
+  of its own whose one-time prekey batch does not continue its last one: its process
+  restarted, and its directory went with it. A peer is not offered a prekey advert of
+  its own.
 
 (`discover::Directory`, tests `relay_cache_is_bounded_and_evicts_oldest`,
 `subscribed_topics_get_full_retention`, `subscribing_promotes_already_cached_adverts`;

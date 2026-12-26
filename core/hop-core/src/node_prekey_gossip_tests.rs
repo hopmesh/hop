@@ -73,6 +73,32 @@ const ALICE: usize = 0;
 const RELAY: usize = 1;
 const BOB: usize = 2;
 
+/// The first one-time prekey id of a node's first run, and of its run after a restart. A real
+/// node draws its offset at random and a neighbour recognises a restart by the jump, which a
+/// random pair fails to show once in 65,536 times: too rarely to matter in the field, often enough
+/// to fail a test run for no reason. So the tests place the runs themselves.
+const FIRST_RUN: u32 = 0x1000_0000;
+const NEXT_RUN: u32 = 0x9000_0000;
+
+/// Start this node's one-time prekeys at `first`, as a process that drew that offset would.
+fn begin_run(node: &mut Node, first: u32) {
+    node.opk_next_id = first;
+    node.mint_opk_batch();
+}
+
+/// The run a node's link has on record for its peer.
+fn run_on_record(node: &Node, link: LinkId) -> Option<u32> {
+    match node.links.get(&link) {
+        Some(LinkState::Up(est)) => est.opk_run,
+        _ => None,
+    }
+}
+
+/// How many records a node has put on one of its links so far.
+fn records(net: &Fabric, node: usize, link: LinkId) -> usize {
+    net.records.get(&(node, link)).copied().unwrap_or(0)
+}
+
 /// Alice and Bob each dial the relay and publish a prekey. Neither is linked to the other.
 fn two_peers_on_a_relay(alice_secret: &[u8; 32], bob_secret: &[u8; 32]) -> (Fabric, [Node; 3]) {
     let mut nodes = [
@@ -80,6 +106,9 @@ fn two_peers_on_a_relay(alice_secret: &[u8; 32], bob_secret: &[u8; 32]) -> (Fabr
         Node::new(Identity::generate()),
         Node::from_identity_secret(bob_secret),
     ];
+    for node in nodes.iter_mut() {
+        begin_run(node, FIRST_RUN);
+    }
     let mut net = Fabric::new();
     net.connect(&mut nodes, BOB, 1, RELAY, 2);
     nodes[BOB].publish_prekey().unwrap();
@@ -102,7 +131,13 @@ fn restart(
     new_relay_link: LinkId,
 ) {
     let store = nodes[who].clone_store();
+    // A process that starts again does so later, and that is what makes its prekey advert count:
+    // of two that carry the same time and the same sequence number, the id decides, not the
+    // order they arrived in.
+    let later = nodes[RELAY].now_ms + 1_000;
     nodes[who] = Node::with_store(Identity::from_secret_bytes(secret), store);
+    nodes[who].tick(later);
+    begin_run(&mut nodes[who], NEXT_RUN);
     nodes[RELAY].handle(BearerEvent::Disconnected(old_relay_link));
     net.connect(nodes, who, new_link, RELAY, new_relay_link);
     nodes[who].publish_prekey().unwrap();
@@ -266,6 +301,8 @@ fn a_restart_is_noticed_when_the_new_prekey_came_another_way() {
 
     nodes[RELAY].handle(BearerEvent::Disconnected(1));
     nodes[ALICE] = Node::from_identity_secret(&alice_secret);
+    nodes[ALICE].tick(1_000);
+    begin_run(&mut nodes[ALICE], NEXT_RUN);
     nodes[ALICE].publish_prekey().unwrap();
     // A neighbour of Alice hands the relay her new advert before her own link is up, so the copy
     // that arrives on her link is a duplicate.
@@ -298,9 +335,154 @@ fn a_flap_or_a_replenished_batch_is_not_a_restart() {
     nodes[ALICE].publish_prekey().unwrap();
     net.connect(&mut nodes, ALICE, 2, RELAY, 3);
     assert_eq!(
-        net.records.get(&(RELAY, 3)),
-        None,
+        run_on_record(&nodes[RELAY], 3),
+        Some(FIRST_RUN + OPK_BATCH_SIZE as u32),
+        "the relay did hear the new batch on the new link"
+    );
+    assert_eq!(
+        records(&net, RELAY, 3),
+        0,
         "the relay owes a peer that kept running nothing it already sent"
+    );
+}
+
+#[test]
+fn a_late_frame_on_the_old_link_does_not_hide_the_restart() {
+    // Alice's new process is heard of through a neighbour before the relay learns that her old
+    // link is gone, and a frame her old process sent arrives on that link in between. The old
+    // link must keep the old run on record, or the new link inherits the new one and sees nothing
+    // change when Alice shows it.
+    let alice_secret = Identity::generate().to_secret_bytes();
+    let bob_secret = Identity::generate().to_secret_bytes();
+    let (mut net, mut nodes) = two_peers_on_a_relay(&alice_secret, &bob_secret);
+    let bob = nodes[BOB].address();
+
+    let mut restarted = Node::from_identity_secret(&alice_secret);
+    restarted.tick(1_000);
+    begin_run(&mut restarted, NEXT_RUN);
+    restarted.publish_prekey().unwrap();
+    let fresh = prekeys_held(&restarted).pop().unwrap();
+    nodes[RELAY].publish(fresh);
+    // The old process re-offers its own prekey, as every node does each twelve seconds.
+    tick_all(&mut net, &mut nodes, REGOSSIP_INTERVAL_MS + 1_000);
+    assert_eq!(run_on_record(&nodes[RELAY], 1), Some(FIRST_RUN));
+
+    nodes[RELAY].handle(BearerEvent::Disconnected(1));
+    nodes[ALICE] = restarted;
+    net.connect(&mut nodes, ALICE, 2, RELAY, 3);
+    assert!(
+        nodes[ALICE].knows_prekey(&bob),
+        "the relay must refill Alice although it heard her new run before her old link closed"
+    );
+}
+
+#[test]
+fn an_advert_whose_signature_does_not_hold_moves_no_record() {
+    let alice_secret = Identity::generate().to_secret_bytes();
+    let bob_secret = Identity::generate().to_secret_bytes();
+    let (mut net, mut nodes) = two_peers_on_a_relay(&alice_secret, &bob_secret);
+    let alice = nodes[ALICE].address();
+    // Alice's link drops and returns. Her process kept running, so the relay owes her nothing.
+    nodes[ALICE].handle(BearerEvent::Disconnected(1));
+    nodes[RELAY].handle(BearerEvent::Disconnected(1));
+    net.connect(&mut nodes, ALICE, 2, RELAY, 3);
+    let before = records(&net, RELAY, 3);
+
+    // Her prekey advert, altered after signing to name another run.
+    let mut forged = prekeys_held(&nodes[ALICE])
+        .into_iter()
+        .find(|advert| advert.body.publisher == alice)
+        .unwrap();
+    if let AdvertKind::PreKey { opks, .. } = &mut forged.body.kind {
+        opks[0].id = NEXT_RUN;
+    }
+    nodes[RELAY].on_advert(3, alice, forged);
+    net.pump(&mut nodes);
+    assert_eq!(run_on_record(&nodes[RELAY], 3), Some(FIRST_RUN));
+    assert_eq!(
+        records(&net, RELAY, 3),
+        before,
+        "an advert nobody signed must not make the relay send its directory again"
+    );
+}
+
+#[test]
+fn a_restored_link_that_never_heard_a_run_is_refilled() {
+    // Alice dialed the relay, was sent Bob's prekey, and closed her app before the relay had a
+    // prekey advert of hers. The relay then has a sent set for her and no run to compare.
+    let alice_secret = Identity::generate().to_secret_bytes();
+    let mut nodes = [
+        Node::from_identity_secret(&alice_secret),
+        Node::new(Identity::generate()),
+        Node::new(Identity::generate()),
+    ];
+    for node in nodes.iter_mut() {
+        begin_run(node, FIRST_RUN);
+    }
+    let mut net = Fabric::new();
+    net.connect(&mut nodes, BOB, 1, RELAY, 2);
+    nodes[BOB].publish_prekey().unwrap();
+    net.pump(&mut nodes);
+    net.connect(&mut nodes, ALICE, 1, RELAY, 1);
+    let bob = nodes[BOB].address();
+    assert!(nodes[ALICE].knows_prekey(&bob));
+    assert_eq!(run_on_record(&nodes[RELAY], 1), None);
+
+    restart(&mut net, &mut nodes, ALICE, &alice_secret, 1, 2, 3);
+    assert!(
+        nodes[ALICE].knows_prekey(&bob),
+        "with nothing to compare her new run with, the relay must send its directory again"
+    );
+}
+
+#[test]
+fn a_peer_showing_two_runs_in_turn_is_refilled_once() {
+    // A phone on 0.0.6 can hold prekey adverts from an earlier run of its own, handed back by a
+    // neighbour, and it re-sends them with its current one every twelve seconds. From the relay
+    // its link then shows two runs in turn. One refill is the most that may cost.
+    let secret = Identity::generate().to_secret_bytes();
+    let mut nodes = [
+        Node::from_identity_secret(&secret),
+        Node::new(Identity::generate()), // the relay
+    ];
+    for node in nodes.iter_mut() {
+        node.set_route_to_me(false); // no receiver beacons, so every record is an advert
+    }
+    begin_run(&mut nodes[0], FIRST_RUN);
+    let mut earlier = Node::from_identity_secret(&secret);
+    begin_run(&mut earlier, NEXT_RUN);
+    earlier.publish_prekey().unwrap();
+    let theirs = prekeys_held(&earlier).pop().unwrap();
+
+    const HELD: usize = 40;
+    for _ in 0..HELD {
+        nodes[1].publish(foreign_prekey(0));
+    }
+    let mut net = Fabric::new();
+    net.connect(&mut nodes, 0, 1, 1, 1);
+    nodes[0].publish_prekey().unwrap();
+    for s in 1..=10 {
+        tick_all(&mut net, &mut nodes, s * 1_000);
+    }
+    assert_eq!(records(&net, 1, 1), HELD, "the first sync");
+    let me = nodes[0].address();
+    let mine = prekeys_held(&nodes[0])
+        .into_iter()
+        .find(|advert| advert.body.publisher == me)
+        .unwrap();
+
+    nodes[0].handle(BearerEvent::Disconnected(1));
+    nodes[1].handle(BearerEvent::Disconnected(1));
+    net.connect(&mut nodes, 0, 2, 1, 2);
+    for s in 11..=70u64 {
+        let advert = if s % 2 == 0 { &theirs } else { &mine };
+        nodes[1].on_advert(2, me, advert.clone());
+        tick_all(&mut net, &mut nodes, s * 1_000);
+    }
+    assert_eq!(
+        records(&net, 1, 2),
+        HELD,
+        "thirty changes of run on one link cost one refill"
     );
 }
 
@@ -327,16 +509,92 @@ fn a_link_carries_our_prekey_first_then_linked_publishers_at_the_pace() {
     let pace = MAX_ADVERT_OFFERS_PER_WINDOW as usize;
     assert!(nodes[2].knows_prekey(&relay), "our own prekey leads");
     assert!(nodes[2].knows_prekey(&linked), "then a live publisher's");
-    assert_eq!(prekeys_held(&nodes[2]).len(), pace, "one window's worth");
-
-    // A prekey we publish in the middle of the backlog goes out with the next window.
-    let fresh = nodes[0].publish_prekey().unwrap();
-    tick_all(&mut net, &mut nodes, 6_000);
-    assert!(
-        nodes[2].directory.contains(&fresh),
-        "never behind the backlog"
+    let first_window = prekeys_held(&nodes[2]);
+    assert_eq!(first_window.len(), pace, "one window's worth");
+    let oldest_relayed = first_window
+        .iter()
+        .filter(|advert| advert.body.publisher != relay && advert.body.publisher != linked)
+        .map(|advert| advert.body.created_at)
+        .min();
+    assert_eq!(
+        oldest_relayed,
+        Some(1_100 - (pace as u64 - 2)),
+        "and of the rest, the newest"
     );
-    assert!(prekeys_held(&nodes[2]).len() <= 2 * pace);
+
+    // The window is a little under a second: nothing more leaves before it has passed.
+    tick_all(&mut net, &mut nodes, 5_000 + ADVERT_OFFER_WINDOW_MS - 1);
+    assert_eq!(prekeys_held(&nodes[2]).len(), pace);
+    tick_all(&mut net, &mut nodes, 5_000 + ADVERT_OFFER_WINDOW_MS);
+    assert_eq!(prekeys_held(&nodes[2]).len(), 2 * pace);
+}
+
+#[test]
+fn what_a_node_publishes_leaves_at_once_even_behind_a_backlog() {
+    // A host retracts its presence with an advert that lives one second. A link that is working
+    // through a backlog has no room left in its window, and by the next window that advert is gone.
+    let mut nodes = [
+        Node::new(Identity::generate()),
+        Node::new(Identity::generate()),
+    ];
+    let mut net = Fabric::new();
+    tick_all(&mut net, &mut nodes, 1_000);
+    for i in 0..100 {
+        nodes[0].publish(foreign_prekey(i));
+    }
+    net.connect(&mut nodes, 1, 1, 0, 1);
+    assert_eq!(
+        prekeys_held(&nodes[1]).len(),
+        MAX_ADVERT_OFFERS_PER_WINDOW as usize,
+        "the window is spent"
+    );
+
+    let kind = AdvertKind::Service {
+        service: "presence".into(),
+        title: "gone".into(),
+        summary: String::new(),
+        tags: Vec::new(),
+    };
+    let retraction = Advert::publish(&nodes[0].identity, kind, 1_000, 1_000, 99).unwrap();
+    let id = retraction.id;
+    nodes[0].publish(retraction);
+    net.pump(&mut nodes);
+    assert!(
+        nodes[1].directory.contains(&id),
+        "it must not wait for a window it will not live to see"
+    );
+}
+
+#[test]
+fn a_peer_is_offered_its_own_listing_and_not_its_own_prekey() {
+    // A publisher's listing and prekey reached this relay through others. Its new process dials
+    // the relay for the first time: the listing is its own to see again, the prekey of a run that
+    // has ended is of no use to anyone.
+    let secret = Identity::generate().to_secret_bytes();
+    let mut earlier = Node::from_identity_secret(&secret);
+    earlier.publish_prekey().unwrap();
+    let prekey = prekeys_held(&earlier).pop().unwrap();
+    let kind = AdvertKind::Service {
+        service: "market".into(),
+        title: "for sale".into(),
+        summary: String::new(),
+        tags: Vec::new(),
+    };
+    let listing = Advert::publish(&earlier.identity, kind, 0, 60_000, 7).unwrap();
+
+    let mut nodes = [
+        Node::new(Identity::generate()), // the relay
+        Node::from_identity_secret(&secret),
+    ];
+    nodes[0].publish(prekey.clone());
+    nodes[0].publish(listing.clone());
+    let mut net = Fabric::new();
+    net.connect(&mut nodes, 1, 1, 0, 1);
+    assert!(nodes[1].directory.contains(&listing.id), "its listing");
+    assert!(
+        !nodes[1].directory.contains(&prekey.id),
+        "not its old prekey"
+    );
 }
 
 #[test]
@@ -405,6 +663,8 @@ fn two_apps_sharing_an_identity_do_not_refill_each_others_links() {
     for node in nodes.iter_mut() {
         node.set_route_to_me(false); // no receiver beacons, so every record is an advert
     }
+    begin_run(&mut nodes[0], FIRST_RUN);
+    begin_run(&mut nodes[2], NEXT_RUN);
     let mut net = Fabric::new();
     const HELD: usize = 40;
     for _ in 0..HELD {
@@ -413,6 +673,8 @@ fn two_apps_sharing_an_identity_do_not_refill_each_others_links() {
     net.connect(&mut nodes, 0, 1, RELAY, 1);
     net.connect(&mut nodes, 2, 1, RELAY, 2);
     // Each publishes in turn, so the newest batch of this publisher keeps jumping between two runs.
+    // A link hears only the run of the app at its far end, and neither app is sent the other's
+    // prekey, so the relay sends each of them its forty and nothing else.
     for s in 1..=120u64 {
         if s % 10 == 0 {
             let app = if s % 20 == 0 { 0 } else { 2 };
@@ -422,7 +684,7 @@ fn two_apps_sharing_an_identity_do_not_refill_each_others_links() {
     }
     for link in [1, 2] {
         assert_eq!(
-            net.records[&(RELAY, link)],
+            records(&net, RELAY, link),
             HELD,
             "each app hears each foreign prekey once"
         );
@@ -441,6 +703,9 @@ fn a_restarted_relay_is_refilled_by_the_peers_it_had_synced() {
         .map(|secret| Node::from_identity_secret(secret))
         .collect();
     nodes.push(Node::new(Identity::generate())); // Carol, who has met nobody
+    for node in nodes.iter_mut() {
+        begin_run(node, FIRST_RUN);
+    }
     const CAROL: usize = 3;
     let mut net = Fabric::new();
     // A relay publishes nothing itself. Its first tick rotates the signed prekey in, and that does.
@@ -457,6 +722,7 @@ fn a_restarted_relay_is_refilled_by_the_peers_it_had_synced() {
 
     nodes[BOB].handle(BearerEvent::Disconnected(1));
     nodes[RELAY] = Node::from_identity_secret(&secrets[RELAY]);
+    begin_run(&mut nodes[RELAY], NEXT_RUN);
     nodes[RELAY].tick(now);
     assert!(!nodes[RELAY].knows_prekey(&bob), "its directory is gone");
     nodes[ALICE].handle(BearerEvent::Disconnected(1));
