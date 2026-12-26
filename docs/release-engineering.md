@@ -291,6 +291,13 @@ request is queued or running, then queue it, and do not edit it or push to it wh
 Do not approve the version pull request. The workflow arms an approved one itself when it is marked
 ready or edited, and GitHub then queues it when its checks pass, whatever else is in the queue.
 
+A `PR auto-merge` run that fails within seconds with no steps and the note `Branch "main" is not
+allowed to deploy to component-sync due to environment protection rules` is not a fault to chase:
+GitHub rejects the environment for a run whose head commit was replaced by a force push, or whose
+pull request was closed, in the seconds around the run's creation. The push starts its own run for
+the new head, and that run does the inspecting (hopmesh/hop#501 has the counts and the first rebases
+observed after the change).
+
 After it merges, add nothing to the queue until CI for its commit is running. CI on `main` runs one
 commit at a time and holds one waiting run. A push that arrives while a run is waiting replaces it,
 and GitHub cancels the replaced run. The native run for a commit ends by requiring one successful
