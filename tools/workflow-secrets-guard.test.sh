@@ -289,9 +289,9 @@ rejects_coverage(
 )
 
 # And the report itself: names and set/unset only, failing when the live answer contradicts the file.
-def presence(label, environ, scopes, expect_error):
+def presence(label, environ, scopes, expect_error, manifest=None):
     try:
-        guard.assert_present(declared, scopes, environ)
+        guard.assert_present(manifest or declared, scopes, environ)
     except guard.WorkflowSecretsError as error:
         assert expect_error and expect_error in str(error), f"{label}: wrong rejection: {error}"
         return
@@ -300,15 +300,36 @@ def presence(label, environ, scopes, expect_error):
 
 live = {
     "ALERT_EMAIL": "true",
-    "BRANCH_PROTECTION_TOKEN": "false",
+    "BRANCH_PROTECTION_TOKEN": "true",
 }
 presence("repository and organization inventory", live, ["organization", "repository"], None)
-# A provisioned:false to-do that has since been satisfied must force the manifest to be updated.
+presence(
+    "deleted branch protection token",
+    {**live, "BRANCH_PROTECTION_TOKEN": "false"},
+    ["organization", "repository"],
+    "BRANCH_PROTECTION_TOKEN is declared provisioned in repository but is NOT set there",
+)
+# A provisioned:false to-do may be unset, and one that has since been satisfied must force the
+# manifest to be updated. No name is in that state today, so these two cases declare one.
+todo = {
+    **declared,
+    "BRANCH_PROTECTION_TOKEN": {
+        **declared["BRANCH_PROTECTION_TOKEN"], "provisioned": False, "blocked_on": "test case",
+    },
+}
+presence(
+    "provisioned:false name that is unset",
+    {**live, "BRANCH_PROTECTION_TOKEN": "false"},
+    ["organization", "repository"],
+    None,
+    todo,
+)
 presence(
     "provisioned:false name that is now set",
-    {**live, "BRANCH_PROTECTION_TOKEN": "true"},
+    live,
     ["organization", "repository"],
     "clear provisioned:false",
+    todo,
 )
 
 presence(
