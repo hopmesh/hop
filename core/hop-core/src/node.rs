@@ -67,6 +67,16 @@ struct Established {
     peer: PubKeyBytes,
     sent_bundles: HashSet<crate::bundle::BundleId>,
     sent_adverts: HashSet<crate::discover::AdvertId>,
+    /// Adverts sent on this link in the current [`ADVERT_OFFER_WINDOW_MS`]: `(start_ms, count)`.
+    advert_window: (u64, u32),
+    /// The last offer ran out of window with adverts left over; [`Node::tick`] picks it up.
+    adverts_owed: bool,
+    /// `sent_adverts` was carried over from an earlier link, so a restart may have voided it.
+    adverts_restored: bool,
+    /// Which run of the peer's process we last heard on this link, as the first id of the one-time
+    /// prekey batch in a prekey advert it published and sent us itself. See
+    /// [`Node::note_peer_run`].
+    opk_run: Option<u32>,
     /// §35 custody beacon: ids this peer told us (over this authenticated link) it already holds,
     /// so we suppress re-offering them. Bounded by [`MAX_PEER_HAS`]; cleared on reconnect (the
     /// peer re-sends its `Wire::Have`).
@@ -89,6 +99,7 @@ struct Established {
 struct PeerSent {
     adverts: HashSet<crate::discover::AdvertId>,
     bundles: HashSet<crate::bundle::BundleId>,
+    opk_run: Option<u32>,
     last_seen_ms: u64,
 }
 
@@ -379,6 +390,19 @@ fn have_record_exceeds_limit(plaintext: &[u8]) -> bool {
 const ADVERT_VERIFY_WINDOW_MS: u64 = 1_000;
 const MAX_ADVERTS_PER_LINK_WINDOW: u32 = 64;
 const MAX_ADVERTS_GLOBAL_WINDOW: u32 = 512;
+/// Most adverts offered on one link per [`ADVERT_OFFER_WINDOW_MS`]. Two limits at the far end set it.
+///
+/// A receiver admits [`MAX_ADVERTS_PER_LINK_WINDOW`] adverts per window and drops the rest without a
+/// word, while we record them as sent. Eight per second lets a network stall of six seconds arrive
+/// in one burst and still fit. And a node up to 0.0.6 echoes every advert it accepts, while
+/// `hop-relayd` closes a link after 300 frames in ten seconds: at 32 per second the echo alone
+/// disconnects the phone in the middle of its first sync.
+const MAX_ADVERT_OFFERS_PER_WINDOW: u32 = 8;
+/// A little under the one-second host tick, so a tick that lands early still opens the next window.
+const ADVERT_OFFER_WINDOW_MS: u64 = 900;
+/// How far one run of a peer's process can advance its one-time prekey ids. They count up from a
+/// random 32-bit offset per run, so a longer step, or a step back, is a new run.
+const OPK_RUN_SPAN: u32 = 1 << 16;
 const MAX_PEER_SENT: usize = 1_024;
 const PEER_SENT_TTL_MS: u64 = 24 * 60 * 60 * 1_000;
 /// Global cap on the soft-state gradient table. Note this can never bind while
@@ -3143,8 +3167,7 @@ impl<S: Store> Node<S> {
     ///   deterministic per epoch, so a republish does not invalidate it);
     /// - only when the referenced id is absent from the new batch, which is proof, not suspicion.
     ///
-    /// Lives here rather than in `discover.rs` on purpose: that file is wire-manifest-listed, so
-    /// even this byte-neutral bookkeeping would force a `BUNDLE_VERSION` bump.
+    /// Lives here rather than in `discover.rs` on purpose: a directory knows nothing of sessions.
     fn heal_session_against_fresh_prekey(&mut self, peer: PubKeyBytes) {
         let Some(session) = self.sessions.get(&peer) else {
             return;
@@ -8133,6 +8156,16 @@ impl<S: Store> Node<S> {
                 self.offer_adverts_to_all();
             }
         }
+        // Adverts the pace held back go out as each link's window reopens.
+        let owed: Vec<LinkId> = self
+            .links
+            .iter()
+            .filter(|(_, state)| matches!(state, LinkState::Up(est) if est.adverts_owed))
+            .map(|(link, _)| *link)
+            .collect();
+        for link in owed {
+            self.offer_adverts_to_link(link);
+        }
         // CAND-PROTO-06b: expire abandoned fragmented link records so partial reassemblies
         // do not stay pinned in memory for the life of the link.
         for state in self.links.values_mut() {
@@ -8258,10 +8291,39 @@ impl<S: Store> Node<S> {
 
     /// Publish a locally-originated advert; gossips it to live links.
     pub fn publish(&mut self, advert: Advert) {
+        // What this node itself publishes leaves at once, as it always has, and not at the pace
+        // of [`Node::offer_adverts_to_link`]: a host publishes a handful, and some live for one
+        // second (a presence retraction), which is less than a link that is working through a
+        // backlog would make them wait.
+        let own = (advert.body.publisher == self.address()).then(|| advert.clone());
         let accepted = self.directory.ingest(advert, self.now_ms).unwrap_or(false);
         self.forget_evicted_adverts();
         if accepted {
+            if let Some(own) = own {
+                self.send_own_advert_now(own);
+            }
             self.offer_adverts_to_all();
+        }
+    }
+
+    /// Put an advert this node just published on every live link, outside the pace but counted
+    /// against it, so what we relay in the same window makes room.
+    fn send_own_advert_now(&mut self, mut advert: Advert) {
+        let now = self.now_ms;
+        let id = advert.id;
+        advert.hops = advert.hops.saturating_add(1);
+        let record = Wire::Advert(advert);
+        let links: Vec<LinkId> = self.links.keys().copied().collect();
+        for link in links {
+            let Some(LinkState::Up(est)) = self.links.get_mut(&link) else {
+                continue;
+            };
+            if now.saturating_sub(est.advert_window.0) >= ADVERT_OFFER_WINDOW_MS {
+                est.advert_window = (now, 0);
+            }
+            est.advert_window.1 = est.advert_window.1.saturating_add(1);
+            est.sent_adverts.insert(id);
+            self.send_record(link, &record);
         }
     }
 
@@ -8435,6 +8497,7 @@ impl<S: Store> Node<S> {
                         PeerSent {
                             adverts: est.sent_adverts,
                             bundles: est.sent_bundles,
+                            opk_run: est.opk_run,
                             last_seen_ms: self.now_ms,
                         },
                     );
@@ -8551,7 +8614,9 @@ impl<S: Store> Node<S> {
             // Restore the per-peer dedup so a reconnect to a peer we've already synced doesn't
             // re-flood the directory; a brand-new peer has no entry → empty sets → full first sync
             // (prekey + presence + bundle handoff) still happens exactly once (DESIGN.md §16/§25/§27).
-            let prior = self.peer_sent.remove(&peer).unwrap_or_default();
+            let prior = self.peer_sent.remove(&peer);
+            let adverts_restored = prior.is_some();
+            let prior = prior.unwrap_or_default();
             self.links.insert(
                 link,
                 LinkState::Up(Box::new(Established {
@@ -8559,6 +8624,10 @@ impl<S: Store> Node<S> {
                     peer,
                     sent_bundles: prior.bundles,
                     sent_adverts: prior.adverts,
+                    advert_window: (0, 0),
+                    adverts_owed: false,
+                    adverts_restored,
+                    opk_run: prior.opk_run,
                     peer_has: HashSet::new(),
                     frag_buf: Vec::new(),
                     frag_next: 0,
@@ -8682,6 +8751,7 @@ impl<S: Store> Node<S> {
                 PeerSent {
                     adverts: est.sent_adverts,
                     bundles: est.sent_bundles,
+                    opk_run: est.opk_run,
                     last_seen_ms: self.now_ms,
                 },
             );
@@ -9991,8 +10061,40 @@ impl<S: Store> Node<S> {
         }
     }
 
+    /// Record which run of its process this link's peer is in, and drop what we remember sending
+    /// it if that run is not the one we sent it in. `run` is the first one-time prekey id of a
+    /// prekey advert the peer published, that reached us ON THIS LINK, and whose signature holds.
+    ///
+    /// `sent_adverts` survives a link flap on purpose, but a peer's directory lives in memory: a
+    /// restart empties it, and nothing would refill it, so the peer could seal to nobody it had met
+    /// through us. Its one-time prekey secrets die in the same restart (see [`Node::opk_secrets`])
+    /// and the next run numbers its batches from a fresh random offset, so a batch that does not
+    /// continue the last one is the peer itself telling us. No new record is needed, and 0.0.4,
+    /// the oldest release, numbers its batches this way too.
+    ///
+    /// The run is taken from the advert in hand, not from the directory: the directory's newest
+    /// can have come another way, and a late frame on the OLD link would then put the new run on
+    /// record there, where the new link inherits it and sees nothing change. A link that restored
+    /// a sent set but never heard a run has nothing to compare, so it is treated as changed.
+    ///
+    /// A restart always arrives on a new link, so this fires at most once per link: two live apps
+    /// sharing one identity (DESIGN.md §17) take turns publishing, and must not keep refilling
+    /// each other's links.
+    fn note_peer_run(&mut self, link: LinkId, run: u32) -> bool {
+        let Some(LinkState::Up(est)) = self.links.get_mut(&link) else {
+            return false;
+        };
+        let last = est.opk_run.replace(run);
+        let restarted =
+            est.adverts_restored && last.is_none_or(|last| run.wrapping_sub(last) >= OPK_RUN_SPAN);
+        if restarted {
+            est.adverts_restored = false;
+            est.sent_adverts.clear();
+        }
+        restarted
+    }
+
     fn on_advert(&mut self, from_link: LinkId, peer: PubKeyBytes, advert: Advert) {
-        let _ = peer; // reserved for finer-grained relay scoring (DESIGN.md §18)
         if !self.allow_advert_ingest(from_link) {
             return;
         }
@@ -10002,8 +10104,35 @@ impl<S: Store> Node<S> {
         let prekey_publisher = advert.body.publisher;
         // (The §39 receiver-beacon used to be decoded out of the advert here. It is no longer an
         // advert at all: see `Node::on_recv_beacon`.)
+        let id = advert.id;
+        // A prekey advert the link's own peer published names the run of its process. It is kept
+        // aside only when that differs from the run on record, so the usual repeat costs nothing.
+        let run_change = match (&advert.body.kind, self.links.get(&from_link)) {
+            (AdvertKind::PreKey { opks, .. }, Some(LinkState::Up(est)))
+                if prekey_publisher == peer =>
+            {
+                opks.first()
+                    .map(|opk| opk.id)
+                    .filter(|run| est.opk_run != Some(*run))
+                    .map(|run| (run, advert.clone()))
+            }
+            _ => None,
+        };
         let accepted = self.directory.ingest(advert, self.now_ms).unwrap_or(false);
         self.forget_evicted_adverts();
+        // Only a signed advert moves the record. The directory verified the one it accepted; a
+        // repeat, an older one or a forgery was turned away for a reason this code cannot see, so
+        // its signature is checked here.
+        let restarted = run_change.is_some_and(|(run, advert)| {
+            (accepted || advert.verify().is_ok()) && self.note_peer_run(from_link, run)
+        });
+        // Whoever hands us an advert holds it, so it never goes back. Each phone returning all a
+        // relay gave it used to fill the relay's ingest budget at about eighty phones.
+        if self.directory.contains(&id) {
+            if let Some(LinkState::Up(est)) = self.links.get_mut(&from_link) {
+                est.sent_adverts.insert(id);
+            }
+        }
         if accepted {
             self.offer_adverts_to_all();
             // A newly-learned prekey may unblock content we were holding to ratchet (§25).
@@ -10016,6 +10145,8 @@ impl<S: Store> Node<S> {
                 self.heal_session_against_fresh_prekey(prekey_publisher);
                 self.flush_pending_content();
             }
+        } else if restarted {
+            self.offer_adverts_to_link(from_link);
         }
     }
 
@@ -10573,22 +10704,60 @@ impl<S: Store> Node<S> {
         }
     }
 
-    /// Gossip directory adverts to one link, ranked by relay utility isn't wired
-    /// here yet (needs a scorer); plain offer for now (DESIGN.md §16, §18).
+    /// Gossip directory adverts to one link: whatever the peer has not had from us, at most
+    /// [`MAX_ADVERT_OFFERS_PER_WINDOW`] per window. The rest is not recorded as sent, so
+    /// [`Node::tick`], or the next link to this peer, carries on where this stopped.
+    ///
+    /// What does not fit in a window is put in order: our own prekey and then our other adverts
+    /// (there are few, and they are what makes this node reachable), then the prekeys of
+    /// publishers linked to us now (their one-time keys are certainly alive), then other prekeys,
+    /// because a message needs one, then the rest. Each newest first.
     fn offer_adverts_to_link(&mut self, link: LinkId) {
-        let already: HashSet<crate::discover::AdvertId> = match self.links.get(&link) {
-            Some(LinkState::Up(est)) => est.sent_adverts.clone(),
-            _ => return,
+        let now = self.now_ms;
+        let Some(LinkState::Up(est)) = self.links.get_mut(&link) else {
+            return;
         };
-        let offer = self.directory.gossip_offer(&already);
-        for advert in offer {
-            let aid = advert.id;
+        if now.saturating_sub(est.advert_window.0) >= ADVERT_OFFER_WINDOW_MS {
+            est.advert_window = (now, 0);
+        }
+        let room = MAX_ADVERT_OFFERS_PER_WINDOW.saturating_sub(est.advert_window.1) as usize;
+        est.adverts_owed = room == 0;
+        if room == 0 {
+            return;
+        }
+        let mut offer = self.directory.gossip_offer(&est.sent_adverts);
+        // A peer has no use for a prekey advert of its own: it holds its current one, and one from
+        // a run that has ended opens nothing. Its other adverts go back to it as anyone's do, a
+        // tombstone among them, which is what stops it taking a listing it revoked for live.
+        offer.retain(|advert| {
+            advert.body.publisher != est.peer
+                || !matches!(advert.body.kind, AdvertKind::PreKey { .. })
+        });
+        if offer.len() > room {
+            est.adverts_owed = true;
+            let me = self.address();
+            let linked: HashSet<PubKeyBytes> = self.peers().into_iter().collect();
+            offer.sort_by_cached_key(|advert| {
+                let publisher = &advert.body.publisher;
+                let rank = match advert.body.kind {
+                    AdvertKind::PreKey { .. } if *publisher == me => 0,
+                    _ if *publisher == me => 1,
+                    AdvertKind::PreKey { .. } if linked.contains(publisher) => 2,
+                    AdvertKind::PreKey { .. } => 3,
+                    _ => 4,
+                };
+                (rank, std::cmp::Reverse(advert.body.created_at))
+            });
+            offer.truncate(room);
+        }
+        for mut advert in offer {
+            let id = advert.id;
             // Increment hop distance so receivers can show "N hops away".
-            let mut fwd = advert;
-            fwd.hops = fwd.hops.saturating_add(1);
-            self.send_record(link, &Wire::Advert(fwd));
+            advert.hops = advert.hops.saturating_add(1);
+            self.send_record(link, &Wire::Advert(advert));
             if let Some(LinkState::Up(est)) = self.links.get_mut(&link) {
-                est.sent_adverts.insert(aid);
+                est.sent_adverts.insert(id);
+                est.advert_window.1 += 1;
             }
         }
     }
@@ -13089,8 +13258,11 @@ mod tests {
             "n0 has a session"
         );
 
-        // n1 uninstalls: same identity, but a fresh store (no persisted session).
+        // n1 uninstalls: same identity, but a fresh store (no persisted session). The reinstalled
+        // app starts later than the old one published: a prekey advert with the same time and the
+        // same sequence number as the one it replaces would win or lose by its id.
         nodes[1] = Node::from_identity_secret(&id1_secret);
+        nodes[1].tick(1_000);
         assert!(
             !nodes[1].has_session(&nodes[0].address()),
             "n1 lost its session"
@@ -19784,12 +19956,20 @@ mod tests {
             .unwrap();
             nodes[0].publish(a);
         }
-        net.pump(&mut nodes); // node 1 receives the 40 adverts once (initial sync)
+        // Node 1 receives the 40 adverts once. The offer is paced, so give it the windows it needs.
+        let mut now = 1_000u64;
+        for _ in 0..10 {
+            for n in nodes.iter_mut() {
+                n.tick(now);
+            }
+            net.pump(&mut nodes);
+            now += 1_000;
+        }
+        assert_eq!(nodes[1].directory.browse("presence", None).len(), 40);
 
         // Run 5 re-gossip cycles with NO new adverts; measure bytes moved. An unchanged directory
         // should move almost nothing; the bug re-floods all 40 adverts every 12s cycle.
         let mut bytes = 0usize;
-        let mut now = 1_000u64;
         for _ in 0..5 {
             now += REGOSSIP_INTERVAL_MS + 1_000;
             for n in nodes.iter_mut() {
@@ -20131,8 +20311,7 @@ mod tests {
             [9u8; 32],
             PeerSent {
                 adverts: HashSet::from([first.id]),
-                bundles: HashSet::new(),
-                last_seen_ms: 0,
+                ..Default::default()
             },
         );
 
@@ -24805,3 +24984,7 @@ mod link_desync_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "node_prekey_gossip_tests.rs"]
+mod prekey_gossip_tests;

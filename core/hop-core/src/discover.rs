@@ -368,8 +368,27 @@ impl RelayCache {
 struct PreKeyEntry {
     advert_id: AdvertId,
     created_at: u64,
+    /// The publisher's own count of what it has published, which orders two adverts it made in the
+    /// same millisecond.
+    seq: u64,
     expires_at: u64,
     bundle: PreKeyBundle,
+    /// The advert is kept in full, not in the best-effort relay cache. Only such an advert is
+    /// replaced by its publisher's next one; see [`Directory::ingest`].
+    retained: bool,
+}
+
+impl PreKeyEntry {
+    fn order(&self) -> (u64, u64, AdvertId) {
+        (self.created_at, self.seq, self.advert_id)
+    }
+}
+
+/// Where a prekey advert stands among its publisher's: the newest wins, of two made in the same
+/// millisecond the one its publisher made later, and the id settles what is left, so that every
+/// directory holds the same one whatever order they arrived in.
+fn prekey_order(advert: &Advert) -> (u64, u64, AdvertId) {
+    (advert.body.created_at, advert.body.seq, advert.id)
 }
 
 #[derive(Clone, Copy)]
@@ -562,6 +581,7 @@ impl Directory {
         spk_sig: &[u8],
         opks: &[crypto::OneTimePreKey],
         opk_sig: &[u8],
+        retained: bool,
     ) {
         if self.limits.prekeys == 0 {
             return;
@@ -570,7 +590,7 @@ impl Directory {
         let newer = self
             .prekeys
             .get(&publisher)
-            .is_none_or(|entry| advert.body.created_at >= entry.created_at);
+            .is_none_or(|entry| prekey_order(advert) >= entry.order());
         if !newer {
             return;
         }
@@ -579,7 +599,9 @@ impl Directory {
             PreKeyEntry {
                 advert_id: advert.id,
                 created_at: advert.body.created_at,
+                seq: advert.body.seq,
                 expires_at: advert.expires_at(),
+                retained,
                 bundle: {
                     let mut bundle = PreKeyBundle {
                         address: publisher,
@@ -686,8 +708,18 @@ impl Directory {
             }
         }
 
-        // Index prekey bundles by publisher (newest wins) for session bootstrap,
-        // alongside storing the advert for re-gossip.
+        // App scoping (DESIGN.md §17): full retention only for our own app or the open fabric
+        // (peer discovery / prekeys flood fabric-wide). Other apps' adverts are still carried in
+        // the relay cache (the fabric is shared and must keep forwarding), just never surfaced
+        // locally. This is what stops one app from discovering another app's hps topics.
+        let our_app = advert.body.app == self.app || advert.body.app == FABRIC_APP;
+        let retained = our_app && self.is_subscribed(advert.topic());
+
+        // Index prekey bundles by publisher (newest wins) for session bootstrap, alongside storing
+        // the advert for re-gossip. Of the adverts kept in full only the newest is held: hosts
+        // re-publish on a timer, so keeping them all grew every directory, and every offer made
+        // from it, for the whole seven-day TTL. One bound for the relay cache replaces nothing:
+        // the cache may drop it at any time, and then no copy would be left to gossip.
         if let AdvertKind::PreKey {
             spk_pub,
             spk_sig,
@@ -695,15 +727,28 @@ impl Directory {
             opk_sig,
         } = &advert.body.kind
         {
-            self.index_prekey(&advert, *spk_pub, spk_sig, opks, opk_sig);
+            let held = self
+                .prekeys
+                .get(&advert.body.publisher)
+                .filter(|entry| retained && entry.retained)
+                .map(|entry| entry.order());
+            if let Some(held) = held {
+                // The same order as the index, and a total one: two adverts that each replaced
+                // the other would go round a ring of nodes for as long as both lived.
+                if prekey_order(&advert) < held {
+                    return Ok(false);
+                }
+                // The held advert itself can come round again once `seen` has aged it out. It
+                // replaces nothing, and reporting it evicted would have every link offer it again.
+                let superseded = held.2;
+                if superseded != advert.id && self.remove_held_advert(&superseded).is_some() {
+                    self.evicted.push(superseded);
+                }
+            }
+            self.index_prekey(&advert, *spk_pub, spk_sig, opks, opk_sig, retained);
         }
 
-        // App scoping (DESIGN.md §17): full retention only for our own app or the open fabric
-        // (peer discovery / prekeys flood fabric-wide). Other apps' adverts are still carried in
-        // the relay cache (the fabric is shared and must keep forwarding), just never surfaced
-        // locally. This is what stops one app from discovering another app's hps topics.
-        let our_app = advert.body.app == self.app || advert.body.app == FABRIC_APP;
-        if our_app && self.is_subscribed(advert.topic()) {
+        if retained {
             self.insert_subscribed(advert);
         } else {
             self.evicted.extend(self.relay.put(&advert)?); // best-effort carry for strangers / other apps
@@ -738,7 +783,20 @@ impl Directory {
     /// Adverts a peer hasn't seen yet, the gossip offer set for this contact
     /// (service broadcasts: subscribed + relayed).
     pub fn gossip_offer(&self, peer_seen: &HashSet<AdvertId>) -> Vec<Advert> {
-        self.all().filter(|a| !peer_seen.contains(&a.id)).collect()
+        // Filter by id before cloning or decompressing: this runs per link per accepted advert,
+        // and a peer that is up to date is owed nothing.
+        self.subscribed
+            .values()
+            .filter(|a| !peer_seen.contains(&a.id))
+            .cloned()
+            .chain(
+                self.relay
+                    .blobs
+                    .keys()
+                    .filter(|id| !peer_seen.contains(*id))
+                    .filter_map(|id| self.relay.get(id)),
+            )
+            .collect()
     }
 
     /// Advert ids we currently hold that were published by `pubk`, our OWN prekey/presence when
@@ -1092,6 +1150,123 @@ mod tests {
         dir.ingest(tomb_first, 0).unwrap();
         assert!(!dir.ingest(second, 0).unwrap());
         assert!(dir.prekey(&publisher.address()).is_none());
+    }
+
+    #[test]
+    fn only_the_newest_prekey_advert_of_a_publisher_is_held() {
+        let publisher = Identity::generate();
+        let prekey = publisher.derive_prekey();
+        let at = |created_at, seq| {
+            let kind = AdvertKind::PreKey {
+                spk_pub: prekey.public,
+                spk_sig: prekey.sig.to_vec(),
+                opks: Vec::new(),
+                opk_sig: Vec::new(),
+            };
+            Advert::publish(&publisher, kind, created_at, 60_000, seq).unwrap()
+        };
+        let (first, second, late) = (at(1_000, 1), at(2_000, 2), at(1_500, 3));
+        let mut dir = Directory::new();
+        assert!(dir.ingest(first.clone(), 2_000).unwrap());
+        assert!(dir.ingest(second.clone(), 2_000).unwrap());
+        assert!(!dir.contains(&first.id), "superseded");
+        assert_eq!(dir.take_evicted(), vec![first.id], "and forgotten per peer");
+        assert_eq!(dir.prekeys[&publisher.address()].advert_id, second.id);
+
+        // An older one that arrives late is neither held nor passed on.
+        assert!(!dir.ingest(late.clone(), 2_000).unwrap());
+        assert!(!dir.contains(&late.id));
+        assert_eq!(dir.gossip_offer(&HashSet::new()), vec![second.clone()]);
+
+        // Revoking a superseded advert leaves the current prekey usable.
+        let kind = AdvertKind::Tombstone { revokes: first.id };
+        dir.ingest(
+            Advert::publish(&publisher, kind, 2_000, 60_000, 4).unwrap(),
+            2_000,
+        )
+        .unwrap();
+        assert!(dir.prekey(&publisher.address()).is_some());
+        assert!(dir.contains(&second.id));
+
+        // The held advert arriving again, after the dedup set has aged it out, evicts nothing.
+        dir.take_evicted();
+        dir.seen.remove(&second.id);
+        assert!(dir.ingest(second.clone(), 2_000).unwrap());
+        assert!(dir.take_evicted().is_empty());
+        assert!(dir.contains(&second.id));
+    }
+
+    fn bare_prekey(publisher: &Identity) -> AdvertKind {
+        let prekey = publisher.derive_prekey();
+        AdvertKind::PreKey {
+            spk_pub: prekey.public,
+            spk_sig: prekey.sig.to_vec(),
+            opks: Vec::new(),
+            opk_sig: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn two_prekey_adverts_of_one_millisecond_settle_the_same_way_everywhere() {
+        // A node publishes twice in one tick when its first tick rotates the signed prekey in and
+        // the host publishes right after. If each replaced the other, the two would go round a
+        // ring of nodes whose dedup sets are full, for as long as both lived.
+        let publisher = Identity::generate();
+        let at = |seq, ttl| {
+            Advert::publish(&publisher, bare_prekey(&publisher), 1_000, ttl, seq).unwrap()
+        };
+        // One process counts what it publishes, so its later advert wins. Two processes of one
+        // identity can count alike, and then the id decides.
+        let (first, second) = (at(1, 60_000), at(2, 60_000));
+        let (one, other) = (at(7, 60_000), at(7, 60_001));
+        let greater = if one.id > other.id { &one } else { &other };
+        for (a, b, winner) in [(&first, &second, &second), (&one, &other, greater)] {
+            for order in [[a, b], [b, a]] {
+                let mut dir = Directory::new();
+                for advert in order {
+                    dir.ingest(advert.clone(), 1_000).unwrap();
+                }
+                let held: Vec<AdvertId> = dir
+                    .gossip_offer(&HashSet::new())
+                    .iter()
+                    .map(|advert| advert.id)
+                    .collect();
+                assert_eq!(held, vec![winner.id]);
+                assert_eq!(dir.prekeys[&publisher.address()].advert_id, winner.id);
+            }
+        }
+    }
+
+    #[test]
+    fn a_prekey_bound_for_the_relay_cache_replaces_nothing() {
+        // Published in another app's namespace, a prekey advert is carried best-effort and the
+        // cache may drop it at any time. If it pushed out the copy kept in full, this node could
+        // still seal to the publisher and have no advert left to hand a newcomer.
+        let publisher = Identity::generate();
+        let fabric =
+            |at, seq| Advert::publish(&publisher, bare_prekey(&publisher), at, 60_000, seq);
+        let kept = fabric(1_000, 1).unwrap();
+        let cached = Advert::publish_in(
+            crate::app_id("app.other"),
+            &publisher,
+            bare_prekey(&publisher),
+            2_000,
+            60_000,
+            2,
+        )
+        .unwrap();
+        let mut dir = Directory::new();
+        assert!(dir.ingest(kept.clone(), 2_000).unwrap());
+        assert!(dir.ingest(cached.clone(), 2_000).unwrap());
+        assert!(dir.contains(&kept.id), "the copy kept in full stays");
+        assert!(dir.take_evicted().is_empty());
+
+        // Adverts kept in full go on replacing each other afterwards.
+        let (later, after) = (fabric(3_000, 3).unwrap(), fabric(4_000, 4).unwrap());
+        assert!(dir.ingest(later.clone(), 4_000).unwrap());
+        assert!(dir.ingest(after.clone(), 4_000).unwrap());
+        assert!(!dir.contains(&later.id));
+        assert!(dir.contains(&after.id));
     }
 
     #[test]
