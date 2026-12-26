@@ -531,6 +531,26 @@ pub fn x3dh_initiate(
     bundle: &PreKeyBundle,
     opk: Option<&OneTimePreKey>,
 ) -> Result<(XPubKeyBytes, [u8; 32])> {
+    let (ek_pub, root, _) = x3dh_initiate_with_spare(sender, bundle, opk)?;
+    Ok((ek_pub, root))
+}
+
+/// [`x3dh_initiate`], and with it the root the same ephemeral gives WITHOUT the one-time prekey.
+///
+/// The spare root is `Some` exactly when `opk` is. It is the root [`x3dh_respond`] derives when
+/// the recipient is handed the same ephemeral and no one-time prekey. A sender seals a second
+/// copy of a first contact under it, one that names no one-time prekey, for a recipient whose
+/// one-time prekey secret ended with its process (DESIGN.md §25).
+///
+/// That copy rests on the signed prekey alone. It has the SPK-only handshake's protection and not
+/// the one-time prekey's: the signed prekey derives from the identity seed, so whoever holds the
+/// recipient's seed and a recording of the copy can open it. The ephemeral secret is not kept.
+/// The two roots are all that outlives this call, and neither one leads to the other.
+pub fn x3dh_initiate_with_spare(
+    sender: &Identity,
+    bundle: &PreKeyBundle,
+    opk: Option<&OneTimePreKey>,
+) -> Result<(XPubKeyBytes, [u8; 32], Option<[u8; 32]>)> {
     if !bundle.verify() {
         return Err(Error::BadSignature);
     }
@@ -561,7 +581,10 @@ pub fn x3dh_initiate(
         dh3.as_bytes(),
         dh4.as_ref().map(|d| d.as_bytes().as_slice()),
     );
-    Ok((ek_pub, root))
+    let spare = dh4
+        .is_some()
+        .then(|| x3dh_root(dh1.as_bytes(), dh2.as_bytes(), dh3.as_bytes(), None));
+    Ok((ek_pub, root, spare))
 }
 
 /// Responder side: re-derive the same root secret from the initiator's address (IK)
@@ -960,6 +983,41 @@ mod tests {
         )
         .unwrap();
         assert_eq!(root_a, root_b, "4-DH X3DH must yield a shared root");
+    }
+
+    #[test]
+    fn the_spare_root_is_what_a_recipient_derives_without_the_one_time_prekey() {
+        let alice = Identity::generate();
+        let (bob, spk, batch, bundle) = bob_with_opks();
+        let opk = bundle.select_opk(&|_| false).unwrap();
+        let (ek_pub, root, spare) = x3dh_initiate_with_spare(&alice, &bundle, Some(&opk)).unwrap();
+        let spare = spare.expect("a handshake that names a one-time prekey has a spare root");
+
+        let opk_secret = batch
+            .secret_bytes()
+            .into_iter()
+            .find(|(id, _)| *id == opk.id)
+            .map(|(_, sec)| sec)
+            .unwrap();
+        let with = x3dh_respond(
+            &bob,
+            &spk.secret_bytes(),
+            Some(&opk_secret),
+            &alice.address(),
+            &ek_pub,
+        )
+        .unwrap();
+        let without =
+            x3dh_respond(&bob, &spk.secret_bytes(), None, &alice.address(), &ek_pub).unwrap();
+        assert_eq!(root, with, "the first copy opens with the one-time prekey");
+        assert_eq!(
+            spare, without,
+            "the second copy opens for a recipient that no longer has it"
+        );
+        assert_ne!(spare, root, "and the two are different roots");
+
+        let (_, _, none) = x3dh_initiate_with_spare(&alice, &bundle, None).unwrap();
+        assert!(none.is_none(), "an SPK-only handshake has no second form");
     }
 
     #[test]
