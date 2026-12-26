@@ -685,9 +685,19 @@ The cost problem: if everyone relays everything, relay storage is unbounded. So:
   (Future: link-layer frame compression for bulk transfers too.)
 - **Supersession & expiry.** `seq` lets a publisher supersede an edited listing;
   TTL + tombstones bound lifetime; `Directory::expire` GCs both stores.
+  A prekey advert replaces the one before it: a directory holds only the newest per
+  publisher, since an older one opens nothing and hosts re-publish on a timer.
+- **Paced offers, remembered per peer.** A receiver admits a limited number of
+  adverts per second and drops the rest without a word, so a link carries at most
+  `MAX_ADVERT_OFFERS_PER_WINDOW` per `ADVERT_OFFER_WINDOW_MS`: our own prekey first,
+  then the prekeys of peers linked to us, then other prekeys, then everything else.
+  What a peer has had from us, or gave us, is remembered across reconnects and not
+  offered again. It is forgotten once the peer publishes a one-time prekey batch that
+  does not continue its last one: its process restarted, and its directory went with it.
 
 (`discover::Directory`, tests `relay_cache_is_bounded_and_evicts_oldest`,
-`subscribed_topics_get_full_retention`, `subscribing_promotes_already_cached_adverts`.)
+`subscribed_topics_get_full_retention`, `subscribing_promotes_already_cached_adverts`;
+offers: `Node::offer_adverts_to_link`, tests in `node_prekey_gossip_tests.rs`.)
 
 ## 17. The shared fabric, Hop as an embeddable library
 

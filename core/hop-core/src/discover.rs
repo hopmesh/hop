@@ -687,7 +687,9 @@ impl Directory {
         }
 
         // Index prekey bundles by publisher (newest wins) for session bootstrap,
-        // alongside storing the advert for re-gossip.
+        // alongside storing the advert for re-gossip. Only the newest is held: an older one opens
+        // nothing, and hosts re-publish on a timer, so keeping them all grew every directory, and
+        // every offer made from it, for the whole seven-day TTL.
         if let AdvertKind::PreKey {
             spk_pub,
             spk_sig,
@@ -695,6 +697,20 @@ impl Directory {
             opk_sig,
         } = &advert.body.kind
         {
+            let held = self
+                .prekeys
+                .get(&advert.body.publisher)
+                .map(|entry| (entry.advert_id, entry.created_at));
+            if let Some((superseded, created_at)) = held {
+                if advert.body.created_at < created_at {
+                    return Ok(false);
+                }
+                // The held advert itself can come round again once `seen` has aged it out. It
+                // replaces nothing, and reporting it evicted would have every link offer it again.
+                if superseded != advert.id && self.remove_held_advert(&superseded).is_some() {
+                    self.evicted.push(superseded);
+                }
+            }
             self.index_prekey(&advert, *spk_pub, spk_sig, opks, opk_sig);
         }
 
@@ -738,7 +754,20 @@ impl Directory {
     /// Adverts a peer hasn't seen yet, the gossip offer set for this contact
     /// (service broadcasts: subscribed + relayed).
     pub fn gossip_offer(&self, peer_seen: &HashSet<AdvertId>) -> Vec<Advert> {
-        self.all().filter(|a| !peer_seen.contains(&a.id)).collect()
+        // Filter by id before cloning or decompressing: this runs per link per accepted advert,
+        // and a peer that is up to date is owed nothing.
+        self.subscribed
+            .values()
+            .filter(|a| !peer_seen.contains(&a.id))
+            .cloned()
+            .chain(
+                self.relay
+                    .blobs
+                    .keys()
+                    .filter(|id| !peer_seen.contains(*id))
+                    .filter_map(|id| self.relay.get(id)),
+            )
+            .collect()
     }
 
     /// Advert ids we currently hold that were published by `pubk`, our OWN prekey/presence when
@@ -1092,6 +1121,49 @@ mod tests {
         dir.ingest(tomb_first, 0).unwrap();
         assert!(!dir.ingest(second, 0).unwrap());
         assert!(dir.prekey(&publisher.address()).is_none());
+    }
+
+    #[test]
+    fn only_the_newest_prekey_advert_of_a_publisher_is_held() {
+        let publisher = Identity::generate();
+        let prekey = publisher.derive_prekey();
+        let at = |created_at, seq| {
+            let kind = AdvertKind::PreKey {
+                spk_pub: prekey.public,
+                spk_sig: prekey.sig.to_vec(),
+                opks: Vec::new(),
+                opk_sig: Vec::new(),
+            };
+            Advert::publish(&publisher, kind, created_at, 60_000, seq).unwrap()
+        };
+        let (first, second, late) = (at(1_000, 1), at(2_000, 2), at(1_500, 3));
+        let mut dir = Directory::new();
+        assert!(dir.ingest(first.clone(), 2_000).unwrap());
+        assert!(dir.ingest(second.clone(), 2_000).unwrap());
+        assert!(!dir.contains(&first.id), "superseded");
+        assert_eq!(dir.take_evicted(), vec![first.id], "and forgotten per peer");
+
+        // An older one that arrives late is neither held nor passed on.
+        assert!(!dir.ingest(late.clone(), 2_000).unwrap());
+        assert!(!dir.contains(&late.id));
+        assert_eq!(dir.gossip_offer(&HashSet::new()), vec![second.clone()]);
+
+        // Revoking a superseded advert leaves the current prekey usable.
+        let kind = AdvertKind::Tombstone { revokes: first.id };
+        dir.ingest(
+            Advert::publish(&publisher, kind, 2_000, 60_000, 4).unwrap(),
+            2_000,
+        )
+        .unwrap();
+        assert!(dir.prekey(&publisher.address()).is_some());
+        assert!(dir.contains(&second.id));
+
+        // The held advert arriving again, after the dedup set has aged it out, evicts nothing.
+        dir.take_evicted();
+        dir.seen.remove(&second.id);
+        assert!(dir.ingest(second.clone(), 2_000).unwrap());
+        assert!(dir.take_evicted().is_empty());
+        assert!(dir.contains(&second.id));
     }
 
     #[test]
