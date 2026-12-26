@@ -17,6 +17,11 @@ use super::*;
 /// its offset at random; the tests place them so that no run can land next to another by chance.
 const RUN_STEP: u32 = 0x1000_0000;
 
+/// When the tests begin: a clock like a phone's, in January 2027. A node always keeps the signed
+/// prekey of epoch 0, so a world that began at the start of time would let a recipient open what
+/// a real one has long wiped the secret for.
+const START_MS: u64 = 1_800_000_000_000;
+
 /// Two phones and the relay both of them dial. Neither phone is linked to the other.
 ///
 /// A phone's app can be closed and opened again, which makes it a new process on the phone's
@@ -56,7 +61,7 @@ impl World {
             links: [None; 3],
             next_link: 1,
             next_run: RUN_STEP,
-            now: 1_000,
+            now: START_MS,
         };
         world.nodes[RELAY].tick(world.now);
         world.running[RELAY] = true;
@@ -424,6 +429,41 @@ fn a_message_sent_without_asking_for_a_receipt_reaches_a_closed_app_once() {
         w.pass(30);
         assert_eq!(w.read(BOB), bodies(&[]), "it is not shown again");
     }
+
+    // Alice remembers which two bundles are one message for as long as she carries either.
+    assert!(!w.nodes[ALICE].twins.is_empty());
+    w.now += u64::from(BundleOpts::default().lifetime_ms);
+    w.pass(2);
+    assert!(w.nodes[ALICE].twins.is_empty(), "and no longer than that");
+}
+
+#[test]
+fn a_copy_kept_back_whose_first_contact_cannot_be_read_is_sent_rather_than_dropped() {
+    let mut w = World::new();
+    let bob = w.address(BOB);
+    w.close(BOB);
+    w.send_quietly(ALICE, BOB, b"first");
+    w.pass(5);
+
+    // Alice's app is restarted on a store whose first-contact row it cannot read, as after an
+    // update that changed the row. The copy kept back is still there, and nothing is left that
+    // would decide when to send it.
+    w.close(ALICE);
+    w.nodes[ALICE].store.put_kv(
+        &Node::<MemoryStore>::first_contact_kv_key(&bob),
+        vec![0xff; 3],
+    );
+    w.open(ALICE);
+    w.pass(5);
+    assert!(w.nodes[ALICE].first_contacts.is_empty());
+    assert!(
+        w.nodes[ALICE].held_copies.is_empty(),
+        "so it is sent at once"
+    );
+
+    w.open(BOB);
+    w.pass(60);
+    assert_eq!(w.read(BOB), bodies(&[b"first"]));
 }
 
 #[test]
@@ -474,6 +514,93 @@ fn two_first_messages_that_cross_are_each_shown_once() {
 
     assert_eq!(alice_read, bodies(&[b"hello from bob"]));
     assert_eq!(bob_read, bodies(&[b"hello from alice"]));
+    assert_eq!(
+        w.nodes[ALICE].first_contacts.len() + w.nodes[BOB].first_contacts.len(),
+        1,
+        "the handshake both kept is still unanswered, and the one that lost is forgotten once \
+         its second copy has left"
+    );
+}
+
+#[test]
+fn a_copy_that_cannot_be_opened_draws_no_reset_from_a_peer_that_holds_a_session() {
+    // Both say hello while offline, so each holds a session of its own making. The handshake
+    // with the greater ephemeral is the one both keep, and here that has to be Bob's.
+    let (mut w, stale) = loop {
+        let mut w = World::new();
+        let (alice, bob) = (w.address(ALICE), w.address(BOB));
+        w.drop_link(ALICE);
+        w.drop_link(BOB);
+        let hello = w.send_traced(ALICE, BOB, b"hello from alice");
+        w.send_traced(BOB, ALICE, b"hello from bob");
+        let (hers, his) = (
+            w.nodes[ALICE].sessions[&bob].established_by,
+            w.nodes[BOB].sessions[&alice].established_by,
+        );
+        if his > hers {
+            let stale = w.nodes[ALICE]
+                .store
+                .get(&hello)
+                .expect("Alice carries her first copy");
+            break (w, stale);
+        }
+    };
+
+    // Bob's app is restarted before Alice's greeting reaches him, so he cannot open its first
+    // copy. He holds the session of his own greeting, and his new advert brings her second copy.
+    w.close(BOB);
+    w.open(BOB);
+    w.dial(ALICE);
+    w.pass(60);
+    assert_eq!(w.read(ALICE), bodies(&[b"hello from bob"]));
+    assert_eq!(w.read(BOB), bodies(&[b"hello from alice"]));
+    w.pass(30);
+
+    // A relay that kept her first copy hands it to Bob again. Alice has nothing left to answer
+    // a reset with but dropping the session both of them are using.
+    w.nodes[BOB].ingest(stale);
+    w.pass(40);
+    assert!(
+        w.nodes[BOB].last_reset_req.is_empty(),
+        "Bob holds a session with Alice that works, so he asks nobody to start over"
+    );
+
+    w.send_traced(ALICE, BOB, b"third");
+    w.pass(30);
+    assert_eq!(w.read(BOB), bodies(&[b"third"]));
+    w.send_traced(BOB, ALICE, b"fourth");
+    w.pass(30);
+    assert_eq!(w.read(ALICE), bodies(&[b"fourth"]));
+}
+
+#[test]
+fn an_answer_under_the_first_ratchet_ends_what_is_still_kept_back() {
+    let mut w = World::new();
+    w.send_quietly(ALICE, BOB, b"first");
+    w.pass(5);
+    assert_eq!(w.read(BOB), bodies(&[b"first"]));
+    assert_eq!(
+        w.nodes[ALICE].held_copies.len(),
+        1,
+        "no receipt was asked for, so nothing has told Alice that Bob read it"
+    );
+
+    // Bob answers under the session of the first copy, so he has no use for the second.
+    w.send_quietly(BOB, ALICE, b"reply");
+    w.pass(5);
+    assert_eq!(w.read(ALICE), bodies(&[b"reply"]));
+    assert!(w.nodes[ALICE].held_copies.is_empty());
+    assert!(
+        w.nodes[ALICE].store.list_kv("first-contact").is_empty(),
+        "neither the first contact nor the copy has a row left"
+    );
+
+    // His app is restarted, and nothing more leaves Alice for a message he has read.
+    let carried = w.nodes[ALICE].store.have().ids.len();
+    w.restart(BOB);
+    w.pass(30);
+    assert_eq!(w.nodes[ALICE].store.have().ids.len(), carried);
+    assert_eq!(w.read(BOB), bodies(&[]));
 }
 
 #[test]
@@ -543,6 +670,11 @@ fn later_messages_reach_a_peer_that_opened_the_second_copy() {
     // Bob has not answered, so Alice does not know which copy he opened. He holds the session
     // of the second, and can read second copies only.
     w.send_quietly(ALICE, BOB, b"second");
+    assert!(
+        w.nodes[ALICE].held_copies.is_empty(),
+        "a second copy that is owed leaves with its first, not at the next tick: a phone's app \
+         may be put away before one comes"
+    );
     w.pass(30);
     assert_eq!(w.read(BOB), bodies(&[b"second"]));
 
@@ -629,6 +761,48 @@ fn a_receipt_for_one_copy_ends_the_other() {
     );
 }
 
+#[test]
+fn a_copy_that_cannot_be_read_is_never_acknowledged() {
+    let mut w = World::new();
+    let bob = w.address(BOB);
+    let first = w.send(ALICE, BOB, b"first");
+    w.pass(5);
+    assert_eq!(w.read(BOB), bodies(&[b"first"]));
+    w.pass(5);
+    assert!(w.delivered(ALICE, &first));
+
+    // Bob holds the session of the first copies. Both go offline, Alice writes again, and of
+    // the two copies only the second finds its way to Bob.
+    w.drop_link(ALICE);
+    w.drop_link(BOB);
+    let second = w.send(ALICE, BOB, b"second");
+    w.nodes[ALICE].handle_session_reset(bob);
+    let other = *w.nodes[ALICE]
+        .twins
+        .get(&second)
+        .expect("the second copy has left");
+    let copy = w.nodes[ALICE].store.get(&other).expect("Alice carries it");
+    w.nodes[BOB].ingest(copy);
+    assert_eq!(w.read(BOB), bodies(&[]), "Bob cannot read that copy");
+    assert!(
+        w.nodes[BOB].store.contains(&other),
+        "he carries it on like any other private bundle, so whoever handed it to him cannot \
+         tell that it was his"
+    );
+    assert!(
+        !w.nodes[BOB].last_ack.contains_key(&other),
+        "and must not say he has: Alice would stop carrying the copy he can read"
+    );
+
+    // The copy he can read arrives once both are back, and only then is the message receipted.
+    w.dial(ALICE);
+    w.dial(BOB);
+    w.pass(30);
+    assert_eq!(w.read(BOB), bodies(&[b"second"]));
+    w.pass(30);
+    assert!(w.delivered(ALICE, &second));
+}
+
 /// The prekey advert a node holds for `publisher`.
 fn prekey_advert_held(node: &Node, publisher: &PubKeyBytes) -> Advert {
     node.directory
@@ -667,6 +841,28 @@ fn an_older_advert_played_again_releases_nothing() {
         w.nodes[ALICE].held_copies.len(),
         1,
         "nothing leaves for an advert that is not later than the one sealed to"
+    );
+}
+
+#[test]
+fn a_later_advert_that_still_lists_the_one_time_prekey_releases_nothing() {
+    let mut w = World::new();
+    w.drop_link(BOB);
+    w.send_quietly(ALICE, BOB, b"first");
+    assert_eq!(w.nodes[ALICE].held_copies.len(), 1);
+
+    // Bob's app dials again and publishes its prekey again, as an app does every few minutes.
+    // It is the same process with the same one-time prekeys.
+    w.dial(BOB);
+    w.pass(1);
+    w.nodes[BOB].publish_prekey().unwrap();
+    w.pass(30);
+    assert_eq!(w.read(BOB), bodies(&[b"first"]));
+    assert_eq!(
+        w.nodes[ALICE].held_copies.len(),
+        1,
+        "the second copy stays with Alice: sent, it would only put on the wire a copy that \
+         rests on the signed prekey alone"
     );
 }
 
@@ -720,6 +916,78 @@ fn what_is_kept_back_for_one_silent_peer_is_bounded_and_the_oldest_goes_first() 
         MAX_HELD_COPIES_PER_PEER,
         "and the rows are the same ones"
     );
+}
+
+#[test]
+fn what_is_kept_back_for_one_silent_peer_is_bounded_in_bytes_too() {
+    let mut w = World::new();
+    w.drop_link(BOB);
+    let body = vec![0x5a_u8; 300 * 1024];
+    let sent = 2 * MAX_HELD_BYTES_PER_PEER / body.len();
+    for _ in 0..sent {
+        w.send_quietly(ALICE, BOB, &body);
+    }
+    let kept: Vec<u32> = w.nodes[ALICE]
+        .held_copies
+        .iter()
+        .map(|copy| copy.msg.header.n)
+        .collect();
+    let bytes: usize = w.nodes[ALICE].held_copies.iter().map(HeldCopy::bytes).sum();
+    assert!(bytes <= MAX_HELD_BYTES_PER_PEER, "{bytes} bytes are kept");
+    assert!(
+        kept.len() >= MAX_HELD_BYTES_PER_PEER / body.len() - 1,
+        "what fits is kept: {} copies",
+        kept.len()
+    );
+    let newest: Vec<u32> = ((sent - kept.len()) as u32..sent as u32).collect();
+    assert_eq!(kept, newest, "and the oldest are the ones that went");
+}
+
+#[test]
+fn what_is_kept_back_for_all_peers_together_is_bounded_and_the_oldest_goes_first() {
+    let mut alice = Node::new(Identity::generate());
+    alice.tick(START_MS);
+    let each = 40;
+    let peers = MAX_HELD_COPIES / each + 1;
+    let mut addresses = Vec::new();
+    for _ in 0..peers {
+        let mut peer = Node::new(Identity::generate());
+        peer.tick(START_MS);
+        peer.publish_prekey().unwrap();
+        let address = peer.address();
+        let advert = prekey_advert_held(&peer, &address);
+        assert!(alice.directory.ingest(advert, START_MS).unwrap());
+        for n in 0..each {
+            alice
+                .send_message(
+                    address,
+                    "text/plain".into(),
+                    format!("message {n}").into_bytes(),
+                    false,
+                )
+                .unwrap();
+        }
+        addresses.push(address);
+    }
+    assert_eq!(alice.held_copies.len(), MAX_HELD_COPIES);
+    assert_eq!(
+        alice.store.list_kv("first-contact-copy/").len(),
+        MAX_HELD_COPIES
+    );
+    let over = peers * each - MAX_HELD_COPIES;
+    let kept_for = |address: &PubKeyBytes| {
+        alice
+            .held_copies
+            .iter()
+            .filter(|copy| copy.peer == *address)
+            .count()
+    };
+    assert_eq!(
+        kept_for(&addresses[0]),
+        each - over,
+        "the peer written to first lost its oldest copies"
+    );
+    assert_eq!(kept_for(&addresses[peers - 1]), each);
 }
 
 #[test]

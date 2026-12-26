@@ -5105,8 +5105,9 @@ impl<S: Store> Node<S> {
                 // A handshake we cannot open is grounds to ask its sender to start over only
                 // while we hold no session with it. With one, this is the other copy of a first
                 // contact we opened, or a copy a relay kept past its use, and a reset would
-                // tear down the session that works (DESIGN.md §25).
-                let known = self.sessions.contains_key(&from);
+                // tear down the session that works (DESIGN.md §25). Only a signed sender is ever
+                // asked: on the private path `from` is a claim until the AEAD succeeds.
+                let may_ask_to_start_over = authenticated && !self.sessions.contains_key(&from);
                 // Which OPK this handshake consumed, if any. Recorded here, SPENT below only once
                 // the AEAD has authenticated the handshake (see the `Ok` arm).
                 let mut consumed_opk: Option<u32> = None;
@@ -5117,7 +5118,7 @@ impl<S: Store> Node<S> {
                     // recovery this code claimed to provide never actually fired: the sender
                     // just retransmitted the same undecryptable SessionInit until lifetime.
                     let Some(secret) = self.spk_secrets.get(&spk_pub).cloned() else {
-                        if authenticated && !known {
+                        if may_ask_to_start_over {
                             self.request_session_reset(from);
                         }
                         return Err(Error::Crypto("unknown prekey"));
@@ -5133,7 +5134,7 @@ impl<S: Store> Node<S> {
                         Some(id) => match self.opk_secrets.get(&id).cloned() {
                             Some(sec) => Some(sec),
                             None => {
-                                if authenticated && !known {
+                                if may_ask_to_start_over {
                                     self.request_session_reset(from);
                                 }
                                 return Err(Error::Crypto("one-time prekey reaped"));
@@ -5207,8 +5208,8 @@ impl<S: Store> Node<S> {
                                 ..Default::default()
                             });
                         }
-                        if authenticated && !known {
-                            self.request_session_reset(from); // signed sender can safely be asked to reset
+                        if may_ask_to_start_over {
+                            self.request_session_reset(from);
                         }
                         Err(e)
                     }
