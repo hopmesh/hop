@@ -22,7 +22,7 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: jwaldrip/stoop/ci-report@23631911652df2d8e4308f594138680a0db9e8ed # v0.21.19
+      - uses: jwaldrip/stoop/ci-report@437d21aefd4bdc0629a38eb1303fcecdc2366113 # v0.21.24
         with:
           retention-days: '1'
           publish: ${{ vars.STOOP_HISTORY_ENABLED == 'true' && 'public' || 'off' }}
