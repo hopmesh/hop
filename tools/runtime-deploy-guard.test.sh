@@ -642,6 +642,7 @@ off_deletes = [
         "google_compute_global_forwarding_rule.https_v6",
         "google_logging_project_sink.relay", "google_logging_project_exclusion.relay_from_default",
         "google_logging_metric.relay_failed", "google_logging_metric.relay_restart",
+        "google_monitoring_uptime_check_config.relay", "google_monitoring_alert_policy.relay_outside",
     )
 ] + [
     f'{name}["us-central1"]' for name in (
@@ -766,8 +767,7 @@ frontend = {"address": "google_compute_global_forwarding_rule.https[0]", "change
 alerts = [{"address": name} for name in (
     "google_monitoring_notification_channel.email[0]", "google_monitoring_alert_policy.relay_failed[0]",
     "google_monitoring_alert_policy.relay_5xx[0]", "google_monitoring_alert_policy.relay_restart_loop[0]",
-    "google_monitoring_alert_policy.relay_429[0]", "google_monitoring_alert_policy.relay_outside[0]",
-    "google_monitoring_uptime_check_config.relay[0]",
+    "google_monitoring_alert_policy.relay_429[0]",
 )]
 custom_plan_case("frontend without prior alerts rejected", make_plan("true", [], [frontend]), "true", False)
 custom_plan_case("frontend with prior alerts accepted", make_plan("true", alerts, [frontend]), "true", True)
@@ -779,6 +779,13 @@ for missing in alerts:
 custom_plan_case("frontend and alert creation rejected", make_plan("true", alerts, [
     frontend, {"address": alerts[0]["address"], "change": {"actions": ["create"]}}
 ]), "true", False)
+# The outside check and its policy exist only while relays are on, so a switch on creates them in
+# the same plan as the frontend. They are not prerequisites, and that plan is accepted.
+custom_plan_case("frontend with the outside check created beside it accepted", make_plan("true", alerts, [
+    frontend,
+    {"address": "google_monitoring_uptime_check_config.relay[0]", "change": {"actions": ["create"]}},
+    {"address": "google_monitoring_alert_policy.relay_outside[0]", "change": {"actions": ["create"]}},
+]), "true", True)
 
 assemble = guard.named(guard.steps(workflow["jobs"]["deploy"]), "Assemble immutable OpenTofu inputs")["run"]
 env_match = re.search(r"(?ms)<<'PY'\n(.*?)\n\s*PY", assemble)

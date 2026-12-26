@@ -362,6 +362,36 @@ for outside_label, outside_old, outside_new in (
         lambda r, old=outside_old, new=outside_new: replace(r, "infra/observability.tf", old, new),
         "the outside check cannot tell the relay from hop-example",
     )
+for outside_label, outside_old, outside_new in (
+    ("a faster period", 'period       = "900s"', 'period       = "60s"'),
+    ("fewer places", '  timeout      = "30s"\n', '  timeout      = "30s"\n  selected_regions = ["USA"]\n'),
+    (
+        "a second matcher ahead of the pinned one",
+        '  content_matchers {\n    content = "^ok$"',
+        '  content_matchers {\n    content = "x"\n    matcher = "CONTAINS_STRING"\n  }\n\n  content_matchers {\n    content = "^ok$"',
+    ),
+    (
+        "a generated matcher ahead of the pinned one",
+        '  content_matchers {\n    content = "^ok$"',
+        '  dynamic "content_matchers" {\n    for_each = [1]\n    content {\n      content = "x"\n    }\n  }\n\n  content_matchers {\n    content = "^ok$"',
+    ),
+):
+    expect_message(
+        f"outside check rejects: {outside_label}",
+        lambda r, old=outside_old, new=outside_new: replace(r, "infra/observability.tf", old, new),
+        "the outside check is not one check every 15 minutes from every place with one matcher",
+    )
+outside_on = '  count        = var.alert_email != "" && var.relays_enabled ? 1 : 0'
+outside_always = '  count        = var.alert_email != "" ? 1 : 0'
+for outside_label, outside_head in (
+    ("the check exists while relays are off", 'resource "google_monitoring_uptime_check_config" "relay" {\n'),
+    ("the policy exists while relays are off", 'resource "google_monitoring_alert_policy" "relay_outside" {\n'),
+):
+    expect_message(
+        f"outside check rejects: {outside_label}",
+        lambda r, head=outside_head: replace(r, "infra/observability.tf", head + outside_on, head + outside_always),
+        "the outside check or its policy would exist while relays are off",
+    )
 expect_message(
     "Cloud Run v2 annotation that never settles",
     lambda r: replace(r, "infra/console.tf", '    volumes {\n      name = "cloudsql"\n', '    annotations = {\n      "run.googleapis.com/cloudsql-instances" = var.console_db_connection_name\n    }\n    volumes {\n      name = "cloudsql"\n'),

@@ -472,6 +472,9 @@ jobs:
                       "google_logging_project_exclusion.relay_from_default",
                       "google_logging_metric.relay_failed",
                       "google_logging_metric.relay_restart",
+                      # The outside check and its policy exist only while relays are on.
+                      "google_monitoring_uptime_check_config.relay",
+                      "google_monitoring_alert_policy.relay_outside",
                   )
               }
               regions = {
@@ -500,7 +503,8 @@ jobs:
                   "google_compute_target_https_proxy.relay", "google_compute_global_forwarding_rule.https",
                   "google_compute_global_forwarding_rule.https_v6", "google_logging_project_sink.relay",
                   "google_logging_project_exclusion.relay_from_default", "google_logging_metric.relay_failed",
-                  "google_logging_metric.relay_restart",
+                  "google_logging_metric.relay_restart", "google_monitoring_uptime_check_config.relay",
+                  "google_monitoring_alert_policy.relay_outside",
               )),
           }
           region_types = {
@@ -519,8 +523,6 @@ jobs:
               "google_monitoring_alert_policy.relay_5xx[0]",
               "google_monitoring_alert_policy.relay_restart_loop[0]",
               "google_monitoring_alert_policy.relay_429[0]",
-              "google_monitoring_alert_policy.relay_outside[0]",
-              "google_monitoring_uptime_check_config.relay[0]",
           }
           frontend = {
               "google_compute_global_forwarding_rule.https[0]",

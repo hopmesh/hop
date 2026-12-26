@@ -105,8 +105,8 @@ resource "google_cloud_run_v2_service" "relay" {
       # Without these Cloud Run's default TCP check passes for a WEDGED instance forever, and with
       # one instance per region a wedged instance IS the region. These are internal to Cloud Run. The
       # check from outside is google_monitoring_uptime_check_config.relay (observability.tf): one
-      # check, on the public address, every 15 minutes. Do not add one per region or a faster one: each
-      # request wakes a region that nothing else holds awake.
+      # check, on the public address, every 15 minutes, only while relays are on. Do not add one per
+      # region or a faster one: each request wakes a region that nothing else is connected to.
       startup_probe {
         http_get {
           path = "/livez"

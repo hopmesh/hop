@@ -507,6 +507,25 @@ def check(root):
         or not has_exact_top_level_assignment(outside_answer, "matcher", '"MATCHES_REGEX"')
     ):
         errors.append("the outside check cannot tell the relay from hop-example")
+    # One check, every 15 minutes, from every place: a faster one, a second one, or one narrowed to a
+    # few places changes how often regions are woken and how many places a failure needs. Cloud
+    # Monitoring uses only the first matcher, so a second or a generated one could replace this one.
+    if (
+        not has_exact_top_level_assignment(outside, "period", '"900s"')
+        or top_level_assignment_values(outside, "selected_regions")
+        or len(repeated_blocks(outside, "content_matchers")) != 1
+        or re.search(r'^\s*dynamic\s+"', "\n".join(strip_hcl_comment(line) for line in outside.splitlines()), re.MULTILINE)
+    ):
+        errors.append("the outside check is not one check every 15 minutes from every place with one matcher")
+    # While relays are off this host is hop-example and every result would be a failure. A policy is
+    # judged on the newest results the moment it exists, so the check and its policy must not exist then.
+    outside_policy = resource_block(runtime, "google_monitoring_alert_policy", "relay_outside") or ""
+    outside_count = 'var.alert_email != "" && var.relays_enabled ? 1 : 0'
+    if (
+        not has_exact_top_level_assignment(outside, "count", outside_count)
+        or not has_exact_top_level_assignment(outside_policy, "count", outside_count)
+    ):
+        errors.append("the outside check or its policy would exist while relays are off")
     console_path = root / "infra" / "console.tf"
     if console_path.is_file():
         console = console_path.read_text(encoding="utf-8")

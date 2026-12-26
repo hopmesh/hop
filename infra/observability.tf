@@ -161,10 +161,23 @@ resource "google_monitoring_alert_policy" "relay_429" {
 # only the relay passes, and only while its driver loop and its durable store are both ready. Cloud
 # Monitoring can match a response body but not a response header, so it cannot read X-Hop-Service.
 #
-# It does not keep the relay awake. While relays are on, hop-example holds an open link to the relay
-# (example.tf), so an instance is already running.
+# The check and its policy exist only while relays are on. While they are off this host is served by
+# hop-example, so every result would be a failure. Cloud Monitoring judges a policy on the newest
+# results the moment it is switched on, so stored failures from the off time would email at every
+# switch on, whatever the relay did. With no check there is nothing stored, and nothing asks
+# hop-example every few minutes while it could otherwise be at zero. Right after a switch on the first
+# results can still fail until the load balancer serves the relay. Then the email is true.
+#
+# What it wakes: with one region, nothing. While relays are on hop-example holds an open link to the
+# relay (example.tf), so that instance is already running. With several regions each of the six places
+# reaches the region nearest to it, so a region that nothing else is connected to is woken up to four
+# times an hour by each place that reaches it. That is the price of asking the public address, and it
+# is why the period and the number of checks are pinned by tools/infra-authority-guard.py.
+#
+# What it does not tell: if the six places stop reporting at all, no result is false and nobody is
+# emailed. The drift check would show a check that is gone.
 resource "google_monitoring_uptime_check_config" "relay" {
-  count        = var.alert_email != "" ? 1 : 0
+  count        = var.alert_email != "" && var.relays_enabled ? 1 : 0
   project      = var.project_id
   display_name = "Relay outside check"
   period       = "900s"
@@ -192,14 +205,14 @@ resource "google_monitoring_uptime_check_config" "relay" {
 }
 
 # Two places must fail, so one bad network path does not send an email. Each place's newest result
-# counts for 20 minutes, which is longer than the 15 minutes between its checks. While relays are off
-# the check keeps failing, as it should, and this policy is switched off so nobody is emailed.
+# counts for 20 minutes, which is longer than the 15 minutes between its checks. To silence it without
+# removing it, set enabled = false here: the deploy accepts that as a change in place, and refuses
+# to delete either resource while relays are on.
 resource "google_monitoring_alert_policy" "relay_outside" {
-  count        = var.alert_email != "" ? 1 : 0
+  count        = var.alert_email != "" && var.relays_enabled ? 1 : 0
   project      = var.project_id
   display_name = "Relay fails the outside check"
   combiner     = "OR"
-  enabled      = var.relays_enabled
   conditions {
     display_name = "two or more places got no ready answer"
     condition_threshold {

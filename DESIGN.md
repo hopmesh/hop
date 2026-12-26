@@ -1717,7 +1717,7 @@ domains `<region>.relay.hopme.sh` exist as stable public names (the relay's `hop
 §29) and region-specific entrances, not as peer-dial targets (no node-to-node links). Crucially,
 **nodes never probe/health-check region endpoints** to infer liveness (that would wake them), liveness
 comes only from registry heartbeats. The one outside request is the hosted fleet's monitoring check,
-`GET /readyz` on the public address every 15 minutes (`infra/observability.tf`).
+`GET /readyz` on the public address every 15 minutes while relays are on (`infra/observability.tf`).
 
 ### Device check-in (mailbox pull)
 
