@@ -42,6 +42,9 @@ use crate::stream::StreamReassembler;
 use crate::telemetry::TelemetryBatch;
 use crate::{short_app, AppId, ShortApp, FABRIC_APP};
 
+#[path = "node_private_reach.rs"]
+mod private_reach;
+
 // Every byte this node layer puts on the wire is decided in `wire_emit`, which is the file the
 // wire-version guard hashes. Re-exported here so the long-standing `crate::node::` /
 // `hop_core::node::` paths (the prelude, `core/hop`, `wire_vectors`) keep resolving.
@@ -1487,6 +1490,7 @@ pub struct Node<S: Store = MemoryStore> {
     /// **never** static-sealed, if we don't yet hold the peer's prekey it's queued here and
     /// sent the moment one arrives, so every content message is ratcheted (always a 🔒).
     pending_content: Vec<PendingContent>,
+    private_reach: private_reach::PrivateReach,
     /// Real bundle id → the UI-facing id it should report under, for content that was deferred
     /// (and whose eventual ratcheted bundle has a different id than the handle we returned).
     tx_alias: HashMap<BundleId, BundleId>,
@@ -1854,6 +1858,7 @@ impl<S: Store> Node<S> {
             carrier_owner: HashMap::new(),
             outgoing_carriers: HashMap::new(),
             pending_content: Vec::new(),
+            private_reach: private_reach::PrivateReach::default(),
             tx_alias: HashMap::new(),
             first_contacts: HashMap::new(),
             held_copies: Vec::new(),
@@ -2766,6 +2771,9 @@ impl<S: Store> Node<S> {
             Some(sealed) => {
                 let id = self.dispatch_private(dst, spk_pub, sealed, request_ack, None)?;
                 self.flush_pending_content(); // a session may have just opened, flush deferrals
+                if self.first_contacts.contains_key(&dst) {
+                    self.ask_private_prekey(dst);
+                }
                 Ok(id)
             }
             None => self.defer_content(dst, content_type, body, request_ack, true),
@@ -2842,6 +2850,7 @@ impl<S: Store> Node<S> {
         self.pending_seq = pending_seq;
         self.pending_content = candidate;
         self.tx.entry(display_id).or_default(); // shows as Sending… until ratcheted
+        self.ask_private_prekey(dst);
         Ok(display_id)
     }
 
@@ -4116,15 +4125,21 @@ impl<S: Store> Node<S> {
     /// past. (We keep retired prekey secrets in `spk_secrets`, so a message in flight when we
     /// rotated is still recognized.)
     fn recognizes(&self, bundle: &Bundle) -> bool {
-        self.spk_secrets
-            .values()
-            .any(|secret| bundle.recognized_by(secret))
+        bundle.recognized_by(&self.identity.link_secret())
+            || self
+                .spk_secrets
+                .values()
+                .any(|secret| bundle.recognized_by(secret))
     }
 
     /// The recognition token (ephemeral·SPK DH `shared`) for a private bundle we recognize, the value
     /// revealed in a delivery vaccine so relays can verify + drop their copy. `None` if not ours.
     fn vaccine_token_for(&self, bundle: &Bundle) -> Option<[u8; 32]> {
         let ph = bundle.inner.private.as_ref()?;
+        let identity_secret = self.identity.link_secret();
+        if bundle.recognized_by(&identity_secret) {
+            return Some(crypto::recognition_shared(&identity_secret, &ph.ephemeral));
+        }
         self.spk_secrets
             .values()
             .find(|secret| bundle.recognized_by(secret))
@@ -4600,6 +4615,13 @@ impl<S: Store> Node<S> {
             // read_message would refuse to surface it anyway, but not inboxing avoids emitting a
             // private ACK to the impersonated address.
             Payload::PeerMessage { .. } => false,
+            Payload::Carrier {
+                seq: 0,
+                bytes,
+                fin: true,
+                ..
+            } => self.process_private_carried_bundle(sender, &bytes),
+            Payload::Carrier { .. } | Payload::Private { .. } => false,
             // Ratcheted content authenticates the claimed private sender. Decrypt and atomically
             // stage it now; persistence/authentication failure stops this copy before ACK or seen.
             payload @ (Payload::SessionInit { .. } | Payload::SessionMessage { .. }) => self
@@ -9065,6 +9087,17 @@ impl<S: Store> Node<S> {
         if retransmit {
             self.offer_bundles_to_all();
         }
+        if !self.pending_content.is_empty() || !self.first_contacts.is_empty() {
+            let peers: HashSet<_> = self
+                .pending_content
+                .iter()
+                .map(|pending| pending.dst)
+                .chain(self.first_contacts.keys().copied())
+                .collect();
+            for peer in peers {
+                self.ask_private_prekey(peer);
+            }
+        }
     }
 
     /// Publish a locally-originated advert; gossips it to live links.
@@ -10021,7 +10054,11 @@ impl<S: Store> Node<S> {
                         args,
                     }) => {
                         let from = bundle.inner.src;
-                        if service == SERVICE_IDENTIFY {
+                        if service == crate::wire_emit::SERVICE_PREKEY {
+                            if !self.receive_private_prekey(from, &method, &args) {
+                                return false;
+                            }
+                        } else if service == SERVICE_IDENTIFY {
                             // Built-in: the node answers with its own identity record.
                             let body =
                                 postcard::to_allocvec(&self.identity_record()).unwrap_or_default();
@@ -10869,7 +10906,11 @@ impl<S: Store> Node<S> {
             }
             _ => None,
         };
+        let publicly_verified =
+            self.private_reach.private_adverts.contains(&id) && advert.verify().is_ok();
         let accepted = self.directory.ingest(advert, self.now_ms).unwrap_or(false);
+        let newly_public =
+            publicly_verified && self.directory.contains(&id) && self.make_advert_public(&id);
         self.forget_evicted_adverts();
         // Only a signed advert moves the record. The directory verified the one it accepted; a
         // repeat, an older one or a forgery was turned away for a reason this code cannot see, so
@@ -10896,6 +10937,8 @@ impl<S: Store> Node<S> {
                 self.heal_session_against_fresh_prekey(prekey_publisher);
                 self.flush_pending_content();
             }
+        } else if newly_public {
+            self.offer_adverts_to_all();
         } else if restarted {
             self.offer_adverts_to_link(from_link);
         }
@@ -11420,7 +11463,17 @@ impl<S: Store> Node<S> {
                 }
             };
 
-            if let Some(copy) = to_send {
+            if let Some(mut copy) = to_send {
+                if copy.inner.src == self.address() {
+                    if let Destination::Device(dst) | Destination::AckTo(dst, _) = copy.inner.dst {
+                        if dst != peer && self.is_private_peer(&dst) {
+                            let Some(wrapper) = self.wrap_for_private_peer(&copy, dst) else {
+                                return;
+                            };
+                            copy = wrapper;
+                        }
+                    }
+                }
                 self.send_record(link, &Wire::Bundle(copy));
                 if self.observe {
                     self.transfers.push((link, id, direct));
@@ -11479,6 +11532,7 @@ impl<S: Store> Node<S> {
             return;
         }
         let mut offer = self.directory.gossip_offer(&est.sent_adverts);
+        offer.retain(|advert| !self.private_reach.private_adverts.contains(&advert.id));
         // A peer has no use for a prekey advert of its own: it holds its current one, and one from
         // a run that has ended opens nothing. Its other adverts go back to it as anyone's do, a
         // tombstone among them, which is what stops it taking a listing it revoked for live.
@@ -16721,13 +16775,8 @@ mod tests {
         nodes[0]
             .send_message(bob, "t".into(), b"later".to_vec(), false)
             .unwrap();
-        net.pump(&mut nodes);
-        assert!(
-            nodes[1].take_inbox().is_empty(),
-            "no prekey for Bob → deferred, not sent"
-        );
-
-        nodes[1].publish_prekey().unwrap(); // Bob's prekey arrives → Alice can ratchet + tag
+        assert_eq!(nodes[0].pending_content.len(), 1);
+        assert!(nodes[1].take_inbox().is_empty());
         net.pump(&mut nodes);
         let inb = nodes[1].take_inbox();
         assert_eq!(
@@ -20796,26 +20845,17 @@ mod tests {
         let mut net = Wire2::new();
         net.connect(&mut nodes, 0, 1, 1, 1); // connect with NO prekeys exchanged
 
-        // node 0 sends to node 1 but has no prekey yet → deferred ("Securing"), nothing delivered.
-        let _ = nodes[0]
-            .send_message_traced(nodes[1].address(), "t".into(), b"hi".to_vec(), false)
-            .unwrap();
-        net.pump(&mut nodes);
-        assert_eq!(
-            nodes[1].take_inbox().len(),
-            0,
-            "no prekey yet → nothing delivered"
-        );
-
-        // node 1 publishes its prekey AFTER connect; over the stable link it must reach node 0.
+        let peer = nodes[1].address();
+        assert!(!nodes[0].knows_prekey(&peer));
+        // A public advert published after connect reaches the peer without another handshake.
         nodes[1].publish_prekey().unwrap();
         net.pump(&mut nodes);
-
-        assert_eq!(
-            nodes[1].take_inbox().len(),
-            1,
-            "deferred message must flush once node 1's prekey propagates over the stable link"
-        );
+        assert!(nodes[0].knows_prekey(&peer));
+        nodes[0]
+            .send_message_traced(peer, "t".into(), b"hi".to_vec(), false)
+            .unwrap();
+        net.pump(&mut nodes);
+        assert_eq!(nodes[1].take_inbox().len(), 1);
     }
 
     #[test]
@@ -20956,18 +20996,12 @@ mod tests {
         let id = nodes[0]
             .send_message_traced(nodes[1].address(), "t".into(), b"secret".to_vec(), true)
             .unwrap();
-        net.pump(&mut nodes);
-        assert!(
-            nodes[1].take_inbox().is_empty(),
-            "no static-sealed content while deferred"
-        );
+        assert_eq!(nodes[0].pending_content.len(), 1);
+        assert!(nodes[1].take_inbox().is_empty());
         assert!(!nodes[1].has_session(&nodes[0].address()), "no session yet");
 
-        // Prekeys gossip in → the queued content flushes forward-secret and decrypts.
-        nodes[1].publish_prekey().unwrap();
-        nodes[0].publish_prekey().unwrap();
+        // The private prekey exchange flushes the queued content forward-secret.
         net.pump(&mut nodes);
-
         let inbox = nodes[1].take_inbox();
         assert_eq!(
             inbox.len(),

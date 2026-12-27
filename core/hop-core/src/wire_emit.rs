@@ -225,6 +225,7 @@ pub(crate) const SESSION_ESTABLISH_CT: &str = "hop.session.establish";
 /// The built-in identity service (DESIGN.md §29): call it on any address to learn that
 /// node's display name + kind. Answered by the node itself, not the app.
 pub const SERVICE_IDENTIFY: &str = "hop.identify";
+pub const SERVICE_PREKEY: &str = "hop.prekey";
 
 /// The built-in telemetry sink (OTel-over-Hop, DESIGN.md §40): a device exports a
 /// [`TelemetryBatch`](crate::telemetry::TelemetryBatch) to a collector's address. One-way and

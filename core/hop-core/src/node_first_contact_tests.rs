@@ -1007,7 +1007,16 @@ fn hand_over_what_is_new(w: &mut World, known: &mut HashSet<BundleId>) -> usize 
         .filter(|id| known.insert(*id))
         .filter_map(|id| w.nodes[ALICE].store.get(&id))
         .collect();
-    let handed = new.len();
+    let handed = new
+        .iter()
+        .filter(|bundle| {
+            !matches!(
+                bundle.open(&w.nodes[BOB].identity),
+                Ok(Payload::ServiceRequest { service, .. })
+                    if service == crate::wire_emit::SERVICE_PREKEY
+            )
+        })
+        .count();
     for bundle in new {
         w.nodes[BOB].ingest(bundle);
     }
@@ -1571,6 +1580,8 @@ fn a_signed_reset_alone_brings_the_second_copy() {
         .unwrap();
     assert_eq!(alice.held_copies.len(), 1);
     let standing = alice.directory.prekey_standing(&peer);
+    // Keep the private prekey control exchange out of this reset-only scenario.
+    alice.private_reach.last_ask.insert(peer, 1_000);
 
     // Bob's app is restarted, and the two meet again before it has published anything.
     let store = bob.clone_store();
