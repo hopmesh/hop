@@ -526,6 +526,19 @@ pub struct Bundle {
     pub sig: Vec<u8>,
 }
 
+fn padded_len(n: usize) -> usize {
+    if n > 983_040 {
+        return n;
+    }
+    if n <= 4_096 {
+        return n.max(256).next_power_of_two();
+    }
+    let e = usize::BITS as usize - 1 - n.leading_zeros() as usize;
+    let s = usize::BITS as usize - e.leading_zeros() as usize;
+    let step = 1usize << (e - s);
+    n.div_ceil(step) * step
+}
+
 impl Bundle {
     /// Build, seal, and sign a new bundle from `from` to `dst`.
     ///
@@ -539,7 +552,8 @@ impl Bundle {
         payload: &Payload,
         opts: BundleOpts,
     ) -> Result<Self> {
-        let plaintext = postcard::to_allocvec(payload)?;
+        let mut plaintext = postcard::to_allocvec(payload)?;
+        plaintext.resize(padded_len(plaintext.len()), 0);
         let sealed = crypto::seal(seal_to, &plaintext)?;
 
         let src = from.address();
@@ -585,7 +599,8 @@ impl Bundle {
         mailbox: Option<crate::crypto::MailboxRoute>,
         opts: BundleOpts,
     ) -> Result<Self> {
-        let plaintext = postcard::to_allocvec(payload)?;
+        let mut plaintext = postcard::to_allocvec(payload)?;
+        plaintext.resize(padded_len(plaintext.len()), 0);
         let sealed = crypto::seal(seal_to, &plaintext)?;
         // r13-01: the recognition tag keys on the CONTENT id (sealed payload), computed before the id so
         // there is no id⇄tag circularity. r14-01: the wire id then binds the WHOLE inner (header + every
@@ -966,6 +981,10 @@ fn compute_vaccine_id(token: &[u8; 32]) -> BundleId {
     hasher.update(token);
     *hasher.finalize().as_bytes()
 }
+
+#[cfg(test)]
+#[path = "bundle_padding_tests.rs"]
+mod bundle_padding_tests;
 
 #[cfg(test)]
 #[path = "wire_overlap_tests.rs"]

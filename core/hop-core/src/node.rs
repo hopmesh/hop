@@ -8557,7 +8557,7 @@ impl<S: Store> Node<S> {
 
         // The initiator sends the first handshake message immediately.
         if role == Role::Initiator {
-            if let Ok(msg) = hs.write(&self.auth_payload()) {
+            if let Ok(msg) = hs.write(&[]) {
                 self.send_packet(link, LinkPacket::Handshake(msg));
             }
         }
