@@ -77,6 +77,10 @@ metadata-privacy sections, "§39", on untraceable-by-default delivery) and in
   construction, observe coarse traffic timing and the metadata a given bearer exposes.
 - The relay fleet is honest-but-curious infrastructure. It stores sealed bundles and
   routes toward recipients; it cannot read content.
+- Between updated peers, key agreement is hybrid X25519 and ML-KEM-1024 on links, sessions,
+  private envelopes and addressed traffic, against someone who records now and breaks X25519
+  later. It does not cover un-updated peers, a first call or contact made before the peer's KEM
+  key is known, or identity, which is still Ed25519. `DESIGN.md` §4 lists what stays exposed.
 
 ### Known accepted risks (pre-production)
 
