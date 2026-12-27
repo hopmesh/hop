@@ -55,7 +55,9 @@ pub(crate) const MAX_RECORD_FRAGMENTS: usize =
     MAX_REASSEMBLED_RECORD.div_ceil(MAX_RECORD_PLAINTEXT);
 /// Aggregate cap applied before decoding an attacker-controlled postcard link packet.
 pub const MAX_LINK_PACKET_BYTES: usize = 64 * 1024;
-pub(crate) const MAX_HANDSHAKE_MESSAGE_BYTES: usize = 1024;
+/// Room for an ML-KEM-1024 key or ciphertext beside the Noise overhead. Released peers allow
+/// 1024, and are never sent more: see `node_link_pq`.
+pub(crate) const MAX_HANDSHAKE_MESSAGE_BYTES: usize = 2048;
 pub(crate) const MAX_ADVERT_LINK_BYTES: usize = crate::discover::MAX_ADVERT_WIRE_BYTES + 8;
 
 /// Claims the peer's hop address during the Noise handshake. No signature needed:
@@ -112,7 +114,6 @@ pub(crate) enum Wire {
         route: crate::crypto::MailboxRoute,
         distance: u8,
     },
-    LinkPq(crate::wire_pq::LinkPq),
 }
 
 /// Postcard encodes this two-variant enum with a one-byte discriminant (`Bundle = 0`, `Advert = 1`).

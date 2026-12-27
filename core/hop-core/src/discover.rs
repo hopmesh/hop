@@ -751,6 +751,27 @@ impl Directory {
             self.index_prekey(&advert, *spk_pub, spk_sig, opks, opk_sig, retained);
         }
 
+        // Like signed prekeys, retain only the newest KEM advert for each publisher.
+        if retained && matches!(advert.body.kind, AdvertKind::KemPreKey { .. }) {
+            let held = self
+                .subscribed
+                .values()
+                .filter(|a| {
+                    a.body.publisher == advert.body.publisher
+                        && matches!(a.body.kind, AdvertKind::KemPreKey { .. })
+                })
+                .max_by_key(|a| prekey_order(a))
+                .map(prekey_order);
+            if let Some(held) = held {
+                if prekey_order(&advert) < held {
+                    return Ok(false);
+                }
+                if held.2 != advert.id && self.remove_held_advert(&held.2).is_some() {
+                    self.evicted.push(held.2);
+                }
+            }
+        }
+
         if retained {
             self.insert_subscribed(advert);
         } else {

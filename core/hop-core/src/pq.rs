@@ -127,8 +127,24 @@ fn seal_key(
     ))
 }
 
+/// The private recognition token of a hybrid first contact: the classical prekey agreement mixed
+/// with the seal's ML-KEM secret, so breaking X25519 alone does not name the recipient. It is what a
+/// vaccine reveals, and it gives away neither input.
+pub fn hybrid_recognition(classical: &[u8; 32], kem_secret: &[u8; 32]) -> [u8; 32] {
+    derive("hop hybrid recognition v1", &[classical, kem_secret])
+}
+
 /// Seal to an address and its authenticated ML-KEM public key.
 pub fn seal(address: &[u8; 32], ek: &[u8; PUBLIC_KEY_SIZE], plaintext: &[u8]) -> Result<Sealed> {
+    Ok(seal_with_secret(address, ek, plaintext)?.0)
+}
+
+/// [`seal`], also returning the ML-KEM secret for [`hybrid_recognition`].
+pub(crate) fn seal_with_secret(
+    address: &[u8; 32],
+    ek: &[u8; PUBLIC_KEY_SIZE],
+    plaintext: &[u8],
+) -> Result<(Sealed, Zeroizing<[u8; 32]>)> {
     let recipient = address_to_x(address).ok_or(Error::InvalidKey)?;
     let mut x_bytes = Zeroizing::new([0u8; 32]);
     OsRng.fill_bytes(x_bytes.as_mut());
@@ -149,11 +165,12 @@ pub fn seal(address: &[u8; 32], ek: &[u8; PUBLIC_KEY_SIZE], plaintext: &[u8]) ->
     let mut ciphertext = Vec::with_capacity(CIPHERTEXT_SIZE + encrypted.len());
     ciphertext.extend_from_slice(&ct);
     ciphertext.extend_from_slice(&encrypted);
-    Ok(Sealed {
+    let sealed = Sealed {
         ephemeral_pub,
         nonce,
         ciphertext,
-    })
+    };
+    Ok((sealed, secret))
 }
 
 /// Open a hybrid seal with the matching identity and KEM prekey.

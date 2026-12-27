@@ -46,13 +46,9 @@ fn kem_prekey_lookup_uses_verified_retained_and_unexpired_adverts() {
 }
 
 #[test]
-fn publication_is_disabled_until_enabled_and_tracks_rotation() {
+fn publication_is_enabled_by_default_and_tracks_rotation() {
     let mut node = Node::new(Identity::generate());
     let address = node.address();
-    node.publish_prekey().unwrap();
-    assert!(node.directory.kem_prekey(&address, 0).is_none());
-
-    node.pq_sessions_enabled = true;
     node.publish_prekey().unwrap();
     let base = pq::KemPreKey::derive(&node.identity, 0);
     assert_eq!(

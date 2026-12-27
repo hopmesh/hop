@@ -80,12 +80,13 @@ struct Handshaking {
     verified: Option<PubKeyBytes>,
     role: Role,
     peer_pq: bool,
+    pq: node_link_pq::Exchange,
 }
 
 struct Established {
     session: LinkSession,
     peer: PubKeyBytes,
-    pq: Option<node_link_pq::Upgrade>,
+    peer_pq: bool,
     sent_bundles: HashSet<crate::bundle::BundleId>,
     sent_adverts: HashSet<crate::discover::AdvertId>,
     /// Adverts sent on this link in the current [`ADVERT_OFFER_WINDOW_MS`]: `(start_ms, count)`.
@@ -1854,7 +1855,7 @@ impl<S: Store> Node<S> {
             has_beaconed: false,
             route_to_me: true,
             links: HashMap::new(),
-            pq_link_enabled: false,
+            pq_link_enabled: true,
             peer_sent: HashMap::new(),
             outgoing: Vec::new(),
             inbox: Vec::new(),
@@ -1875,7 +1876,7 @@ impl<S: Store> Node<S> {
             relay_fwd: HashMap::new(),
             prekey,
             prekey_epoch: 0,
-            pq_sessions_enabled: false,
+            pq_sessions_enabled: true,
             pq_next_expiry: None,
             envelope_keys: HashMap::new(),
             kem_cache: Default::default(),
@@ -3860,6 +3861,9 @@ impl<S: Store> Node<S> {
     /// sessions to it without a live round-trip (DESIGN.md §25). Re-publish
     /// periodically to stay within the advert TTL. Returns the advert id.
     pub fn publish_prekey(&mut self) -> Result<AdvertId> {
+        if self.pq_sessions_enabled {
+            self.publish_kem_prekey()?;
+        }
         self.advert_seq += 1;
         let advert = Advert::publish(
             &self.identity,
@@ -3875,9 +3879,6 @@ impl<S: Store> Node<S> {
         )?;
         let id = advert.id;
         self.publish(advert);
-        if self.pq_sessions_enabled {
-            self.publish_kem_prekey()?;
-        }
         Ok(id)
     }
 
@@ -9080,7 +9081,6 @@ impl<S: Store> Node<S> {
     /// retry timer is due, giving up on any past their lifetime (§7, §8).
     pub fn tick(&mut self, now_ms: u64) {
         self.now_ms = now_ms;
-        self.expire_pq_links();
         self.clock_anchored |= now_ms != 0;
         // §35: roll the keyed-access hint tables when the epoch advances (no-op under Open, cheap
         // when the epoch is stable). Keeps admission an O(1) hint lookup instead of a per-bundle scan.
@@ -9452,6 +9452,11 @@ impl<S: Store> Node<S> {
             let Some(LinkState::Up(est)) = self.links.get_mut(&link) else {
                 continue;
             };
+            if !est.peer_pq
+                && matches!(&record, Wire::Advert(a) if matches!(a.body.kind, AdvertKind::KemPreKey { .. }))
+            {
+                continue;
+            }
             if now.saturating_sub(est.advert_window.0) >= ADVERT_OFFER_WINDOW_MS {
                 est.advert_window = (now, 0);
             }
@@ -9695,7 +9700,12 @@ impl<S: Store> Node<S> {
 
         // The initiator sends the first handshake message immediately.
         if role == Role::Initiator {
-            if let Ok(msg) = hs.write(&[]) {
+            let offer: &[u8] = if self.pq_link_enabled {
+                &[node_link_pq::OFFER]
+            } else {
+                &[]
+            };
+            if let Ok(msg) = hs.write(offer) {
                 self.send_packet(link, LinkPacket::Handshake(msg));
             }
         }
@@ -9706,6 +9716,7 @@ impl<S: Store> Node<S> {
                 verified: None,
                 role,
                 peer_pq: false,
+                pq: Default::default(),
             })),
         );
     }
@@ -9732,6 +9743,12 @@ impl<S: Store> Node<S> {
             return; // drop link on bad handshake
         };
 
+        if self.pq_link_enabled {
+            let Some(pq) = std::mem::take(&mut state.pq).read(state.role, &payload) else {
+                return; // agreed to a hybrid link and sent no usable key: drop
+            };
+            state.pq = pq;
+        }
         // Bind the peer's claimed address to the Noise-authenticated static key:
         // they match iff the address's derived X25519 key equals `remote_static`.
         if let Some(remote_static) = state.hs.remote_static() {
@@ -9746,111 +9763,112 @@ impl<S: Store> Node<S> {
         }
 
         if !state.hs.is_finished() {
-            if let Ok(out) = state.hs.write(&self.auth_payload()) {
+            let mut auth = self.auth_payload();
+            state.pq.write(&mut auth);
+            if let Ok(out) = state.hs.write(&auth) {
                 self.send_packet(link, LinkPacket::Handshake(out));
             }
         }
 
         if state.hs.is_finished() {
             let handshake_hash = state.hs.handshake_hash();
-            let role = state.role;
-            let upgrade = self.pq_link_enabled && state.peer_pq;
-            let (Some(peer), Ok(session)) = (state.verified, state.hs.into_session()) else {
+            let (Some(peer), Ok(mut session)) = (state.verified, state.hs.into_session()) else {
                 return; // finished without an authenticated peer → drop
             };
+            state.pq.apply(&mut session, &handshake_hash);
             // Restore the per-peer dedup so a reconnect to a peer we've already synced doesn't
             // re-flood the directory; a brand-new peer has no entry → empty sets → full first sync
             // (prekey + presence + bundle handoff) still happens exactly once (DESIGN.md §16/§25/§27).
             let prior = self.peer_sent.remove(&peer);
             let adverts_restored = prior.is_some();
             let prior = prior.unwrap_or_default();
-            self.links.insert(
-                link,
-                LinkState::Up(Box::new(Established {
-                    session,
-                    peer,
-                    pq: upgrade
-                        .then(|| node_link_pq::Upgrade::new(role, handshake_hash, self.now_ms)),
-                    sent_bundles: prior.bundles,
-                    sent_adverts: prior.adverts,
-                    advert_window: (0, 0),
-                    adverts_owed: false,
-                    adverts_restored,
-                    opk_run: prior.opk_run,
-                    peer_has: HashSet::new(),
-                    frag_buf: Vec::new(),
-                    frag_next: 0,
-                    frag_last_recv_ms: 0,
-                    decrypt_failures: 0,
-                })),
-            );
-            if upgrade {
-                self.start_pq_link(link);
-            }
-            // ALWAYS re-offer our OWN adverts (prekey/presence) on link-up: clear them from the
-            // restored per-peer dedup so they go out again. A peer that lost state (restart / data-
-            // wipe / cache-evict) must be able to re-secure to us; it needs our prekey. The FOREIGN
-            // directory bulk stays deduped (no reflood), so this re-offers only ~2-3 small adverts.
-            let own = self
-                .directory
-                .advert_ids_by_publisher(&self.identity.address());
-            // Our own UNDELIVERED messages (awaiting an ACK): re-offer them on link-up too, so a
-            // reconnect re-sends them IMMEDIATELY instead of waiting out the exponential-backoff
-            // retransmit timer (30s → 15min). A bundle "sent" on a link that then dropped sits in the
-            // restored per-peer dedup marked already-sent, which is what made delivery take minutes
-            // on a flaky BLE link even after securing succeeded.
-            let pending_ids: Vec<BundleId> = self.pending.keys().copied().collect();
-            // Generalize that to EVERYTHING we still hold: delivery-ACKs and vaccines have no
-            // retransmit timer of their own, so a copy lost to a link flap (marked sent, never
-            // received) would otherwise be stranded against this peer FOREVER, the stuck-"Sending…"
-            // sender bug. If we still hold a bundle it is still relevant; the receiver
-            // dedups duplicates by `seen`, so re-offering on a fresh contact costs only bandwidth.
-            let held_ids = self.store.have().ids;
-            if let Some(LinkState::Up(est)) = self.links.get_mut(&link) {
-                for id in &own {
-                    est.sent_adverts.remove(id);
-                }
-                for id in &pending_ids {
-                    est.sent_bundles.remove(id);
-                }
-                for id in &held_ids {
-                    est.sent_bundles.remove(id);
-                }
-            }
-            // §35 custody beacon: if enabled (relays), tell this peer what we already hold so it
-            // stops re-offering those to us, cutting duplicate-ingress COGS. Mode-1 (over the
-            // authenticated link with the peer it constrains): the peer's own truthful claim, no
-            // forgery surface. Sent BEFORE our offers so the peer's first offer pass to us is
-            // already filtered by what we hold (symmetric: each side beacons its holdings).
-            if self.emit_have {
-                let mut ids = self.store.have().ids;
-                ids.truncate(MAX_HAVE_ADVERTISE);
-                self.send_record(link, &Wire::Have(crate::store::HaveSet { ids }));
-            }
-            // §39 P4: beacon our mailbox route prefix on this fresh link immediately. The old
-            // flooded beacon rode the advert re-offer above and so reached a new peer at link-up for
-            // free; a link-local record has to be sent explicitly, or a reconnecting peer would
-            // blind-flood everything addressed to us until our next 30s refresh.
-            //
-            // The CURRENT epoch only, and it moves the stagger clock: the past window reaches this
-            // fresh link on its own interval, at least BEACON_EPOCH_STAGGER_MS later, so a link that
-            // comes up just before a window emission does not receive the pair adjacently
-            // (security-privacy-r19-06). The window's own gradient bucket therefore takes up to one
-            // refresh interval longer to form on a new link than it used to, which costs steering (a
-            // near-boundary bundle blind-floods, the §39 floor) and never delivery.
-            if self.route_to_me && self.has_beaconed {
-                self.last_cur_beacon_emit_ms = self.now_ms;
-                self.publish_recv_beacon_on(link, 0);
-            }
-            // Adverts (prekeys + presence) FIRST, then bulk bundles: a peer needs our prekey to
-            // open a forward-secret session to us, so it must not sit behind a burst of relay-bundle
-            // offers on a rate-limited BLE link (that head-of-line blocking delayed "Securing").
-            self.offer_adverts_to_link(link);
-            self.offer_bundles_to_link(link);
+            let established = Box::new(Established {
+                session,
+                peer,
+                peer_pq: state.peer_pq,
+                sent_bundles: prior.bundles,
+                sent_adverts: prior.adverts,
+                advert_window: (0, 0),
+                adverts_owed: false,
+                adverts_restored,
+                opk_run: prior.opk_run,
+                peer_has: HashSet::new(),
+                frag_buf: Vec::new(),
+                frag_next: 0,
+                frag_last_recv_ms: 0,
+                decrypt_failures: 0,
+            });
+            self.links.insert(link, LinkState::Up(established));
+            self.on_link_up(link);
         } else {
             self.links
                 .insert(link, LinkState::Handshaking(Box::new(state)));
         }
+    }
+
+    /// What a link gets the moment it can carry records: our adverts again, what we hold, our
+    /// mailbox beacon, then the offers.
+    fn on_link_up(&mut self, link: LinkId) {
+        // ALWAYS re-offer our OWN adverts (prekey/presence) on link-up: clear them from the
+        // restored per-peer dedup so they go out again. A peer that lost state (restart / data-
+        // wipe / cache-evict) must be able to re-secure to us; it needs our prekey. The FOREIGN
+        // directory bulk stays deduped (no reflood), so this re-offers only ~2-3 small adverts.
+        let own = self
+            .directory
+            .advert_ids_by_publisher(&self.identity.address());
+        // Our own UNDELIVERED messages (awaiting an ACK): re-offer them on link-up too, so a
+        // reconnect re-sends them IMMEDIATELY instead of waiting out the exponential-backoff
+        // retransmit timer (30s → 15min). A bundle "sent" on a link that then dropped sits in the
+        // restored per-peer dedup marked already-sent, which is what made delivery take minutes
+        // on a flaky BLE link even after securing succeeded.
+        let pending_ids: Vec<BundleId> = self.pending.keys().copied().collect();
+        // Generalize that to EVERYTHING we still hold: delivery-ACKs and vaccines have no
+        // retransmit timer of their own, so a copy lost to a link flap (marked sent, never
+        // received) would otherwise be stranded against this peer FOREVER, the stuck-"Sending…"
+        // sender bug. If we still hold a bundle it is still relevant; the receiver
+        // dedups duplicates by `seen`, so re-offering on a fresh contact costs only bandwidth.
+        let held_ids = self.store.have().ids;
+        if let Some(LinkState::Up(est)) = self.links.get_mut(&link) {
+            for id in &own {
+                est.sent_adverts.remove(id);
+            }
+            for id in &pending_ids {
+                est.sent_bundles.remove(id);
+            }
+            for id in &held_ids {
+                est.sent_bundles.remove(id);
+            }
+        }
+        // §35 custody beacon: if enabled (relays), tell this peer what we already hold so it
+        // stops re-offering those to us, cutting duplicate-ingress COGS. Mode-1 (over the
+        // authenticated link with the peer it constrains): the peer's own truthful claim, no
+        // forgery surface. Sent BEFORE our offers so the peer's first offer pass to us is
+        // already filtered by what we hold (symmetric: each side beacons its holdings).
+        if self.emit_have {
+            let mut ids = self.store.have().ids;
+            ids.truncate(MAX_HAVE_ADVERTISE);
+            self.send_record(link, &Wire::Have(crate::store::HaveSet { ids }));
+        }
+        // §39 P4: beacon our mailbox route prefix on this fresh link immediately. The old
+        // flooded beacon rode the advert re-offer above and so reached a new peer at link-up for
+        // free; a link-local record has to be sent explicitly, or a reconnecting peer would
+        // blind-flood everything addressed to us until our next 30s refresh.
+        //
+        // The CURRENT epoch only, and it moves the stagger clock: the past window reaches this
+        // fresh link on its own interval, at least BEACON_EPOCH_STAGGER_MS later, so a link that
+        // comes up just before a window emission does not receive the pair adjacently
+        // (security-privacy-r19-06). The window's own gradient bucket therefore takes up to one
+        // refresh interval longer to form on a new link than it used to, which costs steering (a
+        // near-boundary bundle blind-floods, the §39 floor) and never delivery.
+        if self.route_to_me && self.has_beaconed {
+            self.last_cur_beacon_emit_ms = self.now_ms;
+            self.publish_recv_beacon_on(link, 0);
+        }
+        // Adverts (prekeys + presence) FIRST, then bulk bundles: a peer needs our prekey to
+        // open a forward-secret session to us, so it must not sit behind a burst of relay-bundle
+        // offers on a rate-limited BLE link (that head-of-line blocking delayed "Securing").
+        self.offer_adverts_to_link(link);
+        self.offer_bundles_to_link(link);
     }
 
     /// §35 custody beacon inbound: this peer told us (over the authenticated link) which ids it
@@ -9962,9 +9980,6 @@ impl<S: Store> Node<S> {
         if advert_record_exceeds_limit(&plaintext) || have_record_exceeds_limit(&plaintext) {
             return;
         }
-        if self.handle_pq_plaintext(link, &plaintext) {
-            return;
-        }
         match postcard::from_bytes::<Wire>(&plaintext) {
             Ok(Wire::Bundle(b)) => {
                 self.on_bundle(link, b);
@@ -9972,7 +9987,7 @@ impl<S: Store> Node<S> {
             Ok(Wire::Advert(a)) => self.on_advert(link, peer, a),
             Ok(Wire::Have(hs)) => self.on_have(link, hs),
             Ok(Wire::RecvBeacon { route, distance }) => self.on_recv_beacon(link, route, distance),
-            Ok(Wire::LinkPq(_)) | Err(_) => {}
+            Err(_) => {}
         }
     }
 
@@ -10064,9 +10079,6 @@ impl<S: Store> Node<S> {
                 {
                     return;
                 }
-                if self.handle_pq_plaintext(link, &plaintext) {
-                    return;
-                }
                 match postcard::from_bytes::<Wire>(&plaintext) {
                     Ok(Wire::Bundle(b)) => {
                         self.on_bundle(link, b);
@@ -10076,7 +10088,7 @@ impl<S: Store> Node<S> {
                     Ok(Wire::RecvBeacon { route, distance }) => {
                         self.on_recv_beacon(link, route, distance)
                     }
-                    Ok(Wire::LinkPq(_)) | Err(_) => {}
+                    Err(_) => {}
                 }
             }
         }
@@ -11858,10 +11870,8 @@ impl<S: Store> Node<S> {
     /// [`MAX_ADVERT_OFFERS_PER_WINDOW`] per window. The rest is not recorded as sent, so
     /// [`Node::tick`], or the next link to this peer, carries on where this stopped.
     ///
-    /// What does not fit in a window is put in order: our own prekey and then our other adverts
-    /// (there are few, and they are what makes this node reachable), then the prekeys of
-    /// publishers linked to us now (their one-time keys are certainly alive), then other prekeys,
-    /// because a message needs one, then the rest. Each newest first.
+    /// Offer our keys and other adverts first, then keys of linked publishers, other keys, and
+    /// the rest. Within each group, KEM prekeys precede signed prekeys, and newer adverts lead.
     fn offer_adverts_to_link(&mut self, link: LinkId) {
         let now = self.now_ms;
         let Some(LinkState::Up(est)) = self.links.get_mut(&link) else {
@@ -11880,26 +11890,36 @@ impl<S: Store> Node<S> {
         // a run that has ended opens nothing. Its other adverts go back to it as anyone's do, a
         // tombstone among them, which is what stops it taking a listing it revoked for live.
         offer.retain(|advert| {
-            advert.body.publisher != est.peer
-                || !matches!(advert.body.kind, AdvertKind::PreKey { .. })
+            let kem = matches!(advert.body.kind, AdvertKind::KemPreKey { .. });
+            (est.peer_pq || !kem)
+                && (advert.body.publisher != est.peer
+                    || !matches!(
+                        advert.body.kind,
+                        AdvertKind::PreKey { .. } | AdvertKind::KemPreKey { .. }
+                    ))
         });
         if offer.len() > room {
             est.adverts_owed = true;
+        }
+        if offer.len() > 1 {
             let me = self.address();
             let linked: HashSet<PubKeyBytes> = self.peers().into_iter().collect();
             offer.sort_by_cached_key(|advert| {
                 let publisher = &advert.body.publisher;
                 let rank = match advert.body.kind {
-                    AdvertKind::PreKey { .. } if *publisher == me => 0,
-                    _ if *publisher == me => 1,
-                    AdvertKind::PreKey { .. } if linked.contains(publisher) => 2,
-                    AdvertKind::PreKey { .. } => 3,
-                    _ => 4,
+                    AdvertKind::KemPreKey { .. } if *publisher == me => 0,
+                    AdvertKind::PreKey { .. } if *publisher == me => 1,
+                    _ if *publisher == me => 2,
+                    AdvertKind::KemPreKey { .. } if linked.contains(publisher) => 3,
+                    AdvertKind::PreKey { .. } if linked.contains(publisher) => 4,
+                    AdvertKind::KemPreKey { .. } => 5,
+                    AdvertKind::PreKey { .. } => 6,
+                    _ => 7,
                 };
                 (rank, std::cmp::Reverse(advert.body.created_at))
             });
-            offer.truncate(room);
         }
+        offer.truncate(room);
         for mut advert in offer {
             let id = advert.id;
             // Increment hop distance so receivers can show "N hops away".
@@ -11924,16 +11944,6 @@ impl<S: Store> Node<S> {
         let Some(LinkState::Up(est)) = self.links.get_mut(&link) else {
             return;
         };
-        if let Some(upgrade) = est.pq.as_mut() {
-            if !matches!(record, Wire::LinkPq(_)) {
-                if let Ok(bytes) = postcard::to_allocvec(record) {
-                    if !upgrade.queue(bytes) {
-                        self.teardown_link(link);
-                    }
-                }
-                return;
-            }
-        }
         // Framing and fragmentation are decided in `wire_emit`; the ratchet stays here because it
         // is per-link state. `frame_record` calls `encrypt` in order and stops at the first
         // failure, so a desync abandons the remainder of the record exactly as before.
@@ -18341,8 +18351,10 @@ mod tests {
             .store
             .get(&id)
             .map(|b| b.inner.private.unwrap().ephemeral);
-        if let (false, Some(eph)) = (before, eph) {
-            let token = crypto::recognition_shared(&nodes[2].prekey.secret_bytes(), &eph);
+        if let (false, Some(_)) = (before, eph) {
+            let token = nodes[2]
+                .vaccine_token_for(&nodes[1].store.get(&id).unwrap())
+                .unwrap();
             let vax = Bundle::create_vaccine(
                 token,
                 BundleOpts {
@@ -18400,16 +18412,10 @@ mod tests {
             "relay R holds a copy after the flood"
         );
 
-        // The real recognition token = B's prekey secret DH'd against the bundle's ephemeral.
-        let eph = nodes[1]
-            .store
-            .get(&id)
-            .unwrap()
-            .inner
-            .private
-            .unwrap()
-            .ephemeral;
-        let real = crypto::recognition_shared(&nodes[2].prekey.secret_bytes(), &eph);
+        // The real recognition token, which only B can compute.
+        let real = nodes[2]
+            .vaccine_token_for(&nodes[1].store.get(&id).unwrap())
+            .unwrap();
 
         // A forged vaccine (wrong token) is rejected; R keeps its copy.
         let forged = Bundle::create_vaccine(
@@ -18463,10 +18469,11 @@ mod tests {
             .unwrap();
         net.pump(&mut nodes);
         let held = nodes[1].store.get(&id).expect("R relayed a copy");
-        let eph = held.inner.private.as_ref().unwrap().ephemeral;
         let bytes = held.to_bytes().unwrap();
         // The real recognition token only B can compute.
-        let token = crypto::recognition_shared(&nodes[2].prekey.secret_bytes(), &eph);
+        let token = nodes[2]
+            .vaccine_token_for(&nodes[1].store.get(&id).unwrap())
+            .unwrap();
 
         // A FRESH relay that has seen NEITHER the bundle nor the vaccine.
         let mut fresh = Node::new(Identity::generate());
@@ -20432,15 +20439,9 @@ mod tests {
         assert!(nodes[1].store.contains(&id), "relay R holds a copy");
 
         // Craft the real vaccine the recipient would emit.
-        let eph = nodes[1]
-            .store
-            .get(&id)
-            .unwrap()
-            .inner
-            .private
-            .unwrap()
-            .ephemeral;
-        let token = crypto::recognition_shared(&nodes[2].prekey.secret_bytes(), &eph);
+        let token = nodes[2]
+            .vaccine_token_for(&nodes[1].store.get(&id).unwrap())
+            .unwrap();
         let vax = Bundle::create_vaccine(
             token,
             BundleOpts {
@@ -21264,8 +21265,10 @@ mod tests {
         // Post-fix: each flap re-offers each node's ~2 OWN securing adverts (intended, so a state-lost
         // peer re-secures) but NOT the 40-advert FOREIGN bulk. Pre-fix wiped the per-link dedup on every
         // (re)establishment → re-flooded the whole directory (40 foreign × every flap → hundreds of KB).
+        // Each flap also costs the hybrid key exchange (~3.4 KB a link) and both ends' own KEM
+        // prekey advert (~1.7 KB each); 30 flaps of that sit on top of the classical budget.
         assert!(
-            data_bytes < 100_000,
+            data_bytes < 100_000 + 30 * 7_000,
             "reconnect re-flooded the foreign directory: {data_bytes} bytes over 10 flap cycles"
         );
     }
@@ -21723,7 +21726,7 @@ mod tests {
         assert!(
             matches!(
                 nodes[1].open(&inbox[0]).unwrap(),
-                Payload::SessionInit { .. }
+                Payload::SessionInit { .. } | Payload::SessionInitPq { .. }
             ),
             "ratcheted, never a static PeerMessage"
         );
@@ -21734,9 +21737,22 @@ mod tests {
         nodes[1].accept_inbox(&inbox[0].id()).unwrap();
         net.pump(&mut nodes);
         assert_eq!(m.body, b"secret");
+        // If the KEM advert arrives after the signed prekey, the first classical
+        // initiation is delivered but not adopted once the sender is marked.
+        // A subsequent message establishes the hybrid session.
+        nodes[0]
+            .send_message_traced(nodes[1].address(), "t".into(), b"next".to_vec(), true)
+            .unwrap();
+        net.pump(&mut nodes);
+        let next = nodes[1].take_inbox();
+        assert_eq!(next.len(), 1);
+        assert_eq!(
+            nodes[1].read_message(&next[0]).unwrap().unwrap().body,
+            b"next"
+        );
         assert!(
             nodes[1].has_session(&nodes[0].address()),
-            "🔒 session established"
+            "session established"
         );
         // Delivery status follows the original handle through the deferral.
         let (_, delivered, _, _) = nodes[0].message_status(&id).unwrap();
@@ -21774,9 +21790,9 @@ mod tests {
         assert!(
             matches!(
                 nodes[1].open(&inbox[0]).unwrap(),
-                Payload::SessionInit { .. }
+                Payload::SessionInitPq { .. }
             ),
-            "should ride a session, not a static PeerMessage"
+            "should start a hybrid session, not a static PeerMessage"
         );
         let msg = nodes[1].read_message(&inbox[0]).unwrap().unwrap();
         assert_eq!(msg.body, b"secret hi");

@@ -31,7 +31,7 @@ pub struct PqCorpus {
 
 /// Deterministic representations of every post-quantum wire variant.
 pub fn pq_corpus() -> PqCorpus {
-    use crate::wire_pq::{LinkPq, PQ_WIRE_VERSION};
+    use crate::wire_pq::PQ_WIRE_VERSION;
 
     let ek = vec![0x41; crate::pq::PUBLIC_KEY_SIZE];
     let ct = vec![0x62; crate::pq::CIPHERTEXT_SIZE];
@@ -56,23 +56,6 @@ pub fn pq_corpus() -> PqCorpus {
         vectors: vec![
             encoded("advert-kind", "KemPreKey", &advert),
             encoded("payload", "SessionInitPq", &payload),
-            encoded(
-                "wire",
-                "LinkPqOffer",
-                &Wire::LinkPq(LinkPq::Offer {
-                    ek,
-                    salt: bytes32(0x91),
-                }),
-            ),
-            encoded(
-                "wire",
-                "LinkPqAccept",
-                &Wire::LinkPq(LinkPq::Accept {
-                    ct,
-                    salt: bytes32(0xb1),
-                }),
-            ),
-            encoded("wire", "LinkPqDone", &Wire::LinkPq(LinkPq::Done)),
         ],
     }
 }
@@ -466,7 +449,6 @@ fn wire_record_name(wire: &Wire) -> &'static str {
         Wire::Advert(_) => "Advert",
         Wire::Have(_) => "Have",
         Wire::RecvBeacon { .. } => "RecvBeacon",
-        Wire::LinkPq(_) => "LinkPq",
     }
 }
 

@@ -1,9 +1,7 @@
-use super::*;
 use crate::bundle::Payload;
 use crate::crypto::Identity;
 use crate::discover::{Advert, AdvertKind};
 use crate::session::{Header, RatchetMessage};
-use crate::wire_emit::Wire;
 
 #[test]
 fn committed_pq_corpus_matches_wire_types() {
@@ -13,25 +11,7 @@ fn committed_pq_corpus_matches_wire_types() {
 }
 
 #[test]
-fn pq_records_round_trip() {
-    let records = [
-        LinkPq::Offer {
-            ek: vec![3; crate::pq::PUBLIC_KEY_SIZE],
-            salt: [4; 32],
-        },
-        LinkPq::Accept {
-            ct: vec![5; crate::pq::CIPHERTEXT_SIZE],
-            salt: [6; 32],
-        },
-        LinkPq::Done,
-    ];
-    for record in records {
-        let bytes = postcard::to_allocvec(&Wire::LinkPq(record.clone())).unwrap();
-        match postcard::from_bytes::<Wire>(&bytes).unwrap() {
-            Wire::LinkPq(decoded) => assert_eq!(decoded, record),
-            _ => panic!("wrong record"),
-        }
-    }
+fn pq_payload_round_trips() {
     let payload = Payload::SessionInitPq {
         ek_pub: [1; 32],
         spk_pub: [2; 32],

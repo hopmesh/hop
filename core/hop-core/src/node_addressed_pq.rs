@@ -74,7 +74,7 @@ impl<S: Store> Node<S> {
 
     pub(super) fn open_addressed(&self, bundle: &Bundle) -> Result<Payload> {
         if let Some(found) = self.envelope_match(bundle) {
-            return Self::open_enveloped(bundle, &found);
+            return self.open_enveloped(bundle, &found);
         }
         if bundle.inner.payload.ciphertext.len() >= pq::CIPHERTEXT_SIZE + 16 {
             let hybrid = self

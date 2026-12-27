@@ -160,7 +160,8 @@ fn framing_thresholds_are_pinned() {
     assert_eq!(MAX_REASSEMBLED_RECORD, 1 << 20);
     assert_eq!(MAX_RECORD_FRAGMENTS, 18);
     assert_eq!(MAX_LINK_PACKET_BYTES, 64 * 1024);
-    assert_eq!(MAX_HANDSHAKE_MESSAGE_BYTES, 1024);
+    // Older builds stop at 1024, so only a peer that offered the hybrid exchange is sent more.
+    assert_eq!(MAX_HANDSHAKE_MESSAGE_BYTES, 2048);
     assert_eq!(STREAM_CHUNK, 48 * 1024);
 }
 

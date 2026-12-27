@@ -692,6 +692,32 @@ impl Bundle {
         }
     }
 
+    /// A private bundle sealed with the hybrid construction, for a peer whose ML-KEM key we know
+    /// but with whom no envelope key is shared yet. Its recognition token mixes in the ML-KEM secret.
+    pub(crate) fn create_private_hybrid(
+        seal_to: &PubKeyBytes,
+        recipient_spk_pub: &XPubKeyBytes,
+        kem_key: &[u8; crate::pq::PUBLIC_KEY_SIZE],
+        payload: &Payload,
+        mailbox: Option<crate::crypto::MailboxRoute>,
+        opts: BundleOpts,
+    ) -> Result<Self> {
+        let mut plaintext = postcard::to_allocvec(payload)?;
+        plaintext.resize(padded_len(plaintext.len()), 0);
+        let (sealed, kem_secret) = crate::pq::seal_with_secret(seal_to, kem_key, &plaintext)?;
+        let content_id = compute_private_content_id(&sealed);
+        let (ephemeral, _, classical) =
+            crypto::recognition_sender_material(recipient_spk_pub, &content_id);
+        let shared = crate::pq::hybrid_recognition(&classical, &kem_secret);
+        let tag = crypto::recognition_tag_from_shared(&shared, &content_id);
+        let header = PrivateHeader {
+            tag,
+            ephemeral,
+            mailbox,
+        };
+        Ok(Self::assemble_private(sealed, header, &shared, opts))
+    }
+
     /// A private bundle under a hybrid session's envelope key. It has the shape and size of
     /// [`Bundle::create_private`]'s: the header ephemeral and the seal ephemeral are separate
     /// real X25519 public keys, and the recognition token is what a vaccine reveals.
