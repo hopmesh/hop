@@ -525,22 +525,27 @@ impl<S: Store> Node<S> {
             .filter(|link| *link != LOCAL_LINK)
     }
 
-    /// Whether this link, this peer and the node as a whole have misses left this minute.
+    /// Whether this link, this peer and the node as a whole have misses left in this window.
+    ///
+    /// The bound sits above the private ingest limit on purpose: a private bundle that skips its
+    /// trial is taken for someone else's and can miss its recipient until the next link-up, so
+    /// this budget must not bind before [`MAX_PRIV_BUNDLES_PER_WINDOW`] does.
     fn allow_kem_trial(&self) -> bool {
         let Some(link) = self.kem_charged_link() else {
             return true;
         };
         let mut budget = self.pq_trials.borrow_mut();
-        if self.now_ms.saturating_sub(budget.start_ms) >= 60_000 {
+        if self.now_ms.saturating_sub(budget.start_ms) >= PRIV_INGEST_WINDOW_MS {
             *budget = PqTrialBudget {
                 start_ms: self.now_ms,
                 ..Default::default()
             };
         }
         let peer = self.pq_receive_peer.get();
-        budget.total < 256
-            && budget.links.get(&link).copied().unwrap_or(0) < 32
-            && !peer.is_some_and(|peer| budget.peers.get(&peer).copied().unwrap_or(0) >= 32)
+        let per_source = 2 * MAX_PRIV_BUNDLES_PER_WINDOW as usize;
+        budget.total < 8 * MAX_PRIV_BUNDLES_PER_WINDOW as usize
+            && budget.links.get(&link).copied().unwrap_or(0) < per_source
+            && !peer.is_some_and(|peer| budget.peers.get(&peer).copied().unwrap_or(0) >= per_source)
     }
 
     /// Count a lookup that no retained key could use. A lookup that succeeds is never counted,
