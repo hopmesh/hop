@@ -269,7 +269,7 @@ export async function connectRelay(
 
   await opened;
   try {
-    await node.linkUp(link, 'dialer');
+    await node.linkUp(link, 'dialer', url);
   } catch (error) {
     await teardown('link up failed');
     await node.linkDown(link).catch(() => {});

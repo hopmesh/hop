@@ -129,7 +129,9 @@ class FakeHopNode(
         publishedServices.add(service); return nextId()
     }
 
+    val privateLinks = mutableListOf<Pair<ULong, String?>>()
     override fun connected(link: ULong, initiator: Boolean) { connectedLinks.add(link) }
+    override fun connectedPrivate(link: ULong, relay: String?) { privateLinks.add(link to relay) }
     override fun disconnected(link: ULong) { disconnectedLinks.add(link) }
     override fun received(link: ULong, bytes: ByteArray) { received.add(link to bytes) }
     override fun drainOutgoing(): List<OutPacket> = drain(pendingOutgoing)

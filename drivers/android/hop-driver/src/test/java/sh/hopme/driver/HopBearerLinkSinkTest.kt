@@ -35,7 +35,10 @@ class HopBearerLinkSinkTest : DriverTestBase() {
     }
 
 
-    private class DummyBearer(override val transportName: String = "Dummy") : sh.hopme.Bearer {
+    private class DummyBearer(
+        override val transportName: String = "Dummy",
+        override val relayScope: String? = null,
+    ) : sh.hopme.Bearer {
         override var sink: sh.hopme.LinkSink? = null
         val closedLinks = mutableListOf<Long>()
         val authenticatedLinks = mutableListOf<Long>()
@@ -44,6 +47,20 @@ class HopBearerLinkSinkTest : DriverTestBase() {
         override fun send(bytes: ByteArray, link: Long) {}
         override fun close(link: Long) { closedLinks.add(link) }
         override fun authenticated(link: Long) { authenticatedLinks.add(link) }
+    }
+
+    @Test fun relayUsesPrivateLinkWhileBleAndLanUseIdentifiedLinks() {
+        val ble = DummyBearer("BT")
+        val lan = DummyBearer("LAN")
+        val relay = DummyBearer("Relay", "wss://relay.example")
+        bearer.bearerMgr.sink = sink()
+        listOf(ble, lan, relay).forEach { bearer.bearerMgr.register(it) }
+        ble.sink!!.linkUp(1, sh.hopme.HopRole.DIALER, byteArrayOf(1))
+        lan.sink!!.linkUp(2, sh.hopme.HopRole.ACCEPTOR, byteArrayOf(2))
+        relay.sink!!.linkUp(3, sh.hopme.HopRole.DIALER, byteArrayOf(3))
+        settle()
+        org.junit.Assert.assertEquals(listOf(1_000_000uL, 1_000_001uL), fake.connectedLinks)
+        org.junit.Assert.assertEquals(listOf(1_000_002uL to "wss://relay.example"), fake.privateLinks)
     }
 
     @Test fun testNoiseXXAuthenticatedLinkSurvivesPreauthDeadlineWithoutDoubleRatchetSession() {
