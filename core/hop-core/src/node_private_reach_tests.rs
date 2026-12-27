@@ -95,6 +95,51 @@ fn large_service_response_reassembles_through_private_wrappers() {
 }
 
 #[test]
+fn queued_service_reply_stays_wrapped_after_restart() {
+    let mut nodes = [
+        Node::new(Identity::generate()),
+        Node::new(Identity::generate()),
+        Node::new(Identity::generate()),
+    ];
+    for node in &mut nodes {
+        node.tick(1000);
+    }
+    connect_phone(&mut nodes, 0, 1, true);
+    connect_phone(&mut nodes, 2, 2, false);
+    pump(&mut nodes);
+    let caller = nodes[0].address();
+    let service = nodes[2].address();
+    nodes[0].ask_private_prekey(service);
+    pump(&mut nodes);
+    let request = nodes[0]
+        .send_service_request(service, "example".into(), "get".into(), vec![])
+        .unwrap();
+    pump(&mut nodes);
+    let pending = nodes[2].take_service_requests();
+    assert_eq!(pending.len(), 1);
+    assert!(nodes[2].accept_service_request(&pending[0].id));
+    nodes[1].handle(BearerEvent::Disconnected(2));
+    nodes[2].handle(BearerEvent::Disconnected(2));
+    nodes[2]
+        .send_service_response(caller, request, 0, vec![0x5a; MAX_CARRIER_CONTENT_BYTES])
+        .unwrap();
+    let secret = nodes[2].identity.to_secret_bytes();
+    let store = nodes[2].clone_store();
+    nodes[2] = Node::with_store(Identity::from_secret_bytes(&secret), store);
+    nodes[2].tick(1001);
+    nodes[1].tap.clear();
+    connect_phone(&mut nodes, 2, 2, false);
+    pump(&mut nodes);
+    assert!(!nodes[1].tap.is_empty());
+    for needle in address_forms(&caller) {
+        assert!(!scan(&nodes[1].tap, &needle));
+    }
+    let responses = nodes[0].take_service_responses();
+    assert_eq!(responses.len(), 1);
+    assert_eq!(responses[0].body, vec![0x5a; MAX_CARRIER_CONTENT_BYTES]);
+}
+
+#[test]
 fn fresh_prekey_reply_heals_first_message_after_restart() {
     let seed = Identity::generate().to_secret_bytes();
     let mut nodes = [
@@ -433,8 +478,19 @@ fn identity_key_recognizes_wrapper_and_sender_must_match() {
         &sender,
         Destination::Device(dst),
         &dst,
-        &Payload::SessionReset,
-        BundleOpts::default(),
+        &Payload::Carrier {
+            stream_id: [9; 16],
+            seq: 0,
+            bytes: vec![1, 2, 3],
+            fin: false,
+        },
+        BundleOpts {
+            flags: BundleFlags {
+                request_ack: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
     )
     .unwrap();
     let payload = |claimed| Payload::Private {
@@ -468,6 +524,7 @@ fn identity_key_recognizes_wrapper_and_sender_must_match() {
     .unwrap();
     let mut relay = Node::new(Identity::generate());
     assert!(relay.store.put(valid.clone(), 0));
+    relay.metered_attribution.insert(valid.id(), ([8; 16], 42));
     assert!(recipient.deliver_private(&valid, &valid.id()));
     let vaccine = recipient
         .store
@@ -479,4 +536,9 @@ fn identity_key_recognizes_wrapper_and_sender_must_match() {
         .expect("successful wrapper delivery emits a vaccine");
     assert!(relay.process_bundle(LOCAL_LINK, vaccine));
     assert!(!relay.store.contains(&valid.id()));
+    let usage = relay.take_usage();
+    assert_eq!(usage.len(), 1);
+    assert_eq!(usage[0].0, [8; 16]);
+    assert_eq!(usage[0].1.bundles, 1);
+    assert_eq!(usage[0].1.payload_bytes, 42);
 }

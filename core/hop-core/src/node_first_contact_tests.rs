@@ -584,6 +584,7 @@ fn an_answer_under_the_first_ratchet_ends_what_is_still_kept_back() {
         1,
         "no receipt was asked for, so nothing has told Alice that Bob read it"
     );
+    let first_copy = w.nodes[ALICE].held_copies[0].first;
 
     // Bob answers under the session of the first copy, so he has no use for the second.
     w.send_quietly(BOB, ALICE, b"reply");
@@ -596,10 +597,20 @@ fn an_answer_under_the_first_ratchet_ends_what_is_still_kept_back() {
     );
 
     // His app is restarted, and nothing more leaves Alice for a message he has read.
-    let carried = w.nodes[ALICE].store.have().ids.len();
+    let content_count = |node: &Node| {
+        node.store
+            .have()
+            .ids
+            .into_iter()
+            .filter(|id| *id == first_copy)
+            .count()
+    };
+    let carried = content_count(&w.nodes[ALICE]);
     w.restart(BOB);
     w.pass(30);
-    assert_eq!(w.nodes[ALICE].store.have().ids.len(), carried);
+    assert_eq!(content_count(&w.nodes[ALICE]), carried);
+    assert!(w.nodes[ALICE].held_copies.is_empty());
+    assert!(w.nodes[ALICE].store.list_kv("first-contact").is_empty());
     assert_eq!(w.read(BOB), bodies(&[]));
 }
 

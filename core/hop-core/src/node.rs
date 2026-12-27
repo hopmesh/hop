@@ -10594,7 +10594,7 @@ impl<S: Store> Node<S> {
         // after the stamp epoch rolls still bills, and the mutable stamp is never re-read later.
         // LOCAL_LINK re-injections (durable re-ingest: warm reload, mailbox pulls, rehydrate) are
         // trusted first-accepts (they were gated on live arrival); re-gating them would lose
-        // spooled mail (process_mailbox deletes the durable copy after the custody ack).
+        // spooled mail when a region imports it from the shared mailbox.
         // Vaccines are §39 anti-packets, not billable carriage: they MUST propagate freely to
         // purge delivered copies fleet-wide, and stamping one would leak the recipient. Exempt
         // them from the gate and the meter entirely (decision: vaccine exemption).
@@ -11133,17 +11133,9 @@ impl<S: Store> Node<S> {
                 entry.links.push((from_link, fresh));
             }
         }
-        // §39 P5: every accepted beacon IS a want-beacon (with a fixed bucket, a recipient that stays
-        // connected never changes it, so a change-only want would leave a later spool copy unpulled); surface the mailbox so the host reloads
-        // its durable blind spool (an offline-deposited bundle is pulled the moment we hear from the
-        // recipient). Bounded so a beacon storm can't grow this unboundedly; a dropped tag just waits.
-        // Dedup against the WHOLE queue, not just its tail. Tail-only dedup let two buckets
-        // alternating (A, B, A, B, ...) fill this to MAX_RECV_GRADIENT entries holding two distinct
-        // values, and the host does one durable spool listing PER ENTRY
-        // (`hop-relayd` mailbox::process_mailbox), so a cheap gossip pattern amplified into thousands
-        // of storage reads. At MAILBOX_ROUTE_PREFIX_BYTES = 1 only 256 distinct route keys can ever
-        // exist, so a linear `contains` over a queue that can no longer exceed 256 is trivially bounded
-        // and the cap below becomes unreachable rather than load-bearing.
+        // New or changed gradients request a mailbox pull immediately. Unchanged keep-alives
+        // requeue after 120 seconds so offline mail is found without a read on every beacon.
+        // Dedup across the whole queue; the one-byte routing prefix bounds this map to 256 keys.
         let want_due = changed
             || self
                 .mailbox_want_times
@@ -16378,6 +16370,13 @@ mod tests {
                 .unwrap();
             net.pump(&mut nodes);
             assert_eq!(nodes[2].inbox_items().len(), 1, "Bob received the message");
+            let expected_token = match &nodes[2].inbox_items()[0].acknowledgement {
+                InboxAcknowledgement::Private {
+                    vaccine: Some(token),
+                    ..
+                } => *token,
+                _ => panic!("private inbox item must carry its delivery vaccine"),
+            };
             // Accepting the inbox item is what emits the delivery ACK and its vaccine (sec-priv-07).
             accept_all(&mut nodes[2]);
             net.pump(&mut nodes);
@@ -16390,7 +16389,7 @@ mod tests {
                 .into_iter()
                 .filter_map(|id| nodes[1].store.get(&id))
                 .find_map(|b| match b.inner.dst {
-                    Destination::Vaccine(token) => Some((token, b)),
+                    Destination::Vaccine(token) if token == expected_token => Some((token, b)),
                     _ => None,
                 })
                 .expect("the relay carries the delivery vaccine Bob emitted");
@@ -17179,6 +17178,10 @@ mod tests {
         nodes[1].publish_recv_beacon();
         net.pump(&mut nodes);
         assert!(nodes[0].take_wanted_mailboxes().contains(&bucket));
+        nodes[1].publish_recv_beacon();
+        net.pump(&mut nodes);
+        assert!(!nodes[0].take_wanted_mailboxes().contains(&bucket));
+        nodes[0].set_time(120_000);
         nodes[1].publish_recv_beacon();
         net.pump(&mut nodes);
         assert!(nodes[0].take_wanted_mailboxes().contains(&bucket));
