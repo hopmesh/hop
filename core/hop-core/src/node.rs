@@ -44,6 +44,7 @@ use crate::{short_app, AppId, ShortApp, FABRIC_APP};
 
 #[path = "node_private_reach.rs"]
 mod private_reach;
+use private_reach::addressed_to;
 
 // Every byte this node layer puts on the wire is decided in `wire_emit`, which is the file the
 // wire-version guard hashes. Re-exported here so the long-standing `crate::node::` /
@@ -63,11 +64,19 @@ pub(crate) use crate::wire_emit::{LinkAuth, LinkPacket, Wire};
 struct Handshaking {
     hs: LinkHandshake,
     verified: Option<PubKeyBytes>,
+    /// The address this side claims in its handshake payload: the permanent identity, or a
+    /// throwaway one on a private link.
+    auth: PubKeyBytes,
+    /// Dialed to a relay with a throwaway identity: never carries our permanent address.
+    private: bool,
 }
 
 struct Established {
     session: LinkSession,
     peer: PubKeyBytes,
+    /// See [`Handshaking::private`]. A private link never carries our own adverts or `Have`, and
+    /// our short address is zeroed in its traces.
+    private: bool,
     sent_bundles: HashSet<crate::bundle::BundleId>,
     sent_adverts: HashSet<crate::discover::AdvertId>,
     /// Adverts sent on this link in the current [`ADVERT_OFFER_WINDOW_MS`]: `(start_ms, count)`.
@@ -1491,6 +1500,9 @@ pub struct Node<S: Store = MemoryStore> {
     /// sent the moment one arrives, so every content message is ratcheted (always a 🔒).
     pending_content: Vec<PendingContent>,
     private_reach: private_reach::PrivateReach,
+    /// Every decrypted record a test node received, so a test can scan what a relay saw.
+    #[cfg(test)]
+    tap: Vec<Vec<u8>>,
     /// Real bundle id → the UI-facing id it should report under, for content that was deferred
     /// (and whose eventual ratcheted bundle has a different id than the handle we returned).
     tx_alias: HashMap<BundleId, BundleId>,
@@ -1859,6 +1871,8 @@ impl<S: Store> Node<S> {
             outgoing_carriers: HashMap::new(),
             pending_content: Vec::new(),
             private_reach: private_reach::PrivateReach::default(),
+            #[cfg(test)]
+            tap: Vec::new(),
             tx_alias: HashMap::new(),
             first_contacts: HashMap::new(),
             held_copies: Vec::new(),
@@ -9129,6 +9143,9 @@ impl<S: Store> Node<S> {
             let Some(LinkState::Up(est)) = self.links.get_mut(&link) else {
                 continue;
             };
+            if est.private {
+                continue; // a private link never carries our own adverts
+            }
             if now.saturating_sub(est.advert_window.0) >= ADVERT_OFFER_WINDOW_MS {
                 est.advert_window = (now, 0);
             }
@@ -9298,6 +9315,9 @@ impl<S: Store> Node<S> {
     pub fn handle(&mut self, event: BearerEvent) {
         match event {
             BearerEvent::Connected(link, role) => self.on_connected(link, role),
+            BearerEvent::ConnectedPrivately(link, relay) => {
+                self.open_link(link, Role::Initiator, Some(relay));
+            }
             BearerEvent::Disconnected(link) => {
                 // Snapshot what we've already gossiped to this PEER so a reconnect doesn't re-flood
                 // the whole directory (the flapping-link resource-exhaustion bug). Keyed by peer, not
@@ -9314,6 +9334,7 @@ impl<S: Store> Node<S> {
                     );
                     self.prune_peer_sent();
                 }
+                self.private_reach.links.release(link, self.now_ms);
                 self.priv_ingest.remove(&link); // F-07: drop the rate-limit counter for a dead link
                 self.advert_ingest.remove(&link);
                 self.beacon_ingest.remove(&link);
@@ -9338,11 +9359,13 @@ impl<S: Store> Node<S> {
 
     // --- connection lifecycle -------------------------------------------------
 
-    fn auth_payload(&self) -> Vec<u8> {
-        encode_link_auth(self.identity.address())
+    fn on_connected(&mut self, link: LinkId, role: Role) {
+        self.open_link(link, role, None);
     }
 
-    fn on_connected(&mut self, link: LinkId, role: Role) {
+    /// Start a handshake on `link`. `private` is `Some(relay)` for a link we dialed to a relay:
+    /// it authenticates with a throwaway identity and is always the initiator.
+    fn open_link(&mut self, link: LinkId, role: Role, private: Option<Option<String>>) {
         // core-05: LinkId 0 is the RESERVED local/no-link sentinel. It marks our own re-injection
         // path (rehydrate, stream reassembly) and the "no link to skip" arg to offer helpers, and it
         // is exempt from the F-07 private-ingest rate limit. A real bearer must never assign it, or an
@@ -9359,10 +9382,21 @@ impl<S: Store> Node<S> {
         if self.links.contains_key(&link) {
             return;
         }
+        let (identity, private) = match private {
+            None => (None, false),
+            Some(relay) => (
+                Some(self.private_reach.links.claim(link, relay, self.now_ms)),
+                true,
+            ),
+        };
+        let role = if private { Role::Initiator } else { role };
+        let own = identity.as_ref().unwrap_or(&self.identity);
+        let auth = own.address();
         let Ok(mut hs) = (match role {
-            Role::Initiator => LinkHandshake::initiator(&self.identity),
-            Role::Responder => LinkHandshake::responder(&self.identity),
+            Role::Initiator => LinkHandshake::initiator(own),
+            Role::Responder => LinkHandshake::responder(own),
         }) else {
+            self.private_reach.links.release(link, self.now_ms);
             return;
         };
 
@@ -9374,7 +9408,12 @@ impl<S: Store> Node<S> {
         }
         self.links.insert(
             link,
-            LinkState::Handshaking(Box::new(Handshaking { hs, verified: None })),
+            LinkState::Handshaking(Box::new(Handshaking {
+                hs,
+                verified: None,
+                auth,
+                private,
+            })),
         );
     }
 
@@ -9413,12 +9452,13 @@ impl<S: Store> Node<S> {
         }
 
         if !state.hs.is_finished() {
-            if let Ok(out) = state.hs.write(&self.auth_payload()) {
+            if let Ok(out) = state.hs.write(&encode_link_auth(state.auth)) {
                 self.send_packet(link, LinkPacket::Handshake(out));
             }
         }
 
         if state.hs.is_finished() {
+            let private = state.private;
             let (Some(peer), Ok(session)) = (state.verified, state.hs.into_session()) else {
                 return; // finished without an authenticated peer → drop
             };
@@ -9433,6 +9473,7 @@ impl<S: Store> Node<S> {
                 LinkState::Up(Box::new(Established {
                     session,
                     peer,
+                    private,
                     sent_bundles: prior.bundles,
                     sent_adverts: prior.adverts,
                     advert_window: (0, 0),
@@ -9481,7 +9522,7 @@ impl<S: Store> Node<S> {
             // authenticated link with the peer it constrains): the peer's own truthful claim, no
             // forgery surface. Sent BEFORE our offers so the peer's first offer pass to us is
             // already filtered by what we hold (symmetric: each side beacons its holdings).
-            if self.emit_have {
+            if self.emit_have && !private {
                 let mut ids = self.store.have().ids;
                 ids.truncate(MAX_HAVE_ADVERTISE);
                 self.send_record(link, &Wire::Have(crate::store::HaveSet { ids }));
@@ -9610,6 +9651,7 @@ impl<S: Store> Node<S> {
             }
             Err(false) => return,
         };
+        self.tap_record(&plaintext);
         if advert_record_exceeds_limit(&plaintext) || have_record_exceeds_limit(&plaintext) {
             return;
         }
@@ -9708,6 +9750,7 @@ impl<S: Store> Node<S> {
             }
             FragStep::Done => {}
             FragStep::Ready(plaintext, peer) => {
+                self.tap_record(&plaintext);
                 if advert_record_exceeds_limit(&plaintext) || have_record_exceeds_limit(&plaintext)
                 {
                     return;
@@ -11362,6 +11405,14 @@ impl<S: Store> Node<S> {
             return;
         }
         let peer = est.peer;
+        let private = est.private;
+        // A private relay link never carries an addressed bundle for the relay itself: it is held
+        // here until a path that does not reveal us exists.
+        if private && b.inner.src == self.address() && addressed_to(&b) == Some(peer) {
+            return;
+        }
+        // Our short address never appears in a trace on a private link.
+        let me_short = if private { [0u8; 8] } else { me_short };
         // §39 P4 (+ sec-priv-04): route a private bundle DOWN its gradient (toward the recipient)
         // instead of blind-flooding. The gradient keys on the tag's routing PREFIX (an anonymity set),
         // so a bucket may hold SEVERAL live next-hops (colliding recipients on different links); the
@@ -11465,8 +11516,8 @@ impl<S: Store> Node<S> {
 
             if let Some(mut copy) = to_send {
                 if copy.inner.src == self.address() {
-                    if let Destination::Device(dst) | Destination::AckTo(dst, _) = copy.inner.dst {
-                        if dst != peer && self.is_private_peer(&dst) {
+                    if let Some(dst) = addressed_to(&copy) {
+                        if private || (dst != peer && self.is_private_peer(&dst)) {
                             let Some(wrapper) = self.wrap_for_private_peer(&copy, dst) else {
                                 return;
                             };
@@ -11533,6 +11584,10 @@ impl<S: Store> Node<S> {
         }
         let mut offer = self.directory.gossip_offer(&est.sent_adverts);
         offer.retain(|advert| !self.private_reach.private_adverts.contains(&advert.id));
+        if est.private {
+            let me = self.identity.address();
+            offer.retain(|advert| advert.body.publisher != me);
+        }
         // A peer has no use for a prekey advert of its own: it holds its current one, and one from
         // a run that has ended opens nothing. Its other adverts go back to it as anyone's do, a
         // tombstone among them, which is what stops it taking a listing it revoked for live.
@@ -11780,6 +11835,23 @@ mod tests {
             self.routes.insert((a, la), (b, lb));
             self.routes.insert((b, lb), (a, la));
             nodes[a].handle(BearerEvent::Connected(la, Role::Initiator));
+            nodes[b].handle(BearerEvent::Connected(lb, Role::Responder));
+            self.pump(nodes);
+        }
+
+        /// Connect `a` (dialing, over a private relay link) to `b` and run the handshake.
+        fn connect_private(
+            &mut self,
+            nodes: &mut [Node],
+            a: usize,
+            la: LinkId,
+            b: usize,
+            lb: LinkId,
+            relay: &str,
+        ) {
+            self.routes.insert((a, la), (b, lb));
+            self.routes.insert((b, lb), (a, la));
+            nodes[a].handle(BearerEvent::ConnectedPrivately(la, Some(relay.into())));
             nodes[b].handle(BearerEvent::Connected(lb, Role::Responder));
             self.pump(nodes);
         }
@@ -12583,6 +12655,9 @@ mod tests {
     fn deferred_flush_session_write_failure_retains_the_queue() {
         let mut alice = Node::with_store(Identity::generate(), FaultStore::default());
         let bob = Identity::generate();
+        // Suppress the prekey ask this deferral would send: the queue assertions below are about
+        // content, and an ask is a control bundle the store would otherwise hold.
+        alice.private_reach.last_ask.insert(bob.address(), 0);
         let handle = alice
             .send_message_traced(bob.address(), "t".into(), b"queued".to_vec(), false)
             .unwrap();
@@ -14139,7 +14214,13 @@ mod tests {
         nodes[0].publish_prekey().unwrap();
         net.pump(&mut nodes);
 
-        // Alice messages Bob with no prekey for him → deferred; nothing reaches Bob yet.
+        // Alice messages Bob with no prekey for him → deferred; nothing reaches Bob yet. The prekey
+        // ask is suppressed: Bob's tell would supply his prekey, and this test is about the flush
+        // being triggered by Bob's own first message.
+        nodes[0]
+            .private_reach
+            .last_ask
+            .insert(nodes[1].address(), 0);
         nodes[0]
             .send_message_traced(nodes[1].address(), "t".into(), b"deferred".to_vec(), false)
             .unwrap();
@@ -16131,42 +16212,67 @@ mod tests {
     }
 
     #[test]
-    fn a_relay_learns_the_permanent_address_of_every_node_that_connects_to_it() {
-        // CHARACTERISATION, not a fix. This is the open gap DESIGN.md §39 ("What a relay still learns") records: every link runs
-        // mutually-authenticated Noise XX over the node's LONG-TERM identity key, so the operator of
-        // any relay learns the permanent hop address of everything that dials it, and can link the
-        // same address across sessions. Nothing in §39 changes that, and running a relay is therefore
-        // the cheapest deanonymisation position in the system. The test exists so the property is
-        // stated in code: if someone lands ephemeral relay-link identities, this test is what they
-        // must consciously rewrite, rather than discovering the disclosure again from scratch.
+    fn a_relay_never_learns_the_permanent_address_of_a_private_link() {
+        // DESIGN.md §39 relay identity. A phone that dials a relay over a private link authenticates
+        // with a throwaway identity, so the relay learns no permanent address. Two relays see
+        // different identities. A reconnect inside the reuse window presents the same throwaway,
+        // and one after it presents a new one.
         let device_seed = [0x1du8; 32];
         let device_address = Identity::from_secret_bytes(&device_seed).address();
         let mut nodes = [
             Node::new(Identity::from_secret_bytes(&device_seed)), // 0 a phone
-            Node::new(Identity::generate()),                      // 1 the relay it dials
+            Node::new(Identity::generate()),                      // 1 relay A
+            Node::new(Identity::generate()),                      // 2 relay B
         ];
         nodes[1].set_kind(NodeKind::Relay);
+        nodes[2].set_kind(NodeKind::Relay);
 
         let mut net = Wire2::new();
-        net.connect(&mut nodes, 0, 1, 1, 1);
+        net.connect_private(&mut nodes, 0, 1, 1, 1, "relay-a");
+        net.connect_private(&mut nodes, 0, 2, 2, 2, "relay-b");
+        let seen_a = nodes[1].peers();
+        let seen_b = nodes[2].peers();
         assert_eq!(
-            nodes[1].peers(),
-            vec![device_address],
-            "the relay authenticates, and therefore learns, the device's permanent address"
+            seen_a.len(),
+            1,
+            "relay A authenticates exactly the phone's throwaway"
+        );
+        assert!(
+            !seen_a.contains(&device_address),
+            "relay A must not learn the device's permanent address"
+        );
+        assert!(!seen_b.contains(&device_address));
+        assert_ne!(
+            seen_a, seen_b,
+            "two relays see different throwaway identities"
         );
 
-        // And it survives a reconnect on a fresh link id: the address is the identity, so the relay
-        // re-recognizes the same device every time it comes back. That linkability over time is the
-        // part that matters, not any single sighting.
+        // Reconnecting inside the reuse window presents the same throwaway address again.
         nodes[0].handle(BearerEvent::Disconnected(1));
         nodes[1].handle(BearerEvent::Disconnected(1));
         let mut net = Wire2::new();
-        net.connect(&mut nodes, 0, 9, 1, 9);
+        net.connect_private(&mut nodes, 0, 9, 1, 9, "relay-a");
         assert_eq!(
             nodes[1].peers(),
-            vec![device_address],
-            "a reconnect re-presents the same permanent address, so sessions are linkable"
+            seen_a,
+            "a reconnect inside the reuse window presents the same throwaway"
         );
+
+        // After the window it presents a new one, so the relay cannot link sessions across it.
+        nodes[0].set_time(700_000);
+        nodes[1].set_time(700_000);
+        nodes[0].handle(BearerEvent::Disconnected(9));
+        nodes[1].handle(BearerEvent::Disconnected(9));
+        nodes[0].set_time(1_400_000);
+        nodes[1].set_time(1_400_000);
+        let mut net = Wire2::new();
+        net.connect_private(&mut nodes, 0, 10, 1, 10, "relay-a");
+        assert_ne!(
+            nodes[1].peers(),
+            seen_a,
+            "after the reuse window the relay sees a fresh throwaway"
+        );
+        assert!(!nodes[1].peers().contains(&device_address));
     }
 
     #[test]
@@ -25108,6 +25214,9 @@ mod link_desync_tests {
         }
 
         let b = nodes[1].address();
+        // A first contact asks for a fresh prekey on its own link. That control frame would take a
+        // nonce in this frame-order test, so mark the ask as just sent.
+        nodes[0].private_reach.last_ask.insert(b, 0);
         nodes[0]
             .send_message(b, "text/plain".into(), b"m1".to_vec(), false)
             .unwrap();

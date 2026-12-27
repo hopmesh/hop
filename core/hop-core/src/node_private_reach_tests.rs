@@ -278,6 +278,109 @@ fn prekey_answers_are_limited_and_require_a_valid_advert() {
         .contains_key(&second.address()));
 }
 
+/// Whether any record holds `needle` as a contiguous run of bytes.
+fn scan(records: &[Vec<u8>], needle: &[u8]) -> bool {
+    records
+        .iter()
+        .any(|record| record.windows(needle.len()).any(|window| window == needle))
+}
+
+/// Every form in which a node's permanent address could appear: raw and base58.
+fn address_forms(address: &PubKeyBytes) -> [Vec<u8>; 2] {
+    [
+        address.to_vec(),
+        bs58::encode(address).into_string().into_bytes(),
+    ]
+}
+
+/// Two phones (0 and 2) and a relay in the middle (1). Phone links are the given `private` flag.
+/// The relay sees each phone on link 1 or 2.
+fn phones_and_relay(private: bool) -> [Node; 3] {
+    let mut nodes = [
+        Node::new(Identity::generate()),
+        Node::new(Identity::generate()),
+        Node::new(Identity::generate()),
+    ];
+    for node in &mut nodes {
+        node.tick(1000);
+    }
+    connect_phone(&mut nodes, 0, 1, private);
+    connect_phone(&mut nodes, 2, 2, private);
+    pump(&mut nodes);
+    nodes
+}
+
+fn connect_phone(nodes: &mut [Node; 3], phone: usize, link: LinkId, private: bool) {
+    if private {
+        nodes[phone].handle(BearerEvent::ConnectedPrivately(link, Some("relay".into())));
+    } else {
+        nodes[phone].handle(BearerEvent::Connected(link, Role::Initiator));
+    }
+    nodes[1].handle(BearerEvent::Connected(link, Role::Responder));
+}
+
+/// Everything the relay received in a run: the presence advert, a message and its receipt, a
+/// service call, 60 seconds of ticks, and a reconnect.
+fn run_traffic(nodes: &mut [Node; 3], private: bool) {
+    let bob = nodes[2].address();
+    nodes[0].publish_prekey().unwrap();
+    nodes[2].publish_prekey().unwrap();
+    pump(nodes);
+    nodes[0]
+        .send_message(bob, "text/plain".into(), b"hello".to_vec(), true)
+        .unwrap();
+    pump(nodes);
+    let inbox = nodes[2].inbox_items();
+    assert_eq!(inbox.len(), 1, "the message reaches bob");
+    nodes[2].accept_inbox(&inbox[0].id).unwrap();
+    pump(nodes);
+    nodes[0]
+        .send_service_request(bob, "svc".into(), "method".into(), b"args".to_vec())
+        .unwrap();
+    pump(nodes);
+    nodes[0].publish_prekey().unwrap();
+    pump(nodes);
+    for step in 1..=60u64 {
+        for node in nodes.iter_mut() {
+            node.tick(1000 + step * 1000);
+        }
+        pump(nodes);
+    }
+    nodes[0].handle(BearerEvent::Disconnected(1));
+    nodes[1].handle(BearerEvent::Disconnected(1));
+    connect_phone(nodes, 0, 1, private);
+    pump(nodes);
+}
+
+#[test]
+fn a_private_relay_link_never_carries_either_phones_permanent_address() {
+    let mut nodes = phones_and_relay(true);
+    run_traffic(&mut nodes, true);
+    let alice = nodes[0].address();
+    let bob = nodes[2].address();
+    let tap = &nodes[1].tap;
+    assert!(!tap.is_empty(), "the relay received records to scan");
+    for address in [alice, bob] {
+        for needle in address_forms(&address) {
+            assert!(
+                !scan(tap, &needle),
+                "a private relay link carried a permanent address form"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_identified_relay_link_carries_the_permanent_address_so_the_scan_can_fail() {
+    let mut nodes = phones_and_relay(false);
+    run_traffic(&mut nodes, false);
+    let alice = nodes[0].address();
+    assert!(
+        scan(&nodes[1].tap, &alice),
+        "an identified link must show the address, or the scan proves nothing"
+    );
+}
+
 #[test]
 fn identity_key_recognizes_wrapper_and_sender_must_match() {
     let sender = Identity::generate();

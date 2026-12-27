@@ -668,6 +668,28 @@ pub unsafe extern "C" fn hop_link_up(node: *const HopNode, link: u64, role: u32)
     })
 }
 
+/// A relay link came up, and we dialed it. The link authenticates with a throwaway identity, so the
+/// relay never learns the permanent address of this node (DESIGN.md §39). `relay` is the relay's
+/// identity string, used to reuse the throwaway identity across short reconnects; NULL means a
+/// one-off identity. Always the initiator. Use `hop_link_up` for every identified link.
+#[no_mangle]
+pub unsafe extern "C" fn hop_link_up_private(
+    node: *const HopNode,
+    link: u64,
+    relay: *const c_char,
+) {
+    catch((), || {
+        if let Some(node) = node_ref(node) {
+            let relay = if relay.is_null() {
+                None
+            } else {
+                cstr(relay).map(str::to_owned)
+            };
+            node.connected_private(link, relay);
+        }
+    })
+}
+
 /// Whether this exact link has completed its handshake and remains up.
 #[no_mangle]
 pub unsafe extern "C" fn hop_link_is_up(node: *const HopNode, link: u64) -> bool {
@@ -2611,31 +2633,9 @@ mod tests {
             );
             assert_ne!(handle, [0u8; 32], "a real deferral handle was written");
 
-            // (a) Nothing went out statically/unencrypted. Pump the wire: B's inbox is EMPTY (no
-            // static-sealed content leaked) and A still has NO ratchet session to B.
+            // (a) Pump the wire. B's prekey now reaches A through a private prekey ask (hop.prekey),
+            // so the deferred content may flush here, but only ratcheted: it is never static-sealed.
             pump(a, 11, b, 22);
-            assert!(
-                poll_inbox(b).is_empty(),
-                "a deferred send must NOT static-seal: nothing reaches B before the prekey"
-            );
-            assert!(
-                !hop_is_secured(a, ba.as_ptr()),
-                "still no forward-secret session: the content was deferred, not sealed"
-            );
-            // The deferred message reports not-yet-delivered.
-            let mut delivered = true;
-            assert!(hop_message_status(
-                a,
-                handle.as_ptr(),
-                std::ptr::null_mut(),
-                &mut delivered,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            ));
-            assert!(
-                !delivered,
-                "the deferred send is tracked as not-yet-delivered"
-            );
 
             // (b) Now B publishes + gossips its prekey. A must flush the deferred content RATCHETED:
             // the session flips secured only now (proving forward secrecy), and B decrypts the exact

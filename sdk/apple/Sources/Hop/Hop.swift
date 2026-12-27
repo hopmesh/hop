@@ -6,26 +6,27 @@
 
 import CHop
 import Foundation
+
 #if canImport(HopContract)
-import HopContract   // HopRole + the Bearer contract (pure Swift, no libhop)
+    import HopContract  // HopRole + the Bearer contract (pure Swift, no libhop)
 #endif
 
 /// A decrypted message delivered to this node.
 public struct HopMessage {
-    public let id: Data            // stable 32-byte inbox id
-    public let from: Data          // sender's 32-byte address
+    public let id: Data  // stable 32-byte inbox id
+    public let from: Data  // sender's 32-byte address
     public let contentType: String
     public let body: Data
-    public let hops: UInt8         // forward-path length A→B
-    public let createdAt: UInt64   // sender clock (ms) at creation
+    public let hops: UInt8  // forward-path length A→B
+    public let createdAt: UInt64  // sender clock (ms) at creation
 }
 
 /// Delivery status of a message we sent.
 public struct HopStatus {
-    public let relayed: UInt32     // distinct peers handed a copy
-    public let delivered: Bool     // destination confirmed
+    public let relayed: UInt32  // distinct peers handed a copy
+    public let delivered: Bool  // destination confirmed
     public let forwardHops: UInt8  // forward-path length the destination reported
-    public let forwardMs: UInt32   // forward-path latency (ms) the destination reported
+    public let forwardMs: UInt32  // forward-path latency (ms) the destination reported
 }
 
 /// An hops:// request delivered to this node acting as a service.
@@ -101,9 +102,9 @@ public enum HpsVisibility: UInt32 {
 
 /// An hps:// publication delivered to this node.
 public struct HopHpsMessage {
-    public let id: Data       // stable 32-byte publication id; the handle `acceptHpsMessage` takes
+    public let id: Data  // stable 32-byte publication id; the handle `acceptHpsMessage` takes
     public let path: String
-    public let sender: Data   // the VERIFIED writer for a channel, the host for a service
+    public let sender: Data  // the VERIFIED writer for a channel, the host for a service
     public let body: Data
 }
 
@@ -139,15 +140,17 @@ public final class HopNode {
     /// wrapper built against a newer header fails loudly instead of drifting (F-28).
     public static let expectedABIVersion: UInt32 = 7
     private static let abiChecked: Bool = {
-        precondition(hop_abi_version() == HopNode.expectedABIVersion,
-                     "libhop ABI mismatch: wrapper expects \(HopNode.expectedABIVersion), library is \(hop_abi_version())")
+        precondition(
+            hop_abi_version() == HopNode.expectedABIVersion,
+            "libhop ABI mismatch: wrapper expects \(HopNode.expectedABIVersion), library is \(hop_abi_version())"
+        )
         return true
     }()
 
-    private let raw: OpaquePointer   // const HopNode* from libhop
+    private let raw: OpaquePointer  // const HopNode* from libhop
 
     private init(raw: OpaquePointer) {
-        _ = HopNode.abiChecked   // trigger the one-time ABI check
+        _ = HopNode.abiChecked  // trigger the one-time ABI check
         self.raw = raw
     }
 
@@ -170,14 +173,17 @@ public final class HopNode {
 
     /// Open with persistent storage at `dbPath`, a saved identity `secret` (empty = fresh), and an
     /// `appSecret` (empty = open fabric). Returns nil only on a NULL/invalid path.
-    public static func open(dbPath: String, secret: Data = Data(), appSecret: Data = Data()) -> HopNode? {
+    public static func open(dbPath: String, secret: Data = Data(), appSecret: Data = Data())
+        -> HopNode?
+    {
         guard appSecret.isEmpty || appSecret.count == 32 else { return nil }
         let p: OpaquePointer? = dbPath.withCString { db in
             secret.withUnsafeBytes { s in
                 appSecret.withUnsafeBytes { a in
-                    hop_node_open(db,
-                                  s.bindMemory(to: UInt8.self).baseAddress, UInt(s.count),
-                                  a.bindMemory(to: UInt8.self).baseAddress, UInt(a.count))
+                    hop_node_open(
+                        db,
+                        s.bindMemory(to: UInt8.self).baseAddress, UInt(s.count),
+                        a.bindMemory(to: UInt8.self).baseAddress, UInt(a.count))
                 }
             }
         }
@@ -185,16 +191,19 @@ public final class HopNode {
     }
 
     /// Like `open`, but ENCRYPTS the store at rest (SQLCipher) with a raw `key` from the Keychain (F-25).
-    public static func openKeyed(dbPath: String, key: Data, secret: Data = Data(), appSecret: Data = Data()) -> HopNode? {
+    public static func openKeyed(
+        dbPath: String, key: Data, secret: Data = Data(), appSecret: Data = Data()
+    ) -> HopNode? {
         guard appSecret.isEmpty || appSecret.count == 32 else { return nil }
         let p: OpaquePointer? = dbPath.withCString { db in
             secret.withUnsafeBytes { s in
                 appSecret.withUnsafeBytes { a in
                     key.withUnsafeBytes { k in
-                        hop_node_open_keyed(db,
-                                            s.bindMemory(to: UInt8.self).baseAddress, UInt(s.count),
-                                            a.bindMemory(to: UInt8.self).baseAddress, UInt(a.count),
-                                            k.bindMemory(to: UInt8.self).baseAddress, UInt(k.count))
+                        hop_node_open_keyed(
+                            db,
+                            s.bindMemory(to: UInt8.self).baseAddress, UInt(s.count),
+                            a.bindMemory(to: UInt8.self).baseAddress, UInt(a.count),
+                            k.bindMemory(to: UInt8.self).baseAddress, UInt(k.count))
                     }
                 }
             }
@@ -209,14 +218,18 @@ public final class HopNode {
     /// This node's 32-byte address.
     public var address: Data {
         var out = Data(count: 32)
-        out.withUnsafeMutableBytes { _ = hop_node_address(raw, $0.bindMemory(to: UInt8.self).baseAddress) }
+        out.withUnsafeMutableBytes {
+            _ = hop_node_address(raw, $0.bindMemory(to: UInt8.self).baseAddress)
+        }
         return out
     }
 
     /// This node's 32-byte identity secret; persist it to restore the node later.
     public var secret: Data {
         var out = Data(count: 32)
-        let n = out.withUnsafeMutableBytes { hop_node_secret(raw, $0.bindMemory(to: UInt8.self).baseAddress) }
+        let n = out.withUnsafeMutableBytes {
+            hop_node_secret(raw, $0.bindMemory(to: UInt8.self).baseAddress)
+        }
         return out.prefix(Int(n))
     }
 
@@ -276,13 +289,26 @@ public final class HopNode {
     public func linkUp(_ link: UInt64, role: HopRole) {
         // core-ffi-05: hop_link_up takes the role as a plain uint32_t (the HopLinkRole discriminant),
         // so pass the enum's rawValue rather than the HopLinkRole enum value itself.
-        hop_link_up(raw, link, (role == .dialer ? HopLinkRole_Dialer : HopLinkRole_Acceptor).rawValue)
+        hop_link_up(
+            raw, link, (role == .dialer ? HopLinkRole_Dialer : HopLinkRole_Acceptor).rawValue)
+    }
+    /// Dial a relay over a private link: the link authenticates with a throwaway identity, so the
+    /// relay learns no permanent address (DESIGN.md §39). `relay` names the relay so its throwaway
+    /// identity is reused across short reconnects; nil makes a one-off identity.
+    public func linkUpPrivate(_ link: UInt64, relay: String?) {
+        if let relay {
+            relay.withCString { hop_link_up_private(raw, link, $0) }
+        } else {
+            hop_link_up_private(raw, link, nil)
+        }
     }
     public func linkDown(_ link: UInt64) { hop_link_down(raw, link) }
     public func isLinkUp(_ link: UInt64) -> Bool { hop_link_is_up(raw, link) }
 
     public func bytesReceived(_ link: UInt64, _ bytes: Data) {
-        bytes.withUnsafeBytes { hop_bytes_received(raw, link, $0.bindMemory(to: UInt8.self).baseAddress, UInt($0.count)) }
+        bytes.withUnsafeBytes {
+            hop_bytes_received(raw, link, $0.bindMemory(to: UInt8.self).baseAddress, UInt($0.count))
+        }
     }
 
     /// Drain queued outbound packets; `sink(link, bytes)` is called once per packet, synchronously.
@@ -290,10 +316,13 @@ public final class HopNode {
         withoutActuallyEscaping(sink) { escaping in
             var local = escaping
             withUnsafeMutablePointer(to: &local) { ctx in
-                hop_drain_outgoing(raw, { rawCtx, link, bytes, len in
-                    let cb = rawCtx!.assumingMemoryBound(to: ((UInt64, Data) -> Void).self).pointee
-                    cb(link, len == 0 ? Data() : Data(bytes: bytes!, count: Int(len)))
-                }, UnsafeMutableRawPointer(ctx))
+                hop_drain_outgoing(
+                    raw,
+                    { rawCtx, link, bytes, len in
+                        let cb = rawCtx!.assumingMemoryBound(to: ((UInt64, Data) -> Void).self)
+                            .pointee
+                        cb(link, len == 0 ? Data() : Data(bytes: bytes!, count: Int(len)))
+                    }, UnsafeMutableRawPointer(ctx))
             }
         }
     }
@@ -302,17 +331,23 @@ public final class HopNode {
 
     /// Send an untraceable (§39) message to a 32-byte `dst`. Returns the bundle id, or nil on error.
     @discardableResult
-    public func send(to dst: Data, contentType: String = "text/plain", body: Data, requestAck: Bool = false) -> Data? {
+    public func send(
+        to dst: Data, contentType: String = "text/plain", body: Data, requestAck: Bool = false
+    ) -> Data? {
         send(dst: dst, contentType: contentType, body: body, requestAck: requestAck, direct: false)
     }
 
     /// Send to a directly-connected peer (the directed §27 path). Returns the bundle id, or nil.
     @discardableResult
-    public func sendTo(peer dst: Data, contentType: String = "text/plain", body: Data, requestAck: Bool = false) -> Data? {
+    public func sendTo(
+        peer dst: Data, contentType: String = "text/plain", body: Data, requestAck: Bool = false
+    ) -> Data? {
         send(dst: dst, contentType: contentType, body: body, requestAck: requestAck, direct: true)
     }
 
-    private func send(dst: Data, contentType: String, body: Data, requestAck: Bool, direct: Bool) -> Data? {
+    private func send(dst: Data, contentType: String, body: Data, requestAck: Bool, direct: Bool)
+        -> Data?
+    {
         guard dst.count == 32 else { return nil }
         var id = Data(count: 32)
         let ok: Bool = dst.withUnsafeBytes { d in
@@ -345,14 +380,19 @@ public final class HopNode {
         withoutActuallyEscaping(sink) { escaping in
             var local = escaping
             withUnsafeMutablePointer(to: &local) { ctx in
-                hop_poll_inbox(raw, { rawCtx, inboxId, from, ct, body, blen, hops, created in
-                    let cb = rawCtx!.assumingMemoryBound(to: ((HopMessage) -> Bool).self).pointee
-                    return cb(HopMessage(id: Data(bytes: inboxId!, count: 32),
-                                         from: Data(bytes: from!, count: 32),
-                                         contentType: ct != nil ? String(cString: ct!) : "",
-                                         body: blen == 0 ? Data() : Data(bytes: body!, count: Int(blen)),
-                                         hops: hops, createdAt: created))
-                }, UnsafeMutableRawPointer(ctx))
+                hop_poll_inbox(
+                    raw,
+                    { rawCtx, inboxId, from, ct, body, blen, hops, created in
+                        let cb = rawCtx!.assumingMemoryBound(to: ((HopMessage) -> Bool).self)
+                            .pointee
+                        return cb(
+                            HopMessage(
+                                id: Data(bytes: inboxId!, count: 32),
+                                from: Data(bytes: from!, count: 32),
+                                contentType: ct != nil ? String(cString: ct!) : "",
+                                body: blen == 0 ? Data() : Data(bytes: body!, count: Int(blen)),
+                                hops: hops, createdAt: created))
+                    }, UnsafeMutableRawPointer(ctx))
             }
         }
     }
@@ -374,13 +414,18 @@ public final class HopNode {
         var ms: UInt32 = 0
         var delivered = false
         var hops: UInt8 = 0
-        _ = id.withUnsafeBytes { hop_message_status(raw, $0.bindMemory(to: UInt8.self).baseAddress, &relayed, &delivered, &hops, &ms) }
+        _ = id.withUnsafeBytes {
+            hop_message_status(
+                raw, $0.bindMemory(to: UInt8.self).baseAddress, &relayed, &delivered, &hops, &ms)
+        }
         return HopStatus(relayed: relayed, delivered: delivered, forwardHops: hops, forwardMs: ms)
     }
 
     public func isSecured(_ addr: Data) -> Bool {
         guard addr.count == 32 else { return false }
-        return addr.withUnsafeBytes { hop_is_secured(raw, $0.bindMemory(to: UInt8.self).baseAddress) }
+        return addr.withUnsafeBytes {
+            hop_is_secured(raw, $0.bindMemory(to: UInt8.self).baseAddress)
+        }
     }
 
     // MARK: persistence signals (D-wrappers / hop.h parity)
@@ -396,7 +441,9 @@ public final class HopNode {
 
     /// Send an hops:// service request to `dst`. Returns the request id, or nil on error.
     @discardableResult
-    public func sendServiceRequest(to dst: Data, service: String, method: String, args: Data) -> Data? {
+    public func sendServiceRequest(to dst: Data, service: String, method: String, args: Data)
+        -> Data?
+    {
         guard dst.count == 32 else { return nil }
         var id = Data(count: 32)
         let ok: Bool = dst.withUnsafeBytes { d in
@@ -404,9 +451,10 @@ public final class HopNode {
                 id.withUnsafeMutableBytes { o in
                     service.withCString { s in
                         method.withCString { m in
-                            hop_send_service_request(raw, d.bindMemory(to: UInt8.self).baseAddress, s, m,
-                                                     a.bindMemory(to: UInt8.self).baseAddress, UInt(a.count),
-                                                     o.bindMemory(to: UInt8.self).baseAddress)
+                            hop_send_service_request(
+                                raw, d.bindMemory(to: UInt8.self).baseAddress, s, m,
+                                a.bindMemory(to: UInt8.self).baseAddress, UInt(a.count),
+                                o.bindMemory(to: UInt8.self).baseAddress)
                         }
                     }
                 }
@@ -417,14 +465,17 @@ public final class HopNode {
 
     /// Reply to an hops:// service request.
     @discardableResult
-    public func sendServiceResponse(to: Data, forRequestId: Data, status: UInt16, body: Data) -> Bool {
+    public func sendServiceResponse(to: Data, forRequestId: Data, status: UInt16, body: Data)
+        -> Bool
+    {
         guard to.count == 32, forRequestId.count == 32 else { return false }
         return to.withUnsafeBytes { t in
             forRequestId.withUnsafeBytes { r in
                 body.withUnsafeBytes { b in
-                    hop_send_service_response(raw, t.bindMemory(to: UInt8.self).baseAddress,
-                                              r.bindMemory(to: UInt8.self).baseAddress, status,
-                                              b.bindMemory(to: UInt8.self).baseAddress, UInt(b.count))
+                    hop_send_service_response(
+                        raw, t.bindMemory(to: UInt8.self).baseAddress,
+                        r.bindMemory(to: UInt8.self).baseAddress, status,
+                        b.bindMemory(to: UInt8.self).baseAddress, UInt(b.count))
                 }
             }
         }
@@ -452,20 +503,23 @@ public final class HopNode {
         withoutActuallyEscaping(sink) { escaping in
             let ctx = Context(escaping)
             let unmanaged = Unmanaged.passUnretained(ctx)
-            hop_poll_service_requests(raw, { rawCtx, from, reqId, service, method, args, alen in
-                let c = Unmanaged<Context>.fromOpaque(rawCtx!).takeUnretainedValue()
-                let req = HopServiceRequest(from: Data(bytes: from!, count: 32),
-                                             requestId: Data(bytes: reqId!, count: 32),
-                                             service: service != nil ? String(cString: service!) : "",
-                                             method: method != nil ? String(cString: method!) : "",
-                                             args: alen == 0 ? Data() : Data(bytes: args!, count: Int(alen)))
-                do {
-                    return try c.callback(req)
-                } catch {
-                    c.caughtError = error
-                    return false
-                }
-            }, unmanaged.toOpaque())
+            hop_poll_service_requests(
+                raw,
+                { rawCtx, from, reqId, service, method, args, alen in
+                    let c = Unmanaged<Context>.fromOpaque(rawCtx!).takeUnretainedValue()
+                    let req = HopServiceRequest(
+                        from: Data(bytes: from!, count: 32),
+                        requestId: Data(bytes: reqId!, count: 32),
+                        service: service != nil ? String(cString: service!) : "",
+                        method: method != nil ? String(cString: method!) : "",
+                        args: alen == 0 ? Data() : Data(bytes: args!, count: Int(alen)))
+                    do {
+                        return try c.callback(req)
+                    } catch {
+                        c.caughtError = error
+                        return false
+                    }
+                }, unmanaged.toOpaque())
             caught = ctx.caughtError
         }
         if let err = caught {
@@ -487,13 +541,19 @@ public final class HopNode {
         withoutActuallyEscaping(sink) { escaping in
             var local = escaping
             withUnsafeMutablePointer(to: &local) { ctx in
-                hop_poll_service_responses(raw, { rawCtx, from, forId, status, body, blen in
-                    let cb = rawCtx!.assumingMemoryBound(to: ((HopServiceResponse) -> Bool).self).pointee
-                    return cb(HopServiceResponse(from: Data(bytes: from!, count: 32),
-                                                 forRequestId: Data(bytes: forId!, count: 32),
-                                                 status: status,
-                                                 body: blen == 0 ? Data() : Data(bytes: body!, count: Int(blen))))
-                }, UnsafeMutableRawPointer(ctx))
+                hop_poll_service_responses(
+                    raw,
+                    { rawCtx, from, forId, status, body, blen in
+                        let cb = rawCtx!.assumingMemoryBound(
+                            to: ((HopServiceResponse) -> Bool).self
+                        ).pointee
+                        return cb(
+                            HopServiceResponse(
+                                from: Data(bytes: from!, count: 32),
+                                forRequestId: Data(bytes: forId!, count: 32),
+                                status: status,
+                                body: blen == 0 ? Data() : Data(bytes: body!, count: Int(blen))))
+                    }, UnsafeMutableRawPointer(ctx))
             }
         }
     }
@@ -548,13 +608,16 @@ public final class HopNode {
     /// through its bool and the length separately for exactly that reason, and a wrapper that folded
     /// the two together would report every channel it just created as a failure.
     @discardableResult
-    public func hpsRegister(path: String, kind: HpsKind, access: HpsAccess, visibility: HpsVisibility) -> Data? {
+    public func hpsRegister(
+        path: String, kind: HpsKind, access: HpsAccess, visibility: HpsVisibility
+    ) -> Data? {
         var key = Data(count: 32)
         var keyLen: UInt = 0
         let ok: Bool = path.withCString { p in
             key.withUnsafeMutableBytes { k in
-                hop_hps_register(raw, p, kind.rawValue, access.rawValue, visibility.rawValue,
-                                 k.bindMemory(to: UInt8.self).baseAddress, UInt(k.count), &keyLen)
+                hop_hps_register(
+                    raw, p, kind.rawValue, access.rawValue, visibility.rawValue,
+                    k.bindMemory(to: UInt8.self).baseAddress, UInt(k.count), &keyLen)
             }
         }
         return ok ? key.prefix(Int(keyLen)) : nil
@@ -570,8 +633,9 @@ public final class HopNode {
         let ok: Bool = host.withUnsafeBytes { h in
             id.withUnsafeMutableBytes { o in
                 path.withCString { p in
-                    hop_hps_subscribe(raw, h.bindMemory(to: UInt8.self).baseAddress, p,
-                                      o.bindMemory(to: UInt8.self).baseAddress)
+                    hop_hps_subscribe(
+                        raw, h.bindMemory(to: UInt8.self).baseAddress, p,
+                        o.bindMemory(to: UInt8.self).baseAddress)
                 }
             }
         }
@@ -587,8 +651,9 @@ public final class HopNode {
         let ok: Bool = body.withUnsafeBytes { b in
             id.withUnsafeMutableBytes { o in
                 path.withCString { p in
-                    hop_hps_publish(raw, p, b.bindMemory(to: UInt8.self).baseAddress, UInt(b.count),
-                                    o.bindMemory(to: UInt8.self).baseAddress)
+                    hop_hps_publish(
+                        raw, p, b.bindMemory(to: UInt8.self).baseAddress, UInt(b.count),
+                        o.bindMemory(to: UInt8.self).baseAddress)
                 }
             }
         }
@@ -610,13 +675,18 @@ public final class HopNode {
         withoutActuallyEscaping(sink) { escaping in
             var local = escaping
             withUnsafeMutablePointer(to: &local) { ctx in
-                hop_poll_hps_messages(raw, { rawCtx, id, path, sender, body, blen in
-                    let cb = rawCtx!.assumingMemoryBound(to: ((HopHpsMessage) -> Bool).self).pointee
-                    return cb(HopHpsMessage(id: Data(bytes: id!, count: 32),
-                                            path: path != nil ? String(cString: path!) : "",
-                                            sender: Data(bytes: sender!, count: 32),
-                                            body: blen == 0 ? Data() : Data(bytes: body!, count: Int(blen))))
-                }, UnsafeMutableRawPointer(ctx))
+                hop_poll_hps_messages(
+                    raw,
+                    { rawCtx, id, path, sender, body, blen in
+                        let cb = rawCtx!.assumingMemoryBound(to: ((HopHpsMessage) -> Bool).self)
+                            .pointee
+                        return cb(
+                            HopHpsMessage(
+                                id: Data(bytes: id!, count: 32),
+                                path: path != nil ? String(cString: path!) : "",
+                                sender: Data(bytes: sender!, count: 32),
+                                body: blen == 0 ? Data() : Data(bytes: body!, count: Int(blen))))
+                    }, UnsafeMutableRawPointer(ctx))
             }
         }
     }
@@ -639,8 +709,9 @@ public final class HopNode {
         let ok: Bool = dest.withUnsafeBytes { d in
             id.withUnsafeMutableBytes { o in
                 path.withCString { p in
-                    hop_hps_invite(raw, p, d.bindMemory(to: UInt8.self).baseAddress,
-                                   o.bindMemory(to: UInt8.self).baseAddress)
+                    hop_hps_invite(
+                        raw, p, d.bindMemory(to: UInt8.self).baseAddress,
+                        o.bindMemory(to: UInt8.self).baseAddress)
                 }
             }
         }
@@ -655,8 +726,9 @@ public final class HopNode {
         let ok: Bool = host.withUnsafeBytes { h in
             id.withUnsafeMutableBytes { o in
                 path.withCString { p in
-                    hop_hps_accept_invite(raw, h.bindMemory(to: UInt8.self).baseAddress, p,
-                                          o.bindMemory(to: UInt8.self).baseAddress)
+                    hop_hps_accept_invite(
+                        raw, h.bindMemory(to: UInt8.self).baseAddress, p,
+                        o.bindMemory(to: UInt8.self).baseAddress)
                 }
             }
         }
@@ -681,16 +753,21 @@ public final class HopNode {
         withoutActuallyEscaping(sink) { escaping in
             var local = escaping
             withUnsafeMutablePointer(to: &local) { ctx in
-                hop_poll_hps_invites(raw, { rawCtx, host, path, kind in
-                    let cb = rawCtx!.assumingMemoryBound(to: ((HopHpsInvite) -> Void).self).pointee
-                    // Decoding a discriminant the LIBRARY produced, for display of a topic we already
-                    // hold: an unknown value can only mean a newer core, so falling back keeps the row
-                    // visible. On the way IN an unknown value must FAIL instead, because reading a
-                    // garbage int as an open access mode would hand a topic's keys to anyone asking.
-                    cb(HopHpsInvite(host: Data(bytes: host!, count: 32),
-                                    path: path != nil ? String(cString: path!) : "",
-                                    kind: HpsKind(rawValue: kind) ?? .channel))
-                }, UnsafeMutableRawPointer(ctx))
+                hop_poll_hps_invites(
+                    raw,
+                    { rawCtx, host, path, kind in
+                        let cb = rawCtx!.assumingMemoryBound(to: ((HopHpsInvite) -> Void).self)
+                            .pointee
+                        // Decoding a discriminant the LIBRARY produced, for display of a topic we already
+                        // hold: an unknown value can only mean a newer core, so falling back keeps the row
+                        // visible. On the way IN an unknown value must FAIL instead, because reading a
+                        // garbage int as an open access mode would hand a topic's keys to anyone asking.
+                        cb(
+                            HopHpsInvite(
+                                host: Data(bytes: host!, count: 32),
+                                path: path != nil ? String(cString: path!) : "",
+                                kind: HpsKind(rawValue: kind) ?? .channel))
+                    }, UnsafeMutableRawPointer(ctx))
             }
         }
     }
@@ -724,8 +801,9 @@ public final class HopNode {
         let ok: Bool = requester.withUnsafeBytes { r in
             id.withUnsafeMutableBytes { o in
                 path.withCString { p in
-                    hop_hps_approve(raw, p, r.bindMemory(to: UInt8.self).baseAddress,
-                                    o.bindMemory(to: UInt8.self).baseAddress)
+                    hop_hps_approve(
+                        raw, p, r.bindMemory(to: UInt8.self).baseAddress,
+                        o.bindMemory(to: UInt8.self).baseAddress)
                 }
             }
         }
@@ -759,12 +837,14 @@ public final class HopNode {
                 _ = path.withCString { p in
                     newPath.withCString { np in
                         packed.withUnsafeBytes { r in
-                            res = hop_hps_rekey(raw, p, np, r.bindMemory(to: UInt8.self).baseAddress,
-                                                UInt(packed.count / 32), { rawCtx, id in
-                                guard let id else { return }
-                                rawCtx!.assumingMemoryBound(to: ((Data) -> Void).self)
-                                    .pointee(Data(bytes: id, count: 32))
-                            }, UnsafeMutableRawPointer(ctx))
+                            res = hop_hps_rekey(
+                                raw, p, np, r.bindMemory(to: UInt8.self).baseAddress,
+                                UInt(packed.count / 32),
+                                { rawCtx, id in
+                                    guard let id else { return }
+                                    rawCtx!.assumingMemoryBound(to: ((Data) -> Void).self)
+                                        .pointee(Data(bytes: id, count: 32))
+                                }, UnsafeMutableRawPointer(ctx))
                         }
                     }
                 }
@@ -793,18 +873,21 @@ public final class HopNode {
         withoutActuallyEscaping({ (topic: HopHpsTopic) in topics.append(topic) }) { escaping in
             var local = escaping
             withUnsafeMutablePointer(to: &local) { ctx in
-                _ = hop_hps_my_topics(raw, { rawCtx, host, path, kind, hosting, access in
-                    // Discriminants the LIBRARY produced, for topics this node already holds keys to,
-                    // so an unrecognized value means a newer core and the fallback only affects how the
-                    // row reads. An inbound access mode gets no such default: defaulting there would
-                    // turn a garbage int into "hand the keys to anyone who asks".
-                    rawCtx!.assumingMemoryBound(to: ((HopHpsTopic) -> Void).self).pointee(
-                        HopHpsTopic(host: Data(bytes: host!, count: 32),
-                                    path: path != nil ? String(cString: path!) : "",
-                                    kind: HpsKind(rawValue: kind) ?? .channel,
-                                    hosting: hosting,
-                                    access: HpsAccess(rawValue: access) ?? .open))
-                }, UnsafeMutableRawPointer(ctx))
+                _ = hop_hps_my_topics(
+                    raw,
+                    { rawCtx, host, path, kind, hosting, access in
+                        // Discriminants the LIBRARY produced, for topics this node already holds keys to,
+                        // so an unrecognized value means a newer core and the fallback only affects how the
+                        // row reads. An inbound access mode gets no such default: defaulting there would
+                        // turn a garbage int into "hand the keys to anyone who asks".
+                        rawCtx!.assumingMemoryBound(to: ((HopHpsTopic) -> Void).self).pointee(
+                            HopHpsTopic(
+                                host: Data(bytes: host!, count: 32),
+                                path: path != nil ? String(cString: path!) : "",
+                                kind: HpsKind(rawValue: kind) ?? .channel,
+                                hosting: hosting,
+                                access: HpsAccess(rawValue: access) ?? .open))
+                    }, UnsafeMutableRawPointer(ctx))
             }
         }
         return topics
@@ -817,18 +900,21 @@ public final class HopNode {
         withoutActuallyEscaping({ (info: HopHpsTopicInfo) in found.append(info) }) { escaping in
             var local = escaping
             withUnsafeMutablePointer(to: &local) { ctx in
-                _ = hop_hps_browse(raw, { rawCtx, host, path, kind, title, summary, access in
-                    // Same reasoning as hpsMyTopics: these discriminants came OUT of the library, and
-                    // the access mode shown here is a label on a browse row, never a decision to admit
-                    // anyone. The host's own access check is what actually gates the key handoff.
-                    rawCtx!.assumingMemoryBound(to: ((HopHpsTopicInfo) -> Void).self).pointee(
-                        HopHpsTopicInfo(host: Data(bytes: host!, count: 32),
-                                        path: path != nil ? String(cString: path!) : "",
-                                        kind: HpsKind(rawValue: kind) ?? .channel,
-                                        title: title != nil ? String(cString: title!) : "",
-                                        summary: summary != nil ? String(cString: summary!) : "",
-                                        access: HpsAccess(rawValue: access) ?? .open))
-                }, UnsafeMutableRawPointer(ctx))
+                _ = hop_hps_browse(
+                    raw,
+                    { rawCtx, host, path, kind, title, summary, access in
+                        // Same reasoning as hpsMyTopics: these discriminants came OUT of the library, and
+                        // the access mode shown here is a label on a browse row, never a decision to admit
+                        // anyone. The host's own access check is what actually gates the key handoff.
+                        rawCtx!.assumingMemoryBound(to: ((HopHpsTopicInfo) -> Void).self).pointee(
+                            HopHpsTopicInfo(
+                                host: Data(bytes: host!, count: 32),
+                                path: path != nil ? String(cString: path!) : "",
+                                kind: HpsKind(rawValue: kind) ?? .channel,
+                                title: title != nil ? String(cString: title!) : "",
+                                summary: summary != nil ? String(cString: summary!) : "",
+                                access: HpsAccess(rawValue: access) ?? .open))
+                    }, UnsafeMutableRawPointer(ctx))
             }
         }
         return found
@@ -840,21 +926,25 @@ public final class HopNode {
     /// side also accepts a NULL sink to count without collecting, which neither caller wants.
     private func addressList(
         path: String,
-        _ call: (OpaquePointer,
-                 UnsafePointer<CChar>,
-                 @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<UInt8>?) -> Void,
-                 UnsafeMutableRawPointer) -> UInt
+        _ call: (
+            OpaquePointer,
+            UnsafePointer<CChar>,
+            @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<UInt8>?) -> Void,
+            UnsafeMutableRawPointer
+        ) -> UInt
     ) -> [Data] {
         var addresses: [Data] = []
         withoutActuallyEscaping({ (addr: Data) in addresses.append(addr) }) { escaping in
             var local = escaping
             withUnsafeMutablePointer(to: &local) { ctx in
                 _ = path.withCString { p in
-                    call(raw, p, { rawCtx, addr in
-                        guard let addr else { return }
-                        rawCtx!.assumingMemoryBound(to: ((Data) -> Void).self)
-                            .pointee(Data(bytes: addr, count: 32))
-                    }, UnsafeMutableRawPointer(ctx))
+                    call(
+                        raw, p,
+                        { rawCtx, addr in
+                            guard let addr else { return }
+                            rawCtx!.assumingMemoryBound(to: ((Data) -> Void).self)
+                                .pointee(Data(bytes: addr, count: 32))
+                        }, UnsafeMutableRawPointer(ctx))
                 }
             }
         }
@@ -868,14 +958,18 @@ public enum HopAddress {
     public static func base58(_ addr: Data) -> String {
         guard addr.count == 32 else { return "" }
         var buf = [CChar](repeating: 0, count: 64)
-        let n = addr.withUnsafeBytes { hop_address_to_base58($0.bindMemory(to: UInt8.self).baseAddress, &buf, UInt(buf.count)) }
+        let n = addr.withUnsafeBytes {
+            hop_address_to_base58($0.bindMemory(to: UInt8.self).baseAddress, &buf, UInt(buf.count))
+        }
         return n > 0 ? String(cString: buf) : ""
     }
 
     public static func fromBase58(_ text: String) -> Data? {
         var out = Data(count: 32)
         let ok = out.withUnsafeMutableBytes { o in
-            text.withCString { hop_address_from_base58($0, o.bindMemory(to: UInt8.self).baseAddress) }
+            text.withCString {
+                hop_address_from_base58($0, o.bindMemory(to: UInt8.self).baseAddress)
+            }
         }
         return ok ? out : nil
     }

@@ -141,6 +141,7 @@ internal interface CHop : Library {
     fun hop_node_tick(node: Pointer?, nowMs: Long)
     fun hop_publish_prekey(node: Pointer?): Byte
     fun hop_link_up(node: Pointer?, link: Long, role: Int)
+    fun hop_link_up_private(node: Pointer?, link: Long, relay: String?)
     fun hop_link_is_up(node: Pointer?, link: Long): Byte
     fun hop_bytes_received(node: Pointer?, link: Long, data: ByteArray?, len: NativeLong)
     fun hop_link_down(node: Pointer?, link: Long)
@@ -593,6 +594,9 @@ class HopNode private constructor(rawPtr: Pointer) : AutoCloseable {
     }
 
     fun linkUp(link: Long, role: HopRole) = native { handle -> C.hop_link_up(handle, link, role.c) }
+
+    /** Dial a relay over a private link: a throwaway identity, so the relay learns no permanent address. */
+    fun linkUpPrivate(link: Long, relay: String?) = native { handle -> C.hop_link_up_private(handle, link, relay) }
     fun linkDown(link: Long) = native { handle -> C.hop_link_down(handle, link) }
     fun isLinkUp(link: Long): Boolean = native { handle -> C.hop_link_is_up(handle, link).toBool() }
     fun bytesReceived(link: Long, bytes: ByteArray) = native { handle ->

@@ -1502,6 +1502,12 @@ fn an_old_answer_under_the_second_ratchet_does_not_replace_a_newer_session() {
     loop {
         let mut w = World::new();
         let bob = w.address(BOB);
+        // Alice would ask Bob for a fresh prekey on her own first contact. Bob's tell would then
+        // replace the session this test measures, so keep that control exchange out of it.
+        w.nodes[ALICE]
+            .private_reach
+            .last_ask
+            .insert(bob, u64::MAX / 2);
         w.close(BOB);
         w.send_traced(ALICE, BOB, b"first");
         w.pass(5);
