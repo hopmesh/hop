@@ -1359,6 +1359,7 @@ pub struct Node<S: Store = MemoryStore> {
     /// drains these via [`take_wanted_mailboxes`] and reloads that mailbox's durable blind spool, so
     /// an offline-deposited private bundle is pulled the moment the recipient comes back. Bounded.
     wanted_mailboxes: Vec<Tag>,
+    mailbox_want_times: HashMap<Tag, u64>,
     /// Forward-secret sessions, by peer address (DESIGN.md §25).
     sessions: HashMap<PubKeyBytes, PeerSession>,
     /// Last time (ms) each session was used or (re)established. Sessions idle past
@@ -1817,6 +1818,7 @@ impl<S: Store> Node<S> {
             opk_spent: HashSet::new(),
             recv_gradient: HashMap::new(),
             wanted_mailboxes: Vec::new(),
+            mailbox_want_times: HashMap::new(),
             sessions: HashMap::new(),
             session_touch: HashMap::new(),
             unanchored_sessions: HashSet::new(),
@@ -1921,6 +1923,7 @@ impl<S: Store> Node<S> {
             emit_have: false,
         };
         node.rehydrate();
+        node.restore_private_peers();
         node
     }
 
@@ -4634,7 +4637,15 @@ impl<S: Store> Node<S> {
                 bytes,
                 fin: true,
                 ..
-            } => self.process_private_carried_bundle(sender, &bytes),
+            } => {
+                if !self.process_private_carried_bundle(sender, &bytes) {
+                    return false;
+                }
+                if let Some(token) = self.vaccine_token_for(bundle) {
+                    self.emit_vaccine(token, bundle.inner.lifetime_ms);
+                }
+                true
+            }
             Payload::Carrier { .. } | Payload::Private { .. } => false,
             // Ratcheted content authenticates the claimed private sender. Decrypt and atomically
             // stage it now; persistence/authentication failure stops this copy before ACK or seen.
@@ -11133,11 +11144,17 @@ impl<S: Store> Node<S> {
         // of storage reads. At MAILBOX_ROUTE_PREFIX_BYTES = 1 only 256 distinct route keys can ever
         // exist, so a linear `contains` over a queue that can no longer exceed 256 is trivially bounded
         // and the cap below becomes unreachable rather than load-bearing.
-        if !self.wanted_mailboxes.contains(&mailbox) {
+        let want_due = changed
+            || self
+                .mailbox_want_times
+                .get(&mailbox)
+                .is_none_or(|last| self.now_ms.saturating_sub(*last) >= 120_000);
+        if want_due && !self.wanted_mailboxes.contains(&mailbox) {
             if self.wanted_mailboxes.len() >= MAX_RECV_GRADIENT {
                 self.wanted_mailboxes.remove(0);
             }
             self.wanted_mailboxes.push(mailbox);
+            self.mailbox_want_times.insert(mailbox, self.now_ms);
         }
         // The fix for the live "held=95 never drains" bug: a freshly-laid gradient is a NEW
         // trigger to push parked private bundles toward the recipient, not just at link-up.

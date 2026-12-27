@@ -3018,6 +3018,11 @@ A relay holding a private bundle sees its opaque tag, sealed blob, BundleId, lif
 app id and mailbox bucket. It can correlate an undelivered bundle offered again after
 reconnect, and can infer endpoints from other observations.
 
+Relay throwaway identities are scoped to the configured URL, not an authenticated relay identity.
+A URL served by multiple regional relays can expose the same throwaway identity to each region after
+failover during its reuse window. The current deployment accepts this correlation within its single
+operator's relay service.
+
 ### Two tags: recognition vs reachability
 
 Privacy needs one tag; being *reachable* needs another. They trade differently, so they are separate:

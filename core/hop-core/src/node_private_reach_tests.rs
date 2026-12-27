@@ -172,6 +172,8 @@ fn private_prekey_is_not_gossiped_until_received_publicly() {
     let bytes = postcard::to_allocvec(&advert).unwrap();
     let observer = nodes[2].address();
     assert!(!nodes[1].receive_private_prekey(observer, "tell", &bytes));
+    assert!(!nodes[1].receive_private_prekey(owner, "tell", &bytes));
+    nodes[1].private_reach.last_ask.insert(owner, 1000);
     assert!(nodes[1].receive_private_prekey(owner, "tell", &bytes));
     nodes[1].offer_adverts_to_all();
     pump(&mut nodes);
@@ -179,6 +181,38 @@ fn private_prekey_is_not_gossiped_until_received_publicly() {
     nodes[1].on_advert(1, owner, advert);
     pump(&mut nodes);
     assert!(nodes[2].knows_prekey(&owner));
+}
+
+#[test]
+fn private_peer_survives_store_restart() {
+    let identity = Identity::generate();
+    let peer = Identity::generate().address();
+    let mut node = Node::new(Identity::from_secret_bytes(&identity.to_secret_bytes()));
+    node.tick(1000);
+    assert!(node.note_private_peer(peer));
+    let reply = Bundle::create(
+        &node.identity,
+        Destination::Device(peer),
+        &peer,
+        &Payload::ServiceResponse {
+            for_bundle_id: [7; 32],
+            status: 0,
+            body: vec![1, 2, 3],
+        },
+        BundleOpts::default(),
+    )
+    .unwrap();
+    assert!(node.store.put(reply.clone(), 1000));
+    let store = node.clone_store();
+    let mut restarted = Node::with_store(identity, store);
+    restarted.tick(1001);
+    assert!(restarted.is_private_peer(&peer));
+    let queued = restarted.store.get(&reply.id()).unwrap();
+    let wrapper = restarted.wrap_for_private_peer(&queued, peer).unwrap();
+    assert!(wrapper.is_private());
+    assert!(!matches!(wrapper.inner.dst, Destination::Device(_)));
+    restarted.tick(86_401_000);
+    assert!(!restarted.is_private_peer(&peer));
 }
 
 #[test]
@@ -217,6 +251,10 @@ fn spool_after_first_beacon_is_requested_without_reconnect() {
     let spooled = nodes[0].wrap_for_private_peer(&inner, destination).unwrap();
     nodes[2].publish_recv_beacon();
     pump(&mut nodes);
+    assert!(!nodes[1].take_wanted_mailboxes().contains(&bucket));
+    nodes[1].tick(121_000);
+    nodes[2].publish_recv_beacon();
+    pump(&mut nodes);
     assert!(nodes[1].take_wanted_mailboxes().contains(&bucket));
     nodes[1].ingest(spooled);
     pump(&mut nodes);
@@ -252,6 +290,10 @@ fn prekey_answers_are_limited_and_require_a_valid_advert() {
     assert!(receiver.receive_private_prekey(sender.address(), "ask", &args));
     assert!(receiver.receive_private_prekey(sender.address(), "ask", &args));
     assert_eq!(receiver.private_reach.answer_window.len(), 1);
+    assert_eq!(receiver.private_reach.verified_adverts.len(), 1);
+    receiver.private_reach.verification_window = (1000, 64);
+    assert!(!receiver.receive_private_prekey(sender.address(), "ask", &args));
+    receiver.private_reach.verification_window = (1000, 0);
     receiver.private_reach.answer_window = std::iter::repeat_n(1000, 64).collect();
     let second = Node::new(Identity::generate());
     let other = Advert::publish(
@@ -424,5 +466,17 @@ fn identity_key_recognizes_wrapper_and_sender_must_match() {
         BundleOpts::default(),
     )
     .unwrap();
+    let mut relay = Node::new(Identity::generate());
+    assert!(relay.store.put(valid.clone(), 0));
     assert!(recipient.deliver_private(&valid, &valid.id()));
+    let vaccine = recipient
+        .store
+        .have()
+        .ids
+        .into_iter()
+        .filter_map(|id| recipient.store.get(&id))
+        .find(|bundle| matches!(bundle.inner.dst, Destination::Vaccine(_)))
+        .expect("successful wrapper delivery emits a vaccine");
+    assert!(relay.process_bundle(LOCAL_LINK, vaccine));
+    assert!(!relay.store.contains(&valid.id()));
 }

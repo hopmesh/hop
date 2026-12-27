@@ -94,9 +94,25 @@ pub(super) struct PrivateReach {
     pub(super) last_ask: HashMap<PubKeyBytes, u64>,
     last_answer: HashMap<PubKeyBytes, u64>,
     answer_window: VecDeque<u64>,
+    verification_window: (u64, u32),
+    verified_adverts: VecDeque<(PubKeyBytes, [u8; 32])>,
 }
 
 impl<S: Store> Node<S> {
+    pub(super) fn restore_private_peers(&mut self) {
+        let Some(bytes) = self.store.get_kv("private-reach-peers") else {
+            return;
+        };
+        if bytes.len() > 4096 * 48 + 16 {
+            return;
+        }
+        if let Ok(peers) = postcard::from_bytes::<HashMap<PubKeyBytes, u64>>(&bytes) {
+            if peers.len() <= 4096 {
+                self.private_reach.peers = peers;
+            }
+        }
+    }
+
     pub(super) fn ask_private_prekey(&mut self, peer: PubKeyBytes) {
         if self
             .private_reach
@@ -112,7 +128,9 @@ impl<S: Store> Node<S> {
         if self.private_reach.last_ask.len() >= 4096 {
             return;
         }
-        self.note_private_peer(peer);
+        if !self.note_private_peer(peer) {
+            return;
+        }
         if self.send_private_prekey(peer, "ask").is_ok() {
             self.private_reach.last_ask.insert(peer, self.now_ms);
         }
@@ -159,12 +177,33 @@ impl<S: Store> Node<S> {
         if method != "ask" && method != "tell" {
             return false;
         }
+        if method == "tell"
+            && !self
+                .private_reach
+                .last_ask
+                .get(&from)
+                .is_some_and(|at| self.now_ms.saturating_sub(*at) < 600_000)
+        {
+            return false;
+        }
+        let window = &mut self.private_reach.verification_window;
+        if self.now_ms.saturating_sub(window.0) >= 1_000 {
+            *window = (self.now_ms, 0);
+        }
+        if window.1 >= 64 {
+            return false;
+        }
+        window.1 += 1;
+        let digest = *blake3::hash(args).as_bytes();
+        let verified = self
+            .private_reach
+            .verified_adverts
+            .contains(&(from, digest));
         let Ok(advert) = postcard::from_bytes::<Advert>(args) else {
             return false;
         };
         if advert.body.publisher != from
             || !matches!(advert.body.kind, AdvertKind::PreKey { .. })
-            || advert.verify().is_err()
             || advert.body.created_at
                 > self
                     .now_ms
@@ -178,8 +217,21 @@ impl<S: Store> Node<S> {
             return false;
         }
         let id = advert.id;
-        let Ok(accepted) = self.directory.ingest(advert, self.now_ms) else {
-            return false;
+        let accepted = if verified && self.directory.contains(&id) {
+            false
+        } else {
+            let Ok(accepted) = self.directory.ingest(advert, self.now_ms) else {
+                return false;
+            };
+            if !verified {
+                if self.private_reach.verified_adverts.len() >= 256 {
+                    self.private_reach.verified_adverts.pop_front();
+                }
+                self.private_reach
+                    .verified_adverts
+                    .push_back((from, digest));
+            }
+            accepted
         };
         if accepted {
             self.private_reach
@@ -190,7 +242,12 @@ impl<S: Store> Node<S> {
             self.heal_session_against_fresh_prekey(from);
             self.flush_pending_content();
         }
-        self.note_private_peer(from);
+        if !self.note_private_peer(from) {
+            return false;
+        }
+        if method == "tell" {
+            self.private_reach.last_ask.remove(&from);
+        }
         if method == "ask" {
             self.private_reach
                 .last_answer
@@ -222,23 +279,32 @@ impl<S: Store> Node<S> {
     #[cfg(not(test))]
     pub(super) fn tap_record(&mut self, _plaintext: &[u8]) {}
 
-    pub(super) fn note_private_peer(&mut self, peer: PubKeyBytes) {
+    pub(super) fn note_private_peer(&mut self, peer: PubKeyBytes) -> bool {
         let now = self.now_ms;
-        self.private_reach
-            .peers
-            .retain(|_, seen| now.saturating_sub(*seen) < 86_400_000);
-        if self.private_reach.peers.len() >= 4096 && !self.private_reach.peers.contains_key(&peer) {
-            if let Some(oldest) = self
-                .private_reach
-                .peers
+        let mut peers = self.private_reach.peers.clone();
+        peers.retain(|_, seen| now.saturating_sub(*seen) < 86_400_000);
+        if peers.len() >= 4096 && !peers.contains_key(&peer) {
+            if let Some(oldest) = peers
                 .iter()
                 .min_by_key(|(_, seen)| *seen)
                 .map(|(address, _)| *address)
             {
-                self.private_reach.peers.remove(&oldest);
+                peers.remove(&oldest);
             }
         }
-        self.private_reach.peers.insert(peer, now);
+        peers.insert(peer, now);
+        let Ok(bytes) = postcard::to_allocvec(&peers) else {
+            return false;
+        };
+        if self
+            .store
+            .put_kv_critical("private-reach-peers", bytes)
+            .is_err()
+        {
+            return false;
+        }
+        self.private_reach.peers = peers;
+        true
     }
 
     pub(super) fn wrap_for_private_peer(
@@ -319,7 +385,9 @@ impl<S: Store> Node<S> {
         {
             return false;
         }
-        self.note_private_peer(sender);
+        if !self.note_private_peer(sender) {
+            return false;
+        }
         self.process_bundle(LOCAL_LINK, bundle)
     }
 }

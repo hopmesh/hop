@@ -3601,23 +3601,22 @@ mod mailbox {
         fn delete_mailbox_bundle(&self, tag_b58: &str, id: &BundleId) -> Result<(), String>;
     }
 
-    /// One mailbox item offered to the driver. The durable source remains present until the driver
-    /// acknowledges that it accepted and flushed the bundle into its own store.
+    /// One mailbox item offered to the driver. The shared source remains until expiry.
     pub struct MailboxPull {
-        pub tag_b58: String,
-        pub id: BundleId,
         pub bytes: Vec<u8>,
     }
 
     /// §39 P5 spool + want-beacon, store-agnostic. Spools each un-routable private bundle by its
-    /// mailbox-tag; for each wanted tag, pulls anything held under it, dedups by id, deletes the
-    /// spool copy, and returns the bytes to re-ingest. `spooled`/`pulled` carry cross-cycle dedup.
+    /// mailbox-tag; for each wanted tag, pulls unexpired items and dedups locally. The shared copy
+    /// remains available to other regions until expiry. `spooled`/`pulled` carry cross-cycle dedup.
+    #[allow(clippy::too_many_arguments)]
     pub fn process_mailbox<M: MailboxStore, R>(
         store: &M,
         spool: &[(BundleId, Tag, Vec<u8>, u64)],
         wanted: &[Tag],
         spooled: &mut HashMap<(BundleId, Tag), u64>,
         pulled: &mut HashMap<BundleId, u64>,
+        now_ms: u64,
         mut reserve: impl FnMut() -> Result<R, String>,
         mut offer: impl FnMut(MailboxPull, R) -> Result<bool, String>,
     ) -> Result<(), String> {
@@ -3657,6 +3656,10 @@ mod mailbox {
                         return Ok(());
                     };
                     let id = bundle.id();
+                    if expires != 0 && expires <= now_ms {
+                        store.delete_mailbox_bundle(&tag_b58, &id)?;
+                        return Ok(());
+                    }
                     if pulled.contains_key(&id) {
                         return Ok(());
                     }
@@ -3665,14 +3668,7 @@ mod mailbox {
                         super::short_b58(&id),
                         &tag_b58[..tag_b58.len().min(8)]
                     ));
-                    let accepted = offer(
-                        MailboxPull {
-                            tag_b58: tag_b58.clone(),
-                            id,
-                            bytes,
-                        },
-                        reservation,
-                    )?;
+                    let accepted = offer(MailboxPull { bytes }, reservation)?;
                     if accepted {
                         pulled.insert(id, expires);
                     }
@@ -3700,10 +3696,12 @@ mod mailbox {
 
         /// One shared in-memory Firestore-like mailbox store; two `RegionWorker`s over the SAME
         /// instance simulate region A spooling and region B pulling (the cross-region path).
+        type MailboxEntries = HashMap<String, HashMap<BundleId, (Vec<u8>, u64)>>;
+
         #[derive(Default)]
         struct FakeMailbox {
             // tag_b58 → (bundle-id → bytes)
-            boxes: Mutex<HashMap<String, HashMap<BundleId, Vec<u8>>>>,
+            boxes: Mutex<MailboxEntries>,
         }
         impl MailboxStore for FakeMailbox {
             fn spool_to_mailbox(
@@ -3711,14 +3709,14 @@ mod mailbox {
                 tag_b58: &str,
                 id: &BundleId,
                 data: &[u8],
-                _e: u64,
+                expires: u64,
             ) -> Result<(), String> {
                 self.boxes
                     .lock()
                     .unwrap()
                     .entry(tag_b58.to_string())
                     .or_default()
-                    .insert(*id, data.to_vec());
+                    .insert(*id, (data.to_vec(), expires));
                 Ok(())
             }
             fn visit_mailbox<R>(
@@ -3743,8 +3741,8 @@ mod mailbox {
                         .get(tag_b58)
                         .and_then(|mailbox| mailbox.get(&id))
                         .cloned();
-                    if let Some(data) = data {
-                        visit(reservation, data, 0)?;
+                    if let Some((data, expires)) = data {
+                        visit(reservation, data, expires)?;
                     }
                 }
                 Ok(())
@@ -3816,6 +3814,7 @@ mod mailbox {
                 &[],
                 &mut sp_a,
                 &mut pl_a,
+                0,
                 || Ok(()),
                 |pull, ()| {
                     out_a.push(pull);
@@ -3839,10 +3838,11 @@ mod mailbox {
                 &[tag],
                 &mut sp_b,
                 &mut pl_b,
+                0,
                 || Ok(()),
                 |pull, ()| {
                     out_b.push(pull);
-                    Ok(false)
+                    Ok(true)
                 },
             )
             .unwrap();
@@ -3859,16 +3859,12 @@ mod mailbox {
                 "pulled the right bundle"
             );
 
-            // The source remains until the driver accepts and durably flushes custody.
+            // A colliding recipient's accepted pull leaves the source for another region.
             assert_eq!(
                 store.mailbox_len(&tag),
                 1,
-                "source retained before custody acknowledgement"
+                "source retained after custody acknowledgement"
             );
-            store
-                .delete_mailbox_bundle(&out_b[0].tag_b58, &out_b[0].id)
-                .unwrap();
-            pl_b.insert(out_b[0].id, 0);
             let (mut sp_c, mut pl_c) = (HashMap::new(), HashMap::new());
             let mut out_c = Vec::new();
             process_mailbox(
@@ -3877,6 +3873,7 @@ mod mailbox {
                 &[tag],
                 &mut sp_c,
                 &mut pl_c,
+                0,
                 || Ok(()),
                 |pull, ()| {
                     out_c.push(pull);
@@ -3884,7 +3881,43 @@ mod mailbox {
                 },
             )
             .unwrap();
-            assert!(out_c.is_empty(), "no double-delivery on re-beacon");
+            assert_eq!(
+                out_c.len(),
+                1,
+                "another region can pull the same shared copy"
+            );
+        }
+
+        #[test]
+        fn expired_shared_mail_is_deleted_on_visit() {
+            let store = FakeMailbox::default();
+            let bob = hop_core::prelude::Identity::generate();
+            let (id, tag, bytes) = private_bundle_for(&bob.derive_prekey().public, &bob.address());
+            let mut spooled = HashMap::new();
+            let mut pulled = HashMap::new();
+            process_mailbox(
+                &store,
+                &[(id, tag, bytes, 10)],
+                &[],
+                &mut spooled,
+                &mut pulled,
+                0,
+                || Ok(()),
+                |_, ()| Ok(true),
+            )
+            .unwrap();
+            process_mailbox(
+                &store,
+                &[],
+                &[tag],
+                &mut spooled,
+                &mut pulled,
+                10,
+                || Ok(()),
+                |_, ()| panic!("expired mailbox item was offered"),
+            )
+            .unwrap();
+            assert_eq!(store.mailbox_len(&tag), 0);
         }
 
         #[test]
@@ -3901,6 +3934,7 @@ mod mailbox {
                 &[],
                 &mut sp,
                 &mut pl,
+                0,
                 || Ok(()),
                 |_pull, ()| Ok(false),
             )
@@ -3912,6 +3946,7 @@ mod mailbox {
                 &[tag],
                 &mut sp,
                 &mut pl,
+                0,
                 || Ok(()),
                 |pull, ()| {
                     first.push(pull);
@@ -3919,7 +3954,7 @@ mod mailbox {
                 },
             )
             .unwrap();
-            pl.insert(first[0].id, 0);
+            pl.insert(id, 0);
             // Re-insert into the store behind the worker's back to prove `pulled` dedup, not just deletion.
             let _ = store.spool_to_mailbox(&bs58::encode(tag).into_string(), &id, &bytes, 0);
             let mut again = Vec::new();
@@ -3929,6 +3964,7 @@ mod mailbox {
                 &[tag],
                 &mut sp,
                 &mut pl,
+                0,
                 || Ok(()),
                 |pull, ()| {
                     again.push(pull);
@@ -4000,6 +4036,7 @@ mod handoff {
                         &snap.wanted,
                         &mut spooled,
                         &mut pulled,
+                        snap.now_ms,
                         || {
                             ev_tx
                                 .reserve_durable()
@@ -4018,11 +4055,6 @@ mod handoff {
                             if ack_rx.recv_timeout(Duration::from_secs(6)) != Ok(true) {
                                 return Ok(false);
                             }
-                            <Presence as MailboxStore>::delete_mailbox_bundle(
-                                &presence,
-                                &pull.tag_b58,
-                                &pull.id,
-                            )?;
                             Ok(true)
                         },
                     );
