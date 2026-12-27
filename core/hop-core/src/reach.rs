@@ -80,6 +80,18 @@ mod tests {
     }
 
     #[test]
+    fn legacy_decoder_accepts_tls_commitment_trailer() {
+        let id = Identity::generate();
+        let record = ReachRecord::sign(&id, "wss://example.test/_hop", 3600, 1_000);
+        let legacy = record.to_bytes();
+        let with_commit = record.to_tls_bytes(&[0x42; 32]);
+        assert_eq!(&with_commit[..legacy.len()], legacy);
+        assert_eq!(&with_commit[legacy.len()..], &[0x42; 32]);
+        let decoded = ReachRecord::verify(&with_commit, Some(1_001)).expect("legacy decoder");
+        assert_eq!(decoded, record);
+    }
+
+    #[test]
     fn rejects_tampered_endpoint() {
         let id = Identity::generate();
         let mut rec = ReachRecord::sign(&id, "wss://good.com/_hop", 3600, 1_000);

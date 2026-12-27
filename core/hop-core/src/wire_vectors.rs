@@ -63,6 +63,17 @@ pub fn pq_corpus() -> PqCorpus {
     PqCorpus {
         pq_wire_version: PQ_WIRE_VERSION,
         vectors: vec![
+            EncodingVector {
+                name: "reach-tls-commit".into(),
+                family: "identity".into(),
+                variant: "ReachTlsCommit".into(),
+                bytes_hex: hex(&ReachRecord::sign(
+                    &Identity::from_secret_bytes(&[0x17; 32]),
+                    "wss://example.test/_hop",
+                    3600,
+                    1_000,
+                ).to_tls_bytes(&[0x42; 32])),
+            },
             encoded("advert-kind", "KemPreKey", &advert),
             encoded("payload", "SessionInitPq", &payload),
             encoded("identity", "IdentityCard", &card),

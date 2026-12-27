@@ -70,4 +70,11 @@ impl ReachRecord {
     pub fn to_bytes(&self) -> Vec<u8> {
         postcard::to_allocvec(self).unwrap_or_default()
     }
+
+    /// Append a commitment outside the signed record. Trust it only when fetched over TLS.
+    pub fn to_tls_bytes(&self, commit: &[u8; 32]) -> Vec<u8> {
+        let mut bytes = self.to_bytes();
+        bytes.extend_from_slice(commit);
+        bytes
+    }
 }

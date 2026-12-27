@@ -2,6 +2,12 @@
   "pq_wire_version": 2,
   "vectors": [
     {
+      "name": "reach-tls-commit",
+      "family": "identity",
+      "variant": "ReachTlsCommit",
+      "bytes_hex": "31debe55d37c722768b137131caa6087080b2e0b60b94bd785d14575cfa498bc177773733a2f2f6578616d706c652e746573742f5f686f70e807901c400845651c536b3ce4763e62b0b8d7b8668b512b4900785158e019fe6dd1d3816411c2ce9797d5ea88f6e1e12fe9e4b7765ae42f4bd8907b9fe5f3efd239e0320b4242424242424242424242424242424242424242424242424242424242424242"
+    },
+    {
       "name": "advert-kind-kemprekey",
       "family": "advert-kind",
       "variant": "KemPreKey",
