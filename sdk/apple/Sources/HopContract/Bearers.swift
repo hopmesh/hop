@@ -23,6 +23,7 @@ public protocol LinkSink: AnyObject {
 public protocol Bearer: AnyObject {
     var sink: LinkSink? { get set }
     var transportName: String { get }   // short UI tag ("BT"/"LAN"/"P2P"/"Relay"); cosmetic
+    var relayScope: String? { get }
     var preauthDeadlineMs: UInt64 { get }
     func start()
     func stop()
@@ -32,6 +33,7 @@ public protocol Bearer: AnyObject {
 }
 
 public extension Bearer {
+    var relayScope: String? { nil }
     var preauthDeadlineMs: UInt64 { 10_000 }
     func close(_ link: LinkId) {}
     func authenticated(_ link: LinkId) {}
@@ -221,6 +223,12 @@ public final class BearerManager: Bearer {
     public func transportName(of link: LinkId) -> String? {
         lock.lock(); let route = fromGlobal[link]; lock.unlock()
         return route?.0.transportName
+    }
+
+    /// The relay endpoint for a link, or nil for an identified transport.
+    public func relayScope(of link: LinkId) -> String? {
+        lock.lock(); let route = fromGlobal[link]; lock.unlock()
+        return route?.0.relayScope
     }
 
     public func activeTransports() -> [String: Int] {
