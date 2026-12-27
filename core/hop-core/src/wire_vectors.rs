@@ -51,24 +51,29 @@ pub fn pq_corpus() -> PqCorpus {
             ciphertext: vec![1, 2, 3],
         },
     };
+    let card = crate::wire_pq::IdentityCard {
+        ed_pk: bytes32(0x11),
+        mldsa_pk: vec![0x22; crate::pq_identity::MLDSA_PUBLIC_KEY_SIZE],
+        ek_hash: bytes32(0x33),
+        made_ms: 123456,
+        ttl_ms: 604800000,
+        ed_sig: vec![0x44; 64],
+        mldsa_sig: vec![0x55; crate::pq_identity::MLDSA_SIGNATURE_SIZE],
+    };
     PqCorpus {
         pq_wire_version: PQ_WIRE_VERSION,
         vectors: vec![
             encoded("advert-kind", "KemPreKey", &advert),
             encoded("payload", "SessionInitPq", &payload),
-            encoded(
-                "identity",
-                "IdentityCard",
-                &crate::wire_pq::IdentityCard {
-                    ed_pk: bytes32(0x11),
-                    mldsa_pk: vec![0x22; crate::pq_identity::MLDSA_PUBLIC_KEY_SIZE],
-                    ek_hash: bytes32(0x33),
-                    made_ms: 123456,
-                    ttl_ms: 604800000,
-                    ed_sig: vec![0x44; 64],
-                    mldsa_sig: vec![0x55; crate::pq_identity::MLDSA_SIGNATURE_SIZE],
-                },
-            ),
+            encoded("identity", "IdentityCard", &card),
+            EncodingVector {
+                name: "identity-card-signing-input".into(),
+                family: "identity".into(),
+                variant: "IdentityCardSigningInput".into(),
+                bytes_hex: hex(
+                    &crate::node::identity::card_bytes(&card).expect("card signing input encodes")
+                ),
+            },
             encoded(
                 "payload",
                 "Proven",

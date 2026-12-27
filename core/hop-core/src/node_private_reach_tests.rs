@@ -29,16 +29,12 @@ fn phase1_prekey_receiver_accepts_appended_identity_card() {
         2,
     )
     .unwrap();
-    let card = crate::wire_pq::IdentityCard {
-        ed_pk: publisher.address(),
-        mldsa_pk: vec![7; crate::pq_identity::MLDSA_PUBLIC_KEY_SIZE],
-        ek_hash: [8; 32],
-        made_ms: 0,
-        ttl_ms: 60_000,
-        ed_sig: vec![9; 64],
-        mldsa_sig: vec![10; crate::pq_identity::MLDSA_SIGNATURE_SIZE],
+    let AdvertKind::KemPreKey { ek } = &kem.body.kind else {
+        unreachable!()
     };
+    let card = publisher.make_identity_card(ek).unwrap();
     let args = postcard::to_allocvec(&(advert, Some(kem), card)).unwrap();
+    let _: (Advert, Option<Advert>) = postcard::from_bytes(&args).unwrap();
     assert!(receiver.receive_private_prekey(publisher.address(), "ask", &args));
     assert!(receiver.knows_prekey(&publisher.address()));
     assert!(receiver

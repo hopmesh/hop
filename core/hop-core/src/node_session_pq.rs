@@ -381,7 +381,7 @@ impl<S: Store> Node<S> {
                 state.retire(old, &init, self.now_ms);
                 state.incoming = Some(init);
             }
-            if let Some(key) = self.directory.kem_prekey(peer, self.now_ms) {
+            if let Some(key) = self.identity_kem(peer) {
                 state.key = Some(key.to_vec());
             }
             state.active = true;
@@ -412,11 +412,10 @@ impl<S: Store> Node<S> {
             state.init = Some(init);
             if !same {
                 state.made_ms = self
-                    .directory
-                    .kem_prekey_with_time(peer, self.now_ms)
+                    .identity_kem_with_time(peer)
                     .map_or(self.now_ms, |(_, created_at)| created_at);
             }
-            if let Some(key) = self.directory.kem_prekey(peer, self.now_ms) {
+            if let Some(key) = self.identity_kem(peer) {
                 state.key = Some(key.to_vec());
             }
         }
@@ -437,7 +436,7 @@ impl<S: Store> Node<S> {
         if !self.pq_sessions_enabled {
             return Ok(None);
         }
-        let Some(ek) = self.directory.kem_prekey(peer, self.now_ms) else {
+        let Some(ek) = self.identity_kem(peer) else {
             return Ok(None);
         };
         let ek: &[u8; pq::PUBLIC_KEY_SIZE] = ek.try_into().map_err(|_| Error::InvalidKey)?;
@@ -600,7 +599,8 @@ impl<S: Store> Node<S> {
     /// Such a peer is never sent a classical session or seal. Only our own traffic writes the
     /// durable mark, so gossiped adverts cannot fill the store.
     pub(super) fn peer_supports_pq(&self, peer: &PubKeyBytes) -> bool {
-        self.directory.kem_prekey(peer, self.now_ms).is_some()
+        self.store.get_kv(&Self::identity_key(peer)).is_some()
+            || self.identity_kem(peer).is_some()
             || self.store.get_kv(&Self::pq_peer_key(peer)).is_some()
     }
 
@@ -608,7 +608,7 @@ impl<S: Store> Node<S> {
         &self,
         peer: &PubKeyBytes,
     ) -> Result<Option<KvMutation>> {
-        let Some((_, created_at)) = self.directory.kem_prekey_with_time(peer, self.now_ms) else {
+        let Some((_, created_at)) = self.identity_kem_with_time(peer) else {
             return Ok(None);
         };
         let deadline = prekey_epoch(created_at)
@@ -629,15 +629,17 @@ impl<S: Store> Node<S> {
     ) -> Result<Option<[u8; pq::PUBLIC_KEY_SIZE]>> {
         let mut state = self.pq_state(peer);
         let deadline_key = format!("session-pq-deadline/{}", bs58::encode(peer).into_string());
-        let Some((advertised, created_at)) = self.directory.kem_prekey_with_time(peer, self.now_ms)
-        else {
+        let Some((advertised, created_at)) = self.identity_kem_with_time(peer) else {
             let deadline = self
                 .store
                 .get_kv(&deadline_key)
                 .and_then(|bytes| postcard::from_bytes::<u64>(&bytes).ok());
             let cached = state
                 .key
-                .filter(|_| deadline.is_some_and(|end| self.now_ms < end))
+                .filter(|key| {
+                    deadline.is_some_and(|end| self.now_ms < end)
+                        && self.kem_matches_identity(peer, key)
+                })
                 .and_then(|key| key.try_into().ok());
             if cached.is_some()
                 && self.pq_receive_link.get().is_none()

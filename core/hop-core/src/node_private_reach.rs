@@ -87,6 +87,7 @@ impl PrivateLinks {
 
 #[derive(Default)]
 pub(super) struct PrivateReach {
+    pub(super) identity: super::identity::IdentityState,
     pub(super) links: PrivateLinks,
     peers: HashMap<PubKeyBytes, u64>,
     wrappers: HashMap<BundleId, Bundle>,
@@ -203,6 +204,15 @@ impl<S: Store> Node<S> {
         } else {
             None
         };
+        let args = if let Some(kem_advert) = &kem {
+            let AdvertKind::KemPreKey { ek } = &kem_advert.body.kind else {
+                return Err(Error::InvalidKey);
+            };
+            let card = self.make_identity_card(ek)?;
+            postcard::to_allocvec(&(advert, kem, card))?
+        } else {
+            postcard::to_allocvec(&(advert, kem))?
+        };
         let bundle = Bundle::create(
             &self.identity,
             Destination::Device(peer),
@@ -210,7 +220,7 @@ impl<S: Store> Node<S> {
             &Payload::ServiceRequest {
                 service: crate::wire_emit::SERVICE_PREKEY.to_string(),
                 method: method.to_string(),
-                args: postcard::to_allocvec(&(advert, kem))?,
+                args,
             },
             BundleOpts {
                 created_at: self.now_ms,
@@ -243,13 +253,19 @@ impl<S: Store> Node<S> {
         if self.now_ms.saturating_sub(window.0) >= 1_000 {
             *window = (self.now_ms, 0);
         }
-        let (advert, kem) = match postcard::from_bytes::<(Advert, Option<Advert>)>(args) {
-            Ok(pair) => pair,
-            Err(_) => match postcard::from_bytes::<Advert>(args) {
-                Ok(advert) => (advert, None),
-                Err(_) => return false,
-            },
-        };
+        let (advert, kem, card) =
+            match postcard::from_bytes::<(Advert, Option<Advert>, crate::wire_pq::IdentityCard)>(
+                args,
+            ) {
+                Ok((advert, kem, card)) => (advert, kem, Some(card)),
+                Err(_) => match postcard::from_bytes::<(Advert, Option<Advert>)>(args) {
+                    Ok((advert, kem)) => (advert, kem, None),
+                    Err(_) => match postcard::from_bytes::<Advert>(args) {
+                        Ok(advert) => (advert, None, None),
+                        Err(_) => return false,
+                    },
+                },
+            };
         let count = 1 + u32::from(kem.is_some());
         if window.1.saturating_add(count) > 64 {
             return false;
@@ -262,6 +278,27 @@ impl<S: Store> Node<S> {
         {
             return false;
         }
+        if let Some(card) = &card {
+            let Some(Advert {
+                body:
+                    crate::discover::AdvertBody {
+                        kind: AdvertKind::KemPreKey { ek },
+                        ..
+                    },
+                ..
+            }) = &kem
+            else {
+                return false;
+            };
+            if self.check_identity_card(&from, card, ek).is_err() {
+                return false;
+            }
+        }
+        let was_asked = self
+            .private_reach
+            .last_ask
+            .get(&from)
+            .is_some_and(|at| self.now_ms.saturating_sub(*at) < 600_000);
         let adverts = std::iter::once(advert).chain(kem);
         let mut accepted_any = false;
         let mut accepted_kem = false;
@@ -313,6 +350,16 @@ impl<S: Store> Node<S> {
                 accepted_any = true;
                 accepted_kem |= is_kem;
             }
+        }
+        let had_card = card.is_some();
+        if let Some(card) = card {
+            if self.admit_identity_card(card, was_asked).is_err() {
+                return false;
+            }
+        }
+        if !accepted_any && had_card {
+            self.flush_pending_content();
+            self.rotate_ready_pq_channels();
         }
         if accepted_any {
             self.forget_evicted_adverts();

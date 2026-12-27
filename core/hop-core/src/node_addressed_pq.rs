@@ -32,7 +32,7 @@ impl<S: Store> Node<S> {
         if members.is_empty()
             || members
                 .iter()
-                .any(|member| self.directory.kem_prekey(member, self.now_ms).is_none())
+                .any(|member| self.identity_kem(member).is_none())
         {
             return Ok(());
         }

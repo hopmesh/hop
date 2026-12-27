@@ -42,6 +42,8 @@ use crate::stream::StreamReassembler;
 use crate::telemetry::TelemetryBatch;
 use crate::{short_app, AppId, ShortApp, FABRIC_APP};
 
+#[path = "node_identity.rs"]
+pub mod identity;
 #[path = "node_private_reach.rs"]
 mod private_reach;
 use private_reach::addressed_to;
@@ -2831,6 +2833,7 @@ impl<S: Store> Node<S> {
         if content_type.len().saturating_add(body.len()) > MAX_CARRIER_CONTENT_BYTES {
             return Err(Error::Other("message exceeds carrier stream limit".into()));
         }
+        self.note_identity_user_send(dst);
         // Resolve the prekey BEFORE encrypting so we never advance the ratchet only to defer
         // (which would silently drop a real ciphertext and desync the session).
         let spk_pub = match self.directory.prekey(&dst) {
@@ -2865,6 +2868,7 @@ impl<S: Store> Node<S> {
         if content_type.len().saturating_add(body.len()) > MAX_CARRIER_CONTENT_BYTES {
             return Err(Error::Other("message exceeds carrier stream limit".into()));
         }
+        self.note_identity_user_send(dst);
         // Require ratcheting device-to-device (DESIGN.md §25): if we can build a forward-secret
         // payload now, send it; otherwise we have no prekey yet: DON'T static-seal, queue the
         // content and return a stable handle. It flushes the moment a prekey arrives.
@@ -3190,8 +3194,7 @@ impl<S: Store> Node<S> {
         // The same for a hybrid handshake that no one-time prekey tracks.
         if self.pq_init_outlived(dst)
             && self
-                .directory
-                .kem_prekey_with_time(dst, self.now_ms)
+                .identity_kem_with_time(dst)
                 .zip(self.directory.prekey_standing(dst))
                 .is_some_and(|((_, kem_created), (spk_created, _, _))| {
                     prekey_epoch(spk_created) >= prekey_epoch(kem_created)
@@ -3202,9 +3205,7 @@ impl<S: Store> Node<S> {
         let marked = self.peer_supports_pq(dst);
         let current_pq = self.current_session_is_pq(dst);
         let upgrade = marked && !current_pq;
-        if upgrade
-            && (!self.pq_sessions_enabled || self.directory.kem_prekey(dst, self.now_ms).is_none())
-        {
+        if upgrade && (!self.pq_sessions_enabled || self.identity_kem(dst).is_none()) {
             return Ok(None);
         }
         let inner = postcard::to_allocvec(&SessionInner { content_type, body })?;
@@ -9486,9 +9487,12 @@ impl<S: Store> Node<S> {
             return Ok(false);
         };
         self.store
-            .apply_kv_batch(&[KvMutation::Remove {
-                key: Self::inbox_kv_key(id),
-            }])
+            .apply_kv_batch(&[
+                KvMutation::Remove {
+                    key: Self::inbox_kv_key(id),
+                },
+                Self::identity_acceptance_mutation(&item.from),
+            ])
             .map_err(|e| Error::Other(format!("inbox acceptance persistence failed: {e}")))?;
         self.durable_inbox.remove(id);
         if let Some(charge) = self.durable_inbox_charges.remove(id) {
@@ -9497,6 +9501,7 @@ impl<S: Store> Node<S> {
         self.inbox_order.retain(|queued| queued != id);
         self.inbox.retain(|bundle| bundle.id() != *id);
         self.emit_inbox_ack(&item.acknowledgement);
+        self.pin_pending_after_acceptance(&item.from);
         Ok(true)
     }
 
