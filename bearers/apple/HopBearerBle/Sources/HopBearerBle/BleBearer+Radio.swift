@@ -332,6 +332,7 @@ final class Peripheral: NSObject, CBPeripheralManagerDelegate {
                 let ch = CBMutableCharacteristic(type: ENDPOINT_CHAR, properties: .read, value: nil, permissions: .readable)
                 let svc = CBMutableService(type: SERVICE_UUID, primary: true)
                 svc.characteristics = [ch]
+                pm.removeAllServices()
                 pm.add(svc)
                 log("STATE", "peripheral gatt-service-added")
                 pm.publishL2CAPChannel(withEncryption: false)                   // INSECURE CoC (SPEC §1.1)
@@ -420,7 +421,11 @@ final class Peripheral: NSObject, CBPeripheralManagerDelegate {
         log("STATE", "peripheral inbound-l2cap-open (acceptor)")
         // SPEC §8.1 iOS adaptation: hand the channel to the I/O thread so Stream.schedule(in: bleRunLoop)
         // + Timer additions run on the thread that owns bleRunLoop. No-op when bleRunLoop == .main.
-        let myId = self.myId, mintLinkId = self.mintLinkId, onLink = self.onLink, onData = self.onData, onClose = self.onClose
+        let myId = self.myId
+        let mintLinkId = self.mintLinkId
+        let onLink = self.onLink
+        let onData = self.onData
+        let onClose = self.onClose
         let onAdopt = self.onAdopt
         bleRunLoop.perform {
             let link = Link(channel: channel, linkId: mintLinkId(), isDialer: false, myId: myId,
@@ -453,6 +458,10 @@ final class Central: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
 
     private var cbPeers = [UUID: CBPeripheral]()        // strong ref while dialing/linked (SPEC §3.2.3)
     private var dialTimers = [UUID: DispatchWorkItem]() // SPEC R6: 12 s dial-timeout per peer
+    private var endpoints = [UUID: [CBCharacteristic]]()
+    private var discovering = [UUID: Set<ObjectIdentifier>]()
+    private var failedServices = [UUID: Set<ObjectIdentifier>]()
+    private var reading = [UUID: CBCharacteristic]()
 
     private let mintLinkId: () -> LinkId
     private let onAdopt: (Link) -> Void
@@ -480,6 +489,10 @@ final class Central: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         for peer in cbPeers.values { cm?.cancelPeripheralConnection(peer) }
         dialTimers.values.forEach { $0.cancel() }
         dialTimers.removeAll(); cbPeers.removeAll()
+        endpoints.removeAll()
+        discovering.removeAll()
+        failedServices.removeAll()
+        reading.removeAll()
         core.stopReset()
     }
 
@@ -516,6 +529,15 @@ final class Central: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         case .discoverServices(let id):
             guard let peer = handle(id, current: p) else { return }
             peer.discoverServices(nil)                                          // SPEC: nil, not [SERVICE_UUID]
+        case .readInstance(let id, let index):
+            guard let peer = handle(id, current: p), let chars = endpoints[id],
+                chars.indices.contains(index)
+            else {
+                execute(core.instanceReadFailed(id), current: p)
+                return
+            }
+            reading[id] = chars[index]
+            peer.readValue(for: chars[index])
         case .openL2CAP(let id, let psm):
             guard let peer = handle(id, current: p) else { return }
             log("STATE", "openL2CAPChannel psm=\(psm) id=\(id.uuidString.prefix(8))")
@@ -579,31 +601,52 @@ final class Central: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
 
     func centralManager(_ c: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?) {
         log("STATE", "didDisconnect id=\(p.identifier.uuidString.prefix(8)) \(error?.localizedDescription ?? "")")
+        endpoints[p.identifier] = nil
+        discovering[p.identifier] = nil
+        failedServices[p.identifier] = nil
+        reading[p.identifier] = nil
         execute(core.disconnected(p.identifier), current: p)
     }
 
     func peripheral(_ p: CBPeripheral, didModifyServices invalidated: [CBService]) {
-        log("STATE", "didModifyServices id=\(p.identifier.uuidString.prefix(8)), re-discover (defeat stale cache)")
-        p.discoverServices(nil)
+        execute(core.servicesChanged(p.identifier), current: p)
     }
 
     func peripheral(_ p: CBPeripheral, didDiscoverServices error: Error?) {
-        log("STATE", "services-discovered id=\(p.identifier.uuidString.prefix(8))")
-        for s in p.services ?? [] where s.uuid == SERVICE_UUID {
-            p.discoverCharacteristics([ENDPOINT_CHAR], for: s)
+        guard core.isVisiting(p.identifier) else { return }
+        execute(core.servicesFound(p.identifier), current: p)
+        let services = error == nil ? (p.services ?? []).filter { $0.uuid == SERVICE_UUID } : []
+        discovering[p.identifier] = Set(services.map { ObjectIdentifier($0) })
+        failedServices[p.identifier] = []
+        if services.isEmpty {
+            endpoints[p.identifier] = []
+            execute(core.instancesFound(p.identifier, count: 0), current: p)
+            return
         }
+        for service in services { p.discoverCharacteristics([ENDPOINT_CHAR], for: service) }
     }
 
     func peripheral(_ p: CBPeripheral, didDiscoverCharacteristicsFor s: CBService, error: Error?) {
-        for ch in s.characteristics ?? [] where ch.uuid == ENDPOINT_CHAR {
-            log("STATE", "char-discovered -> readValue id=\(p.identifier.uuidString.prefix(8))")
-            p.readValue(for: ch)
+        guard core.isVisiting(p.identifier),
+            discovering[p.identifier]?.remove(ObjectIdentifier(s)) != nil
+        else { return }
+        if error != nil { failedServices[p.identifier, default: []].insert(ObjectIdentifier(s)) }
+        guard discovering[p.identifier]?.isEmpty == true else { return }
+        discovering[p.identifier] = nil
+        let failed = failedServices.removeValue(forKey: p.identifier) ?? []
+        let chars = (p.services ?? []).filter {
+            $0.uuid == SERVICE_UUID && !failed.contains(ObjectIdentifier($0))
         }
+        .flatMap { $0.characteristics ?? [] }.filter { $0.uuid == ENDPOINT_CHAR }
+        endpoints[p.identifier] = Array(chars.prefix(8))
+        execute(core.instancesFound(p.identifier, count: chars.count), current: p)
     }
 
     func peripheral(_ p: CBPeripheral, didUpdateValueFor ch: CBCharacteristic, error: Error?) {
-        guard let v = ch.value, v.count >= 18 else {
-            log("STATE", "read-FAILED id=\(p.identifier.uuidString.prefix(8)) \(error?.localizedDescription ?? "short value")")
+        guard core.isVisiting(p.identifier), reading[p.identifier] === ch else { return }
+        reading[p.identifier] = nil
+        guard error == nil, let v = ch.value, v.count >= 18 else {
+            execute(core.instanceReadFailed(p.identifier), current: p)
             return
         }
         let peerId = v.subdata(in: 2..<18)
@@ -613,26 +656,39 @@ final class Central: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     }
 
     func peripheral(_ p: CBPeripheral, didOpen channel: CBL2CAPChannel?, error: Error?) {
-        if error != nil {
-            log("STATE", "l2cap-open-error -> re-read id=\(p.identifier.uuidString.prefix(8)) \(error!.localizedDescription)")
-            execute(core.channelOpenFailed(p.identifier), current: p)           // stale PSM -> re-read (SPEC §7.4)
+        if let channel, core.takeAbandonedOpen(p.identifier, psm: UInt16(channel.psm)) {
+            channel.inputStream.close()
+            channel.outputStream.close()
             return
         }
-        guard let channel else { return }
+        guard let peer = core.openingPeer(p.identifier),
+            channel == nil || UInt16(channel!.psm) == core.openingPSM(p.identifier)
+        else {
+            channel?.inputStream.close()
+            channel?.outputStream.close()
+            return
+        }
+        guard error == nil, let channel else {
+            execute(core.channelOpenFailed(p.identifier), current: p)
+            return
+        }
         log("STATE", "l2cap-open success (dialer) id=\(p.identifier.uuidString.prefix(8))")
-        execute(core.channelOpened(p.identifier), current: p)                   // clear dial timeout ONLY
+        execute(core.channelOpened(p.identifier), current: p)
         // SPEC §8.1 iOS adaptation: construct Link on the I/O thread that owns bleRunLoop.
         let id = p.identifier
-        let myId = self.myId, mintLinkId = self.mintLinkId, onLink = self.onLink, onData = self.onData
+        let myId = self.myId
+        let mintLinkId = self.mintLinkId
+        let onLink = self.onLink
+        let onData = self.onData
         let onCloseBearer = self.onClose
         // Link callbacks fire on the bleRunLoop I/O thread (Link.handle / Link.close), but CentralCore
         // is documented as single-homed on bleQueue and therefore holds no locks. Touching it from the
         // I/O thread is a data race on `retained`/`backoff`/`failCount`; hop back explicitly.
         let onCloseChain: (Link) -> Void = { [weak self] l in
-            let stable = l.stableUp
+            let wasUp = l.peerId != nil
             bleQueue.async { [weak self] in
                 guard let self else { return }
-                self.execute(self.core.dialerLinkClosed(id, stableUp: stable), current: nil)
+                self.execute(self.core.dialerLinkClosed(id, peer: peer, wasUp: wasUp), current: nil)
             }
             onCloseBearer(l)
         }
@@ -642,7 +698,7 @@ final class Central: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         let onUpChain: (Link) -> Void = { [weak self] l in
             bleQueue.async { [weak self] in
                 guard let self else { return }
-                self.execute(self.core.dialerLinkUp(id), current: nil)
+                self.execute(self.core.dialerLinkUp(id, peer: peer), current: nil)
             }
             onLink(l)
         }

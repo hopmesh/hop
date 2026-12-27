@@ -137,7 +137,7 @@ final class CentralCoreTests: XCTestCase {
     func testDialTimeoutAbortsAndSchedulesBackoff() {
         let c = makeCore(myId: myId)
         _ = c.discovered(idA, advPrefix: lesserPrefix)    // dialed; advPrefixById[idA]=lesserPrefix
-        XCTAssertEqual(c.dialTimeoutFired(idA), [.cancelConnection(idA), .cancelDialTimeout(idA)])
+        XCTAssertEqual(c.dialTimeoutFired(idA), [.cancelDialTimeout(idA), .cancelConnection(idA)])
         XCTAssertFalse(c.retained.contains(idA))
         // First CONSECUTIVE failure -> 2.0s + 0 jitter -> deadline = now + 2.0.
         // (Was 1.0s under the old delta-based schedule, which reset to its 0.5s floor every cycle
@@ -201,9 +201,12 @@ final class CentralCoreTests: XCTestCase {
         XCTAssertEqual(c.failCount[hex(lesserPrefix)], 2)
         clock = 1010
         _ = c.discovered(idA, advPrefix: lesserPrefix)
-        _ = c.dialerLinkUp(idA)
-        XCTAssertNil(c.failCount[hex(lesserPrefix)], "a completed HELLO clears the history")
-        XCTAssertNil(c.backoff[hex(lesserPrefix)])
+        let peer = nodeId(0)
+        _ = c.readEndpointValue(idA, psm: 128, peerId: peer)
+        _ = c.channelOpened(idA)
+        _ = c.dialerLinkUp(idA, peer: peer)
+        XCTAssertNil(c.peerFailCount[hex(lesserPrefix)])
+        XCTAssertNil(c.peerBackoff[hex(lesserPrefix)])
     }
 
     func testAStrayCancelIsNotBilledAsADialFailure() {
@@ -261,8 +264,10 @@ final class CentralCoreTests: XCTestCase {
         let c = makeCore(myId: myId)
         _ = c.discovered(idA, advPrefix: lesserPrefix)
         let peerId = Data([0xAB] + [UInt8](repeating: 0, count: 15))
-        XCTAssertEqual(c.readEndpointValue(idA, psm: 0x1234, peerId: peerId), [.openL2CAP(idA, psm: 0x1234)])
-        XCTAssertEqual(c.advPrefixById[idA], peerId.prefix(6), "the stable nodeId prefix is promoted")
+        XCTAssertEqual(
+            c.readEndpointValue(idA, psm: 0x1234, peerId: peerId),
+            [.armDialTimeout(idA), .openL2CAP(idA, psm: 0x1234)])
+        XCTAssertEqual(c.advPrefixById[idA], lesserPrefix, "the device key is not promoted")
     }
 
     func testReadEndpointCancelsWhenAlreadyLinked() {
@@ -285,14 +290,13 @@ final class CentralCoreTests: XCTestCase {
         _ = c.dialTimeoutFired(idA)                        // seeds backoff[hex(lesserPrefix)]
         clock = 1003
         _ = c.discovered(idA, advPrefix: lesserPrefix)     // re-dial
+        let peer = nodeId(0)
+        _ = c.readEndpointValue(idA, psm: 128, peerId: peer)
         XCTAssertEqual(c.channelOpened(idA), [.cancelDialTimeout(idA)])
-        XCTAssertNotNil(c.backoff[hex(lesserPrefix)], "L2CAP-open alone must NOT clear the backoff")
-        XCTAssertNotNil(c.failCount[hex(lesserPrefix)], "nor the failure count")
-
-        // HELLO completed: NOW the peer is proven healthy.
-        XCTAssertEqual(c.dialerLinkUp(idA), [])
-        XCTAssertNil(c.backoff[hex(lesserPrefix)], "HELLO-complete resets the peer's backoff")
-        XCTAssertNil(c.failCount[hex(lesserPrefix)])
+        XCTAssertNil(c.backoff[hex(lesserPrefix)], "the successful visit clears the device key")
+        XCTAssertEqual(c.dialerLinkUp(idA, peer: peer), [])
+        XCTAssertNil(c.peerBackoff[hex(lesserPrefix)])
+        XCTAssertNil(c.peerFailCount[hex(lesserPrefix)])
     }
 
     func testAPeerThatNeverCompletesHelloAccruesBackoffToQuarantine() {
@@ -302,14 +306,16 @@ final class CentralCoreTests: XCTestCase {
         let key = hex(lesserPrefix)
         var previous = 0.0
         for _ in 1...8 {
-            _ = c.discovered(idA, advPrefix: lesserPrefix)   // dial (gate passes: clock is past backoff)
-            _ = c.channelOpened(idA)                         // L2CAP opens, but HELLO never arrives
-            _ = c.dialerLinkClosed(idA, stableUp: false)     // the no-HELLO reaper closes it
-            _ = c.disconnected(idA)                          // ...and the cancel lands as didDisconnect
-            let delay = (c.backoff[key] ?? .nan) - clock
+            _ = c.discovered(idA, advPrefix: lesserPrefix)
+            let peer = nodeId(0)
+            _ = c.readEndpointValue(idA, psm: 128, peerId: peer)
+            _ = c.channelOpened(idA)
+            _ = c.dialerLinkClosed(idA, peer: peer, wasUp: false)
+            _ = c.disconnected(idA)
+            let delay = (c.peerBackoff[key] ?? .nan) - clock
             XCTAssertGreaterThanOrEqual(delay, previous, "backoff must grow across no-HELLO cycles")
             previous = delay
-            clock = (c.backoff[key] ?? clock) + 1            // wait out the window, then advert again
+            clock = (c.peerBackoff[key] ?? clock) + 1
         }
         XCTAssertEqual(previous, BACKOFF_QUARANTINE_S, accuracy: 0.0001,
                        "a peer that never completes HELLO must end up quarantined")
@@ -317,7 +323,10 @@ final class CentralCoreTests: XCTestCase {
 
     func testChannelOpenFailedReReads() {
         let c = makeCore(myId: myId)
-        XCTAssertEqual(c.channelOpenFailed(idA), [.discoverServices(idA)])
+        _ = c.discovered(idA, advPrefix: lesserPrefix)
+        _ = c.readEndpointValue(idA, psm: 128, peerId: nodeId(1))
+        XCTAssertEqual(
+            c.channelOpenFailed(idA), [.armDialTimeout(idA), .readInstance(idA, index: 0)])
     }
 
     // MARK: dialer link closed
@@ -327,20 +336,28 @@ final class CentralCoreTests: XCTestCase {
         _ = c.discovered(idA, advPrefix: lesserPrefix)
         _ = c.dialTimeoutFired(idA)                        // seeds backoff
         clock = 1002
-        _ = c.discovered(idA, advPrefix: lesserPrefix)     // re-dial -> retained again
-        XCTAssertEqual(c.dialerLinkClosed(idA, stableUp: true), [.cancelConnection(idA)])
-        XCTAssertNil(c.backoff[hex(lesserPrefix)], "a long-lived link resets backoff on close")
+        _ = c.discovered(idA, advPrefix: lesserPrefix)
+        let peer = nodeId(0)
+        _ = c.readEndpointValue(idA, psm: 128, peerId: peer)
+        _ = c.channelOpened(idA)
+        _ = c.dialerLinkUp(idA, peer: peer)
+        XCTAssertEqual(c.dialerLinkClosed(idA, peer: peer, wasUp: true), [.cancelConnection(idA)])
+        XCTAssertNil(c.peerBackoff[hex(lesserPrefix)])
     }
 
     func testDialerLinkClosedKeepsBackoffWhenNotStable() {
         let c = makeCore(myId: myId)
         _ = c.discovered(idA, advPrefix: lesserPrefix)
-        XCTAssertEqual(c.dialerLinkClosed(idA, stableUp: false), [.cancelConnection(idA)])
+        let peer = nodeId(0)
+        _ = c.readEndpointValue(idA, psm: 128, peerId: peer)
+        _ = c.channelOpened(idA)
+        XCTAssertEqual(c.dialerLinkClosed(idA, peer: peer, wasUp: false), [.cancelConnection(idA)])
+        XCTAssertNotNil(c.peerBackoff[hex(lesserPrefix)])
     }
 
     func testDialerLinkClosedNoCancelWhenNotRetained() {
         let c = makeCore(myId: myId)
-        XCTAssertEqual(c.dialerLinkClosed(idA, stableUp: false), [])
+        XCTAssertEqual(c.dialerLinkClosed(idA, peer: nodeId(1), wasUp: false), [])
     }
 
     // MARK: wake + restore
@@ -353,16 +370,17 @@ final class CentralCoreTests: XCTestCase {
 
     func testAdoptDialsUnretainedPeerOnly() {
         let c = makeCore(myId: myId)
-        XCTAssertEqual(c.adopt(idA), [.connect(idA), .armDialTimeout(idA)])
+        XCTAssertEqual(c.adopt(idA), [.discoverServices(idA), .armDialTimeout(idA)])
         XCTAssertTrue(c.retained.contains(idA))
         XCTAssertEqual(c.adopt(idA), [], "already retained -> no re-adopt")
     }
 
     func testRestoreConnectedVsDisconnected() {
         let c = makeCore(myId: myId)
-        XCTAssertEqual(c.restore(idA, isConnected: true), [.discoverServices(idA)])
+        XCTAssertEqual(
+            c.restore(idA, isConnected: true), [.discoverServices(idA), .armDialTimeout(idA)])
         XCTAssertTrue(c.retained.contains(idA))
-        XCTAssertEqual(c.restore(idB, isConnected: false), [.connect(idB)])
+        XCTAssertEqual(c.restore(idB, isConnected: false), [.connect(idB), .armDialTimeout(idB)])
         XCTAssertTrue(c.retained.contains(idB))
     }
 
@@ -400,7 +418,7 @@ final class CentralCoreTests: XCTestCase {
         let c = makeCore(myId: myId)
         _ = c.discovered(idA, advPrefix: lesserPrefix)
         _ = c.readEndpointValue(idA, psm: 192, peerId: nodeId(0x11))   // promotes advPrefixById
-        linkedPrefixes = [nodeId(0x11).prefix(6)]                       // HELLO completed meanwhile
+        linkedPeers = [nodeId(0x11)]
         XCTAssertEqual(c.channelOpenFailed(idA), [.cancelDialTimeout(idA), .cancelConnection(idA)],
                        "the open error IS our own link, so re-reading can only reproduce it")
     }
@@ -410,22 +428,31 @@ final class CentralCoreTests: XCTestCase {
     func testConsecutiveOpenFailuresAreBoundedAndThenTearDown() {
         let c = makeCore(myId: myId)
         _ = c.discovered(idA, advPrefix: lesserPrefix)
-        XCTAssertEqual(c.channelOpenFailed(idA), [.discoverServices(idA)], "1st re-read is the SPEC 7.4 stale-PSM case")
-        XCTAssertEqual(c.channelOpenFailed(idA), [.discoverServices(idA)])
-        XCTAssertEqual(c.channelOpenFailed(idA), [.discoverServices(idA)])
-        XCTAssertEqual(c.channelOpenFailed(idA), [.cancelDialTimeout(idA), .cancelConnection(idA)],
-                       "past the bound the connection is torn down so reconnect+backoff takes over")
+        let peer = nodeId(1)
+        _ = c.readEndpointValue(idA, psm: 128, peerId: peer)
+        for _ in 0..<3 {
+            XCTAssertEqual(
+                c.channelOpenFailed(idA), [.armDialTimeout(idA), .readInstance(idA, index: 0)])
+            _ = c.readEndpointValue(idA, psm: 128, peerId: peer)
+        }
+        XCTAssertEqual(c.channelOpenFailed(idA), [.cancelDialTimeout(idA), .cancelConnection(idA)])
+        XCTAssertNotNil(c.peerFailCount[hex(peer.prefix(6))])
     }
 
     /// A stale PSM that resolves must not leave the device one failure closer to a teardown.
     func testASuccessfulOpenClearsTheFailureRun() {
         let c = makeCore(myId: myId)
         _ = c.discovered(idA, advPrefix: lesserPrefix)
+        _ = c.instancesFound(idA, count: 2)
+        let first = nodeId(1)
+        let second = nodeId(2)
+        _ = c.readEndpointValue(idA, psm: 128, peerId: first)
         _ = c.channelOpenFailed(idA)
-        _ = c.channelOpenFailed(idA)
+        _ = c.readEndpointValue(idA, psm: 128, peerId: first)
         _ = c.channelOpened(idA)
-        XCTAssertEqual(c.channelOpenFailed(idA), [.discoverServices(idA)],
-                       "the run reset, so this is a fresh first re-read")
+        _ = c.readEndpointValue(idA, psm: 129, peerId: second)
+        XCTAssertEqual(
+            c.channelOpenFailed(idA), [.armDialTimeout(idA), .readInstance(idA, index: 1)])
     }
 
     /// The counter is per device, so one bad peer cannot spend another peer's budget.
@@ -433,9 +460,16 @@ final class CentralCoreTests: XCTestCase {
         let c = makeCore(myId: myId)
         _ = c.discovered(idA, advPrefix: lesserPrefix)
         _ = c.discovered(idB, advPrefix: lesserPrefix)
-        for _ in 0..<4 { _ = c.channelOpenFailed(idA) }
-        XCTAssertEqual(c.channelOpenFailed(idB), [.discoverServices(idB)],
-                       "idB is untouched by idA's failures")
+        let first = nodeId(1)
+        let second = nodeId(2)
+        _ = c.readEndpointValue(idA, psm: 128, peerId: first)
+        _ = c.readEndpointValue(idB, psm: 129, peerId: second)
+        for attempt in 0..<4 {
+            _ = c.channelOpenFailed(idA)
+            if attempt < 3 { _ = c.readEndpointValue(idA, psm: 128, peerId: first) }
+        }
+        XCTAssertEqual(
+            c.channelOpenFailed(idB), [.armDialTimeout(idB), .readInstance(idB, index: 0)])
     }
 
 }
