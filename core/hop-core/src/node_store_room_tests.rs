@@ -314,6 +314,57 @@ fn a_vaccine_displaces_only_the_oldest_vaccine() {
     assert_eq!(node.relay_order.len(), 10);
 }
 
+/// The list of vaccines can name one that has already left the store (it is tidied at the next
+/// tick). That entry is passed over, and the oldest vaccine still held is the one that goes.
+#[test]
+fn a_vaccine_that_already_left_is_passed_over() {
+    let (mut node, ids) = relay_carrying(CappedStore::new(10, usize::MAX), 8, 64);
+    let (first, second) = (vaccine(1), vaccine(2));
+    assert_eq!(node.ingest(first.clone()), IngestOutcome::Held);
+    assert_eq!(node.ingest(second.clone()), IngestOutcome::Held);
+    node.store.remove(&first.id());
+    node.relay_order.retain(|id| *id != first.id());
+    let filler = foreign(&Identity::generate(), 0, 64, BundleOpts::default());
+    assert_eq!(node.ingest(filler), IngestOutcome::Held);
+    assert_eq!(node.store.have().ids.len(), 10);
+    assert_eq!(node.relay_vaccines.front(), Some(&first.id()));
+    let third = vaccine(3);
+    assert_eq!(node.ingest(third.clone()), IngestOutcome::Held);
+    assert!(!node.store.contains(&second.id()));
+    assert!(node.store.contains(&third.id()));
+    assert_eq!(held(&node, &ids), 8);
+    assert_eq!(
+        node.relay_vaccines.iter().copied().collect::<Vec<_>>(),
+        vec![third.id()]
+    );
+}
+
+/// All or nothing holds for a vaccine too: the one vaccine that may go has to cover the bytes.
+#[test]
+fn a_vaccine_is_not_displaced_when_that_would_not_make_room() {
+    let mut node = Node::with_store(
+        Identity::generate(),
+        CappedStore::new(usize::MAX, usize::MAX),
+    );
+    node.set_max_relayed(8192);
+    let small = vaccine(1);
+    assert_eq!(node.ingest(small.clone()), IngestOutcome::Held);
+    node.store.max_bytes = node.store.held_bytes();
+    // A later timestamp takes more bytes to encode, so this one is a little larger.
+    let larger = Bundle::create_vaccine(
+        [2; 32],
+        BundleOpts {
+            created_at: u64::MAX / 2,
+            ..BundleOpts::default()
+        },
+    );
+    assert!(node.store.shortfall(&larger).bytes > node.store.held_len(&small.id()).unwrap());
+    node.now_ms = u64::MAX / 2;
+    assert_eq!(node.ingest(larger), IngestOutcome::Rejected);
+    assert!(node.store.contains(&small.id()));
+    assert_eq!(node.relay_vaccines.front(), Some(&small.id()));
+}
+
 #[test]
 fn a_vaccine_displaces_nothing_when_we_hold_no_vaccine() {
     let (mut node, ids) = relay_carrying(CappedStore::new(10, usize::MAX), 10, 64);
