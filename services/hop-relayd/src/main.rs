@@ -3656,7 +3656,7 @@ mod mailbox {
                         return Ok(());
                     };
                     let id = bundle.id();
-                    if expires != 0 && expires <= now_ms {
+                    if expires <= now_ms {
                         store.delete_mailbox_bundle(&tag_b58, &id)?;
                         return Ok(());
                     }
@@ -3810,7 +3810,7 @@ mod mailbox {
             let mut out_a = Vec::new();
             process_mailbox(
                 &store,
-                &[(id, tag, bytes.clone(), 0)],
+                &[(id, tag, bytes.clone(), 60_000)],
                 &[],
                 &mut sp_a,
                 &mut pl_a,
@@ -3930,7 +3930,7 @@ mod mailbox {
             let (mut sp, mut pl) = (HashMap::new(), HashMap::new());
             process_mailbox(
                 &store,
-                &[(id, tag, bytes.clone(), 0)],
+                &[(id, tag, bytes.clone(), 60_000)],
                 &[],
                 &mut sp,
                 &mut pl,
@@ -3956,7 +3956,7 @@ mod mailbox {
             .unwrap();
             pl.insert(id, 0);
             // Re-insert into the store behind the worker's back to prove `pulled` dedup, not just deletion.
-            let _ = store.spool_to_mailbox(&bs58::encode(tag).into_string(), &id, &bytes, 0);
+            let _ = store.spool_to_mailbox(&bs58::encode(tag).into_string(), &id, &bytes, 60_000);
             let mut again = Vec::new();
             process_mailbox(
                 &store,
