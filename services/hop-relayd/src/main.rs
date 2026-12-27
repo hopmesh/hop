@@ -5738,6 +5738,34 @@ mod node_setup_tests {
     }
 
     #[test]
+    fn configure_node_preserves_reopened_relay_custody() {
+        let mut store = MemoryStore::new();
+        let sender = Identity::generate();
+        let recipient = Identity::generate();
+        for i in 0usize..300 {
+            let bundle = Bundle::create(
+                &sender,
+                Destination::Device(recipient.address()),
+                &recipient.address(),
+                &Payload::ServiceRequest {
+                    service: "restart".into(),
+                    method: "send".into(),
+                    args: i.to_le_bytes().to_vec(),
+                },
+                BundleOpts::default(),
+            )
+            .unwrap();
+            assert!(store.put(bundle, 0));
+        }
+        let mut node = Node::with_store(Identity::generate(), store);
+        configure_node(&mut node, None);
+        assert_eq!(node.queue().len(), 300);
+        // The first tick is where a node trims what its store brought back.
+        node.tick(1);
+        assert_eq!(node.queue().len(), 300);
+    }
+
+    #[test]
     fn configure_node_sets_the_identify_name_from_the_advertise_host() {
         // §29: a relay identifies itself by the host of its --advertise URL, so a trace shows it by
         // domain. Without --advertise the name stays unset (callers fall back to the short address).
