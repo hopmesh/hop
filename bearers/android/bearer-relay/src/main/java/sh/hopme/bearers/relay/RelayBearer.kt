@@ -138,7 +138,8 @@ class RelayBearer(
     /// it must not change when we fail over to a different endpoint.
     private val peerId: ByteArray = stablePeerIdForUrl(seedUrl)
     /// The url the CURRENT attempt used, so an outcome is attributed to the endpoint that earned it.
-    private var currentUrl: String? = null
+    @Volatile private var currentUrl: String? = null
+    override val relayScope: String? get() = currentUrl
 
     /// How the host's proxy setting resolved. Decided once here so no dial can re-interpret it.
     private val socks: SocksProxySetting = SocksProxySetting.of(socksProxy)

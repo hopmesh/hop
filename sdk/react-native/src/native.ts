@@ -84,7 +84,7 @@ export interface HopNativeModule {
   stopPump(handle: number): Promise<void>;
 
   // ---- bearer seam (drive a transport from JS) ----
-  linkUp(handle: number, link: number, role: string): Promise<void>;
+  linkUp(handle: number, link: number, role: string, relayScope: string | null): Promise<void>;
   linkDown(handle: number, link: number): Promise<void>;
   bytesReceived(handle: number, link: number, bytesB64: string): Promise<void>;
 
