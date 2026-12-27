@@ -20,9 +20,8 @@ static void identity_tramp(void *ctx, const uint8_t *id, const char *kind, const
     goIdentitySink((uintptr_t)ctx, (uint8_t *)id, (char *)kind, (uint8_t *)routing, (uint8_t *)old,
                    (uint8_t *)new_addr, (uint8_t *)expected, (uint8_t *)received, (uint8_t *)request_id);
 }
-static bool call_identity_events(const HopNode *node, uintptr_t ctx) {
-    return hop_poll_identity_events(node, identity_tramp, (void *)ctx);
-}
+static void *identity_callback(void) { return (void *)identity_tramp; }
+static void *identity_context(uintptr_t ctx) { return (void *)ctx; }
 extern void goDrainSink(uintptr_t ctx, uint64_t link, uint8_t *bytes, size_t len);
 extern void goSvcReqSink(uintptr_t ctx, uint8_t *from, uint8_t *rid, char *service, char *method, uint8_t *args, size_t arglen);
 extern bool goSvcRespSink(uintptr_t ctx, uint8_t *from, uint8_t *forid, uint16_t status, uint8_t *body, size_t bodylen);
@@ -293,7 +292,7 @@ func (n *node) identityEvents() ([]IdentityEvent, error) {
 	out := []IdentityEvent{}
 	h := cgo.NewHandle(&out)
 	defer h.Delete()
-	if !bool(C.call_identity_events(n.p, C.uintptr_t(h))) {
+	if !bool(C.hop_poll_identity_events(n.p, (*[0]byte)(C.identity_callback()), unsafe.Pointer(C.identity_context(C.uintptr_t(h))))) {
 		return nil, fmt.Errorf("identity event polling failed")
 	}
 	return out, nil

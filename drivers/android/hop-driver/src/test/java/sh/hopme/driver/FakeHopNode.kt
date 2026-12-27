@@ -181,7 +181,7 @@ class FakeHopNode(
         return removed
     }
     override fun takeServiceRequests(): List<ServiceReq> = drain(pendingServiceRequests)
-    // ABI 7 (ABI-002): polling is non-destructive in the real node; the fake keeps the same shape,
+    // ABI 8 (ABI-002): polling is non-destructive in the real node; the fake keeps the same shape,
     // an accept or reject is acknowledged only for a request it still holds.
     val acceptedServiceRequestIds = mutableListOf<ByteArray>()
     val rejectedServiceRequestIds = mutableListOf<ByteArray>()

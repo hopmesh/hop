@@ -65,12 +65,30 @@ export class Transfer {
 }
 
 /**
+ * A durable identity notification awaiting host acceptance.
+ */
+export class WasmIdentityEvent {
+    private constructor();
+    free(): void;
+    [Symbol.dispose](): void;
+    readonly expected: Uint8Array;
+    readonly id: Uint8Array;
+    readonly kind: string;
+    readonly new_address: Uint8Array;
+    readonly old_address: Uint8Array;
+    readonly received: Uint8Array;
+    readonly request_id: Uint8Array;
+    readonly routing_key: Uint8Array;
+}
+
+/**
  * A real Hop node, one per person on the map.
  */
 export class WasmNode {
     free(): void;
     [Symbol.dispose](): void;
     accept_channel(id: Uint8Array): boolean;
+    accept_identity_event(id: Uint8Array): boolean;
     /**
      * Accept a processed durable inbox item. ACK/vaccine emission follows only after persistence.
      */
@@ -88,6 +106,7 @@ export class WasmNode {
      * A bearer link came up. One side is the initiator; JS decides (e.g. lower id dials).
      */
     connected(link: number, initiator: boolean): void;
+    contact_code(): string;
     /**
      * A bearer link dropped.
      */
@@ -134,6 +153,7 @@ export class WasmNode {
      * Diagnostics: do we hold `addr`'s prekey (could we seal to them right now)?
      */
     knows_prekey(addr: Uint8Array): boolean;
+    learn_contact_code(code: string): Uint8Array;
     /**
      * This node's current §39 mailbox-tag (16 bytes), the key a relay's gradient points toward, so
      * the sim can find the routing tree steering a private bundle to this recipient.
@@ -149,6 +169,7 @@ export class WasmNode {
      * Diagnostics: deferred sends still waiting on a prekey ("Securing…").
      */
     pending_count(): number;
+    poll_identity_events(): WasmIdentityEvent[];
     /**
      * Publish this node's prekey advert so peers can open forward-secret sessions to it.
      * Must be called (and gossiped over a link) before `send` can seal to this node.
@@ -175,6 +196,7 @@ export class WasmNode {
      * writes; every post is verified against its writer's own address.
      */
     register_channel(path: string): void;
+    resolve_address(address: Uint8Array): Uint8Array;
     /**
      * Send a real message to a 32-byte destination address (private/untraceable path, ACK requested).
      * Returns the created bundle's id so the sim can track just THIS message's flood (not gossip/ACKs).
@@ -210,6 +232,7 @@ export class WasmNode {
      * This node's 32-byte public address, use it as a `dst` for `send`.
      */
     readonly address: Uint8Array;
+    readonly legacy_address: Uint8Array;
 }
 
 /**
@@ -223,37 +246,6 @@ export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembl
 
 export interface InitOutput {
     readonly memory: WebAssembly.Memory;
-    readonly __wbg_wasmnode_free: (a: number, b: number) => void;
-    readonly wasmnode_accept_channel: (a: number, b: number, c: number) => [number, number, number];
-    readonly wasmnode_accept_inbox: (a: number, b: number, c: number) => [number, number, number];
-    readonly wasmnode_address: (a: number) => [number, number];
-    readonly wasmnode_channel_publish: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
-    readonly wasmnode_channel_subscribe: (a: number, b: number, c: number, d: number, e: number) => [number, number];
-    readonly wasmnode_connected: (a: number, b: number, c: number) => void;
-    readonly wasmnode_disconnected: (a: number, b: number) => void;
-    readonly wasmnode_drain: (a: number) => [number, number];
-    readonly wasmnode_drain_beaconed: (a: number) => number;
-    readonly wasmnode_drain_delivered: (a: number) => [number, number];
-    readonly wasmnode_drain_transfers: (a: number) => [number, number];
-    readonly wasmnode_gradient: (a: number) => [number, number];
-    readonly wasmnode_held_ids: (a: number) => [number, number];
-    readonly wasmnode_inbox: (a: number) => [number, number];
-    readonly wasmnode_inbox_debug: (a: number) => [number, number];
-    readonly wasmnode_knows_prekey: (a: number, b: number, c: number) => number;
-    readonly wasmnode_mailbox_tag: (a: number) => [number, number];
-    readonly wasmnode_new: (a: number, b: number, c: any) => number;
-    readonly wasmnode_pending_count: (a: number) => number;
-    readonly wasmnode_publish_prekey: (a: number) => [number, number];
-    readonly wasmnode_publish_recv_beacon: (a: number) => void;
-    readonly wasmnode_receive: (a: number, b: number, c: number, d: number) => void;
-    readonly wasmnode_register_channel: (a: number, b: number, c: number) => void;
-    readonly wasmnode_send: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
-    readonly wasmnode_send_traced: (a: number, b: number, c: number, d: number, e: number) => [number, number];
-    readonly wasmnode_sends_status: (a: number) => [number, number];
-    readonly wasmnode_set_default_lifetime_ms: (a: number, b: number) => void;
-    readonly wasmnode_set_observe: (a: number, b: number) => void;
-    readonly wasmnode_take_channel: (a: number) => [number, number];
-    readonly wasmnode_tick: (a: number, b: number) => void;
     readonly __wbg_channelmsg_free: (a: number, b: number) => void;
     readonly __wbg_delivered_free: (a: number, b: number) => void;
     readonly __wbg_outpacket_free: (a: number, b: number) => void;
@@ -273,6 +265,52 @@ export interface InitOutput {
     readonly transfer_delivered: (a: number) => number;
     readonly validate_wire_bundle: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly transfer_link: (a: number) => number;
+    readonly __wbg_wasmidentityevent_free: (a: number, b: number) => void;
+    readonly __wbg_wasmnode_free: (a: number, b: number) => void;
+    readonly wasmidentityevent_expected: (a: number) => [number, number];
+    readonly wasmidentityevent_id: (a: number) => [number, number];
+    readonly wasmidentityevent_kind: (a: number) => [number, number];
+    readonly wasmidentityevent_new_address: (a: number) => [number, number];
+    readonly wasmidentityevent_old_address: (a: number) => [number, number];
+    readonly wasmidentityevent_received: (a: number) => [number, number];
+    readonly wasmidentityevent_request_id: (a: number) => [number, number];
+    readonly wasmidentityevent_routing_key: (a: number) => [number, number];
+    readonly wasmnode_accept_channel: (a: number, b: number, c: number) => [number, number, number];
+    readonly wasmnode_accept_identity_event: (a: number, b: number, c: number) => [number, number, number];
+    readonly wasmnode_accept_inbox: (a: number, b: number, c: number) => [number, number, number];
+    readonly wasmnode_address: (a: number) => [number, number];
+    readonly wasmnode_channel_publish: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
+    readonly wasmnode_channel_subscribe: (a: number, b: number, c: number, d: number, e: number) => [number, number];
+    readonly wasmnode_connected: (a: number, b: number, c: number) => void;
+    readonly wasmnode_contact_code: (a: number) => [number, number, number, number];
+    readonly wasmnode_disconnected: (a: number, b: number) => void;
+    readonly wasmnode_drain: (a: number) => [number, number];
+    readonly wasmnode_drain_beaconed: (a: number) => number;
+    readonly wasmnode_drain_delivered: (a: number) => [number, number];
+    readonly wasmnode_drain_transfers: (a: number) => [number, number];
+    readonly wasmnode_gradient: (a: number) => [number, number];
+    readonly wasmnode_held_ids: (a: number) => [number, number];
+    readonly wasmnode_inbox: (a: number) => [number, number];
+    readonly wasmnode_inbox_debug: (a: number) => [number, number];
+    readonly wasmnode_knows_prekey: (a: number, b: number, c: number) => number;
+    readonly wasmnode_learn_contact_code: (a: number, b: number, c: number) => [number, number, number, number];
+    readonly wasmnode_legacy_address: (a: number) => [number, number];
+    readonly wasmnode_mailbox_tag: (a: number) => [number, number];
+    readonly wasmnode_new: (a: number, b: number, c: any) => number;
+    readonly wasmnode_pending_count: (a: number) => number;
+    readonly wasmnode_poll_identity_events: (a: number) => [number, number, number, number];
+    readonly wasmnode_publish_prekey: (a: number) => [number, number];
+    readonly wasmnode_publish_recv_beacon: (a: number) => void;
+    readonly wasmnode_receive: (a: number, b: number, c: number, d: number) => void;
+    readonly wasmnode_register_channel: (a: number, b: number, c: number) => void;
+    readonly wasmnode_resolve_address: (a: number, b: number, c: number) => [number, number, number, number];
+    readonly wasmnode_send: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
+    readonly wasmnode_send_traced: (a: number, b: number, c: number, d: number, e: number) => [number, number];
+    readonly wasmnode_sends_status: (a: number) => [number, number];
+    readonly wasmnode_set_default_lifetime_ms: (a: number, b: number) => void;
+    readonly wasmnode_set_observe: (a: number, b: number) => void;
+    readonly wasmnode_take_channel: (a: number) => [number, number];
+    readonly wasmnode_tick: (a: number, b: number) => void;
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
     readonly __wbindgen_exn_store: (a: number) => void;

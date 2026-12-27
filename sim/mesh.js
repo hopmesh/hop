@@ -33,7 +33,7 @@ export function makeMesh(WasmNode, bridgeFor) {
       node.set_observe(true);
 
       node.publish_prekey();
-      const addr = node.address;
+      const addr = node.legacy_address;
       this.nodes.set(id, { node, addr });
       this.addrToId.set(_hex(addr), id);
     },

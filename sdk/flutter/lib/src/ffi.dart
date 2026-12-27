@@ -25,7 +25,7 @@ import 'library.dart';
 /// The ABI version this wrapper was written against (`HOP_ABI_VERSION` in
 /// `sdk/hop.h`). Asserted at construction so a wrapper built against a newer
 /// header fails loudly instead of drifting silently (F-28).
-const int hopAbiVersion = 7;
+const int hopAbiVersion = 8;
 
 // ---- native callback signatures (invoked synchronously during poll/drain) ----
 typedef _DrainSinkC = Void Function(
@@ -82,6 +82,26 @@ typedef _NodeFreeC = Void Function(Pointer<Void>);
 typedef _NodeFreeDart = void Function(Pointer<Void>);
 typedef _NodeAddressC = Bool Function(Pointer<Void>, Pointer<Uint8>);
 typedef _NodeAddressDart = bool Function(Pointer<Void>, Pointer<Uint8>);
+typedef _IdentitySinkC = Void Function(Pointer<Void>, Pointer<Uint8>, Pointer<Utf8>,
+    Pointer<Uint8>, Pointer<Uint8>, Pointer<Uint8>, Pointer<Uint8>, Pointer<Uint8>, Pointer<Uint8>);
+typedef _ResolveC = Bool Function(Pointer<Void>, Pointer<Uint8>, Pointer<Uint8>);
+typedef _ResolveDart = bool Function(Pointer<Void>, Pointer<Uint8>, Pointer<Uint8>);
+typedef _CodeC = Size Function(Pointer<Void>, Pointer<Utf8>, Size);
+typedef _CodeDart = int Function(Pointer<Void>, Pointer<Utf8>, int);
+typedef _LearnC = Bool Function(Pointer<Void>, Pointer<Utf8>, Pointer<Uint8>);
+typedef _LearnDart = bool Function(Pointer<Void>, Pointer<Utf8>, Pointer<Uint8>);
+typedef _IdentityPollC = Bool Function(Pointer<Void>, Pointer<NativeFunction<_IdentitySinkC>>, Pointer<Void>);
+typedef _IdentityPollDart = bool Function(Pointer<Void>, Pointer<NativeFunction<_IdentitySinkC>>, Pointer<Void>);
+
+typedef IdentityEvent = ({
+  Uint8List id, String kind, Uint8List routingKey, Uint8List? oldAddress,
+  Uint8List? newAddress, Uint8List? expected, Uint8List? received, Uint8List? requestId
+});
+
+class UnknownIdentity implements Exception {
+  @override
+  String toString() => 'unknown v2 identity';
+}
 typedef _TickC = Void Function(Pointer<Void>, Uint64);
 typedef _TickDart = void Function(Pointer<Void>, int);
 typedef _LinkUpC = Void Function(Pointer<Void>, Uint64, Uint32);
@@ -345,6 +365,12 @@ class HopFfi {
       _lib.lookupFunction<_NodeFreeC, _NodeFreeDart>('hop_node_free');
   late final _nodeAddress =
       _lib.lookupFunction<_NodeAddressC, _NodeAddressDart>('hop_node_address');
+  late final _legacyAddress = _lib.lookupFunction<_NodeAddressC, _NodeAddressDart>('hop_node_legacy_address');
+  late final _resolveAddress = _lib.lookupFunction<_ResolveC, _ResolveDart>('hop_node_resolve_address');
+  late final _contactCode = _lib.lookupFunction<_CodeC, _CodeDart>('hop_node_contact_code');
+  late final _learnCode = _lib.lookupFunction<_LearnC, _LearnDart>('hop_learn_contact_code');
+  late final _identityEvents = _lib.lookupFunction<_IdentityPollC, _IdentityPollDart>('hop_poll_identity_events');
+  late final _acceptIdentity = _lib.lookupFunction<_NodeAddressC, _NodeAddressDart>('hop_accept_identity_event');
   late final _nodeIsEncrypted =
       _lib.lookupFunction<_NodeIsEncryptedC, _NodeIsEncryptedDart>(
           'hop_node_is_encrypted');
@@ -501,6 +527,61 @@ class HopFfi {
       calloc.free(out);
     }
   }
+
+  Uint8List legacyAddress(Pointer<Void> node) {
+    final out = calloc<Uint8>(32);
+    try {
+      if (!_legacyAddress(node, out)) throw StateError('legacy address unavailable');
+      return _copy(out, 32);
+    } finally { calloc.free(out); }
+  }
+
+  Uint8List resolveAddress(Pointer<Void> node, Uint8List address) {
+    final out = calloc<Uint8>(32);
+    try {
+      final ok = _withBytes(_require32(address, 'address'), (ptr, _) => _resolveAddress(node, ptr, out));
+      if (!ok) throw UnknownIdentity();
+      return _copy(out, 32);
+    } finally { calloc.free(out); }
+  }
+
+  String contactCode(Pointer<Void> node) {
+    final size = _contactCode(node, nullptr, 0);
+    if (size == 0) throw StateError('contact code unavailable');
+    final out = calloc<Uint8>(size);
+    try {
+      if (_contactCode(node, out.cast<Utf8>(), size) != size) throw StateError('contact code unavailable');
+      return out.cast<Utf8>().toDartString();
+    } finally { calloc.free(out); }
+  }
+
+  Uint8List learnContactCode(Pointer<Void> node, String code) {
+    final input = code.toNativeUtf8();
+    final out = calloc<Uint8>(32);
+    try {
+      if (!_learnCode(node, input, out)) throw ArgumentError('invalid contact code');
+      return _copy(out, 32);
+    } finally { calloc.free(input); calloc.free(out); }
+  }
+
+  List<IdentityEvent> pollIdentityEvents(Pointer<Void> node) {
+    final events = <IdentityEvent>[];
+    final cb = NativeCallable<_IdentitySinkC>.isolateLocal((Pointer<Void> _, Pointer<Uint8> id,
+        Pointer<Utf8> kind, Pointer<Uint8> routing, Pointer<Uint8> old, Pointer<Uint8> newAddress,
+        Pointer<Uint8> expected, Pointer<Uint8> received, Pointer<Uint8> requestId) {
+      Uint8List? optional(Pointer<Uint8> ptr) => ptr == nullptr ? null : _copy(ptr, 32);
+      events.add((id: _copy(id, 32), kind: kind.toDartString(), routingKey: _copy(routing, 32),
+          oldAddress: optional(old), newAddress: optional(newAddress), expected: optional(expected),
+          received: optional(received), requestId: optional(requestId)));
+    });
+    try {
+      if (!_identityEvents(node, cb.nativeFunction, nullptr)) throw StateError('identity event polling failed');
+      return events;
+    } finally { cb.close(); }
+  }
+
+  bool acceptIdentityEvent(Pointer<Void> node, Uint8List id) =>
+      _withBytes(_require32(id, 'event id'), (ptr, _) => _acceptIdentity(node, ptr));
 
   /// Publish [body] to a topic we host or (for a channel) belong to. Returns
   /// the bundle id, or null on error.

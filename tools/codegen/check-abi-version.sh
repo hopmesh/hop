@@ -82,6 +82,7 @@ PROSE_RE='ABI[ _-](version[ _-])?v?[0-9]+'
 #   Frameworks                                        xcframework build output; its hop.h is a byte
 #                                                     copy of the generated header
 #   pkg, pkg-node                                     generated wasm packages
+#   sdk/android/include/hop.h                          ignored AAR staging copy, overwritten from sdk/hop.h
 #   audits (docs/, business/)                         IMMUTABLE historical audit reports: they quote
 #                                                     the ABI value as it stood at the time, on
 #                                                     purpose, and rewriting history is not the fix
@@ -158,7 +159,7 @@ while IFS= read -r hit; do
     err "ABI guard: UNCLASSIFIED declaration at $file:$line ($text). Every pinned copy of the ABI version must be listed in SITES in tools/codegen/check-abi-version.sh so it is covered on purpose rather than by luck."
   fi
   printf '  %-56s %s\n' "$file:$line" "$value"
-done < <(grep -rEnIo "${SWEEP_EXCLUDES[@]}" "$DECL_RE" . 2>/dev/null | sort)
+done < <(grep -rEnIo "${SWEEP_EXCLUDES[@]}" "$DECL_RE" . 2>/dev/null | grep -v '^\./sdk/android/include/hop\.h:' | sort)
 
 if [ "$declarations" -eq 0 ]; then
   err "ABI guard: the sweep found NO declarations at all, so the pattern stopped matching; fix DECL_RE rather than trusting this pass"
@@ -259,7 +260,7 @@ while IFS= read -r hit; do
   if [ "$value" != "$REF" ]; then
     err "stale ABI claim: $file:$line says \"$text\" but the ABI is $REF. State the current level; a doc naming an old one misleads an integrator."
   fi
-done < <(grep -rEnIo "${SWEEP_EXCLUDES[@]}" "$PROSE_RE" . 2>/dev/null | sort)
+done < <(grep -rEnIo "${SWEEP_EXCLUDES[@]}" "$PROSE_RE" . 2>/dev/null | grep -v '^\./sdk/android/include/hop\.h:' | sort)
 echo "  $prose_hits prose claim(s) checked"
 
 if [ "$fail" -ne 0 ]; then

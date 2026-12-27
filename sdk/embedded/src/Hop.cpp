@@ -1,7 +1,8 @@
-// Implementation of the Hop for Embedded wrapper. The libhop functions it calls are declared in the
-// extern "C" block below, exactly as they appear in the C ABI header (hop.h). The wrapper does not
-// #include hop.h so it builds before the release step stages the header; it links against the prebuilt
-// libhop.a for the target chip. Keep these signatures in step with hop.h.
+// Implementation of the Hop for Embedded wrapper. The libhop functions it calls
+// are declared in the extern "C" block below, exactly as they appear in the C
+// ABI header (hop.h). The wrapper does not #include hop.h so it builds before
+// the release step stages the header; it links against the prebuilt libhop.a
+// for the target chip. Keep these signatures in step with hop.h.
 
 #include "Hop.h"
 
@@ -17,6 +18,21 @@ void hop_node_free(const HopNode *node);
 
 // Identity + presence.
 bool hop_node_address(const HopNode *node, uint8_t *out);
+bool hop_node_legacy_address(const HopNode *node, uint8_t *out);
+bool hop_node_resolve_address(const HopNode *node, const uint8_t *address,
+                              uint8_t *out);
+uintptr_t hop_node_contact_code(const HopNode *node, char *out,
+                                uintptr_t capacity);
+bool hop_learn_contact_code(const HopNode *node, const char *code,
+                            uint8_t *out);
+bool hop_poll_identity_events(const HopNode *node,
+                              void (*sink)(void *, const uint8_t *,
+                                           const char *, const uint8_t *,
+                                           const uint8_t *, const uint8_t *,
+                                           const uint8_t *, const uint8_t *,
+                                           const uint8_t *),
+                              void *ctx);
+bool hop_accept_identity_event(const HopNode *node, const uint8_t *id);
 uintptr_t hop_node_secret(const HopNode *node, uint8_t *out);
 void hop_node_set_name(const HopNode *node, const char *name);
 
@@ -74,61 +90,69 @@ uintptr_t hop_relay_next(const HopNode *node, char *out, uintptr_t out_cap);
 void hop_relay_report(const HopNode *node, const char *url, bool ok);
 uintptr_t hop_relay_pool_size(const HopNode *node, uintptr_t *out_available);
 
-// §32 hps:// pub/sub: services and channels, the surface the v5 -> v6 ABI bump added because the C
-// ABI exported none of it, so nothing sitting on this ABI could reach a channel at all. These are
-// declared, not yet wrapped: this extern "C" block is the wrapper's whole FFI layer, so declaring
-// them here is what makes a firmware build link against a libhop that actually exports them. There
-// is deliberately no C++ surface over them yet, and this comment is the honest record of that: read
-// nothing below as a capability a sketch can already call.
+// §32 hps:// pub/sub: services and channels, the surface the v5 -> v6 ABI bump
+// added because the C ABI exported none of it, so nothing sitting on this ABI
+// could reach a channel at all. These are declared, not yet wrapped: this
+// extern "C" block is the wrapper's whole FFI layer, so declaring them here is
+// what makes a firmware build link against a libhop that actually exports them.
+// There is deliberately no C++ surface over them yet, and this comment is the
+// honest record of that: read nothing below as a capability a sketch can
+// already call.
 //
-// A publication is NOT one-to-one fan-out and NOT a multicast bundle. It is a single body encrypted
-// once to the topic's content key, signed per writer, and flooded once. Membership, invites and
-// revocation are all properties of that key handoff rather than of any per-recipient send, which is
-// why hop_hps_reach is the only delivery number a UI can honestly show: a flood has no per-recipient
-// receipt to count.
+// A publication is NOT one-to-one fan-out and NOT a multicast bundle. It is a
+// single body encrypted once to the topic's content key, signed per writer, and
+// flooded once. Membership, invites and revocation are all properties of that
+// key handoff rather than of any per-recipient send, which is why hop_hps_reach
+// is the only delivery number a UI can honestly show: a flood has no
+// per-recipient receipt to count.
 //
-// kind/access/visibility cross as plain uint32_t (HopHpsKind, HopHpsAccess and HopHpsVisibility in
-// hop.h). An out-of-range discriminant makes the call FAIL, and is never defaulted on either side of
-// the boundary, because reading a garbage int as Open would hand a topic's keys to anyone who asks.
+// kind/access/visibility cross as plain uint32_t (HopHpsKind, HopHpsAccess and
+// HopHpsVisibility in hop.h). An out-of-range discriminant makes the call FAIL,
+// and is never defaulted on either side of the boundary, because reading a
+// garbage int as Open would hand a topic's keys to anyone who asks.
 
-// The bool, not out_pubkey_len, is what says registration happened: a channel's writers sign with
-// their own identity, so it has no service key and succeeds having written zero bytes. Collapsing
-// the two would report every successful channel as a failure.
+// The bool, not out_pubkey_len, is what says registration happened: a channel's
+// writers sign with their own identity, so it has no service key and succeeds
+// having written zero bytes. Collapsing the two would report every successful
+// channel as a failure.
 bool hop_hps_register(const HopNode *node, const char *path, uint32_t kind, uint32_t access,
                       uint32_t visibility, uint8_t *out_pubkey, uintptr_t out_pubkey_cap,
                       uintptr_t *out_pubkey_len);
 bool hop_hps_subscribe(const HopNode *node, const uint8_t *host, const char *path, uint8_t *out_id);
 bool hop_hps_publish(const HopNode *node, const char *path, const uint8_t *body, uintptr_t body_len,
                      uint8_t *out_id);
-// Accept-to-remove, exactly like hop_poll_inbox: returning true from the sink accepts the
-// publication and core drops it, false leaves the row queued for redelivery.
+// Accept-to-remove, exactly like hop_poll_inbox: returning true from the sink
+// accepts the publication and core drops it, false leaves the row queued for
+// redelivery.
 void hop_poll_hps_messages(const HopNode *node,
                            bool (*sink)(void *ctx, const uint8_t *id, const char *path,
                                         const uint8_t *sender, const uint8_t *body,
                                         uintptr_t body_len),
                            void *ctx);
 bool hop_accept_hps_message(const HopNode *node, const uint8_t *id);
-bool hop_hps_invite(const HopNode *node, const char *path, const uint8_t *dest, uint8_t *out_id);
-bool hop_hps_accept_invite(const HopNode *node, const uint8_t *host, const char *path,
+bool hop_hps_invite(const HopNode *node, const char *path, const uint8_t *dest,
                            uint8_t *out_id);
+bool hop_hps_accept_invite(const HopNode *node, const uint8_t *host,
+                           const char *path, uint8_t *out_id);
 bool hop_hps_decline_invite(const HopNode *node, const uint8_t *host, const char *path);
-// Take-and-clear, NOT accept-to-remove: a drained invite is gone from storage, so a host must
-// persist what it surfaces or the invite is lost.
+// Take-and-clear, NOT accept-to-remove: a drained invite is gone from storage,
+// so a host must persist what it surfaces or the invite is lost.
 void hop_poll_hps_invites(const HopNode *node,
                           void (*sink)(void *ctx, const uint8_t *host, const char *path,
                                        uint32_t kind),
                           void *ctx);
-// out_has_id is why the bool alone is not enough: leaving a topic this node HOSTS sends no bundle,
-// which is a success with no id rather than a failure.
+// out_has_id is why the bool alone is not enough: leaving a topic this node
+// HOSTS sends no bundle, which is a success with no id rather than a failure.
 bool hop_hps_leave(const HopNode *node, const char *path, uint8_t *out_id, bool *out_has_id);
 uintptr_t hop_hps_pending(const HopNode *node, const char *path,
                           void (*sink)(void *ctx, const uint8_t *addr), void *ctx);
 bool hop_hps_approve(const HopNode *node, const char *path, const uint8_t *requester,
                      uint8_t *out_id);
 bool hop_hps_deny(const HopNode *node, const char *path, const uint8_t *requester);
-// Selective forward rotation, which is how a member is REVOKED. remove_count is a COUNT of 32-byte
-// addresses packed back to back, so the call reads remove_count * 32 bytes: passing a byte length
-// here would read 32 times past the array.
+// Selective forward rotation, which is how a member is REVOKED. remove_count is
+// a COUNT of 32-byte addresses packed back to back, so the call reads
+// remove_count * 32 bytes: passing a byte length here would read 32 times past
+// the array.
 intptr_t hop_hps_rekey(const HopNode *node, const char *path, const char *new_path,
                        const uint8_t *remove, uintptr_t remove_count,
                        void (*sink)(void *ctx, const uint8_t *id), void *ctx);
@@ -438,6 +462,59 @@ std::string Hop::address() const {
   return std::string(buf, static_cast<size_t>(n));
 }
 
+bool Hop::legacyAddress(uint8_t *out, size_t out_len) const {
+  return node_ && out && out_len == kIdSize &&
+         hop_node_legacy_address(node_, out);
+}
+
+bool Hop::resolveAddress(const uint8_t *address, size_t len, uint8_t *out,
+                         size_t out_len) const {
+  return node_ && address && len == kIdSize && out && out_len == kIdSize &&
+         hop_node_resolve_address(node_, address, out);
+}
+
+std::string Hop::contactCode() const {
+  if (!node_)
+    return {};
+  const auto size = hop_node_contact_code(node_, nullptr, 0);
+  if (!size)
+    return {};
+  std::vector<char> out(size);
+  if (hop_node_contact_code(node_, out.data(), size) != size)
+    return {};
+  return std::string(out.data(), size - 1);
+}
+
+bool Hop::learnContactCode(const char *code, uint8_t *out, size_t out_len) {
+  return node_ && code && out && out_len == kIdSize &&
+         hop_learn_contact_code(node_, code, out);
+}
+
+bool Hop::pollIdentityEvents(
+    const std::function<void(const IdentityEvent &)> &sink) const {
+  if (!node_ || !sink)
+    return false;
+  auto callback = [](void *ctx, const uint8_t *id, const char *kind,
+                     const uint8_t *routing, const uint8_t *old,
+                     const uint8_t *new_address, const uint8_t *expected,
+                     const uint8_t *received, const uint8_t *request_id) {
+    auto copy = [](const uint8_t *p) {
+      return p ? std::vector<uint8_t>(p, p + kIdSize) : std::vector<uint8_t>();
+    };
+    IdentityEvent event{
+        copy(id),       copy(routing),  copy(old),        copy(new_address),
+        copy(expected), copy(received), copy(request_id), kind};
+    (*static_cast<const std::function<void(const IdentityEvent &)> *>(ctx))(
+        event);
+  };
+  return hop_poll_identity_events(
+      node_, callback, const_cast<void *>(static_cast<const void *>(&sink)));
+}
+
+bool Hop::acceptIdentityEvent(const uint8_t *id, size_t len) {
+  return node_ && id && len == kIdSize && hop_accept_identity_event(node_, id);
+}
+
 size_t Hop::secret(uint8_t *out, size_t out_len) const {
   if (node_ == nullptr || out == nullptr || out_len != kIdSize) {
     return 0;
@@ -462,9 +539,10 @@ std::string Hop::relayNext() const {
   if (node_ == nullptr) {
     return std::string();
   }
-  // 512 bytes is far past any real endpoint URL and the whole buffer lives on the stack, which
-  // matters on a chip with tens of KiB of RAM. The C call writes nothing and returns 0 if a URL
-  // would not fit, which surfaces here as "nothing to dial".
+  // 512 bytes is far past any real endpoint URL and the whole buffer lives on
+  // the stack, which matters on a chip with tens of KiB of RAM. The C call
+  // writes nothing and returns 0 if a URL would not fit, which surfaces here as
+  // "nothing to dial".
   char buffer[512] = {};
   uintptr_t written = hop_relay_next(node_, buffer, sizeof(buffer));
   if (written == 0) {

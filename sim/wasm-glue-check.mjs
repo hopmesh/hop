@@ -114,6 +114,19 @@ console.log('map_bridge_mixed_batch_rollback');
     !bridge.contains(id) && !bridge.seen(id) && bridge.kvGet('session/alice') === undefined);
 })();
 
+console.log('contact_code_identity_event');
+(function testContactIdentity() {
+  const alice = new WasmNode(seed(), makeMapBridge());
+  const bob = new WasmNode(seed(), makeMapBridge());
+  const address = bob.learn_contact_code(alice.contact_code());
+  check('learned address matches v2 address', Buffer.from(address).equals(Buffer.from(alice.address)));
+  check('resolved routing key matches legacy address', Buffer.from(bob.resolve_address(address)).equals(Buffer.from(alice.legacy_address)));
+  const events = bob.poll_identity_events();
+  check('move event carries new address', events.length === 1 && events[0].kind === 'moved' &&
+    Buffer.from(events[0].new_address).equals(Buffer.from(address)));
+  check('event accepted durably', bob.accept_identity_event(events[0].id) && bob.poll_identity_events().length === 0);
+})();
+
 // Two real WasmNode instances (in-memory Map bridge, same backend scenario-check.mjs uses for its
 // headless run) joined by one bearer link. Publishes both prekeys up front (every scenario does this
 // via mesh.add()), same as the real sim.
@@ -124,7 +137,7 @@ function twoNodeLink(linkId = 1) {
   a.publish_prekey(); b.publish_prekey();
   a.connected(linkId, true);
   b.connected(linkId, false);
-  return { a, b, aAddr: a.address, bAddr: b.address, linkId };
+  return { a, b, aAddr: a.legacy_address, bAddr: b.legacy_address, linkId };
 }
 
 // Advance both clocks + pump bytes across the one link. Returns the new `now`.

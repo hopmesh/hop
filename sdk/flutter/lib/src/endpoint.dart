@@ -231,6 +231,36 @@ class HopEndpoint {
     return _ffi.address(_node);
   }
 
+  Uint8List get legacyAddressBytes {
+    _ensureOpen();
+    return _ffi.legacyAddress(_node);
+  }
+
+  String get contactCode {
+    _ensureOpen();
+    return _ffi.contactCode(_node);
+  }
+
+  Uint8List learnContactCode(String code) {
+    _ensureOpen();
+    return _ffi.learnContactCode(_node, code);
+  }
+
+  Uint8List resolveAddress(Uint8List address) {
+    _ensureOpen();
+    return _ffi.resolveAddress(_node, address);
+  }
+
+  List<IdentityEvent> pollIdentityEvents() {
+    _ensureOpen();
+    return _ffi.pollIdentityEvents(_node);
+  }
+
+  bool acceptIdentityEvent(Uint8List id) {
+    _ensureOpen();
+    return _ffi.acceptIdentityEvent(_node, id);
+  }
+
   /// Register a receiver for a `hops://` service. Replaces any prior handler for
   /// the same service.
   HopEndpoint on(String service, HopHandler handler) {

@@ -2448,8 +2448,8 @@ mod tests {
         assert!(hop_publish_prekey(b), "B publishes its prekey");
         pump(a, LA, b, LB);
         let (mut aa, mut ba) = ([0u8; 32], [0u8; 32]);
-        assert!(hop_node_address(a, aa.as_mut_ptr()));
-        assert!(hop_node_address(b, ba.as_mut_ptr()));
+        assert!(hop_node_legacy_address(a, aa.as_mut_ptr()));
+        assert!(hop_node_legacy_address(b, ba.as_mut_ptr()));
         (aa, ba)
     }
 
@@ -2467,8 +2467,8 @@ mod tests {
         hop_link_up(b, LB, HopLinkRole::Acceptor as u32);
         pump(a, LA, b, LB);
         let (mut aa, mut ba) = ([0u8; 32], [0u8; 32]);
-        assert!(hop_node_address(a, aa.as_mut_ptr()));
-        assert!(hop_node_address(b, ba.as_mut_ptr()));
+        assert!(hop_node_legacy_address(a, aa.as_mut_ptr()));
+        assert!(hop_node_legacy_address(b, ba.as_mut_ptr()));
         (aa, ba)
     }
 

@@ -2386,7 +2386,7 @@ mod tests {
         // address for the "good key" arms so seals to it never fail on an invalid curve point.
         let node = HopNode::open(":memory:".into(), Vec::new(), vec![7u8; 32]);
         let peer_node = HopNode::new();
-        let peer = peer_node.address();
+        let peer = peer_node.legacy_address();
         node.tick(1);
 
         // send_message_traced: wrong-length dst -> BadKey; good dst -> Ok(id) (defers, no prekey).
