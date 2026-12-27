@@ -227,6 +227,14 @@ impl<S: Store> Node<S> {
                 ..Default::default()
             },
         )?;
+        let bundle = if self.identity_pin(&peer)?.is_some()
+            && self.identity_kem(&peer).is_none()
+            && self.envelope_send_key(&peer).is_none()
+        {
+            self.wrap_identity_bootstrap(peer, &bundle)?
+        } else {
+            bundle
+        };
         self.submit_checked(bundle)?;
         Ok(())
     }

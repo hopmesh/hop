@@ -46,6 +46,8 @@ use crate::{short_app, AppId, ShortApp, FABRIC_APP};
 pub mod identity;
 #[path = "node_private_reach.rs"]
 mod private_reach;
+#[path = "node_session_proven.rs"]
+pub(crate) mod session_proven;
 use private_reach::addressed_to;
 
 // Every byte this node layer puts on the wire is decided in `wire_emit`, which is the file the
@@ -3041,19 +3043,27 @@ impl<S: Store> Node<S> {
         payload: &Payload,
         request_ack: bool,
     ) -> Result<Bundle> {
+        let opts = BundleOpts {
+            created_at: self.now_ms,
+            flags: BundleFlags {
+                request_ack,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let payload = if matches!(payload, Payload::SessionInitPq { .. })
+            && self.identity_pin(&dst)?.is_some()
+        {
+            self.wrap_proven(&dst, payload.clone(), opts.created_at, opts.lifetime_ms)?
+        } else {
+            payload.clone()
+        };
         let bundle = Bundle::create(
             &self.identity,
             Destination::Device(dst),
             &dst,
-            payload,
-            BundleOpts {
-                created_at: self.now_ms,
-                flags: BundleFlags {
-                    request_ack,
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
+            &payload,
+            opts,
         )?;
         self.ensure_delivery_within_limits(&bundle)?;
         Ok(bundle)
@@ -3134,6 +3144,22 @@ impl<S: Store> Node<S> {
         inner: Payload,
         request_ack: bool,
     ) -> Result<Bundle> {
+        let opts = BundleOpts {
+            created_at: private_created_at(self.now_ms),
+            lifetime_ms: self.default_lifetime_ms,
+            flags: BundleFlags {
+                request_ack,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let inner = if matches!(inner, Payload::SessionInitPq { .. })
+            && self.identity_pin(&dst)?.is_some()
+        {
+            self.wrap_proven(&dst, inner, opts.created_at, opts.lifetime_ms)?
+        } else {
+            inner
+        };
         let wrapped = Payload::Private {
             sender: self.identity.address(),
             inner: Box::new(inner),
@@ -3152,17 +3178,7 @@ impl<S: Store> Node<S> {
                 &dst,
                 MAILBOX_EPOCH,
             ))),
-            BundleOpts {
-                // ADV18-08: coarsen the cleartext, id-bound created_at so it is not a per-message
-                // sender timing fingerprint.
-                created_at: private_created_at(self.now_ms),
-                lifetime_ms: self.default_lifetime_ms,
-                flags: BundleFlags {
-                    request_ack,
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
+            opts,
         )
     }
 
@@ -3270,7 +3286,8 @@ impl<S: Store> Node<S> {
         }
         let marked = self.peer_supports_pq(dst);
         let current_pq = self.current_session_is_pq(dst);
-        let upgrade = marked && !current_pq;
+        let upgrade = (marked && !current_pq)
+            || (self.identity_pin(dst)?.is_some() && !self.session_is_proven(dst));
         if upgrade && (!self.pq_sessions_enabled || self.identity_kem(dst).is_none()) {
             return Ok(None);
         }
@@ -4734,7 +4751,19 @@ impl<S: Store> Node<S> {
             Ok(Payload::Private { sender, inner }) => (sender, inner),
             _ => return false, // recognized but not a well-formed private payload
         };
-        match *inner {
+        let (inner, proven) = match *inner {
+            Payload::Proven { signer, sig, inner } => {
+                match self.open_proven(&sender, bundle, signer, sig, inner) {
+                    Ok(payload @ Payload::SessionInitPq { .. }) => (payload, true),
+                    _ => {
+                        self.ask_private_prekey(sender);
+                        return false;
+                    }
+                }
+            }
+            payload => (payload, false),
+        };
+        match inner {
             // A private delivery ACK for one of OUR sends: stop carrying/tracking it and mark
             // it Delivered. (No relay vaccine, the acked id can't ride in cleartext without
             // linking, so other relays drop their copy by TTL; the §39 storage cost.)
@@ -4804,9 +4833,17 @@ impl<S: Store> Node<S> {
             // stage it now; persistence/authentication failure stops this copy before ACK or seen.
             payload @ (Payload::SessionInit { .. }
             | Payload::SessionInitPq { .. }
-            | Payload::SessionMessage { .. }) => self
-                .stage_inbound_message(bundle, sender, payload, false, true)
-                .is_ok(),
+            | Payload::SessionMessage { .. }) => {
+                if proven {
+                    self.stage_inbound_message_with_proof(
+                        bundle, sender, payload, false, true, true,
+                    )
+                    .is_ok()
+                } else {
+                    self.stage_inbound_message(bundle, sender, payload, false, true)
+                        .is_ok()
+                }
+            }
             _ => true,
         }
     }
@@ -5007,6 +5044,18 @@ impl<S: Store> Node<S> {
         authenticated: bool,
         private: bool,
     ) -> Result<()> {
+        self.stage_inbound_message_with_proof(bundle, from, payload, authenticated, private, false)
+    }
+
+    fn stage_inbound_message_with_proof(
+        &mut self,
+        bundle: &Bundle,
+        from: PubKeyBytes,
+        payload: Payload,
+        authenticated: bool,
+        private: bool,
+        proven: bool,
+    ) -> Result<()> {
         if !self.app_payload_policy.supports(AppQueueKind::PeerInbox) {
             return Err(Error::Other(
                 "peer inbox disabled for this node role".into(),
@@ -5035,7 +5084,8 @@ impl<S: Store> Node<S> {
             return Err(Error::Other("receiver seen capacity reached".into()));
         }
 
-        let mut prepared = self.prepare_inbound_message(from, payload, authenticated)?;
+        let mut prepared =
+            self.prepare_inbound_message_with_proof(from, payload, authenticated, proven)?;
         let used_opk = prepared.used_opk;
         // The other copy of a message this node opened under a handshake whose session it did
         // not keep. Opening it again would show the message twice.
@@ -5109,7 +5159,8 @@ impl<S: Store> Node<S> {
         let replacing_classical = prepared.pq_authenticated.is_some()
             && prepared.session.is_some()
             && self.sessions.contains_key(&from)
-            && !self.current_session_is_pq(&from);
+            && (!self.current_session_is_pq(&from)
+                || (self.identity_pin(&from)?.is_some() && !self.session_is_proven(&from)));
         let mut mutations = Vec::with_capacity(6);
         if let Some(init) = &prepared.pq_authenticated {
             mutations.extend(self.pq_inbound_budget_mutations(&from)?);
@@ -5123,6 +5174,21 @@ impl<S: Store> Node<S> {
             mutations.push(self.pq_fallback_mutation(&from, fallback.clone())?);
         }
         if let Some(candidate) = &prepared.session {
+            if proven {
+                if let (Some(pin), Some(handshake), Some(init)) = (
+                    self.identity_pin(&from)?,
+                    candidate.established_by,
+                    &prepared.pq_authenticated,
+                ) {
+                    if pin.mldsa_pk.is_some() && handshake == init.ephemeral {
+                        mutations.push(Self::proven_session_mutation(
+                            &from,
+                            &pin.commit,
+                            &handshake,
+                        ));
+                    }
+                }
+            }
             let persisted = PersistedSession {
                 session: candidate.clone(),
                 last_touched_ms: self.now_ms,
@@ -5243,7 +5309,8 @@ impl<S: Store> Node<S> {
         let replacing_classical = prepared.pq_authenticated.is_some()
             && prepared.session.is_some()
             && self.sessions.contains_key(&from)
-            && !self.current_session_is_pq(&from);
+            && (!self.current_session_is_pq(&from)
+                || (self.identity_pin(&from)?.is_some() && !self.session_is_proven(&from)));
         if prepared.pq_authenticated.is_some() || prepared.pq_fallback.is_some() {
             let mutation = if let Some(init) = &prepared.pq_authenticated {
                 self.pq_inbound_mutation(&from, init.clone(), prepared.session.is_some())?
@@ -5309,6 +5376,16 @@ impl<S: Store> Node<S> {
         from: PubKeyBytes,
         payload: Payload,
         authenticated: bool,
+    ) -> Result<PreparedInbound> {
+        self.prepare_inbound_message_with_proof(from, payload, authenticated, false)
+    }
+
+    fn prepare_inbound_message_with_proof(
+        &mut self,
+        from: PubKeyBytes,
+        payload: Payload,
+        authenticated: bool,
+        proven: bool,
     ) -> Result<PreparedInbound> {
         let (payload, pq) = match payload {
             Payload::SessionInitPq {
@@ -5404,7 +5481,9 @@ impl<S: Store> Node<S> {
                         } else {
                             let we_win = if pq.is_none() && marked {
                                 true
-                            } else if pq.is_some() && !current_pq {
+                            } else if pq.is_some()
+                                && (!current_pq || (proven && !self.session_is_proven(&from)))
+                            {
                                 false
                             } else {
                                 match ps.established_by {
@@ -8172,12 +8251,26 @@ impl<S: Store> Node<S> {
     ) -> Result<Vec<BundleId>> {
         let replacing_classical = pq_init.is_some()
             && self.sessions.contains_key(&peer)
-            && !self.current_session_is_pq(&peer);
+            && (!self.current_session_is_pq(&peer)
+                || (self.identity_pin(&peer)?.is_some() && !self.session_is_proven(&peer)));
         let mut mutations = vec![KvMutation::Put {
             key: Self::session_kv_key(&peer),
             value: postcard::to_allocvec(&session)?,
         }];
         let hybrid = pq_init.is_some();
+        if hybrid {
+            if let (Some(pin), Some(handshake)) =
+                (self.identity_pin(&peer)?, session.established_by)
+            {
+                if pin.mldsa_pk.is_some() {
+                    mutations.push(Self::proven_session_mutation(
+                        &peer,
+                        &pin.commit,
+                        &handshake,
+                    ));
+                }
+            }
+        }
         if self.pq_receive_link.get().is_none()
             && self.store.get_kv(&Self::pq_local_key(&peer)).is_none()
         {
@@ -10416,9 +10509,19 @@ impl<S: Store> Node<S> {
                 let mut ack_after_processing = true;
                 // Route by payload. User content decrypts and commits its durable inbox state here;
                 // every other addressed protocol payload keeps its existing immediate processing.
-                match self.open_addressed(&bundle) {
-                    // The identity verification path is not implemented yet.
-                    Ok(Payload::Proven { .. }) => return false,
+                let (opened, proven) = match self.open_addressed(&bundle) {
+                    Ok(Payload::Proven { signer, sig, inner }) => {
+                        match self.open_proven(&bundle.inner.src, &bundle, signer, sig, inner) {
+                            Ok(payload @ Payload::SessionInitPq { .. }) => (Ok(payload), true),
+                            _ => {
+                                self.ask_private_prekey(bundle.inner.src);
+                                return false;
+                            }
+                        }
+                    }
+                    other => (other, false),
+                };
+                match opened {
                     Ok(Payload::PeerMessage { .. }) => {
                         // PROTO-007: Device-to-device user content is always forward-secret (Double
                         // Ratchet). A bare PeerMessage send without a session ratchet is a protocol
@@ -10431,10 +10534,25 @@ impl<S: Store> Node<S> {
                         if !self.app_payload_policy.supports(AppQueueKind::PeerInbox) {
                             return false;
                         }
-                        if self
-                            .stage_inbound_message(&bundle, bundle.inner.src, payload, true, false)
-                            .is_err()
-                        {
+                        let result = if proven {
+                            self.stage_inbound_message_with_proof(
+                                &bundle,
+                                bundle.inner.src,
+                                payload,
+                                true,
+                                false,
+                                true,
+                            )
+                        } else {
+                            self.stage_inbound_message(
+                                &bundle,
+                                bundle.inner.src,
+                                payload,
+                                true,
+                                false,
+                            )
+                        };
+                        if result.is_err() {
                             return false;
                         }
                         ack_after_processing = false;

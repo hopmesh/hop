@@ -67,6 +67,20 @@ pub fn pq_corpus() -> PqCorpus {
             encoded("payload", "SessionInitPq", &payload),
             encoded("identity", "IdentityCard", &card),
             EncodingVector {
+                name: "proven-signing-input".into(),
+                family: "identity".into(),
+                variant: "ProvenSigningInput".into(),
+                bytes_hex: hex(
+                    &crate::node::Node::<crate::store::MemoryStore>::proven_bytes(
+                        &bytes32(0x66),
+                        &bytes32(0x77),
+                        123456,
+                        604800000,
+                        &[1, 2, 3],
+                    ),
+                ),
+            },
+            EncodingVector {
                 name: "identity-card-signing-input".into(),
                 family: "identity".into(),
                 variant: "IdentityCardSigningInput".into(),

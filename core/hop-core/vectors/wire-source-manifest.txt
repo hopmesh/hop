@@ -44,6 +44,7 @@ core/hop-core/src/discover.rs
 core/hop-core/src/hps.rs
 core/hop-core/src/link.rs
 core/hop-core/src/node_identity.rs
+core/hop-core/src/node_session_proven.rs
 core/hop-core/src/session.rs
 core/hop-core/src/telemetry.rs
 core/hop-core/src/util.rs

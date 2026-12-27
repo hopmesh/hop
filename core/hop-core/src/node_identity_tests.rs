@@ -80,6 +80,255 @@ fn relay_only_contacts_pin_and_survive_restart() {
 }
 
 #[test]
+fn scanned_peers_upgrade_sessions_through_relay() {
+    let mut nodes = [
+        Node::new(Identity::generate()),
+        Node::new(Identity::generate()),
+        Node::new(Identity::generate()),
+    ];
+    for node in &mut nodes {
+        node.tick(1000);
+    }
+    nodes[0].pq_sessions_enabled = true;
+    nodes[2].pq_sessions_enabled = true;
+    let alice = nodes[0].address();
+    let bob = nodes[2].address();
+    let alice_code = nodes[0].contact_code().unwrap();
+    let bob_code = nodes[2].contact_code().unwrap();
+    nodes[0].learn_contact_code(&bob_code).unwrap();
+    nodes[2].learn_contact_code(&alice_code).unwrap();
+    nodes[0].handle(BearerEvent::Connected(1, Role::Initiator));
+    nodes[1].handle(BearerEvent::Connected(1, Role::Responder));
+    pump(&mut nodes);
+    nodes[1].handle(BearerEvent::Connected(2, Role::Initiator));
+    nodes[2].handle(BearerEvent::Connected(2, Role::Responder));
+    pump(&mut nodes);
+    nodes[0]
+        .send_message(bob, "text/plain".into(), b"hello bob".to_vec(), true)
+        .unwrap();
+    nodes[2]
+        .send_message(alice, "text/plain".into(), b"hello alice".to_vec(), true)
+        .unwrap();
+    for tick in 1..=20 {
+        for node in &mut nodes {
+            node.tick(1000 + tick * 1000);
+        }
+        pump(&mut nodes);
+        if !nodes[0].inbox_items().is_empty() && !nodes[2].inbox_items().is_empty() {
+            break;
+        }
+    }
+    assert_eq!(nodes[0].inbox_items().len(), 1);
+    assert_eq!(nodes[2].inbox_items().len(), 1);
+    assert!(nodes[0].session_is_proven(&bob));
+    assert!(nodes[2].session_is_proven(&alice));
+}
+
+#[test]
+fn pq_session_upgrade_preserves_inflight_old_reply() {
+    let mut nodes = [
+        Node::new(Identity::generate()),
+        Node::new(Identity::generate()),
+        Node::new(Identity::generate()),
+    ];
+    for node in &mut nodes {
+        node.tick(1000);
+    }
+    let alice = nodes[0].address();
+    let bob = nodes[2].address();
+    nodes[0].handle(BearerEvent::Connected(1, Role::Initiator));
+    nodes[1].handle(BearerEvent::Connected(1, Role::Responder));
+    pump(&mut nodes);
+    nodes[1].handle(BearerEvent::Connected(2, Role::Initiator));
+    nodes[2].handle(BearerEvent::Connected(2, Role::Responder));
+    pump(&mut nodes);
+    nodes[0].publish_prekey().unwrap();
+    nodes[2].publish_prekey().unwrap();
+    pump(&mut nodes);
+    nodes[0].private_reach.last_ask.insert(bob, 1000);
+    nodes[2].private_reach.last_ask.insert(alice, 1000);
+    nodes[0]
+        .send_message(bob, "text/plain".into(), b"old first".to_vec(), true)
+        .unwrap();
+    pump(&mut nodes);
+    let old = nodes[2].inbox_items();
+    assert_eq!(old.len(), 1);
+    assert!(nodes[2].accept_inbox(&old[0].id).unwrap());
+    pump(&mut nodes);
+    assert!(nodes[0].current_session_is_pq(&bob));
+    assert!(nodes[2].current_session_is_pq(&alice));
+    assert!(nodes[0].identity_pin(&bob).unwrap().is_none());
+    assert!(nodes[2].identity_pin(&alice).unwrap().is_none());
+    nodes[2].handle(BearerEvent::Disconnected(2));
+    nodes[1].handle(BearerEvent::Disconnected(2));
+    let old_id = nodes[2]
+        .send_message(alice, "text/plain".into(), b"in flight".to_vec(), true)
+        .unwrap();
+    let held = nodes[2].store.get(&old_id).expect("old session bundle");
+    nodes[2].store.remove(&old_id);
+    nodes[1].handle(BearerEvent::Connected(2, Role::Initiator));
+    nodes[2].handle(BearerEvent::Connected(2, Role::Responder));
+    pump(&mut nodes);
+    let alice_code = nodes[0].contact_code().unwrap();
+    let bob_code = nodes[2].contact_code().unwrap();
+    nodes[0].learn_contact_code(&bob_code).unwrap();
+    nodes[2].learn_contact_code(&alice_code).unwrap();
+    nodes[0].private_reach.last_ask.remove(&bob);
+    nodes[2].private_reach.last_ask.remove(&alice);
+    nodes[0].ask_private_prekey(bob);
+    nodes[2].ask_private_prekey(alice);
+    for tick in 1..=20 {
+        for node in &mut nodes {
+            node.tick(1000 + tick * 1000);
+        }
+        pump(&mut nodes);
+        if nodes[0]
+            .identity_pin(&bob)
+            .unwrap()
+            .unwrap()
+            .mldsa_pk
+            .is_some()
+            && nodes[2]
+                .identity_pin(&alice)
+                .unwrap()
+                .unwrap()
+                .mldsa_pk
+                .is_some()
+        {
+            break;
+        }
+    }
+    assert!(nodes[0]
+        .identity_pin(&bob)
+        .unwrap()
+        .unwrap()
+        .mldsa_pk
+        .is_some());
+    assert!(nodes[2]
+        .identity_pin(&alice)
+        .unwrap()
+        .unwrap()
+        .mldsa_pk
+        .is_some());
+    nodes[0]
+        .send_message(bob, "text/plain".into(), b"new session".to_vec(), true)
+        .unwrap();
+    for tick in 1..=20 {
+        for node in &mut nodes {
+            node.tick(21_000 + tick * 1000);
+        }
+        pump(&mut nodes);
+        if nodes[2].session_is_proven(&alice) {
+            break;
+        }
+    }
+    assert!(nodes[0].session_is_proven(&bob), "Alice session upgraded");
+    assert!(nodes[2].session_is_proven(&alice), "Bob session upgraded");
+    assert!(nodes[0].pq_fallback(&bob).is_some());
+    assert!(nodes[0].process_bundle(LOCAL_LINK, held));
+    pump(&mut nodes);
+    assert!(nodes[0]
+        .inbox_items()
+        .iter()
+        .any(|item| item.body == b"in flight"));
+}
+
+#[test]
+fn proven_signatures_bind_both_peers_and_bundle_timing() {
+    let mut sender = Node::new(Identity::generate());
+    let mut receiver = Node::new(Identity::generate());
+    sender.tick(1_000);
+    receiver.tick(1_000);
+    sender
+        .learn_contact_code(&receiver.contact_code().unwrap())
+        .unwrap();
+    receiver
+        .learn_contact_code(&sender.contact_code().unwrap())
+        .unwrap();
+    let sender_key = crate::pq::KemPreKey::derive(&sender.identity, sender.prekey_epoch);
+    let receiver_key = crate::pq::KemPreKey::derive(&receiver.identity, receiver.prekey_epoch);
+    let sender_card = sender.make_identity_card(sender_key.public_key()).unwrap();
+    let receiver_card = receiver
+        .make_identity_card(receiver_key.public_key())
+        .unwrap();
+    sender.persist_identity_card(&receiver_card, false).unwrap();
+    receiver.persist_identity_card(&sender_card, false).unwrap();
+    let opts = BundleOpts {
+        created_at: 1000,
+        lifetime_ms: 10_000,
+        ..Default::default()
+    };
+    let wrapped = sender
+        .wrap_proven(
+            &receiver.address(),
+            Payload::SessionReset,
+            opts.created_at,
+            opts.lifetime_ms,
+        )
+        .unwrap();
+    let bundle = Bundle::create(
+        &sender.identity,
+        Destination::Device(receiver.address()),
+        &receiver.address(),
+        &wrapped,
+        opts,
+    )
+    .unwrap();
+    let Payload::Proven { signer, sig, inner } = wrapped else {
+        unreachable!()
+    };
+    assert_eq!(
+        receiver
+            .open_proven(
+                &sender.address(),
+                &bundle,
+                signer,
+                sig.clone(),
+                inner.clone()
+            )
+            .unwrap(),
+        Payload::SessionReset
+    );
+    let mut bad = sig.clone();
+    bad.ed25519[0] ^= 1;
+    assert!(receiver
+        .open_proven(&sender.address(), &bundle, signer, bad, inner.clone())
+        .is_err());
+    let mut bad = sig.clone();
+    bad.mldsa[0] ^= 1;
+    assert!(receiver
+        .open_proven(&sender.address(), &bundle, signer, bad, inner.clone())
+        .is_err());
+    let mut changed = bundle.clone();
+    changed.inner.created_at += 1;
+    assert!(receiver
+        .open_proven(
+            &sender.address(),
+            &changed,
+            signer,
+            sig.clone(),
+            inner.clone()
+        )
+        .is_err());
+    changed = bundle.clone();
+    changed.inner.lifetime_ms += 1;
+    assert!(receiver
+        .open_proven(&sender.address(), &changed, signer, sig, inner)
+        .is_err());
+    assert!(sender
+        .wrap_proven(
+            &receiver.address(),
+            Payload::Private {
+                sender: sender.address(),
+                inner: Box::new(Payload::SessionReset)
+            },
+            1_000,
+            10_000
+        )
+        .is_err());
+}
+
+#[test]
 fn conflicting_card_leaves_pin_and_directory_unchanged() {
     let sender = Node::new(Identity::generate());
     let attacker = Identity::generate();

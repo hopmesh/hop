@@ -145,7 +145,9 @@ impl<S: Store> Node<S> {
     }
 
     fn preserve_classical_session(&self, peer: &PubKeyBytes, state: &mut PqPeerState) {
-        if !self.current_session_is_pq(peer) {
+        if !self.current_session_is_pq(peer)
+            || (self.identity_pin(peer).ok().flatten().is_some() && !self.session_is_proven(peer))
+        {
             if let Some(session) = self.sessions.get(peer) {
                 state.fallback = Some(PqFallback {
                     session: session.clone(),

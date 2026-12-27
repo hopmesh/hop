@@ -35,7 +35,16 @@ fn phase1_prekey_receiver_accepts_appended_identity_card() {
     let card = publisher.make_identity_card(ek).unwrap();
     let args = postcard::to_allocvec(&(advert, Some(kem), card)).unwrap();
     let _: (Advert, Option<Advert>) = postcard::from_bytes(&args).unwrap();
+    receiver
+        .learn_contact_code(&publisher.contact_code().unwrap())
+        .unwrap();
     assert!(receiver.receive_private_prekey(publisher.address(), "ask", &args));
+    assert!(receiver
+        .identity_pin(&publisher.address())
+        .unwrap()
+        .unwrap()
+        .mldsa_pk
+        .is_some());
     assert!(receiver.knows_prekey(&publisher.address()));
     assert!(receiver
         .directory
@@ -88,7 +97,12 @@ fn unverified_proven_is_not_accepted_or_acknowledged() {
         assert!(!receiver.store.seen(&id));
         assert!(!receiver.receiver_seen.contains_key(&id));
     }
-    assert!(receiver.store.have().ids.is_empty());
+    assert!(receiver.store.have().ids.into_iter().all(|id| {
+        receiver
+            .store
+            .get(&id)
+            .is_some_and(|bundle| !bundle.inner.flags.is_ack)
+    }));
 }
 
 fn pump(nodes: &mut [Node; 3]) {
