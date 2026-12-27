@@ -30,6 +30,8 @@ final class CentralCore {
         var opening: Data?
         var openingPSM: UInt16?
         var openInFlight = false
+        var readInFlight = false
+        var discoveryInFlight = false
         var failures = 0
         var matched = false
         var index: Int { count == 0 ? 0 : (start + position) % count }
@@ -60,10 +62,12 @@ final class CentralCore {
     private var visits = [UUID: Visit]()
     private var history = [UUID: History]()
     private var starts = [UUID: Int]()
-    private var links = [UUID: Set<Data>]()
+    private var links = [UUID: [Data: UUID]]()
     private var awaiting = Set<Data>()
-    private var abandonedUntil = [UUID: Double]()
-    private var abandonedPSMs = [UUID: [UInt16]]()
+    private var abandonedOpens = Set<UUID>()
+    private var abandonedReads = Set<UUID>()
+    private var abandonedDiscoveries = Set<UUID>()
+    private var closing = Set<UUID>()
     private var changedDuringVisit = Set<UUID>()
 
     init(
@@ -97,7 +101,9 @@ final class CentralCore {
         return h.peers.isEmpty || !h.peers.allSatisfy { peerUnavailable($0) }
     }
     func discovered(_ id: UUID, advPrefix: Data?) -> [CentralEffect] {
-        guard visits[id] == nil, (abandonedUntil[id] ?? 0) <= now() else { return [] }
+        guard visits[id] == nil, !closing.contains(id), !abandonedOpens.contains(id),
+            !abandonedReads.contains(id), !abandonedDiscoveries.contains(id)
+        else { return [] }
         let key = deviceKey(id, advPrefix)
         if (backoff[key] ?? 0) > now() { return [] }
         if let prefix = advPrefix, haveLinkToPrefix(prefix) { return [] }
@@ -130,7 +136,17 @@ final class CentralCore {
         visits[id] = Visit(prefix: prefix)
         return [.connect(id), .armDialTimeout(id)]
     }
-    func connected(_ id: UUID) -> [CentralEffect] { [.discoverServices(id)] }
+    func connected(_ id: UUID) -> [CentralEffect] {
+        visits[id] != nil && !closing.contains(id) ? [.discoverServices(id)] : []
+    }
+    func discoveryStarted(_ id: UUID) {
+        visits[id]?.discoveryInFlight = true
+    }
+    func discoveryArrived(_ id: UUID) -> [CentralEffect]? {
+        if abandonedDiscoveries.remove(id) != nil { return refreshAfterDrain(id) }
+        visits[id]?.discoveryInFlight = false
+        return nil
+    }
     func isVisiting(_ id: UUID) -> Bool { visits[id] != nil }
     func servicesFound(_ id: UUID) -> [CentralEffect] {
         visits[id] == nil ? [] : [.armDialTimeout(id)]
@@ -140,6 +156,7 @@ final class CentralCore {
         v.count = min(max(count, 0), 8)
         v.start = v.count == 0 ? 0 : (starts[id] ?? 0) % v.count
         v.position = 0
+        v.readInFlight = v.count > 0
         visits[id] = v
         if v.count == 0 { return finish(id, aborted: false) }
         return [.armDialTimeout(id), .readInstance(id, index: v.index)]
@@ -152,18 +169,28 @@ final class CentralCore {
         guard let visit = visits[id], visit.openInFlight else { return nil }
         return visit.openingPSM
     }
-    func takeAbandonedOpen(_ id: UUID, psm: UInt16) -> Bool {
-        guard var psms = abandonedPSMs[id], let index = psms.firstIndex(of: psm) else {
-            return false
-        }
-        psms.remove(at: index)
-        abandonedPSMs[id] = psms.isEmpty ? nil : psms
-        if psms.isEmpty { abandonedUntil[id] = nil }
-        return true
+    func isAbandonedOpen(_ id: UUID) -> Bool { abandonedOpens.contains(id) }
+    func openDrained(_ id: UUID) -> [CentralEffect] {
+        guard abandonedOpens.remove(id) != nil else { return [] }
+        return refreshAfterDrain(id)
+    }
+    func readDrained(_ id: UUID) -> [CentralEffect] {
+        guard abandonedReads.remove(id) != nil else { return [] }
+        return refreshAfterDrain(id)
+    }
+    private func refreshAfterDrain(_ id: UUID) -> [CentralEffect] {
+        guard changedDuringVisit.contains(id), retained.contains(id),
+            !closing.contains(id), !abandonedReads.contains(id), !abandonedOpens.contains(id),
+            !abandonedDiscoveries.contains(id)
+        else { return [] }
+        changedDuringVisit.remove(id)
+        return servicesChanged(id)
     }
     func instanceReadFailed(_ id: UUID) -> [CentralEffect] { next(id) }
     func readEndpointValue(_ id: UUID, psm: UInt16, peerId: Data) -> [CentralEffect] {
         guard var v = visits[id] else { return [] }
+        v.readInFlight = false
+        visits[id] = v
         guard psm != 0, peerId.count >= 6 else { return next(id) }
         v.read.insert(peerId)
         if v.prefix == nil || peerId.prefix(6) == v.prefix { v.matched = true }
@@ -194,13 +221,14 @@ final class CentralCore {
         v.openingPSM = nil
         v.openInFlight = false
         v.failures = 0
+        v.readInFlight = v.position < v.count
         visits[id] = v
         return v.position < v.count
             ? [.armDialTimeout(id), .readInstance(id, index: v.index)] : finish(id, aborted: false)
     }
-    func channelOpened(_ id: UUID) -> [CentralEffect] {
+    func channelOpened(_ id: UUID, token: UUID) -> [CentralEffect] {
         guard var v = visits[id], v.openInFlight, let peer = v.opening else { return [] }
-        links[id, default: []].insert(peer)
+        links[id, default: [:]][peer] = token
         awaiting.insert(peer)
         v.opened.append(peer)
         visits[id] = v
@@ -216,32 +244,39 @@ final class CentralCore {
         v.openInFlight = false
         v.failures += 1
         if v.failures <= 3 {
+            v.readInFlight = true
             visits[id] = v
             return [.armDialTimeout(id), .readInstance(id, index: v.index)]
         }
         chargePeer(peer)
         return next(id)
     }
-    func dialerLinkUp(_ id: UUID, peer: Data) -> [CentralEffect] {
+    func dialerLinkUp(_ id: UUID, peer: Data, token: UUID) -> [CentralEffect] {
+        guard links[id]?[peer] == token else { return [] }
         awaiting.remove(peer)
         let key = peerKey(peer)
         self.peer.backoff[key] = nil
         self.peer.failCount[key] = nil
         return []
     }
-    func dialerLinkClosed(_ id: UUID, peer: Data, wasUp: Bool) -> [CentralEffect] {
-        guard links[id]?.remove(peer) != nil else { return [] }
+    func dialerLinkClosed(_ id: UUID, peer: Data, token: UUID, wasUp: Bool) -> [CentralEffect] {
+        guard links[id]?[peer] == token else { return [] }
+        links[id]?.removeValue(forKey: peer)
         awaiting.remove(peer)
         if !wasUp { chargePeer(peer) }
-        guard visits[id] == nil, links[id]?.isEmpty != false, retained.remove(id) != nil else {
-            return []
-        }
+        guard visits[id] == nil, links[id]?.isEmpty != false, retained.contains(id),
+            !closing.contains(id)
+        else { return [] }
         links[id] = nil
+        closing.insert(id)
         return [.cancelConnection(id)]
     }
     private func chargePeer(_ peer: Data) {
+        let cut = now() - LOST_S
+        self.peer.backoff = self.peer.backoff.filter { $0.value > cut }
+        self.peer.failCount = self.peer.failCount.filter { self.peer.backoff[$0.key] != nil }
         let key = peerKey(peer)
-        let n = (peerFailCount[peerKey(peer)] ?? 0) + 1
+        let n = (peerFailCount[key] ?? 0) + 1
         self.peer.failCount[key] = n
         self.peer.backoff[key] = now() + bleNextBackoffS(failCount: n, jitter: jitter())
     }
@@ -259,16 +294,12 @@ final class CentralCore {
         guard let v = visits.removeValue(forKey: id) else { return [] }
         if aborted {
             starts[id] = v.start + 1
+            if v.readInFlight { abandonedReads.insert(id) }
+            if v.discoveryInFlight { abandonedDiscoveries.insert(id) }
             if v.openInFlight, let peer = v.opening {
                 chargePeer(peer)
-                if let psm = v.openingPSM {
-                    // CoreBluetooth errors have no PSM and cannot be assigned to an earlier open.
-                    var psms = abandonedPSMs[id] ?? []
-                    psms.append(psm)
-                    if psms.count > 8 { psms.removeFirst() }
-                    abandonedPSMs[id] = psms
-                    abandonedUntil[id] = now() + BACKOFF_QUARANTINE_S
-                }
+                // CoreBluetooth errors do not identify the open; wait for its callback or disconnect.
+                abandonedOpens.insert(id)
             }
         }
         history[id] = History(time: now(), peers: v.read)
@@ -284,28 +315,42 @@ final class CentralCore {
             "VISIT dev=\(id.uuidString.prefix(8)) instances=\(v.count) read=\(v.read.map(shortHex)) opened=\(v.opened.map(shortHex)) skipped=\(v.skipped.map(shortHex)) aborted=\(aborted)"
         )
         var effects: [CentralEffect] = [.cancelDialTimeout(id)]
-        let changed = changedDuringVisit.remove(id) != nil
         if links[id]?.isEmpty != false {
-            retained.remove(id)
+            changedDuringVisit.remove(id)
+            closing.insert(id)
             effects.append(.cancelConnection(id))
-        } else if changed && !aborted {
+        } else if !aborted && changedDuringVisit.remove(id) != nil {
             visits[id] = Visit(prefix: advPrefixById[id])
             effects += [.discoverServices(id), .armDialTimeout(id)]
+        } else if aborted && !abandonedReads.contains(id) && !abandonedOpens.contains(id)
+            && !abandonedDiscoveries.contains(id)
+        {
+            effects += refreshAfterDrain(id)
         }
         return effects
     }
     func dialTimeoutFired(_ id: UUID) -> [CentralEffect] { finish(id, aborted: true) }
     func disconnected(_ id: UUID) -> [CentralEffect] {
         let effects = finish(id, aborted: true).filter { $0 != .cancelConnection(id) }
-        for peer in links.removeValue(forKey: id) ?? [] {
+        for peer in (links.removeValue(forKey: id) ?? [:]).keys {
             if awaiting.remove(peer) != nil { chargePeer(peer) }
         }
         retained.remove(id)
-        abandonedUntil[id] = nil
+        closing.remove(id)
+        abandonedReads.remove(id)
+        abandonedOpens.remove(id)
+        abandonedDiscoveries.remove(id)
+        changedDuringVisit.remove(id)
         return effects
     }
     func servicesChanged(_ id: UUID) -> [CentralEffect] {
-        guard retained.contains(id), (abandonedUntil[id] ?? 0) <= now() else { return [] }
+        guard retained.contains(id), !closing.contains(id) else { return [] }
+        if abandonedReads.contains(id) || abandonedOpens.contains(id)
+            || abandonedDiscoveries.contains(id)
+        {
+            changedDuringVisit.insert(id)
+            return []
+        }
         if visits[id] != nil {
             changedDuringVisit.insert(id)
             return []
@@ -316,9 +361,7 @@ final class CentralCore {
     func wakeRearmScan(isScanning: Bool) -> [CentralEffect] { isScanning ? [] : [.scan] }
     func adopt(_ id: UUID) -> [CentralEffect] {
         guard !retained.contains(id) else { return [] }
-        retained.insert(id)
-        visits[id] = Visit(prefix: advPrefixById[id])
-        return [.discoverServices(id), .armDialTimeout(id)]
+        return dial(id, advPrefixById[id])
     }
     func restore(_ id: UUID, isConnected: Bool) -> [CentralEffect] {
         guard !retained.contains(id) else { return [] }
@@ -332,8 +375,10 @@ final class CentralCore {
         visits.removeAll()
         links.removeAll()
         awaiting.removeAll()
-        abandonedUntil.removeAll()
-        abandonedPSMs.removeAll()
+        abandonedReads.removeAll()
+        abandonedOpens.removeAll()
+        abandonedDiscoveries.removeAll()
+        closing.removeAll()
         changedDuringVisit.removeAll()
     }
 }
