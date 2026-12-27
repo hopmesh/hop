@@ -342,7 +342,9 @@ test("the JS seam still functions when native bearers are present", async () => 
 
   // JS linkUp
   await node.linkUp(42, "dialer");
-  assert.deepEqual(native.calls.at(-1), { name: "linkUp", args: [7, 42, "dialer"] });
+  assert.deepEqual(native.calls.at(-1), { name: "linkUp", args: [7, 42, "dialer", null] });
+  await node.linkUp(43, "dialer", "wss://relay.example");
+  assert.deepEqual(native.calls.at(-1), { name: "linkUp", args: [7, 43, "dialer", "wss://relay.example"] });
 
   // JS bytesReceived
   const bytes = new Uint8Array([1, 2, 3]);

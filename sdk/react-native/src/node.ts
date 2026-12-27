@@ -403,10 +403,10 @@ export class HopNode {
   // ---- bearer seam (drive a transport from JS) ----
 
   /** Bring a bearer link up. `link` is any app-chosen id; `role` is who dialed. */
-  async linkUp(link: number, role: HopRole): Promise<void> {
+  async linkUp(link: number, role: HopRole, relayScope: string | null = null): Promise<void> {
     this.assertOpen();
     assertSafeInteger(link, "link");
-    return this.native.linkUp(this.handle, link, role);
+    return this.native.linkUp(this.handle, link, role, relayScope);
   }
 
   async linkDown(link: number): Promise<void> {

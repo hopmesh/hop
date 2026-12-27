@@ -197,7 +197,7 @@ Envelope {                    // bundle.rs `Envelope`, rewritten in flight, NOT 
 PrivateHeader {               // §39; lives INSIDE SignedInner so the private wire id binds it
   tag:          [u8; 16]      // recognition tag = KDF(ephemeral·SPK, content_id); recipient-only
   ephemeral:    XPubKey       // 32 bytes; the recipient DHs it against its prekey
-  mailbox:      Option<MailboxRoute>  // leading MAILBOX_ROUTE_PREFIX_BYTES of H(address ‖ epoch)
+  mailbox:      Option<MailboxRoute>  // leading MAILBOX_ROUTE_PREFIX_BYTES of H(address ‖ 0)
 }
 
 Destination =                 // discriminant order is LOCKED; append-only (see note)
@@ -816,14 +816,10 @@ healthy endpoints rank ahead of failing ones, then successful dials break ties. 
 pool is bounded at 512, and a newcomer only evicts an entry it actually outranks, so
 gossip cannot evict a configured relay even when it is failing.
 
-**Why pointing at a stranger's relay is safe here, and why that matters.** A §39
-private bundle exposes no sender, no recipient, no path, and carries a self-verifying
-id; a traced bundle is signed end to end. The relay is an untrusted store-and-forward
-surface by construction, so *anyone* can run one and hop loses nothing by dialing it.
-This is a genuinely stronger position than a design whose packets name both endpoints:
-such a design has to add onion routing to make a third-party relay tolerable, whereas
-hop's headers were already blank. Whether a relay may carry a given tenant's traffic is
-a separate question answered by §35 carriage stamps, never by the pool.
+**Third-party relays remain observers.** Private bundles hide their contents and do not
+name their endpoints in the outer header. A relay still sees IP address, timing, a fixed
+mailbox bucket, retries, and channel posts. It can use those signals to infer identity.
+Carriage authorization is a separate question answered by §35.
 
 The pool is pure policy and does no I/O: it names no transport and knows nothing about
 WebSockets. That keeps one tested implementation serving Apple, Android, embedded, and
@@ -836,9 +832,10 @@ off, and failed over by the same code as a `wss://` one, so an always-on relay c
 serve both front doors from one mailbox and a client that loses the clearnet path
 can move to Tor when that endpoint is preferred and available. A host supplies the
 SOCKS proxy (hop embeds no Tor).
-What that hides is the node's IP, from the relay and from the path. What it does NOT
-hide is the node's hop address: links are mutually authenticated Noise XX, so the
-relay learns who connected regardless of transport. See `docs/tor.md`.
+Tor hides the client's IP from the relay, but not its timing, fixed mailbox bucket or
+channel posts. Phone relay links use a throwaway identity; other links can use the
+permanent identity. Neither Tor nor the throwaway identity prevents identification by
+other signals. See `docs/tor.md`.
 
 **The online store is an untrusted, best-effort mailbox keyed by destination.**
 - Bundles are already sealed end-to-end (§4), so the store holds **ciphertext it
@@ -863,9 +860,8 @@ relay learns who connected regardless of transport. See `docs/tor.md`.
 - **NAT traversal / reachability** between online peers (hole-punching, relays).
 - **Who runs it & discovery** of online endpoints (ship a seed list; let gateway
   beacons (§6) also advertise mailbox endpoints).
-- **Metadata exposure:** the store sees `(AppId, dst)` and access patterns even
-  though payloads are sealed, worse than a transient BLE relay. Mitigations
-  (destination blinding, mailbox sharding) are future work tied to §10.
+- **Metadata exposure:** private mail exposes a fixed one-byte bucket and access
+  patterns, even though payloads are sealed. Traced traffic exposes more.
 - **Abuse at internet scale:** rate limits, proof-of-work or auth, per-dst quotas,
   size/TTL caps, the store is a spam magnet otherwise.
 - **It doesn't change Two Generals (§7).** The online store raises delivery
@@ -971,14 +967,10 @@ devices. A region with nobody listening never receives it. An addressed message 
 straight to the destination's current region. This is what makes a global backbone
 affordable rather than a flood amplifier.
 
-**Status.** Split by signal, because they differ. **Presence is implemented AND live**:
-`hop-store-firestore` records it (`set_presence` / `region_of`, TTL-fresh reads that wake no node,
-`PRESENCE_TTL_MS` 90s) and the `hop-relayd` handoff loop writes an undeliverable bundle into the
-destination region's partition; unknown or stale presence simply means no handoff yet. The record is
-filed under a fleet-keyed `PresenceIndex`, never the device address (sec-relay-p1-01, §39).
-**Per-region decayed demand is NOT implemented.** The `RegionRouter` type this section used to name
-lived in a `hop-relay` crate that no longer exists, so treat the symbol as removed, not as
-shippable code.
+**Status.** Device presence writes, regional lookup and `Device` handoff are no longer
+performed by `hop-relayd`. Private mail uses the shared blind spool and receiver beacons.
+Traced sends do not have that cross-region handoff. Per-region decayed demand is not
+implemented.
 
 ### One DNS, many nodes, closest entrance, closest exit, lowest latency
 
@@ -992,12 +984,8 @@ always use the lowest-latency entrance and exit.
   hostname already does happy-eyeballs (it connects to the quickest-responding resolved
   IP), giving a first cut for free; an explicit RTT race over the top-N records is the
   refinement.
-- **Exit (backbone → device): the destination's current relay.** A bundle for B must
-  leave the backbone at the relay **B is currently attached to**, which is the
-  closest exit by definition. Regional presence tracking in `hop-store-firestore` tracks
-  each address's current region, so the backbone files the bundle and points the fetch at B's
-  region instead of flooding every region. Delay-tolerant: if B is offline, the mailbox holds it
-  until B's region reappears.
+- **Exit (backbone → device):** private mail is fetched from the shared blind spool by
+  mailbox bucket when a recipient beacons. The relay does not look up a device's region.
 - **Relay ↔ relay discovery across regions.** Relays form a backbone mesh via a
   **membership layer**, a seed list / registry plus gossip (SWIM-style) so the set
   self-heals as nodes come and go. Each relay measures **RTT to its backbone peers**
@@ -1008,11 +996,10 @@ always use the lowest-latency entrance and exit.
   interchangeable nodes. Any relay can be an entrance or an exit; the mailbox is an
   untrusted store of sealed ciphertext (§19), so adding capacity is just adding nodes.
 
-**Status.** Implemented: `hop-relayd` (node + TCP bearer), the iOS relay bearer,
-and regional presence tracking in `hop-store-firestore`. Not implemented / roadmap: per-region
-demand-based topic routing (`RegionRouter` is removed / not implemented), GeoDNS/anycast fronting,
-client-side RTT race over resolved endpoints, relay membership/gossip + inter-relay RTT-aware routing,
-and wiring presence to pick the exit relay.
+**Status.** `hop-relayd` and the phone relay bearers are implemented. Device presence
+tracking and regional handoff are not used by the relay daemon. Per-region demand
+routing, GeoDNS/anycast fronting, client-side RTT racing and RTT-aware backbone
+routing remain proposals.
 
 ## 22. Background operation & beaconing
 
@@ -1701,7 +1688,7 @@ a device *can't* leak its app even by mistake; the relay daemon sets it explicit
 ### Status
 
 Design only. Building blocks exist: epidemic + vaccine (`routing`/`node`), §18
-reliability-weighted relay, §21 regional presence tracking (per-region demand routing is not implemented). To build: a **trace** field on the
+reliability-weighted relay (per-region demand routing is not implemented). To build: a **trace** field on the
 bundle header; ACK/trace correlation → a per-node **route table** with decay;
 utility-ranked transmit/evict ordering; tier-aware table sizing; and **per-region relay
 identities** (replacing the single shared Cloud Run seed).
@@ -1780,8 +1767,7 @@ never dial" decision.** That decision was right to kill **dialing *sleeping* rel
 original 429 fire came from pull-on-wake cold-starting regions through the LB and heartbeat-TTL
 churn relighting the fleet. The fix is *online-only* dialing, not *no* dialing. The presence/
 liveness registry stays (a passive read tells an online peer from a sleeping one); the
-device→region presence index (`presence/{device}`) remains useful to **route epidemic spread
-toward** a destination's region rather than flood blindly.
+device presence index is no longer written or read by the relay daemon.
 
 ### The one constraint: bounded fan-out
 
@@ -1824,15 +1810,8 @@ wake nodes.** So discovery must be *passive*, reading it cannot cause a wake:
   entry expires. **Reading the registry is just a Firestore read, it wakes no one**, and a
   sleeping node simply isn't listed. The registry is now used only for *observability* and to
   tell a peer relay from a device, not for dialing.
-- **No peer dialing.** A node never connects out to a peer (that would wake it). Cross-region
-  traffic is moved by the **cross-partition handoff** (a Firestore write into the destination
-  region's partition), so a region's only inbound connections are from its own clients.
-- **Never connect to an absent node.** Connections only ever target registry-live endpoints,
-  so a node→node connection can't be what wakes a region. Clients are the sole wake source.
-- **Offline destination ⇒ no connection at all.** For the cross-partition handoff (§28) you
-  don't dial the destination region, you **write the sealed bundle into its durable
-  partition** (a Firestore write, which does **not** wake it), and it's delivered whenever a
-  client next wakes that region.
+- **Private mail:** relays use the shared blind spool and receiver beacons rather than
+  a device-region presence lookup or cross-partition device handoff.
 
 **Infra implication:** the core need is a **passive liveness registry** (a well-known
 Firestore doc nodes heartbeat into) plus the per-region durable partitions (§27). The per-region
@@ -1851,14 +1830,11 @@ its stored bundles and anything addressed to the device is delivered (then ACK-p
 
 How a region gets a bundle in the first place:
 
-- **The backbone** never pulls between relays (no node-to-node links; see above). A bundle
-  for another region is placed there by the **cross-partition handoff**, a Firestore write
-  into that region's partition, which the region drains on its own next check-in.
-- **A device** only ever connects to the **single anycast name `relay.hopme.sh`**, which
-  resolves to its **closest topographical node** and **wakes that node** as it connects.
-  The device never talks to the backbone directly; it trusts the backbone to have moved
-  any message destined for it into the node it lands on (cross-partition handoff / region
-  routing, §28). One address, nearest node, no fan-out.
+- **Private mail** uses the shared blind spool. Receiver beacons request the fixed
+  mailbox bucket, including on reconnect. The relay daemon does not look up a
+  device's region or perform cross-partition device handoff.
+- **A device** uses its relay pool, preferring configured endpoints over bundled and
+  discovered endpoints when available.
 
 So the client keeps a connection to `relay.hopme.sh` (reconnecting on drop / on
 foreground / on background-wake), which continuously checks in: it wakes the nearest
@@ -2198,12 +2174,8 @@ surfaces are **not** equal under GDPR:
   labels**. A persistent pseudonymous identifier tied to an individual is personal data (GDPR
   Recital 26 / *Breyer*), so the **metadata** is in scope even though the content is not.
   **Delivery ACKs** (`AckTo`) ride the same collection with the same metadata character.
-- **Presence index** (`presence/{index}` = region + heartbeat, §28), the sharp one. It maps a device
-  to a coarse **location + activity timeline**. Movement/timing metadata over time is the most
-  sensitive dataset in the system. sec-relay-p1-01 keys the document id (and the body) on a
-  fleet-keyed `PresenceIndex` rather than the device address, so the collection is no longer a
-  readable address-to-location log for anyone without the fleet key; the relay fleet itself still
-  resolves it, so this is a limit on onward disclosure, not on the operator.
+- **Legacy presence index** (`presence/{index}`): old region and heartbeat records may
+  remain until TTL expiry. Current relay daemons do not write or look them up.
 - **Relay KV side store** (`relays/{node}/kv`, stores-07), the one this section used to omit. Values
   are opaque bytes; the **key is a cleartext, indexed string** and that is where the identifiers are.
   A partition holds whichever of these its node writes: one document per peer it has a forward-secret
@@ -2223,12 +2195,9 @@ surfaces are **not** equal under GDPR:
   (`usage/`, `carriage_usage/`, `journal/`) and telemetry seen markers are exempt and persist until their
   respective domain reconcilers sweep them. See "Why the kv key space is cleartext" below.
 - **Blind mailbox spool** (`mailboxes/{mailbox-tag}/bundles`, §39 P5). The one surface whose key space
-  is derived rather than literal: the tag is `H("v2" | address | epoch)` (`crypto::mailbox_tag`), so a
-  reader sees spooled ciphertext bucketed by a rotating pseudonym instead of by a recipient address.
-  Read the strength precisely, because the code does (`mailbox_tag_prefix_len`): the tag is a **public
-  deterministic** function of an address, so it is unlinkable only to an observer who does not already
-  know the address. It is the derived-key-space precedent, and its limit is exactly why the same
-  treatment does not rescue the kv keys below.
+  is derived rather than literal: the routing bucket is the one-byte prefix of
+  `H("v2" | address | 0)`. Anyone holding candidate addresses can compute it. It is
+  stable across days and narrows N candidates to about N/256, potentially one.
 - **Critical-operation journal** (`relays/{node}/operations` plus the single
   `relays/{node}/control/critical-operation-fence` document). Idempotency markers for durable batches.
   The `mutations` field is the serialized batch, so it transitively holds the same kv keys (and thus
@@ -2311,9 +2280,8 @@ is ever built, the value-side key rides along with it; on its own it would be th
    DPF-certified) or **SCCs + a transfer impact assessment**. The mechanism exists and must be
    actively relied on and documented, US storage is not automatically unlawful, but it is the
    first thing a regulator asks about.
-2. **Presence is location data.** Coarse region + timestamps per address is the highest-risk set.
-   Minimize it: shortest viable retention, coarsest viable granularity, and prefer in-memory on a
-   warm node over persistence where delivery allows.
+2. **Legacy presence is location data.** Existing coarse region and timestamp records
+   remain sensitive until TTL removes them. Current relays do not write these records.
 3. **Erasure is awkward, by design.** With no address→person map, enumerating "all of one
    person's data" for an Art. 15/17 request is hard. Pseudonymity aids minimization but
    complicates rights fulfilment unless a subject proves they hold an address (then
@@ -2585,10 +2553,9 @@ the relay, the cold-start is the cost we're trying to avoid. Split it:
   metering** (below). Over-quota free traffic is **throttled or shed with backpressure**, not
   hard-dropped where delay-tolerance lets it wait.
 
-This preserves every §28 invariant and tightens one: **nodes still never wake nodes** (cross-region
-movement is the passive cross-partition handoff, a Firestore write); the **only** wake path is a
-client connection, and now that path must present a valid RAT to get past Stage 1. The liveness
-registry, presence index, and region routing are unchanged.
+Nodes do not wake other nodes. Private cross-region mail uses the shared blind spool
+rather than device-region handoff. A client connection must present a valid RAT to
+get past Stage 1.
 
 ### Metering, measure the envelope, never the content
 
@@ -2631,8 +2598,8 @@ CarriageStamp {
 ```
 
 The stamp reveals NOTHING about the tenant to the network: no app id, no tenant id, no public
-key on the wire, only a `hint` that rotates every epoch (the same discipline as §39 mailbox-tag
-rotation). The `hint` is an O(1) SELECTOR, not the authorization: a keyed relay's KEYSERVER
+key on the wire, only a `hint` that rotates every epoch. Mailbox buckets (§39), by contrast,
+are fixed. The `hint` is an O(1) SELECTOR, not the authorization: a keyed relay's KEYSERVER
 (its keylist of `{tenant_id -> stamping pubkey}`) precomputes `{hint -> [tenant]}` per epoch, so
 recovering the tenant is a hint lookup plus an O(bucket) signature check, never an N-key loop,
 and an unauthenticated bundle whose hint hits no known tenant is rejected after an O(1) lookup.
@@ -3032,7 +2999,7 @@ so its length remains visible to subscribers.
 ### What a private bundle exposes (and doesn't)
 
 - **No `dst`.** Replaced by a per-message **recognition tag** only the recipient can match, plus an
-  optional **mailbox-tag** (a rotatable pseudonym, below) when the recipient wants to be *pulled*, and
+  optional **mailbox-tag** (a fixed bucket, below) when the recipient wants to be *pulled*, and
   an optional **`k`-bit prefix hint** for gradient routing.
 - **No `src`, no identity signature.** Sender authenticity moves *inside* the seal, the recipient
   authenticates the sender from the established ratchet/X3DH session (§25), not a cleartext header
@@ -3047,8 +3014,14 @@ so its length remains visible to subscribers.
 - **Empty `trace`** (§27), no hop recording.
 - **Sealed payload unchanged** (§4). Content was already private; §39 closes the *metadata* gap.
 
-A relay holding a private bundle sees an opaque tag, an opaque sealed blob, a BundleId, a lifetime, and
-an app id, never the sender, the recipient, or (without colluding across the whole path) the route.
+A relay holding a private bundle sees its opaque tag, sealed blob, BundleId, lifetime,
+app id and mailbox bucket. It can correlate an undelivered bundle offered again after
+reconnect, and can infer endpoints from other observations.
+
+Relay throwaway identities are scoped to the configured URL, not an authenticated relay identity.
+A URL served by multiple regional relays can expose the same throwaway identity to each region after
+failover during its reuse window. The current deployment accepts this correlation within its single
+operator's relay service.
 
 ### Two tags: recognition vs reachability
 
@@ -3059,19 +3032,17 @@ Privacy needs one tag; being *reachable* needs another. They trade differently, 
   the content id exists before the wire id (which hashes the header the tag sits in), so keying on it
   is what breaks the circularity. The recipient recomputes `KDF(g^{e·s}, content_id)` per
   prekey and checks for a match, a few scalar-mults, no payload decryption. Because the ephemeral
-  changes every message, two bundles for the same recipient share nothing a relay can correlate. This
+  changes every message, the recognition tags alone do not link two bundles. Their fixed mailbox
+  bucket and repeated offers can still correlate traffic. This
   is the **transit** identity, for *recognize-as-it-floods-by*. (A static `H(prekey)` tag would be
   O(1) but linkable; full trial-decrypt is unlinkable but an AEAD attempt per node, the ephemeral tag
   is the same privacy, far cheaper.)
-- **Mailbox-tag (per epoch), a rotatable pseudonym.** `mailbox = H("v2" ‖ recipient address ‖ epoch)`
-  with a daily epoch (F-06). Any sender (who knows the recipient's address for a private send) can stamp
-  it, a relay can *bucket* by it, and the recipient names it in a beacon ("spray me mailbox M"). It is
-  **not** the address, you can't seal to it or message it, only group by it, and it **rotates every
-  epoch**, so a global observer can't link a recipient's mailbox across epochs. It exists only
-  because **you cannot solicit a bundle you have not seen**: the ephemeral tag is uncomputable in
-  advance, so pulling needs a standing handle. That handle is linkable while it lives (an indexer
-  clusters "mailbox M's traffic"), the honest, irreducible price of being reachable while offline.
-  Passive recipients never use it.
+- **Fixed mailbox bucket.** The tag is `H("v2" ‖ recipient address ‖ 0)` and only
+  its one-byte routing prefix travels on the wire. Anyone with an address can compute
+  its bucket. It stays the same across days: among N candidate addresses it contains
+  about N/256, often only one in a small population. This reverses F-06 and
+  security-privacy-r19-06: daily rotation and the staggered overlap window are gone.
+  The bucket is a reachability handle, not an address to which one can send directly.
 
 ### Routing: the beacon gradient (soft state)
 
@@ -3186,7 +3157,7 @@ their prefix). A mesh dials `k` up only when it grows large enough that flooding
 `MAILBOX_ROUTE_PREFIX_BYTES`-byte prefix, never the full 16-byte tag. The full tag no longer travels
 anywhere on the wire: the beacon carries the prefix alone, and the **private header carries ONLY the
 routing prefix** (`crypto::MailboxRoute`, the leading
-`MAILBOX_ROUTE_PREFIX_BYTES` of `H(address ‖ epoch)`), never the full 16-byte tag (core-protocol-r2-02).
+`MAILBOX_ROUTE_PREFIX_BYTES` of `H(address ‖ 0)`), never the full 16-byte tag (core-protocol-r2-02).
 The recipient never reads a target mailbox-tag off the header; it recomputes the per-message *recognition*
 tag locally from its own prekey and the header's ephemeral. Carrying the full tag verbatim would let a
 bundle-capturing address-knower recompute the target's tag and uniquely re-link the recipient off the
@@ -3194,8 +3165,8 @@ header, so only the prefix rides the wire, exposing at most the same anonymity-s
 layer already does. No routing
 *decision* uses more than the prefix. This is what defeats an **address-knower**: the full mailbox-tag
 is a public deterministic function of a broadly-known address, so anyone holding the address can compute
-it every epoch; if routing keyed on the full tag they could uniquely confirm a target's private traffic,
-and epoch rotation would do nothing against them. Keying on the prefix instead gives them only an
+it at the fixed epoch; if routing keyed on the full tag they could uniquely confirm a target's private traffic.
+Keying on the prefix instead gives them an
 *anonymity set* (every address, known or not, that collides on the prefix) rather than a unique match.
 Because a prefix bucket can now cover several distinct recipients on different next-hops, a gradient
 bucket holds a bounded SET of next-hops and a matching private bundle rides all of them (never a
@@ -3221,25 +3192,12 @@ spool-reload loop on P2P carriers), not a wire or core-routing change.
 
 **Treat every piece of routing/spool state as soft-state with a TTL and a cap, from day one.** Gradients
 decay (above); held private bundles evict at `lifetime` (§8); each node caps its gradient table.
-**Mailbox-tags rotate per epoch (F-06):** `mailbox = H("v2" ‖ address ‖ epoch)` with a daily epoch, so a
-global observer can't correlate a recipient's mailbox across epochs. A recipient beacons the current epoch
-plus a one-epoch window (and a relay accepts that window), so a bundle addressed/spooled just before a
-rotation boundary still routes and pulls. The two epochs go out on SEPARATE publishes held apart in time
-(security-privacy-r19-06); co-emitting them handed an observer a two-byte selector and bridged the
-rotation, see the overlap-window bullet under Costs. Deriving from `(address, epoch)` rather than the prekey decouples
-rotation from the deterministic prekey (sessions/recognition are untouched). The relay-side ownership check
-(F-05, "recompute `H(publisher ‖ epoch)` and only lay a gradient if it matches") is GONE with the advert
-that carried the publisher: it required the recipient to publish its own address next to its own tag,
-which is precisely the leak, and what it protected is a shared bucket that cannot meaningfully be owned.
-Residual, stated precisely because the weaker version of it is false: a beacon reveals "some address
-in this prefix bucket is reachable this epoch". Against an observer with no candidate list that is an
-anonymity set of population/256. It is NOT 1-in-256 against an adversary holding a suspect's address,
-because `mailbox_tag = H(address || epoch)` is a pure public function of a public key: anyone can compute
-a target's bucket and watch it. What the prefix denies such an adversary is a unique CONFIRMATION, since
-every other address colliding on that byte produces the same observation; what it does not deny is
-targeted suspicion. A host EMBEDDING hop-core can suppress the beacon entirely with
-`Node::set_route_to_me(false)`, at the cost of reachability (see the note below on how far that
-control reaches).
+**Mailbox buckets are fixed.** Nodes use `H("v2" ‖ address ‖ 0)` and beacon one
+routing prefix. Anyone with a candidate address can compute its bucket and watch it;
+a matching bucket does not uniquely confirm that candidate when other addresses
+collide. The bucket persists across days and gives an observer roughly N/256 candidates,
+not protection against timing, IP address or other identifying information.
+`Node::set_route_to_me(false)` suppresses the beacon at a cost to reachability.
 
 Caps stop a neighbour bloating the table, and the **enforcement unit is the Noise-authenticated peer
 address, not the connection** (security-privacy-r19-01). One PEER may occupy at most
@@ -3310,59 +3268,9 @@ The model trades targeted routing for privacy, and the bill is real:
 
         MAILBOX_ROUTE_PREFIX_BYTES = 1 => 256 buckets, anonymity set ~N/256, set of one below ~256 reachable addresses
 
-  - **The overlap window is STAGGERED, not co-emitted (security-privacy-r19-06, CLOSED in wire v15).**
-    `MAILBOX_EPOCH_WINDOW = 1`, so a recipient has to keep the previous epoch's bucket routable as well
-    as the current one, or a bundle addressed or spooled just before the rotation boundary is stranded.
-    That window used to be emitted as a BURST: one `publish_recv_beacon_on` call put `H(addr, e)[0]` and
-    `H(addr, e-1)[0]` on the same link back to back, both freshly changed, so a forwarder re-emitted both
-    at distance 1 adjacently. Both are pure public functions of a public address, so an observer able to
-    attribute that PAIR to one source tested a candidate address at `1/65536` rather than the `1/256`
-    this section quotes, which is the 16-bit selector the wire-v12 narrowing existed to remove, and the
-    prefix shared between consecutive boundaries bridged the epochs the rotation exists to separate.
-
-    What ships now: a publish carries exactly ONE epoch's prefix, and the current epoch and the past
-    window are held at least `BEACON_EPOCH_STAGGER_MS` (half the beacon refresh interval) apart on the
-    wall clock, on the periodic path AND on the link-up path. The recipient's footprint per publish is
-    therefore **1 route prefix**, and every forwarder along the way records and re-emits the two
-    arrivals in separate passes, so nothing downstream ever sees two freshly-changed buckets arrive
-    together from one upstream. Each epoch's own gradient lease keeps a full `RECV_BEACON_REFRESH_MS`
-    cadence, so no bucket sits closer to `RECV_BEACON_TTL_MS` than it did before, PROVIDED the host
-    calls `tick` well under that interval, which is the assumption `RECV_BEACON_REFRESH_MS` already
-    makes. A host that ticks slower than the refresh interval cannot hold either lease inside the TTL
-    and could not before this change either; what the stagger must not do there is make one epoch
-    permanently unreachable, so the two branches serve whichever epoch has waited longer, and an
-    unserviceable window (a clock still inside epoch 0) can never win a tick and emit nothing. Five
-    tests pin it:
-    `a_recipients_beacon_footprint_per_publish_is_pinned` (the count),
-    `an_observer_never_sees_both_epoch_prefixes_co_arrive` (a distance-1 observer behind a forwarder
-    whose ONLY beaconing upstream is the recipient, the worst case, never learns both prefixes in one
-    pass, and their arrivals are at least the stagger apart),
-    `a_fresh_link_never_receives_both_epoch_prefixes_back_to_back` (the link-up path, which emits
-    outside the refresh timer and is where the stagger is easiest to lose), plus
-    `a_slow_ticking_host_still_gets_the_past_window_served` and
-    `an_epoch_zero_clock_keeps_beaconing_the_current_epoch` for the two starvation directions above.
-
-    **Stated position on observer scope**, since the fix is scoped and the unscoped version would be a
-    false guarantee. A DIRECT link peer is out of scope and always was: it is a mutually-authenticated
-    Noise neighbour that already knows the beacon is ours, so it can compute both epoch prefixes from
-    our address itself and the beacon tells it nothing it did not have. The in-scope observer is at
-    distance >= 1, and for it the claim is now `~N/256`, the same figure the rest of this section uses.
-    **Residual, bounded and named:** a forwarder with exactly one beaconing upstream still emits both of
-    that upstream's prefixes eventually, so an observer behind it that watches for a full refresh
-    interval can enumerate the SET of prefixes that forwarder carries, and in a one-upstream topology
-    that set is the recipient's pair. The stagger removes co-arrival attribution, not set enumeration in
-    a degenerate topology; in that topology the observer can also simply count its neighbour's upstreams.
-    What is NOT time-bounded, deliberately: the window stays live for the whole current epoch rather
-    than a short grace period after the boundary, because a sender always stamps its own current epoch,
-    so the previous epoch is only reached by a skewed clock or by a bundle that has been sitting in a
-    blind spool, and a delay-tolerant network must assume that spool drains hours later. Bounding the
-    window would trade a real delay-tolerance guarantee for a privacy nicety; bounding the observable
-    co-emission costs nothing. `route_to_me = false` remains the only way to emit nothing at all.
-  - Where each caveat is mirrored in source, so it lives next to the code it constrains: the small-N one
-    at `crypto.rs` `MAILBOX_ROUTE_PREFIX_BYTES`; the overlap-window one at `node.rs`
-    `BEACON_EPOCH_STAGGER_MS` and `publish_recv_beacon_on`. Both mirrors are current as of wire v15, and
-    the width figures in the first one are machine-checked against the constant by
-    `tools/mailbox-prefix-doc-guard.sh` rather than trusted.
+  - **One fixed bucket replaces rotation.** F-06 and security-privacy-r19-06 are
+    reversed. There is no previous-epoch window or stagger. The stable bucket avoids
+    intersecting successive daily buckets but is itself linkable across days.
   - **The width prose is now machine-checked, after going stale for three wire versions (CLAIM-004 /
     PROTO-004, CLOSED in wire v15).** Every figure above is derived from the shipped constant, and until
     v15 that derivation was maintained by attention alone, which failed: the rustdoc above
@@ -3492,77 +3400,24 @@ regions (§28), regional spools + online-only relay epidemic (§28/§34), and §
 catch-up. Supersedes the §10 metadata-privacy non-goal for unicast content; keeps §28's regional DBs
 unchanged (no global/continental store).
 
-### What a relay still learns (OPEN, sec-relay-p1)
+### What a relay still learns
 
-Everything above hides the *bundle*. None of it hides the *link*. Every link runs mutually
-authenticated Noise XX keyed on `Identity::link_secret()`, which is derived from the node's long-term
-Ed25519 identity, and `Node::auth_payload` additionally states our address inside the handshake and
-binds it to that static key. So **the operator of any relay learns the permanent hop address of every
-node that dials it**, and re-recognizes the same address on every reconnect. A bundle that arrives at
-that relay reading one travelled hop is then attributable to that address no matter what §39 removed
-from the envelope, unless its count starts at a blind (private bundles, and now vaccines: everything
-else still starts at 0). Running a relay is the cheapest deanonymisation position in the system, and Tor
-would not fix it: Noise authenticates the hop identity independently of the transport underneath.
+Phone relay links use a throwaway Noise identity scoped to the relay. The phone holds
+its own presence and adverts on that link, wraps addressed traffic privately, and
+fetches prekeys with `hop.prekey`. BLE and LAN links and server-side relay links can
+still use permanent identities.
 
-This is stated here because it is NOT fixed, and it is asserted in code
-(`a_relay_learns_the_permanent_address_of_every_node_that_connects_to_it`) so it cannot quietly be
-believed fixed.
+The relay still sees the client's IP address unless a proxy hides it, connection and
+traffic timing, the fixed mailbox bucket and an undelivered bundle offered again
+after reconnect. A phone's channel post names its sender to that relay. A relay with
+a candidate address list can compute the bucket and narrow it to roughly N/256
+candidates, potentially one for a small population. These signals can identify a
+user; the throwaway link identity is not a guarantee of anonymity.
 
-**What sec-relay-p1 did land**, both narrow on purpose:
-
-- **sec-relay-p1-01, the presence index is keyed.** §28 cross-region handoff records where each device
-  last checked in. That record was keyed by the device's base58 address and repeated it in the document
-  body, which made the one collection §33 calls "the sharp one" a plaintext directory of every online
-  node's permanent address and its coarse location over time. It is now keyed by a `PresenceIndex`, a
-  BLAKE3 keyed hash under a subkey of the fleet's shared base seed (the same secret every region
-  already needs to derive peer regions' node addresses, so no new key distribution). Keyed, not plainly
-  hashed: addresses are public (§23), so a plain hash would still be a perfect membership oracle.
-  Routing is untouched because both sides derive the index from an address they already hold, the
-  writer from its link peer and the reader from the bundle's cleartext `Device` destination. This does
-  not hide anything from the relay process, which authenticated that peer; it removes the durable,
-  externally readable copy (an operator, a backup, a leaked read-only credential, a demand served on
-  the database rather than on the fleet).
-- **sec-relay-p1-02, the delivery vaccine no longer fingerprints its emitter.** A vaccine is flooded by
-  the RECIPIENT the instant it recognizes a private bundle, and it was the last anonymous class still
-  carrying an emitter tell. It has no `PrivateHeader`, so `add_hop` treated it as an ordinary traced
-  bundle and wrote the emitter's 8-byte short address into `trace[0]`, which then travelled the entire
-  flood and told relays with no link to that node what an adjacent relay would otherwise have had to
-  infer. It also left the emitter with `hops = 0`, so the first relay read exactly 1 and could pin the
-  delivery on its Noise-identified link peer. Vaccines now carry no provenance (and strip any an older
-  or hostile forwarder injected) and start at a per-vaccine blind keyed on the emitter's identity and
-  the token, the twin of the private bundle's `hop_blind_from_shared`. Keyed on the identity because
-  the token itself rides in the clear: a token-only offset would be recomputable by the relay. Nothing
-  consumes a vaccine's hop count, so unlike the private blind it never has to be undone.
-
-**What the real fix would cost**, so the next person picks with their eyes open:
-
-1. **Ephemeral relay-link identity** (the actual fix): use a per-relay, per-session identity as the
-   Noise static on relay links only, keeping mesh links on the real identity. The link still ends with
-   an authenticated peer, so this is NOT the XX-to-NN anonymous-link attempt that was reverted (`node.rs`
-   drops any link that finishes without an authenticated peer, and apps assume every link yields an
-   identified peer). The costs are real and stacked: relay-ness is known at the host at handshake time
-   (both drivers already branch on `transportName == "Relay"` before calling `node.connected()`), but
-   plumbing a link class through `hop_link_up` is `HOP_ABI_VERSION` 5 to 6 and touches both drivers,
-   both SDKs, hop-wasm and esp32. Worse, it breaks §28 cross-region delivery by construction: presence
-   and the `Device(X)` handoff are keyed on the device's real address, and a relay that never learns it
-   cannot file or find that device. Under an ephemeral link identity, reachability through a relay has
-   to become §39-only (mailbox tags, blind spool, want beacons), because that path already keys on a
-   rotatable pseudonym rather than an address. That is the actual design fork, not the ABI bump.
-2. **A stable per-relay pseudonym** (unlinkable across relays, linkable within one). Cheaper on the
-   client, useless for the presence dependency: the relay looking up a destination knows the address,
-   not the pseudonym that destination presents to some other relay, so cross-region handoff still
-   breaks. It also leaves the single-relay observer, which is the threat model that matters.
-3. **Dropping the address from `auth_payload`.** Tempting because it is one line, and worth almost
-   nothing: the Noise static key IS the address's derived X25519 key, and the Ed25519-to-Curve25519 map
-   inverts to two candidate addresses (the sign bit is the only thing lost), either of which any signed
-   advert from that node resolves. The relay recovers the address from the handshake regardless.
-   Recorded here so nobody spends a wire bump on a one-bit improvement.
-
-**Residual after sec-relay-p1, stated plainly:** the relay still learns and can log every connected
-node's permanent address in memory, still sees arrival timing on its own links, and a first-hop relay
-can still infer origination from a hop count of 1 on any bundle class that starts at 0 (everything
-except private bundles and, now, vaccines). sec-relay-p1 reduced what is written down and what the
-flood carries onward. It did not reduce what the relay knows.
+Apps at version 0.0.7 and earlier use the old rotating mailbox scheme. Old and new
+apps can miss a relay-spooled message to each other until the old app updates.
+The relay daemon no longer writes device presence or performs region lookup and
+device handoff. Private mail uses the shared blind spool instead.
 
 ## 40. OTel-over-Hop, telemetry that rides the mesh to a collector
 

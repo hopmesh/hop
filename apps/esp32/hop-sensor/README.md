@@ -62,7 +62,7 @@ idf.py -p /dev/ttyUSB0 flash monitor
 ## Clock synchronization is mandatory
 
 `hop_node_tick` takes Unix epoch milliseconds, not time since boot. Advert expiry, prekey rotation,
-mailbox epochs, receiver beacons, and bundles all authenticate that clock. Passing FreeRTOS ticks,
+receiver beacons, and bundles depend on that clock. Passing FreeRTOS ticks,
 `esp_timer_get_time()`, or another uptime counter creates near-zero records that peers reject.
 
 `main/hop_main.c` registers an ESP-IDF SNTP synchronization callback, then reads the wall clock through

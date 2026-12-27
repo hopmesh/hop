@@ -8,16 +8,16 @@
 
 Every always-on relay serves **two front doors to the same mailbox**: the ordinary
 `wss://` endpoint and a Tor onion service, on the **same node**. A client holds both as
-ordinary pool candidates and fails over between them on health alone.
+ordinary pool candidates, ranked by source and health.
 
 Hop ships **no Tor implementation**. A host that wants relay traffic to ride Tor runs a
 proxy (the Tor daemon, Orbot on Android, or Arti embedded in the app) and hands the relay
 bearer its `host:port`. That is the whole integration.
 
-**What Tor buys, stated exactly: it hides the node's IP address from the relay and from the
-network path. It does NOT hide the node's hop address.** Links are mutually authenticated
-Noise XX (`core/hop-core/src/link.rs`, `NOISE_PARAMS`), so a relay learns the hop address of
-whoever connects over any transport. Anything that implies otherwise is wrong.
+Tor hides the client's IP address from the onion relay. Phone relay links also use a
+throwaway Hop identity, independently of Tor. Neither prevents identification from
+timing, a fixed mailbox bucket, channel posts or other observations. Other kinds of
+Hop links may still use the permanent identity.
 
 ## 1. The design
 
@@ -96,11 +96,11 @@ not deanonymize a Tor client any further than it already does over TCP.
 
 ### Does NOT fix
 
-- **The relay still learns the connecting node's hop address.** Links are mutually
-  authenticated Noise XX. Tor hides WHERE you are, never WHO you are at the hop layer. A
-  relay can therefore still see that address X was online at time T, and correlate its
-  sessions over time, exactly as it can over TCP. If you need that unlinked, the answer is
-  identity rotation at the hop layer, not a transport.
+- **Identity by other signals.** A relay sees timing and a fixed one-byte mailbox
+  bucket. An address list narrows the bucket to roughly N/256 candidates, stable
+  across days. An undelivered bundle offered again after reconnect is correlatable,
+  and a phone's channel post names its sender to the relay. Server-side links can
+  still use a permanent Hop identity.
 - **Traffic analysis.** Timing and volume correlation against a global observer is out of
   scope for Tor and for hop.
 - **Anything about bundle contents or addressing.** Those were already covered: a §39 private

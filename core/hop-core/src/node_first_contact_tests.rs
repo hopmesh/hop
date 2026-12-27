@@ -584,6 +584,7 @@ fn an_answer_under_the_first_ratchet_ends_what_is_still_kept_back() {
         1,
         "no receipt was asked for, so nothing has told Alice that Bob read it"
     );
+    let first_copy = w.nodes[ALICE].held_copies[0].first;
 
     // Bob answers under the session of the first copy, so he has no use for the second.
     w.send_quietly(BOB, ALICE, b"reply");
@@ -596,10 +597,20 @@ fn an_answer_under_the_first_ratchet_ends_what_is_still_kept_back() {
     );
 
     // His app is restarted, and nothing more leaves Alice for a message he has read.
-    let carried = w.nodes[ALICE].store.have().ids.len();
+    let content_count = |node: &Node| {
+        node.store
+            .have()
+            .ids
+            .into_iter()
+            .filter(|id| *id == first_copy)
+            .count()
+    };
+    let carried = content_count(&w.nodes[ALICE]);
     w.restart(BOB);
     w.pass(30);
-    assert_eq!(w.nodes[ALICE].store.have().ids.len(), carried);
+    assert_eq!(content_count(&w.nodes[ALICE]), carried);
+    assert!(w.nodes[ALICE].held_copies.is_empty());
+    assert!(w.nodes[ALICE].store.list_kv("first-contact").is_empty());
     assert_eq!(w.read(BOB), bodies(&[]));
 }
 
@@ -1007,7 +1018,16 @@ fn hand_over_what_is_new(w: &mut World, known: &mut HashSet<BundleId>) -> usize 
         .filter(|id| known.insert(*id))
         .filter_map(|id| w.nodes[ALICE].store.get(&id))
         .collect();
-    let handed = new.len();
+    let handed = new
+        .iter()
+        .filter(|bundle| {
+            !matches!(
+                bundle.open(&w.nodes[BOB].identity),
+                Ok(Payload::ServiceRequest { service, .. })
+                    if service == crate::wire_emit::SERVICE_PREKEY
+            )
+        })
+        .count();
     for bundle in new {
         w.nodes[BOB].ingest(bundle);
     }
@@ -1493,6 +1513,12 @@ fn an_old_answer_under_the_second_ratchet_does_not_replace_a_newer_session() {
     loop {
         let mut w = World::new();
         let bob = w.address(BOB);
+        // Alice would ask Bob for a fresh prekey on her own first contact. Bob's tell would then
+        // replace the session this test measures, so keep that control exchange out of it.
+        w.nodes[ALICE]
+            .private_reach
+            .last_ask
+            .insert(bob, u64::MAX / 2);
         w.close(BOB);
         w.send_traced(ALICE, BOB, b"first");
         w.pass(5);
@@ -1571,6 +1597,8 @@ fn a_signed_reset_alone_brings_the_second_copy() {
         .unwrap();
     assert_eq!(alice.held_copies.len(), 1);
     let standing = alice.directory.prekey_standing(&peer);
+    // Keep the private prekey control exchange out of this reset-only scenario.
+    alice.private_reach.last_ask.insert(peer, 1_000);
 
     // Bob's app is restarted, and the two meet again before it has published anything.
     let store = bob.clone_store();

@@ -323,6 +323,7 @@ class HopBearer internal constructor(
             // connected()/disconnected() churn. This is where the previously-missing bearer↔global↔node
             // link correlation gets stitched.
             val t = bearerMgr.transportNameOf(link) ?: "?"
+            val relayScope = bearerMgr.relayScopeOf(link)
             android.util.Log.i("HOPLOG", "LINKFLOW SEAM UP g=$link xport=$t role=$role peer=${peerId.take(6).joinToString("") { "%02x".format(it) }}")
             // android-11: infer relay status from the manager's link events - the RelayBearer surfaces its
             // one link with transportName "Relay", so a live relay link IS the honest "connected" signal.
@@ -334,7 +335,8 @@ class HopBearer internal constructor(
                 if (torndown) return@post   // a late link event after teardown must not touch a closed node
                 bearerLinks.add(link)
                 linkFlow.linkUp(link, t)   // quality-net-07: start per-link tx/rx counters
-                node.connected(link.toULong(), role == sh.hopme.HopRole.DIALER)
+                if (relayScope != null) node.connectedPrivate(link.toULong(), relayScope)
+                else node.connected(link.toULong(), role == sh.hopme.HopRole.DIALER)
                 pump()   // ship the dialer's queued Noise m1 immediately (mirrors legacy addLink / Apple linkUp)
             }
         }

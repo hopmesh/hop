@@ -135,7 +135,12 @@ extension HopBearer {
             bearerLinksLock.lock(); relayBearerLinkId = id; bearerLinksLock.unlock()
             onMain { [weak self] in self?.relayStatus = "connected" }
         }
-        linkUp(id, initiator: role == .dialer)
+        if let relay = bearerMgr.relayScope(of: id) {
+            core.async { [weak self] in self?.node.connectedPrivate(link: id, relay: relay) }
+            pump()
+        } else {
+            linkUp(id, initiator: role == .dialer)
+        }
     }
 
     /// Shared-bearer inbound DATA frame → the node, via the existing seam.
