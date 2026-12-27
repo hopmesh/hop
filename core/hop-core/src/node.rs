@@ -1408,6 +1408,13 @@ pub struct Node<S: Store = MemoryStore> {
     /// Insertion order of relayed (not-ours) bundles, for capacity eviction.
     relay_order: Vec<BundleId>,
     max_relayed: usize,
+    /// Set by [`Node::rehydrate`] and cleared by the first [`Node::tick`], which trims the
+    /// relayed bundles the store brought back to the window in force by then. `rehydrate`
+    /// itself evicts none of them for the window, because the host has not yet had the chance
+    /// to say what its window is: evicting there, at [`DEFAULT_MAX_RELAYED`], cost a relay
+    /// everything it carried beyond 128 at every restart, since it sets its window of 8,192
+    /// only after the node is open.
+    rehydrated_relay_eviction_pending: bool,
     /// First time we relayed each not-ours bundle to a peer (custody policy, §6): eviction
     /// prefers bundles we've already handed off and held past [`EVICT_GRACE_MS`].
     relay_fwd: HashMap<BundleId, u64>,
@@ -1936,6 +1943,7 @@ impl<S: Store> Node<S> {
             tx: HashMap::new(),
             relay_order: Vec::new(),
             max_relayed: DEFAULT_MAX_RELAYED,
+            rehydrated_relay_eviction_pending: false,
             relay_fwd: HashMap::new(),
             prekey,
             prekey_epoch: 0,
@@ -2081,8 +2089,11 @@ impl<S: Store> Node<S> {
 
     /// Rebuild in-memory tracking from a (possibly persistent) store on startup, so a
     /// restart resumes cleanly: our own undelivered messages keep retransmitting, and
-    /// relayed bundles re-enter the eviction order so the store stays bounded
-    /// (DESIGN.md §5, §6). A no-op on an empty (fresh) store.
+    /// relayed bundles re-enter the eviction order (DESIGN.md §5, §6). No bundle is evicted
+    /// for the custody window here, because the host has not set its window yet. The first
+    /// tick trims what the store brought back (see `rehydrated_relay_eviction_pending`);
+    /// before that, [`Node::set_max_relayed`] and taking custody of a new bundle apply the
+    /// window as they always do. An empty (fresh) store restores nothing.
     fn rehydrate(&mut self) {
         // Restore hosted hps topics (their keys + access/visibility) so they survive a restart
         // (DESIGN.md §32). Re-advertise discoverable ones.
@@ -2651,7 +2662,7 @@ impl<S: Store> Node<S> {
                 self.relay_order.push(id); // relayed: subject to eviction bound
             }
         }
-        self.evict_relayed_if_needed();
+        self.rehydrated_relay_eviction_pending = true;
     }
 
     /// Restore what we keep about the messages our app sent. It comes before the bundles
@@ -2751,6 +2762,13 @@ impl<S: Store> Node<S> {
     /// Set the relayed-bundle custody window (`max_relayed`). With the forward-before-evict
     /// policy this is a *sliding window* of concurrent custody, not a transfer-size limit,
     /// so a cloud relay can run a large window for many in-flight chunked transfers.
+    ///
+    /// The window applies at once: this call evicts down to `cap`. A host that restores a
+    /// store should call it before its first [`Node::tick`] and before the node takes custody
+    /// of anything, because each of those trims what the store brought back to the window in
+    /// force at that moment, which is the default one until this is called. Only the trim at
+    /// the first tick comes after the bundles whose life has ended are dropped; the one here
+    /// does not.
     pub fn set_max_relayed(&mut self, cap: usize) {
         self.max_relayed = cap;
         self.evict_relayed_if_needed();
@@ -9656,6 +9674,13 @@ impl<S: Store> Node<S> {
         self.relay_order.retain(|id| self.store.contains(id));
         self.relay_fwd.retain(|id, _| self.store.contains(id));
         self.relay_vaccines.retain(|id| self.store.contains(id));
+        // What the store brought back at start is trimmed here, once: after the bundles whose
+        // life has ended are gone, so they do not push live ones out, and to the window the host
+        // has set by now.
+        if self.rehydrated_relay_eviction_pending {
+            self.rehydrated_relay_eviction_pending = false;
+            self.evict_relayed_if_needed();
+        }
         // security-privacy-r19-02: resolve vaccine tokens deferred past the per-window scan budget,
         // all of them in ONE held-store pass. Done after `store.prune` so the pass sees the same
         // held set the rest of the tick does.
@@ -26675,3 +26700,7 @@ mod receipt_tests;
 #[cfg(test)]
 #[path = "node_private_pace_tests.rs"]
 mod private_pace_tests;
+
+#[cfg(test)]
+#[path = "node_rehydrate_custody_tests.rs"]
+mod rehydrate_custody_tests;
