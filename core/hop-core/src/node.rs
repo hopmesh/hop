@@ -57,14 +57,20 @@ pub use crate::wire_emit::{
 };
 pub(crate) use crate::wire_emit::{LinkAuth, LinkPacket, Wire};
 
+#[path = "node_link_pq.rs"]
+mod node_link_pq;
+
 struct Handshaking {
     hs: LinkHandshake,
     verified: Option<PubKeyBytes>,
+    role: Role,
+    peer_pq: bool,
 }
 
 struct Established {
     session: LinkSession,
     peer: PubKeyBytes,
+    pq: Option<node_link_pq::Upgrade>,
     sent_bundles: HashSet<crate::bundle::BundleId>,
     sent_adverts: HashSet<crate::discover::AdvertId>,
     /// Adverts sent on this link in the current [`ADVERT_OFFER_WINDOW_MS`]: `(start_ms, count)`.
@@ -1304,6 +1310,7 @@ pub struct Node<S: Store = MemoryStore> {
     /// only recognizes what floods past, advertising no linkable mailbox handle (DESIGN.md §39).
     route_to_me: bool,
     links: HashMap<LinkId, LinkState>,
+    pq_link_enabled: bool,
     /// Per-peer gossip dedup, preserved across link flaps so a reconnect doesn't re-flood the directory.
     peer_sent: HashMap<PubKeyBytes, PeerSent>,
     outgoing: Vec<(LinkId, Vec<u8>)>,
@@ -1822,6 +1829,7 @@ impl<S: Store> Node<S> {
             has_beaconed: false,
             route_to_me: true,
             links: HashMap::new(),
+            pq_link_enabled: false,
             peer_sent: HashMap::new(),
             outgoing: Vec::new(),
             inbox: Vec::new(),
@@ -8873,6 +8881,7 @@ impl<S: Store> Node<S> {
     /// retry timer is due, giving up on any past their lifetime (§7, §8).
     pub fn tick(&mut self, now_ms: u64) {
         self.now_ms = now_ms;
+        self.expire_pq_links();
         self.clock_anchored |= now_ms != 0;
         // §35: roll the keyed-access hint tables when the epoch advances (no-op under Open, cheap
         // when the epoch is stable). Keeps admission an O(1) hint lookup instead of a per-bundle scan.
@@ -9447,7 +9456,11 @@ impl<S: Store> Node<S> {
     // --- connection lifecycle -------------------------------------------------
 
     fn auth_payload(&self) -> Vec<u8> {
-        encode_link_auth(self.identity.address())
+        let mut payload = encode_link_auth(self.identity.address());
+        if self.pq_link_enabled {
+            payload.push(1);
+        }
+        payload
     }
 
     fn on_connected(&mut self, link: LinkId, role: Role) {
@@ -9482,7 +9495,12 @@ impl<S: Store> Node<S> {
         }
         self.links.insert(
             link,
-            LinkState::Handshaking(Box::new(Handshaking { hs, verified: None })),
+            LinkState::Handshaking(Box::new(Handshaking {
+                hs,
+                verified: None,
+                role,
+                peer_pq: false,
+            })),
         );
     }
 
@@ -9514,6 +9532,7 @@ impl<S: Store> Node<S> {
             match postcard::from_bytes::<LinkAuth>(&payload) {
                 Ok(auth) if crypto::address_to_x(&auth.address) == Some(remote_static) => {
                     state.verified = Some(auth.address);
+                    state.peer_pq = payload.get(32) == Some(&1);
                 }
                 Ok(_) => return, // address doesn't match the link key → drop
                 Err(_) => {}     // no claim in this message (e.g. m1) → keep going
@@ -9527,6 +9546,9 @@ impl<S: Store> Node<S> {
         }
 
         if state.hs.is_finished() {
+            let handshake_hash = state.hs.handshake_hash();
+            let role = state.role;
+            let upgrade = self.pq_link_enabled && state.peer_pq;
             let (Some(peer), Ok(session)) = (state.verified, state.hs.into_session()) else {
                 return; // finished without an authenticated peer → drop
             };
@@ -9541,6 +9563,8 @@ impl<S: Store> Node<S> {
                 LinkState::Up(Box::new(Established {
                     session,
                     peer,
+                    pq: upgrade
+                        .then(|| node_link_pq::Upgrade::new(role, handshake_hash, self.now_ms)),
                     sent_bundles: prior.bundles,
                     sent_adverts: prior.adverts,
                     advert_window: (0, 0),
@@ -9554,6 +9578,9 @@ impl<S: Store> Node<S> {
                     decrypt_failures: 0,
                 })),
             );
+            if upgrade {
+                self.start_pq_link(link);
+            }
             // ALWAYS re-offer our OWN adverts (prekey/presence) on link-up: clear them from the
             // restored per-peer dedup so they go out again. A peer that lost state (restart / data-
             // wipe / cache-evict) must be able to re-secure to us; it needs our prekey. The FOREIGN
@@ -9729,6 +9756,9 @@ impl<S: Store> Node<S> {
         if advert_record_exceeds_limit(&plaintext) || have_record_exceeds_limit(&plaintext) {
             return;
         }
+        if self.handle_pq_plaintext(link, &plaintext) {
+            return;
+        }
         match postcard::from_bytes::<Wire>(&plaintext) {
             Ok(Wire::Bundle(b)) => {
                 self.on_bundle(link, b);
@@ -9826,6 +9856,9 @@ impl<S: Store> Node<S> {
             FragStep::Ready(plaintext, peer) => {
                 if advert_record_exceeds_limit(&plaintext) || have_record_exceeds_limit(&plaintext)
                 {
+                    return;
+                }
+                if self.handle_pq_plaintext(link, &plaintext) {
                     return;
                 }
                 match postcard::from_bytes::<Wire>(&plaintext) {
@@ -11676,6 +11709,16 @@ impl<S: Store> Node<S> {
         let Some(LinkState::Up(est)) = self.links.get_mut(&link) else {
             return;
         };
+        if let Some(upgrade) = est.pq.as_mut() {
+            if !matches!(record, Wire::LinkPq(_)) {
+                if let Ok(bytes) = postcard::to_allocvec(record) {
+                    if !upgrade.queue(bytes) {
+                        self.teardown_link(link);
+                    }
+                }
+                return;
+            }
+        }
         // Framing and fragmentation are decided in `wire_emit`; the ratchet stays here because it
         // is per-link state. `frame_record` calls `encrypt` in order and stops at the first
         // failure, so a desync abandons the remainder of the record exactly as before.
