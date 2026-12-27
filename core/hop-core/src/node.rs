@@ -357,6 +357,29 @@ const LOCAL_LINK: LinkId = 0;
 const PRIV_INGEST_WINDOW_MS: u64 = 1_000;
 const MAX_PRIV_BUNDLES_PER_WINDOW: u32 = 256;
 
+/// Second copies of first-contact messages kept back for ONE peer that has not answered
+/// (DESIGN.md §25). A peer that stays silent takes at most a quarter of [`MAX_HELD_COPIES`].
+const MAX_HELD_COPIES_PER_PEER: usize = 64;
+/// Bytes of second copies kept back for one peer: any single message fits, with room for more.
+const MAX_HELD_BYTES_PER_PEER: usize = 4 * crate::bundle::MAX_BUNDLE_WIRE_BYTES;
+/// Second copies kept back across all peers: as many as a next hop takes of private bundles in
+/// one window ([`MAX_PRIV_BUNDLES_PER_WINDOW`]), so releasing them all at once is admitted.
+const MAX_HELD_COPIES: usize = 256;
+/// Bytes of second copies kept back across all peers: the budget receiver-side dedup has
+/// ([`MAX_RECEIVER_SEEN_BYTES`]).
+const MAX_HELD_BYTES: usize = 16 * 1024 * 1024;
+/// How many messages a first contact may seal before any of its second copies has been sent.
+///
+/// A peer that starts from second copies steps over every number that never reaches it, and a
+/// ratchet steps over [`crate::session::MAX_SKIP`] of them in its whole life. What is kept back
+/// is bounded, so a long run of unanswered messages loses the second copies of its oldest, and
+/// past the skip limit the peer could open none of those that are left, nor anything sent to
+/// it afterwards. Half of the limit is spent here and half is left for what the network loses.
+/// A first contact that gets this far is given up ([`SecondCopy::GivenUp`]), and its session
+/// goes on as one from before first contacts were recorded: the peer's next advert that lacks
+/// its one-time prekey drops it, and the next message opens a new handshake.
+const MAX_UNSENT_FIRST_CONTACT: u32 = (crate::session::MAX_SKIP / 2) as u32;
+
 /// Cap on distinct tenants the in-memory §35 usage map tracks between host flushes. Every
 /// entry is backed by a VERIFIED stamp (forgeries never reach the meter), so this only bounds a
 /// hostile issuer-side explosion or a very long flush gap. At the cap, new tenants are still
@@ -621,12 +644,107 @@ struct PeerSession {
     /// of the bootstrapping `SessionInit` repeats the SAME handshake inputs. Resending
     /// with a different `opk_id` would derive a different root at the responder and the
     /// copies would stop being interchangeable, which is the property that lets ANY
-    /// copy bootstrap the peer.
+    /// copy bootstrap the peer. The second copies of a first contact are the one
+    /// exception, and on purpose: they name no one-time prekey and rest on the other
+    /// root, for a peer that can no longer derive this one (see [`FirstContact`]).
     init_material: Option<(XPubKeyBytes, XPubKeyBytes, Option<u32>)>,
     /// The initiator ephemeral that established this session, remembered so a *new*
     /// `SessionInit` (a peer that reinstalled / lost its ratchet) is recognized as a fresh
     /// handshake and **rebuilds** the session instead of failing to decrypt (DESIGN.md §25).
     established_by: Option<XPubKeyBytes>,
+}
+
+/// A handshake of ours that names a one-time prekey, until the peer answers it (DESIGN.md §25).
+///
+/// One-time prekey secrets live in memory, so a peer whose app was restarted cannot open what
+/// was sealed to one. Every message of such a handshake is therefore sealed twice under the one
+/// ephemeral. The first copy names the one-time prekey and leaves at once. The second names
+/// none: it rests on the signed prekey, which a later process of the peer still holds, and is
+/// kept back as ciphertext until the peer shows that first copies may not open for it.
+#[derive(Clone, Serialize, Deserialize)]
+struct FirstContact {
+    peer: PubKeyBytes,
+    ek_pub: XPubKeyBytes,
+    spk_pub: XPubKeyBytes,
+    opk_id: u32,
+    /// Where the prekey advert that offered `opk_id` stood among its publisher's, so a later
+    /// advert can be told from that one.
+    standing: (u64, u64, AdvertId),
+    /// The ratchet of the second copies. It advances with the session's on every seal, so a
+    /// message has the same number in both copies. A recipient that opens both copies without
+    /// keeping their session knows them for one message by that number
+    /// (`handshake_message_id`), so the two ratchets may never number a message differently.
+    second: Session,
+    /// The peer has shown that first copies may not open, so second copies leave as they are
+    /// sealed. Memory only: a new process owes them again if one has left (`left`), and
+    /// otherwise the peer's next advert, or its reset, says it again.
+    #[serde(skip)]
+    owed: bool,
+    /// A second copy of this first contact has left: the store has taken the batch that sent
+    /// one. Written with that batch and kept until the peer answers. A first contact is given
+    /// up only while this is false, so the peer never holds the session of the second copies of
+    /// a first contact its sender has dropped.
+    left: bool,
+}
+
+/// A second copy that has not left yet, with all that is needed to send it.
+#[derive(Clone, Serialize, Deserialize)]
+struct HeldCopy {
+    peer: PubKeyBytes,
+    /// The bundle id of the first copy, which has left.
+    first: BundleId,
+    /// The id the app holds for the message.
+    display_id: BundleId,
+    ek_pub: XPubKeyBytes,
+    spk_pub: XPubKeyBytes,
+    msg: crate::session::RatchetMessage,
+    request_ack: bool,
+    private: bool,
+    held_at_ms: u64,
+    /// The message was read, the user cleared the queue, or the peer can no longer open this
+    /// copy: it is never sent. It is only still here because the store has not yet taken the
+    /// removal of its row, which upkeep tries again. Not persisted: a row that outlives the
+    /// process is a copy kept back again, until upkeep or a receipt ends it again.
+    #[serde(skip)]
+    ended: bool,
+}
+
+impl HeldCopy {
+    /// What this copy counts for against the byte bounds.
+    fn bytes(&self) -> usize {
+        self.msg.ciphertext.len().saturating_add(256)
+    }
+}
+
+/// Content sealed for a peer, and the session as it stands after sealing it.
+struct SealedContent {
+    payload: Payload,
+    session: PeerSession,
+    second: SecondCopy<crate::session::RatchetMessage>,
+}
+
+/// What a send does to our unanswered first contact with the peer. `C` is the second copy: the
+/// ratchet message as it was sealed, and then the copy as it is kept back.
+// One of these exists per send, on the stack, from sealing to the Store batch. Boxing the large
+// variant would allocate on every first-contact send to save nothing.
+#[allow(clippy::large_enum_variant)]
+enum SecondCopy<C> {
+    /// Nothing: the peer has answered, or the handshake names no one-time prekey.
+    None,
+    /// The first contact as it stands after sealing the message, with the second copy.
+    Sealed(FirstContact, C),
+    /// The first contact is given up with this message ([`MAX_UNSENT_FIRST_CONTACT`]). What is
+    /// kept back for it goes with it, and this message has no second copy.
+    GivenUp,
+}
+
+/// Which of the two ratchets of our own unanswered first contact a peer answered under.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Answered {
+    /// It opened first copies: its session rests on the one-time prekey.
+    First,
+    /// It opened second copies: its session rests on the signed prekey alone.
+    Second,
 }
 
 /// Device-to-device content held until we can ratchet it (DESIGN.md §25): we never static-seal
@@ -713,10 +831,33 @@ struct ReceiverSeen {
     acknowledgement: InboxAcknowledgement,
 }
 
+#[derive(Default)]
 struct PreparedInbound {
     message: Option<ReadMessage>,
     session: Option<PeerSession>,
     flush_pending: bool,
+    /// The peer answered our own unanswered first contact, under this ratchet of the two.
+    answered: Option<Answered>,
+    /// For a handshake opened from this payload: an id for this message of it that both of its
+    /// copies share, so the copy that arrives second is not shown again.
+    opened: Option<BundleId>,
+    /// The payload is the other copy of a first-contact message this node holds the session
+    /// for. It is refused without a trace: no state changes and no acknowledgement, since an
+    /// acknowledgement would make the sender withdraw the copy that can be read.
+    other_copy: bool,
+    /// The one-time prekey of ours that the handshake in this payload named and the AEAD
+    /// authenticated. Its first use is recorded once the message has been taken.
+    used_opk: Option<u32>,
+}
+
+/// One id for both copies of a first-contact message: the handshake's ephemeral and the
+/// message's number in it, which the two copies share (DESIGN.md §25).
+fn handshake_message_id(from: &PubKeyBytes, ek_pub: &XPubKeyBytes, n: u32) -> BundleId {
+    let mut material = Vec::with_capacity(68);
+    material.extend_from_slice(from);
+    material.extend_from_slice(ek_pub);
+    material.extend_from_slice(&n.to_le_bytes());
+    blake3::derive_key("hop first contact message v1", &material)
 }
 
 /// An internet-egress HTTP request a gateway should fulfill (Use Case A, §9).
@@ -1216,8 +1357,8 @@ pub struct Node<S: Store = MemoryStore> {
     /// disk is a weaker OPK: the entire gain over the SPK is that this secret stops
     /// existing. Deriving them deterministically from the identity (as SPKs are) would
     /// be worse still, since a compromise re-derives them and DH4 buys nothing. The
-    /// cost is that a restart drops pending first-contacts to a `SessionReset` and one
-    /// SPK-only retry, which is exactly what that control message is for.
+    /// cost is that a first message sealed to a process that has ended can only be read
+    /// from its second copy, which rests on the signed prekey alone (see [`FirstContact`]).
     opk_secrets: HashMap<u32, zeroize::Zeroizing<[u8; 32]>>,
     /// First-use time per OPK id, driving the [`OPK_RETAIN_AFTER_USE_MS`] reap.
     opk_used_at: HashMap<u32, u64>,
@@ -1397,6 +1538,17 @@ pub struct Node<S: Store = MemoryStore> {
     /// Real bundle id → the UI-facing id it should report under, for content that was deferred
     /// (and whose eventual ratcheted bundle has a different id than the handle we returned).
     tx_alias: HashMap<BundleId, BundleId>,
+    /// Our handshakes that name a one-time prekey and have not been answered (DESIGN.md §25).
+    /// One exists only while a session with that peer does.
+    first_contacts: HashMap<PubKeyBytes, FirstContact>,
+    /// Second copies of first-contact messages that have not left, oldest first.
+    held_copies: Vec<HeldCopy>,
+    /// The two sent copies of one first-contact message, each id to the other, so a receipt for
+    /// either withdraws the other. Memory only.
+    twins: HashMap<BundleId, BundleId>,
+    /// Sent copies of first-contact messages whose other copy has been read, and whose
+    /// withdrawal the store refused. Upkeep tries again. Memory only.
+    withdrawals_owed: Vec<BundleId>,
     /// Monotonic counter making each deferred-content handle id unique.
     pending_seq: u64,
     /// Last time we asked a peer to reset a desynced session, throttles reset requests so a
@@ -1754,6 +1906,10 @@ impl<S: Store> Node<S> {
             outgoing_carriers: HashMap::new(),
             pending_content: Vec::new(),
             tx_alias: HashMap::new(),
+            first_contacts: HashMap::new(),
+            held_copies: Vec::new(),
+            twins: HashMap::new(),
+            withdrawals_owed: Vec::new(),
             pending_seq: 0,
             last_reset_req: HashMap::new(),
             internet: false,
@@ -2217,6 +2373,36 @@ impl<S: Store> Node<S> {
             }
         }
 
+        // Restore our unanswered first contacts and the second copies kept back for them
+        // (DESIGN.md §25). A first contact is nothing without its session. Nothing is sent from
+        // here: the peer's next advert, its reset, or the first tick decides.
+        for (_, bytes) in self.store.list_kv("first-contact/") {
+            match postcard::from_bytes::<FirstContact>(&bytes) {
+                Ok(mut contact) if self.sessions.contains_key(&contact.peer) => {
+                    contact.owed = contact.left;
+                    self.first_contacts.insert(contact.peer, contact);
+                }
+                Ok(_) => self.rehydrate_report.note("first-contact/no-session"),
+                Err(_) => self.rehydrate_report.note("first-contact"),
+            }
+        }
+        let mut held: Vec<HeldCopy> = Vec::new();
+        for (_, bytes) in self.store.list_kv("first-contact-copy/") {
+            match postcard::from_bytes::<HeldCopy>(&bytes) {
+                Ok(copy) => held.push(copy),
+                Err(_) => self.rehydrate_report.note("first-contact-copy"),
+            }
+        }
+        held.sort_by_key(|copy| (copy.held_at_ms, copy.msg.header.n));
+        for copy in held {
+            // The rows were written within the bounds, so this only refuses a store that was
+            // filled some other way.
+            match self.held_copies_evicted_by(&copy) {
+                Some(evicted) if evicted.is_empty() => self.held_copies.push(copy),
+                _ => self.rehydrate_report.note("first-contact-copy/cap"),
+            }
+        }
+
         // Restore receiver-only dedup before the decrypted inbox. The two records and any receive
         // session advance were committed in one Store batch, so a valid inbox row always has its
         // matching seen row and can be redelivered without touching the ratchet.
@@ -2628,8 +2814,8 @@ impl<S: Store> Node<S> {
             None => return self.defer_content(dst, content_type, body, request_ack, true),
         };
         match self.session_payload(&dst, content_type.clone(), body.clone())? {
-            Some((inner, session)) => {
-                let id = self.dispatch_private(dst, spk_pub, inner, session, request_ack, None)?;
+            Some(sealed) => {
+                let id = self.dispatch_private(dst, spk_pub, sealed, request_ack, None)?;
                 self.flush_pending_content(); // a session may have just opened, flush deferrals
                 Ok(id)
             }
@@ -2656,8 +2842,8 @@ impl<S: Store> Node<S> {
         // payload now, send it; otherwise we have no prekey yet: DON'T static-seal, queue the
         // content and return a stable handle. It flushes the moment a prekey arrives.
         match self.session_payload(&dst, content_type.clone(), body.clone())? {
-            Some((payload, session)) => {
-                let id = self.dispatch_content(dst, payload, session, request_ack, None)?;
+            Some(sealed) => {
+                let id = self.dispatch_content(dst, sealed, request_ack, None)?;
                 // Sending this may have just established a session to `dst` (the prekey path in
                 // session_payload). Any EARLIER content deferred for the same peer ("Securing…")
                 // can ratchet now, flush it immediately instead of waiting for the next tick,
@@ -2716,29 +2902,22 @@ impl<S: Store> Node<S> {
     fn dispatch_content(
         &mut self,
         dst: PubKeyBytes,
-        payload: Payload,
-        session: PeerSession,
+        sealed: SealedContent,
         request_ack: bool,
         display_id: Option<BundleId>,
     ) -> Result<BundleId> {
-        let bundle = Bundle::create(
-            &self.identity,
-            Destination::Device(dst),
-            &dst,
-            &payload,
-            BundleOpts {
-                created_at: self.now_ms,
-                flags: BundleFlags {
-                    request_ack,
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-        )?;
-        self.ensure_delivery_within_limits(&bundle)?;
+        let bundle = self.traced_content_bundle(dst, &sealed.payload, request_ack)?;
         let real = bundle.id();
         let display = display_id.unwrap_or(real);
-        let offer = self.store_session_delivery(dst, session, bundle)?;
+        let (second, owed) = Self::second_copy_to_hold(
+            sealed.second,
+            real,
+            display,
+            request_ack,
+            false,
+            self.now_ms,
+        );
+        let offer = self.store_session_delivery(dst, sealed.session, bundle, second)?;
         if display != real {
             self.tx_alias.insert(real, display);
         }
@@ -2750,7 +2929,66 @@ impl<S: Store> Node<S> {
         for id in offer {
             self.offer_bundle_to_all_except(id, LOCAL_LINK);
         }
+        if owed {
+            self.send_second_copies(dst);
+        }
         Ok(display)
+    }
+
+    /// A traced, identity-signed bundle around an already ratcheted `payload`.
+    fn traced_content_bundle(
+        &self,
+        dst: PubKeyBytes,
+        payload: &Payload,
+        request_ack: bool,
+    ) -> Result<Bundle> {
+        let bundle = Bundle::create(
+            &self.identity,
+            Destination::Device(dst),
+            &dst,
+            payload,
+            BundleOpts {
+                created_at: self.now_ms,
+                flags: BundleFlags {
+                    request_ack,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )?;
+        self.ensure_delivery_within_limits(&bundle)?;
+        Ok(bundle)
+    }
+
+    /// The second copy of a first-contact message as it is kept back, and whether the peer is
+    /// already owed second copies, in which case the caller sends it straight after the first.
+    fn second_copy_to_hold(
+        second: SecondCopy<crate::session::RatchetMessage>,
+        first: BundleId,
+        display_id: BundleId,
+        request_ack: bool,
+        private: bool,
+        now_ms: u64,
+    ) -> (SecondCopy<HeldCopy>, bool) {
+        let (contact, msg) = match second {
+            SecondCopy::Sealed(contact, msg) => (contact, msg),
+            SecondCopy::None => return (SecondCopy::None, false),
+            SecondCopy::GivenUp => return (SecondCopy::GivenUp, false),
+        };
+        let owed = contact.owed;
+        let copy = HeldCopy {
+            peer: contact.peer,
+            first,
+            display_id,
+            ek_pub: contact.ek_pub,
+            spk_pub: contact.spk_pub,
+            msg,
+            request_ack,
+            private,
+            held_at_ms: now_ms,
+            ended: false,
+        };
+        (SecondCopy::Sealed(contact, copy), owed)
     }
 
     /// Build + flood a §39 private bundle: wrap the (already forward-secret) `inner` payload
@@ -2764,11 +3002,38 @@ impl<S: Store> Node<S> {
         &mut self,
         dst: PubKeyBytes,
         spk_pub: XPubKeyBytes,
-        inner: Payload,
-        session: PeerSession,
+        sealed: SealedContent,
         request_ack: bool,
         display_id: Option<BundleId>,
     ) -> Result<BundleId> {
+        let bundle = self.private_content_bundle(dst, spk_pub, sealed.payload, request_ack)?;
+        let real = bundle.id();
+        let display = display_id.unwrap_or(real);
+        let (second, owed) =
+            Self::second_copy_to_hold(sealed.second, real, display, request_ack, true, self.now_ms);
+        let offer = self.store_session_delivery(dst, sealed.session, bundle, second)?;
+        if display != real {
+            self.tx_alias.insert(real, display);
+        }
+        self.tx.entry(display).or_default(); // track delivery for the UI (private ACK flips it)
+        for id in offer {
+            self.offer_bundle_to_all_except(id, LOCAL_LINK);
+        }
+        if owed {
+            self.send_second_copies(dst);
+        }
+        Ok(display)
+    }
+
+    /// The §39 private envelope around an already ratcheted `inner`: our identity rides inside
+    /// the seal, and the bundle is recognized only by the holder of `spk_pub`'s secret.
+    fn private_content_bundle(
+        &self,
+        dst: PubKeyBytes,
+        spk_pub: XPubKeyBytes,
+        inner: Payload,
+        request_ack: bool,
+    ) -> Result<Bundle> {
         let wrapped = Payload::Private {
             sender: self.identity.address(),
             inner: Box::new(inner),
@@ -2777,7 +3042,7 @@ impl<S: Store> Node<S> {
         // route this bundle there (instead of blind-flooding), without any cleartext dst. The sender
         // already has `spk_pub`, so it computes the SAME tag the recipient beacons. core-protocol-r2-02:
         // we put only the `MAILBOX_ROUTE_PREFIX_BYTES` PREFIX on the wire, never the full deterministic tag.
-        let bundle = Bundle::create_private(
+        Bundle::create_private(
             &dst,
             &spk_pub,
             &wrapped,
@@ -2798,18 +3063,7 @@ impl<S: Store> Node<S> {
                 },
                 ..Default::default()
             },
-        )?;
-        let real = bundle.id();
-        let display = display_id.unwrap_or(real);
-        let offer = self.store_session_delivery(dst, session, bundle)?;
-        if display != real {
-            self.tx_alias.insert(real, display);
-        }
-        self.tx.entry(display).or_default(); // track delivery for the UI (private ACK flips it)
-        for id in offer {
-            self.offer_bundle_to_all_except(id, LOCAL_LINK);
-        }
-        Ok(display)
+        )
     }
 
     /// Try to flush queued content now that we may know more peers' prekeys (called when a
@@ -2834,21 +3088,16 @@ impl<S: Store> Node<S> {
             }
             let dispatched =
                 match self.session_payload(&pc.dst, pc.content_type.clone(), pc.body.clone()) {
-                    Ok(Some((payload, session))) if pc.private => self.dispatch_private(
+                    Ok(Some(sealed)) if pc.private => self.dispatch_private(
                         pc.dst,
                         spk_pub.unwrap(),
-                        payload,
-                        session,
+                        sealed,
                         pc.request_ack,
                         Some(pc.display_id),
                     ),
-                    Ok(Some((payload, session))) => self.dispatch_content(
-                        pc.dst,
-                        payload,
-                        session,
-                        pc.request_ack,
-                        Some(pc.display_id),
-                    ),
+                    Ok(Some(sealed)) => {
+                        self.dispatch_content(pc.dst, sealed, pc.request_ack, Some(pc.display_id))
+                    }
                     Ok(None) => {
                         still.push(pc);
                         continue;
@@ -2882,57 +3131,126 @@ impl<S: Store> Node<S> {
     /// Choose a forward-secret payload for a peer message: an established session, or a freshly
     /// opened one from the peer's published prekey. `None` when neither is available yet (no
     /// prekey), the caller defers rather than static-sealing (DESIGN.md §25).
+    ///
+    /// A handshake that names a one-time prekey seals every message twice until the peer answers:
+    /// once under the session, and once under the ratchet of the second copies, which rests on
+    /// the signed prekey alone (see [`FirstContact`]). Nothing here is committed: the caller
+    /// commits the session, the first contact and the copy kept back in one Store batch.
     fn session_payload(
         &mut self,
         dst: &PubKeyBytes,
         content_type: String,
         body: Vec<u8>,
-    ) -> Result<Option<(Payload, PeerSession)>> {
+    ) -> Result<Option<SealedContent>> {
+        // A first contact the peer has not answered and can no longer open in either form: the
+        // signed prekey both copies rest on is past what the peer keeps. Start over against its
+        // current advert, or wait for one.
+        if self.first_contact_is_live(dst)
+            && self
+                .first_contacts
+                .get(dst)
+                .is_some_and(|contact| self.first_contact_outlived(contact))
+        {
+            if self.directory.prekey(dst).is_none() {
+                return Ok(None);
+            }
+            self.delete_session(dst)?;
+        }
+        let inner = postcard::to_allocvec(&SessionInner { content_type, body })?;
         // Established session: ratchet-encrypt. Re-send as SessionInit until the peer
         // has replied (init_material present) so any copy can bootstrap them.
         if let Some(mut candidate) = self.sessions.get(dst).cloned() {
-            let inner = postcard::to_allocvec(&SessionInner { content_type, body })?;
             let msg = candidate.session.encrypt(&inner)?;
-            let out = match candidate.init_material {
-                Some((ek_pub, spk_pub, opk_id)) => Payload::SessionInit {
-                    ek_pub,
-                    spk_pub,
-                    opk_id,
-                    msg,
+            let sealed = match candidate.init_material {
+                Some((ek_pub, spk_pub, opk_id)) => {
+                    // The same bytes under the second ratchet, so the two copies of this message
+                    // carry the same number. Until a second copy has left, the numbers stay
+                    // below what a peer with nothing can step over.
+                    let second = match self.first_contacts.get(dst) {
+                        Some(contact) if contact.ek_pub == ek_pub => {
+                            let mut contact = contact.clone();
+                            let copy = contact.second.encrypt(&inner)?;
+                            if contact.left || copy.header.n < MAX_UNSENT_FIRST_CONTACT {
+                                SecondCopy::Sealed(contact, copy)
+                            } else {
+                                SecondCopy::GivenUp
+                            }
+                        }
+                        _ => SecondCopy::None,
+                    };
+                    SealedContent {
+                        payload: Payload::SessionInit {
+                            ek_pub,
+                            spk_pub,
+                            opk_id,
+                            msg,
+                        },
+                        session: candidate,
+                        second,
+                    }
+                }
+                None => SealedContent {
+                    payload: Payload::SessionMessage { msg },
+                    session: candidate,
+                    second: SecondCopy::None,
                 },
-                None => Payload::SessionMessage { msg },
             };
-            return Ok(Some((out, candidate)));
+            return Ok(Some(sealed));
         }
         // No session yet: open one if the peer has published a prekey we've seen.
         if let Some(bundle) = self.directory.prekey(dst) {
-            let inner = postcard::to_allocvec(&SessionInner { content_type, body })?;
             // Pick an OPK we have not already spent on THIS peer (DESIGN.md §25). None is
             // a normal outcome (SPK-only publisher, or we exhausted their batch) and runs
-            // the classic 3-DH handshake rather than failing the send.
+            // the classic 3-DH handshake rather than failing the send. So does a node that
+            // already tracks as many first contacts as it may hold sessions: an SPK-only
+            // handshake has no second copy to keep.
             let spent = &self.opk_spent;
-            let opk = bundle.select_opk(&|id| spent.contains(&(*dst, id)));
-            let (ek_pub, root) = crypto::x3dh_initiate(&self.identity, &bundle, opk.as_ref())?;
+            let opk = if self.first_contacts.len() >= MAX_SESSIONS_COUNT {
+                None
+            } else {
+                bundle.select_opk(&|id| spent.contains(&(*dst, id)))
+            };
+            let (ek_pub, root, spare) =
+                crypto::x3dh_initiate_with_spare(&self.identity, &bundle, opk.as_ref())?;
             if let Some(o) = &opk {
                 self.opk_spent.insert((*dst, o.id));
             }
             let opk_id = opk.map(|o| o.id);
             let mut session = Session::init_initiator(root, bundle.spk_pub);
             let msg = session.encrypt(&inner)?;
+            let second = match (spare, opk_id, self.directory.prekey_standing(dst)) {
+                (Some(spare), Some(opk_id), Some(standing)) => {
+                    let mut second = Session::init_initiator(spare, bundle.spk_pub);
+                    let copy = second.encrypt(&inner)?;
+                    let contact = FirstContact {
+                        peer: *dst,
+                        ek_pub,
+                        spk_pub: bundle.spk_pub,
+                        opk_id,
+                        standing,
+                        second,
+                        owed: false,
+                        left: false,
+                    };
+                    SecondCopy::Sealed(contact, copy)
+                }
+                _ => SecondCopy::None,
+            };
             let candidate = PeerSession {
                 session,
                 init_material: Some((ek_pub, bundle.spk_pub, opk_id)),
                 established_by: Some(ek_pub),
             };
-            return Ok(Some((
-                Payload::SessionInit {
+            return Ok(Some(SealedContent {
+                payload: Payload::SessionInit {
                     ek_pub,
                     spk_pub: bundle.spk_pub,
                     opk_id,
                     msg,
                 },
-                candidate,
-            )));
+                session: candidate,
+                second,
+            }));
         }
         // No prekey yet → defer (never static-seal content).
         Ok(None)
@@ -2941,6 +3259,368 @@ impl<S: Store> Node<S> {
     /// Durable KV key for a peer's forward-secret session (DESIGN.md §25).
     fn session_kv_key(peer: &PubKeyBytes) -> String {
         format!("session/{}", bs58::encode(peer).into_string())
+    }
+
+    /// Durable KV key for our unanswered first contact with a peer.
+    fn first_contact_kv_key(peer: &PubKeyBytes) -> String {
+        format!("first-contact/{}", bs58::encode(peer).into_string())
+    }
+
+    /// Durable KV key for a second copy kept back, by the id of its first copy.
+    fn held_copy_kv_key(first: &BundleId) -> String {
+        format!("first-contact-copy/{}", bs58::encode(first).into_string())
+    }
+
+    /// Whether our session with `peer` is still the handshake its first contact describes: we
+    /// opened it and the peer has not answered.
+    fn first_contact_is_live(&self, peer: &PubKeyBytes) -> bool {
+        match (self.first_contacts.get(peer), self.sessions.get(peer)) {
+            (Some(contact), Some(session)) => session
+                .init_material
+                .is_some_and(|(ek_pub, _, _)| ek_pub == contact.ek_pub),
+            _ => false,
+        }
+    }
+
+    /// Whether the peer can no longer open either copy of this first contact: the signed prekey
+    /// both rest on was current when the advert we sealed to was made, and a peer keeps a signed
+    /// prekey's secret for [`PREKEY_EPOCH_WINDOW`] epochs after its own. The peer's newest advert
+    /// counts as a clock too, for a sender whose own clock runs behind.
+    fn first_contact_outlived(&self, contact: &FirstContact) -> bool {
+        let newest = self
+            .directory
+            .prekey_standing(&contact.peer)
+            .map_or(0, |(created_at, ..)| created_at);
+        prekey_epoch(self.now_ms.max(newest))
+            > prekey_epoch(contact.standing.0).saturating_add(PREKEY_EPOCH_WINDOW)
+    }
+
+    /// The copies kept back that have to go, oldest first, so that `new` fits within the bounds.
+    /// `None` when `new` alone is over a bound and cannot be kept at all. A send is never refused
+    /// or deferred for these bounds: a one-way stream to a peer that reads and never answers has
+    /// to keep flowing, and what it costs is the second copy of its oldest messages.
+    fn held_copies_evicted_by(&self, new: &HeldCopy) -> Option<Vec<BundleId>> {
+        let size = new.bytes();
+        if size > MAX_HELD_BYTES_PER_PEER || size > MAX_HELD_BYTES {
+            return None;
+        }
+        let mut evicted: Vec<BundleId> = Vec::new();
+        let (mut count, mut bytes) = (1usize, size);
+        for held in self.held_copies.iter().filter(|h| h.peer == new.peer) {
+            count += 1;
+            bytes = bytes.saturating_add(held.bytes());
+        }
+        for held in self.held_copies.iter().filter(|h| h.peer == new.peer) {
+            if count <= MAX_HELD_COPIES_PER_PEER && bytes <= MAX_HELD_BYTES_PER_PEER {
+                break;
+            }
+            count -= 1;
+            bytes = bytes.saturating_sub(held.bytes());
+            evicted.push(held.first);
+        }
+        let (mut count, mut bytes) = (1usize, size);
+        for held in &self.held_copies {
+            if !evicted.contains(&held.first) {
+                count += 1;
+                bytes = bytes.saturating_add(held.bytes());
+            }
+        }
+        for held in &self.held_copies {
+            if count <= MAX_HELD_COPIES && bytes <= MAX_HELD_BYTES {
+                break;
+            }
+            if evicted.contains(&held.first) {
+                continue;
+            }
+            count -= 1;
+            bytes = bytes.saturating_sub(held.bytes());
+            evicted.push(held.first);
+        }
+        Some(evicted)
+    }
+
+    /// The peer has shown that first copies may not open for it. From now on second copies leave
+    /// as they are sealed, starting with those kept back. Returns whether there was a first
+    /// contact to act on; the caller keeps the session either way, since the peer may hold it.
+    fn owe_second_copies(&mut self, peer: PubKeyBytes) -> bool {
+        let Some(contact) = self.first_contacts.get(&peer) else {
+            return false;
+        };
+        if self.first_contact_outlived(contact) {
+            return false;
+        }
+        let holding = self
+            .held_copies
+            .iter()
+            .any(|copy| copy.peer == peer && !copy.ended);
+        if !holding && !self.first_contact_is_live(&peer) {
+            return false;
+        }
+        if let Some(contact) = self.first_contacts.get_mut(&peer) {
+            contact.owed = true;
+        }
+        self.send_second_copies(peer);
+        true
+    }
+
+    /// Send every second copy kept back for `peer`, in the order they were sealed. Each leaves
+    /// in one Store batch with the removal of its row, so a copy is either kept back or on its
+    /// way, never both and never neither. One the store refuses stays kept back for the next try.
+    fn send_second_copies(&mut self, peer: PubKeyBytes) {
+        let due: Vec<HeldCopy> = self
+            .held_copies
+            .iter()
+            .filter(|copy| copy.peer == peer && !copy.ended)
+            .cloned()
+            .collect();
+        // That a second copy of this first contact has left is written in the batch that sends
+        // the first one, and is true in memory only once the store has taken that batch: a
+        // first contact is given up only while none has left (`MAX_UNSENT_FIRST_CONTACT`).
+        let mut record = self
+            .first_contacts
+            .get(&peer)
+            .filter(|contact| !contact.left)
+            .map(|contact| FirstContact {
+                left: true,
+                ..contact.clone()
+            })
+            .and_then(|contact| postcard::to_allocvec(&contact).ok())
+            .map(|value| KvMutation::Put {
+                key: Self::first_contact_kv_key(&peer),
+                value,
+            });
+        for copy in due {
+            let payload = Payload::SessionInit {
+                ek_pub: copy.ek_pub,
+                spk_pub: copy.spk_pub,
+                opk_id: None,
+                msg: copy.msg.clone(),
+            };
+            // The envelope is made now, so its lifetime starts when it leaves, as for content
+            // that waited on a prekey. A private one is recognized by the signed prekey the
+            // handshake names, which is the one that can open it.
+            let bundle = if copy.private {
+                self.private_content_bundle(peer, copy.spk_pub, payload, copy.request_ack)
+            } else {
+                self.traced_content_bundle(peer, &payload, copy.request_ack)
+            };
+            let Ok(bundle) = bundle else {
+                return;
+            };
+            let real = bundle.id();
+            let mut rows = vec![KvMutation::Remove {
+                key: Self::held_copy_kv_key(&copy.first),
+            }];
+            let recorded = record.take();
+            let first_to_leave = recorded.is_some();
+            rows.extend(recorded);
+            let Ok(offer) = self.store_delivery(bundle, rows) else {
+                return;
+            };
+            if first_to_leave {
+                if let Some(contact) = self.first_contacts.get_mut(&peer) {
+                    contact.left = true;
+                }
+            }
+            self.held_copies.retain(|held| held.first != copy.first);
+            self.twins.insert(real, copy.first);
+            self.twins.insert(copy.first, real);
+            if copy.display_id != real {
+                self.tx_alias.insert(real, copy.display_id);
+            }
+            self.tx.entry(copy.display_id).or_default();
+            if !copy.private {
+                self.forwarded
+                    .insert(real, (self.identity.address(), peer, self.now_ms));
+            }
+            for id in offer {
+                self.offer_bundle_to_all_except(id, LOCAL_LINK);
+            }
+        }
+    }
+
+    /// A receipt for one copy of a first-contact message ends the other: the message has been
+    /// read. A second copy still kept back is dropped, and a copy already sent is withdrawn.
+    fn end_other_copy(&mut self, receipted: &BundleId) {
+        if let Some(copy) = self
+            .held_copies
+            .iter_mut()
+            .find(|copy| copy.first == *receipted)
+        {
+            // Ended from here on, whether or not the store drops the row now: a message that
+            // was read has no second copy to send, and its receipt does not come twice.
+            copy.ended = true;
+            self.drop_ended_copies();
+            return;
+        }
+        if let Some(twin) = self.twins.remove(receipted) {
+            self.twins.remove(&twin);
+            if !self.withdraw(&twin) {
+                // The message has been read, so this copy has no reader left. A withdrawal the
+                // store refused is owed, and upkeep makes it.
+                self.withdrawals_owed.push(twin);
+            }
+        }
+    }
+
+    /// Drop the rows of the copies that have ended, and then the copies. If the store refuses,
+    /// they stay marked: never sent, and tried again at the next tick.
+    fn drop_ended_copies(&mut self) {
+        let removals: Vec<KvMutation> = self
+            .held_copies
+            .iter()
+            .filter(|copy| copy.ended)
+            .map(|copy| KvMutation::Remove {
+                key: Self::held_copy_kv_key(&copy.first),
+            })
+            .collect();
+        if !removals.is_empty() && self.store.apply_kv_batch(&removals).is_ok() {
+            self.held_copies.retain(|copy| !copy.ended);
+        }
+    }
+
+    /// Stop carrying one of our own bundles: its custody records (every carrier chunk of a large
+    /// one), its retransmission and its place in the relay queue. False when the store refused,
+    /// in which case nothing has changed.
+    fn withdraw(&mut self, id: &BundleId) -> bool {
+        if let Some(carrier) = self.outgoing_carriers.get(id).cloned() {
+            let mut removals = vec![KvMutation::Remove {
+                key: Self::outgoing_carrier_key(id),
+            }];
+            removals.extend(
+                carrier
+                    .chunks
+                    .iter()
+                    .copied()
+                    .map(|id| KvMutation::RemoveBundle { id }),
+            );
+            if self.store.apply_kv_batch(&removals).is_err() {
+                return false;
+            }
+            for chunk in &carrier.chunks {
+                self.pending.remove(chunk);
+                self.carrier_owner.remove(chunk);
+                self.forwarded.remove(chunk);
+            }
+            self.outgoing_carriers.remove(id);
+        } else {
+            self.store.remove(id);
+        }
+        self.pending.remove(id);
+        self.relay_order.retain(|held| held != id);
+        true
+    }
+
+    /// Rows to remove once `peer` has answered our first contact: the first contact itself and,
+    /// when the answer came under the first ratchet, the second copies still kept back, which
+    /// the peer has no use for.
+    fn answered_first_contact_removals(
+        &self,
+        peer: &PubKeyBytes,
+        answered: Answered,
+    ) -> Vec<KvMutation> {
+        let mut removals = vec![KvMutation::Remove {
+            key: Self::first_contact_kv_key(peer),
+        }];
+        if answered == Answered::First {
+            removals.extend(
+                self.held_copies
+                    .iter()
+                    .filter(|copy| copy.peer == *peer)
+                    .map(|copy| KvMutation::Remove {
+                        key: Self::held_copy_kv_key(&copy.first),
+                    }),
+            );
+        }
+        removals
+    }
+
+    /// The memory side of [`Self::answered_first_contact_removals`], once the store has accepted.
+    fn forget_answered_first_contact(&mut self, peer: PubKeyBytes, answered: Answered) {
+        self.first_contacts.remove(&peer);
+        match answered {
+            Answered::First => self.held_copies.retain(|copy| copy.peer != peer),
+            // The peer reads second copies only, so those still kept back go to it now.
+            Answered::Second => self.send_second_copies(peer),
+        }
+    }
+
+    /// Upkeep of first contacts, once a tick (DESIGN.md §25).
+    fn maintain_first_contacts(&mut self) {
+        if self.first_contacts.is_empty()
+            && self.held_copies.is_empty()
+            && self.twins.is_empty()
+            && self.withdrawals_owed.is_empty()
+        {
+            return;
+        }
+        // A second copy the peer can no longer open is not worth keeping, and is never sent. Its
+        // first contact says when the signed prekey it rests on was current. A copy that has
+        // lost its first contact has only its own age, and that prekey was current no later
+        // than when the copy was sealed. Such a copy has ended before its row is dropped, so a
+        // store that refuses the removal does not get it sent below.
+        let epoch = prekey_epoch(self.now_ms);
+        let gone: Vec<BundleId> = self
+            .held_copies
+            .iter()
+            .filter(|copy| {
+                epoch > prekey_epoch(copy.held_at_ms).saturating_add(PREKEY_EPOCH_WINDOW)
+                    || self
+                        .first_contacts
+                        .get(&copy.peer)
+                        .is_some_and(|contact| self.first_contact_outlived(contact))
+            })
+            .map(|copy| copy.first)
+            .collect();
+        for copy in &mut self.held_copies {
+            if gone.contains(&copy.first) {
+                copy.ended = true;
+            }
+        }
+        self.drop_ended_copies();
+        for id in std::mem::take(&mut self.withdrawals_owed) {
+            if !self.withdraw(&id) {
+                self.withdrawals_owed.push(id);
+            }
+        }
+        // Send what is owed and could not leave earlier, and what has lost the first contact that
+        // would have released it: a copy is sent rather than dropped.
+        let mut due: Vec<PubKeyBytes> = Vec::new();
+        for copy in self.held_copies.iter().filter(|copy| !copy.ended) {
+            let release = self
+                .first_contacts
+                .get(&copy.peer)
+                .is_none_or(|contact| contact.owed);
+            if release && !due.contains(&copy.peer) {
+                due.push(copy.peer);
+            }
+        }
+        for peer in due {
+            self.send_second_copies(peer);
+        }
+        // A first contact that is no longer our session with the peer and has nothing kept back
+        // has no further use.
+        let holding: HashSet<PubKeyBytes> = self.held_copies.iter().map(|copy| copy.peer).collect();
+        let spent: Vec<PubKeyBytes> = self
+            .first_contacts
+            .keys()
+            .filter(|peer| !holding.contains(*peer) && !self.first_contact_is_live(peer))
+            .copied()
+            .collect();
+        for peer in spent {
+            if self
+                .store
+                .remove_kv_critical(&Self::first_contact_kv_key(&peer))
+                .is_ok()
+            {
+                self.first_contacts.remove(&peer);
+            }
+        }
+        // A pair is remembered for as long as the copy a receipt would withdraw is still carried.
+        let (store, pending, carriers) = (&self.store, &self.pending, &self.outgoing_carriers);
+        self.twins.retain(|_, other| {
+            store.contains(other) || pending.contains_key(other) || carriers.contains_key(other)
+        });
     }
 
     /// Record session activity only after the host supplies a real clock. Zero-time sends and
@@ -2994,6 +3674,35 @@ impl<S: Store> Node<S> {
         self.sessions.insert(peer, candidate);
         self.touch_session(peer);
         Ok(())
+    }
+
+    /// Whether `rows` more receiver-seen rows for messages from `from` fit the bounds, after
+    /// dropping what has expired if they do not.
+    fn receiver_seen_admits(&mut self, from: &PubKeyBytes, rows: usize) -> bool {
+        if self.receiver_seen_fits(from, rows) {
+            return true;
+        }
+        self.prune_expired_receiver_seen();
+        self.receiver_seen_fits(from, rows)
+    }
+
+    fn receiver_seen_fits(&self, from: &PubKeyBytes, rows: usize) -> bool {
+        const EST_SEEN_BYTES: usize = 200;
+        let bytes = rows.saturating_mul(EST_SEEN_BYTES);
+        let sender_count = self
+            .receiver_seen_sender_count
+            .get(from)
+            .copied()
+            .unwrap_or(0);
+        let sender_bytes = self
+            .receiver_seen_sender_bytes
+            .get(from)
+            .copied()
+            .unwrap_or(0);
+        self.receiver_seen.len().saturating_add(rows) <= MAX_RECEIVER_SEEN_COUNT
+            && self.receiver_seen_total_bytes.saturating_add(bytes) <= MAX_RECEIVER_SEEN_BYTES
+            && sender_count.saturating_add(rows) <= MAX_RECEIVER_SEEN_PER_SENDER
+            && sender_bytes.saturating_add(bytes) <= MAX_RECEIVER_SEEN_BYTES_PER_SENDER
     }
 
     fn insert_receiver_seen_entry(
@@ -3064,14 +3773,34 @@ impl<S: Store> Node<S> {
         }
     }
     /// Delete the durable session first. A failed delete leaves the live ratchet and its idle-GC
-    /// bookkeeping untouched, so restart and in-process state cannot diverge.
+    /// bookkeeping untouched, so restart and in-process state cannot diverge. A first contact is
+    /// nothing without its session, so its row and the second copies kept back for it go in the
+    /// same batch.
     fn delete_session(&mut self, peer: &PubKeyBytes) -> Result<()> {
+        let mut removals = vec![KvMutation::Remove {
+            key: Self::session_kv_key(peer),
+        }];
+        if self.first_contacts.contains_key(peer) {
+            removals.push(KvMutation::Remove {
+                key: Self::first_contact_kv_key(peer),
+            });
+        }
+        removals.extend(
+            self.held_copies
+                .iter()
+                .filter(|copy| copy.peer == *peer)
+                .map(|copy| KvMutation::Remove {
+                    key: Self::held_copy_kv_key(&copy.first),
+                }),
+        );
         self.store
-            .remove_kv_critical(&Self::session_kv_key(peer))
+            .apply_kv_batch(&removals)
             .map_err(|e| Error::Other(format!("session deletion failed: {e}")))?;
         self.sessions.remove(peer);
         self.session_touch.remove(peer);
         self.unanchored_sessions.remove(peer);
+        self.first_contacts.remove(peer);
+        self.held_copies.retain(|copy| copy.peer != *peer);
         Ok(())
     }
 
@@ -3136,39 +3865,51 @@ impl<S: Store> Node<S> {
         let _ = self.publish_prekey();
     }
 
-    /// Heal a handshake that can never complete, using a peer's fresher prekey advert.
+    /// Act on a peer's fresher prekey advert for a first contact it has not answered.
     ///
     /// ## Why this exists (the §39 asymmetry)
     ///
-    /// A `SessionInit` that references a one-time prekey the recipient no longer holds is
-    /// UNRECOVERABLE: the 4-DH and 3-DH roots differ by construction, so there is nothing to fall
-    /// back to. On the traced path the recipient answers with a `SessionReset` and the sender
-    /// re-opens. On the **§39 private path, which is the default, it cannot**: a private bundle's
-    /// `src` is an unauthenticated claim until the AEAD succeeds, and when the referenced OPK is
-    /// missing the AEAD never runs, so replying would let anyone who knows a victim's address
-    /// elicit a control message in their name. Not replying is correct and has its own test.
+    /// A `SessionInit` that references a one-time prekey the recipient no longer holds cannot be
+    /// opened: the 4-DH and 3-DH roots differ by construction. On the traced path the recipient
+    /// answers with a `SessionReset`. On the **§39 private path, which is the default, it
+    /// cannot**: a private bundle's `src` is an unauthenticated claim until the AEAD succeeds,
+    /// and when the referenced OPK is missing the AEAD never runs, so replying would let anyone
+    /// who knows a victim's address elicit a control message in their name.
     ///
-    /// That left the sender with no signal at all. Its session stays in `sessions` with
-    /// `init_material` pinned to the dead `opk_id`, so `session_payload` keeps taking the
-    /// established-session branch and resending the identical doomed handshake until each bundle's
-    /// lifetime expires. `gc_idle_sessions` would not save it either: the window is
-    /// `SESSION_MAX_IDLE_MS` (30 days) and `touch_session` refreshes on activity, so an actively
-    /// used session may never age out. Silent message loss on the default path.
+    /// The peer's fresher advert is the signal that does arrive, over gossip. When it no longer
+    /// lists the one-time prekey our first contact named, the second copies kept back for that
+    /// peer are sent (see [`FirstContact`]). They name no one-time prekey, so a process of the
+    /// peer that started after the first copies were sealed can open them.
     ///
-    /// The peer's fresher advert IS the signal, and it arrives over gossip. So when a peer
-    /// republishes prekeys and the OPK our unconfirmed handshake references is absent from the new
-    /// batch, that handshake is provably dead: drop the session so the next send re-opens against
-    /// the current advert.
+    /// A missing id is not proof that the first copies are dead: a running peer drops ids from
+    /// its advert when it mints a new batch and still holds their secrets. It does not have to
+    /// be proof. A peer that opened a first copy holds the session by the handshake's ephemeral
+    /// and refuses the second copy without changing state. For the same reason the session is
+    /// never deleted here: the peer may hold it and answer under it.
     ///
-    /// Deliberately narrow, to create no churn in the healthy case:
-    /// - only **unconfirmed** sessions (`init_material.is_some()`, i.e. the peer never replied), so
-    ///   nothing that ever carried a reply is touched;
-    /// - only handshakes that referenced an OPK at all (a 3-DH handshake rests on the SPK, which is
-    ///   deterministic per epoch, so a republish does not invalidate it);
-    /// - only when the referenced id is absent from the new batch, which is proof, not suspicion.
+    /// Only an advert LATER than the one we sealed to counts, so replaying an older one releases
+    /// nothing.
+    ///
+    /// A session written by a release that did not record first contacts has no second copy.
+    /// For those the old repair remains: drop the unanswered session, so the next send opens a
+    /// new handshake against the current advert. What was sent under the old one stays lost.
     ///
     /// Lives here rather than in `discover.rs` on purpose: a directory knows nothing of sessions.
     fn heal_session_against_fresh_prekey(&mut self, peer: PubKeyBytes) {
+        if let Some(contact) = self.first_contacts.get(&peer) {
+            let later = self
+                .directory
+                .prekey_standing(&peer)
+                .is_some_and(|standing| standing > contact.standing);
+            let listed = self
+                .directory
+                .prekey(&peer)
+                .is_some_and(|bundle| bundle.opks.iter().any(|o| o.id == contact.opk_id));
+            if later && !listed {
+                self.owe_second_copies(peer);
+            }
+            return;
+        }
         let Some(session) = self.sessions.get(&peer) else {
             return;
         };
@@ -3180,8 +3921,6 @@ impl<S: Store> Node<S> {
             return;
         };
         if !bundle.opks.iter().any(|o| o.id == opk_id) {
-            // Deleting drops the pinned init_material; the next send re-opens from the fresh
-            // advert. Queued content is not lost: it re-ratchets under the new session.
             let _ = self.delete_session(&peer);
         }
     }
@@ -3247,17 +3986,33 @@ impl<S: Store> Node<S> {
         // Keep the mint-order ledger in step with the secret map, or it becomes its own leak.
         self.opk_order
             .retain(|id| self.opk_secrets.contains_key(id));
-        // Unused OPKs from the currently published batch are what senders can still pick.
+        // Unused OPKs from the currently published batch are what senders can still pick. An id
+        // counts only while its secret is held and nobody has used it.
         let unused = self
             .opk_batch
             .publics
             .iter()
-            .filter(|o| !self.opk_used_at.contains_key(&o.id))
+            .filter(|o| self.opk_is_unused(o.id))
             .count();
-        if unused < OPK_REPLENISH_BELOW {
+        // An id the advert still lists after its secret was wiped is a trap: a first message
+        // sealed to it cannot be opened, and for as long as the advert lists it nothing tells the
+        // sender. A new batch takes it off the advert, which is what brings the sender's second
+        // copy (DESIGN.md §25).
+        let lists_a_wiped_id = self
+            .opk_batch
+            .publics
+            .iter()
+            .any(|o| !self.opk_secrets.contains_key(&o.id));
+        if unused < OPK_REPLENISH_BELOW || lists_a_wiped_id {
             self.mint_opk_batch();
             let _ = self.publish_prekey();
         }
+    }
+
+    /// Whether a sender that picks this one-time prekey gets a handshake we can open and nobody
+    /// has used: its secret is held and it has not been spent.
+    fn opk_is_unused(&self, id: u32) -> bool {
+        self.opk_secrets.contains_key(&id) && !self.opk_used_at.contains_key(&id)
     }
 
     // ---- §19 relay pool ------------------------------------------------------------------
@@ -3342,7 +4097,7 @@ impl<S: Store> Node<S> {
             .opk_batch
             .publics
             .iter()
-            .filter(|o| !self.opk_used_at.contains_key(&o.id))
+            .filter(|o| self.opk_is_unused(o.id))
             .count();
         (self.opk_batch.publics.len(), unused, self.opk_secrets.len())
     }
@@ -3584,6 +4339,8 @@ impl<S: Store> Node<S> {
         self.relay_order.retain(|x| *x != delivered);
         self.relay_vaccines.retain(|x| *x != delivered);
         self.immune.insert(delivered, self.now_ms);
+        // For a first-contact message of ours this is the receipt, so its other copy ends too.
+        self.end_other_copy(&delivered);
     }
 
     /// Whether a held-store resolution pass may run now, spending one unit of the
@@ -3945,6 +4702,8 @@ impl<S: Store> Node<S> {
                 if newly && self.observe {
                     self.sends_delivered.push(display);
                 }
+                // The message has been read, so its other copy has no reader left.
+                self.end_other_copy(&for_bundle_id);
                 true
             }
             Payload::Ack { .. } => true, // a duplicate ACK, already handled
@@ -4179,50 +4938,48 @@ impl<S: Store> Node<S> {
                 }
             }
         }
-        let est_seen_bytes = 200;
-        let sender_count = self
-            .receiver_seen_sender_count
-            .get(&from)
-            .copied()
-            .unwrap_or(0);
-        let sender_bytes = self
-            .receiver_seen_sender_bytes
-            .get(&from)
-            .copied()
-            .unwrap_or(0);
-        if self.receiver_seen.len() >= MAX_RECEIVER_SEEN_COUNT
-            || self
-                .receiver_seen_total_bytes
-                .saturating_add(est_seen_bytes)
-                > MAX_RECEIVER_SEEN_BYTES
-            || sender_count >= MAX_RECEIVER_SEEN_PER_SENDER
-            || sender_bytes.saturating_add(est_seen_bytes) > MAX_RECEIVER_SEEN_BYTES_PER_SENDER
-        {
-            self.prune_expired_receiver_seen();
-            let sender_count = self
-                .receiver_seen_sender_count
-                .get(&from)
-                .copied()
-                .unwrap_or(0);
-            let sender_bytes = self
-                .receiver_seen_sender_bytes
-                .get(&from)
-                .copied()
-                .unwrap_or(0);
-            if self.receiver_seen.len() >= MAX_RECEIVER_SEEN_COUNT
-                || self
-                    .receiver_seen_total_bytes
-                    .saturating_add(est_seen_bytes)
-                    > MAX_RECEIVER_SEEN_BYTES
-                || sender_count >= MAX_RECEIVER_SEEN_PER_SENDER
-                || sender_bytes.saturating_add(est_seen_bytes) > MAX_RECEIVER_SEEN_BYTES_PER_SENDER
-            {
-                return Err(Error::Other("receiver seen capacity reached".into()));
-            }
+        if !self.receiver_seen_admits(&from, 1) {
+            return Err(Error::Other("receiver seen capacity reached".into()));
         }
 
-        let prepared = self.prepare_inbound_message(from, payload, authenticated)?;
-        let acknowledgement = self.inbox_acknowledgement(bundle, from, private);
+        let mut prepared = self.prepare_inbound_message(from, payload, authenticated)?;
+        let used_opk = prepared.used_opk;
+        // The other copy of a message this node opened under a handshake whose session it did
+        // not keep. Opening it again would show the message twice.
+        if prepared
+            .opened
+            .is_some_and(|opened| self.receiver_seen.contains_key(&opened))
+        {
+            prepared = PreparedInbound {
+                other_copy: true,
+                ..Default::default()
+            };
+        }
+        // A refused copy is never acknowledged: its sender would withdraw the copy we can read.
+        let acknowledgement = if prepared.other_copy {
+            InboxAcknowledgement::None
+        } else {
+            self.inbox_acknowledgement(bundle, from, private)
+        };
+        // A handshake opened without its session being kept (ours won the arbitration): remember
+        // the message itself for as long as either of its copies could still be opened, which is
+        // until the signed prekey they rest on is wiped.
+        let opened_seen = match (prepared.opened, &prepared.session) {
+            (Some(opened), None) => Some((
+                opened,
+                ReceiverSeen {
+                    expires_at_ms: (prekey_epoch(self.now_ms) + PREKEY_EPOCH_WINDOW + 1)
+                        .saturating_mul(PREKEY_EPOCH_MS),
+                    acknowledgement: InboxAcknowledgement::None,
+                },
+            )),
+            _ => None,
+        };
+        // Such a message is remembered in two rows, and room has been made for one. Nothing has
+        // changed yet, so a message there is no room for is left with whoever carries it.
+        if opened_seen.is_some() && !self.receiver_seen_admits(&from, 2) {
+            return Err(Error::Other("receiver seen capacity reached".into()));
+        }
         let seen = ReceiverSeen {
             expires_at_ms: self
                 .now_ms
@@ -4256,7 +5013,7 @@ impl<S: Store> Node<S> {
             None
         };
 
-        let mut mutations = Vec::with_capacity(3);
+        let mut mutations = Vec::with_capacity(5);
         if let Some(candidate) = &prepared.session {
             let persisted = PersistedSession {
                 session: candidate.clone(),
@@ -4267,12 +5024,24 @@ impl<S: Store> Node<S> {
                 value: postcard::to_allocvec(&persisted)?,
             });
         }
+        if let Some(answered) = prepared.answered {
+            mutations.extend(self.answered_first_contact_removals(&from, answered));
+        }
         let seen_payload = postcard::to_allocvec(&(id, seen.clone()))?;
         let seen_bytes_len = seen_payload.len();
         mutations.push(KvMutation::Put {
             key: Self::receiver_seen_kv_key(&id),
             value: seen_payload,
         });
+        let mut opened_bytes_len = 0;
+        if let Some((opened, opened_seen)) = &opened_seen {
+            let payload = postcard::to_allocvec(&(*opened, opened_seen.clone()))?;
+            opened_bytes_len = payload.len();
+            mutations.push(KvMutation::Put {
+                key: Self::receiver_seen_kv_key(opened),
+                value: payload,
+            });
+        }
         if let Some(item) = &item {
             mutations.push(KvMutation::Put {
                 key: Self::inbox_kv_key(&id),
@@ -4286,11 +5055,18 @@ impl<S: Store> Node<S> {
             return Err(Error::Other(format!("inbox persistence failed: {error}")));
         }
 
+        self.note_opk_used(used_opk);
         if let Some(candidate) = prepared.session {
             self.sessions.insert(from, candidate);
             self.touch_session(from);
         }
+        if let Some(answered) = prepared.answered {
+            self.forget_answered_first_contact(from, answered);
+        }
         self.insert_receiver_seen_entry(id, seen, Some(from), seen_bytes_len);
+        if let Some((opened, opened_seen)) = opened_seen {
+            self.insert_receiver_seen_entry(opened, opened_seen, Some(from), opened_bytes_len);
+        }
         if let Some(item) = item {
             self.inbox.push(bundle.clone());
             self.inbox_order.push(id);
@@ -4350,13 +5126,30 @@ impl<S: Store> Node<S> {
         authenticated: bool,
     ) -> Result<Option<ReadMessage>> {
         let prepared = self.prepare_inbound_message(from, payload, authenticated)?;
+        self.note_opk_used(prepared.used_opk);
         if let Some(candidate) = prepared.session {
             self.commit_session(from, candidate)?;
+        }
+        if let Some(answered) = prepared.answered {
+            let removals = self.answered_first_contact_removals(&from, answered);
+            if self.store.apply_kv_batch(&removals).is_ok() {
+                self.forget_answered_first_contact(from, answered);
+            }
         }
         if prepared.flush_pending {
             self.flush_pending_content();
         }
         Ok(prepared.message)
+    }
+
+    /// The first real use of one of our one-time prekeys: start its `OPK_RETAIN_AFTER_USE_MS`
+    /// clock and let it count against the replenish trigger. Called once the message whose
+    /// handshake named it has been taken, so a message that is refused for room and handed
+    /// over again later still finds the secret.
+    fn note_opk_used(&mut self, id: Option<u32>) {
+        if let Some(id) = id {
+            self.opk_used_at.entry(id).or_insert(self.now_ms);
+        }
     }
 
     /// Build a candidate receive state without mutating the live ratchet. Ingress persists this
@@ -4373,11 +5166,7 @@ impl<S: Store> Node<S> {
                 // PROTO-007: Device-to-device user content is always forward-secret (Double
                 // Ratchet). A bare PeerMessage carries no session ratchet and is never legitimate
                 // on either the private or traced receive path; drop it rather than attribute it.
-                Ok(PreparedInbound {
-                    message: None,
-                    session: None,
-                    flush_pending: false,
-                })
+                Ok(PreparedInbound::default())
             }
             Payload::SessionInit {
                 ek_pub,
@@ -4408,6 +5197,9 @@ impl<S: Store> Node<S> {
                 // because Hop's architecture maintains a single canonical PeerSession per peer.
                 // Maintaining a secondary fallback session map with eviction windows and timers would
                 // introduce mutable state, synchronization hazards, and potential desync.
+                // (The one other ratchet a node keeps is of a different kind: the second copies
+                // of its OWN unanswered first contact, see `FirstContact`. It is never a fallback
+                // for a handshake of the peer's.)
                 // Instead, under (a), any in-flight message encrypted by the loser under the losing
                 // chain is contained within that SessionInit. The winner derives the losing root via
                 // x3dh_respond, decrypts the message, and delivers it to the inbox, but DOES NOT
@@ -4437,6 +5229,12 @@ impl<S: Store> Node<S> {
                         }
                     }
                 };
+                // A handshake we cannot open is grounds to ask its sender to start over only
+                // while we hold no session with it. With one, this is the other copy of a first
+                // contact we opened, or a copy a relay kept past its use, and a reset would
+                // tear down the session that works (DESIGN.md §25). Only a signed sender is ever
+                // asked: on the private path `from` is a claim until the AEAD succeeds.
+                let may_ask_to_start_over = authenticated && !self.sessions.contains_key(&from);
                 // Which OPK this handshake consumed, if any. Recorded here, SPENT below only once
                 // the AEAD has authenticated the handshake (see the `Ok` arm).
                 let mut consumed_opk: Option<u32> = None;
@@ -4447,22 +5245,23 @@ impl<S: Store> Node<S> {
                     // recovery this code claimed to provide never actually fired: the sender
                     // just retransmitted the same undecryptable SessionInit until lifetime.
                     let Some(secret) = self.spk_secrets.get(&spk_pub).cloned() else {
-                        if authenticated {
+                        if may_ask_to_start_over {
                             self.request_session_reset(from);
                         }
                         return Err(Error::Crypto("unknown prekey"));
                     };
-                    // A referenced OPK we no longer hold is not recoverable either: the 4-DH
-                    // and 3-DH roots differ by construction, so there is nothing to fall back
-                    // to. Two ways to get here: the owner reaped it after
-                    // OPK_RETAIN_AFTER_USE_MS, or the sender is using a pre-restart advert
-                    // (secrets are memory-only by design). Either way the sender must re-open,
-                    // which costs a round trip and never a lost message.
+                    // A referenced OPK we no longer hold is not recoverable from THIS copy: the
+                    // 4-DH and 3-DH roots differ by construction, so there is nothing to fall
+                    // back to. Two ways to get here: the owner wiped the secret (reaped after
+                    // OPK_RETAIN_AFTER_USE_MS, or evicted), or the sender sealed to an advert of
+                    // a process that has ended (secrets are memory-only by design). The message
+                    // is not lost: its sender keeps a second copy that names no one-time prekey
+                    // and sends it once our next advert, or this reset, says so.
                     let opk_secret = match opk_id {
                         Some(id) => match self.opk_secrets.get(&id).cloned() {
                             Some(sec) => Some(sec),
                             None => {
-                                if authenticated {
+                                if may_ask_to_start_over {
                                     self.request_session_reset(from);
                                 }
                                 return Err(Error::Crypto("one-time prekey reaped"));
@@ -4500,15 +5299,13 @@ impl<S: Store> Node<S> {
                 match decrypted {
                     Ok(inner) => {
                         // The AEAD has now authenticated the handshake, so this is the first REAL
-                        // use of the one-time prekey: start its OPK_RETAIN_AFTER_USE_MS clock and
-                        // let it count against the replenish trigger. Anyone who cannot open the
-                        // ratchet can no longer spend a key.
-                        if let Some(id) = consumed_opk {
-                            self.opk_used_at.entry(id).or_insert(self.now_ms);
-                        }
+                        // use of the one-time prekey. Anyone who cannot open the ratchet can no
+                        // longer spend a key. The caller records the use once it has taken the
+                        // message (`note_opk_used`).
                         let message = self.surface_session_inner(from, &inner)?;
                         Ok(PreparedInbound {
                             message,
+                            used_opk: consumed_opk,
                             session: if retain_existing {
                                 None
                             } else {
@@ -4517,11 +5314,27 @@ impl<S: Store> Node<S> {
                             // A peer initiating to us establishes a session both ways, so content
                             // deferred to them can ratchet immediately after the atomic commit.
                             flush_pending: !retain_existing,
+                            // Both copies of this message would open a handshake afresh for as
+                            // long as its session is not the one we hold, so the message is
+                            // remembered by what the copies share.
+                            opened: fresh
+                                .then(|| handshake_message_id(&from, &ek_pub, msg.header.n)),
+                            ..Default::default()
                         })
                     }
                     Err(e) => {
-                        if authenticated {
-                            self.request_session_reset(from); // signed sender can safely be asked to reset
+                        if !fresh {
+                            // Sealed under the ephemeral of the session we hold and not openable
+                            // with it: the other copy of a first-contact message. The copy we can
+                            // read has arrived or will. The failed attempt ran on a clone, so
+                            // nothing has changed.
+                            return Ok(PreparedInbound {
+                                other_copy: true,
+                                ..Default::default()
+                            });
+                        }
+                        if may_ask_to_start_over {
+                            self.request_session_reset(from);
                         }
                         Err(e)
                     }
@@ -4547,10 +5360,42 @@ impl<S: Store> Node<S> {
                         Ok(PreparedInbound {
                             message,
                             session: Some(candidate),
-                            flush_pending: false,
+                            // An answer to our own unanswered first contact: the peer opened
+                            // first copies, so its session rests on the one-time prekey.
+                            answered: self.first_contact_is_live(&from).then_some(Answered::First),
+                            ..Default::default()
                         })
                     }
                     Err(e) => {
+                        // A peer that could only open second copies of our first contact answers
+                        // under their ratchet, which then becomes the session (DESIGN.md §25).
+                        if let Some(contact) = self.first_contacts.get(&from) {
+                            let mut second = PeerSession {
+                                session: contact.second.clone(),
+                                init_material: None,
+                                established_by: Some(contact.ek_pub),
+                            };
+                            if let Ok(inner) = second.session.decrypt(&msg) {
+                                // Only while that handshake is still our session with the peer.
+                                // Once a newer one has taken its place, an answer under the old
+                                // one comes late from a peer that has moved on. It is put aside:
+                                // taking it would put the old session back, and asking the peer
+                                // to start over would end the session that works.
+                                if !self.first_contact_is_live(&from) {
+                                    return Ok(PreparedInbound {
+                                        other_copy: true,
+                                        ..Default::default()
+                                    });
+                                }
+                                let message = self.surface_session_inner(from, &inner)?;
+                                return Ok(PreparedInbound {
+                                    message,
+                                    session: Some(second),
+                                    answered: Some(Answered::Second),
+                                    ..Default::default()
+                                });
+                            }
+                        }
                         if authenticated {
                             self.request_session_reset(from);
                         }
@@ -4558,11 +5403,7 @@ impl<S: Store> Node<S> {
                     }
                 }
             }
-            _ => Ok(PreparedInbound {
-                message: None,
-                session: None,
-                flush_pending: false,
-            }),
+            _ => Ok(PreparedInbound::default()),
         }
     }
 
@@ -4585,9 +5426,10 @@ impl<S: Store> Node<S> {
         }))
     }
 
-    /// Tell `peer` our ratchet with them is broken so it drops its session and re-initiates
-    /// (DESIGN.md §25). A control message (statically sealed, no content). Throttled so a
-    /// burst of undecryptable messages can't cause a reset storm.
+    /// Tell `peer` we cannot open what it sends. It then sends the second copies of its own
+    /// unanswered first contact, if that is what we could not open, and otherwise drops its
+    /// session and re-initiates (DESIGN.md §25). A control message (statically sealed, no
+    /// content). Throttled so a burst of undecryptable messages can't cause a reset storm.
     fn request_session_reset(&mut self, peer: PubKeyBytes) {
         let due = match self.last_reset_req.get(&peer) {
             Some(&t) => self.now_ms.saturating_sub(t) >= REACK_MIN_INTERVAL_MS,
@@ -4611,10 +5453,18 @@ impl<S: Store> Node<S> {
         }
     }
 
-    /// Handle an inbound [`Payload::SessionReset`]: drop our (stale) session with `peer` and
-    /// proactively re-establish so the ratchet heals immediately, even before the next user
-    /// message. The next `SessionInit` rebuilds the peer's side too (DESIGN.md §25).
+    /// Handle an inbound [`Payload::SessionReset`]. With an unanswered first contact of our own
+    /// for `peer`, its second copies are what the peer can open, and the session stays.
+    /// Otherwise drop our (stale) session with `peer` and proactively re-establish, so the
+    /// ratchet heals immediately, even before the next user message. The next `SessionInit`
+    /// rebuilds the peer's side too (DESIGN.md §25).
     fn handle_session_reset(&mut self, peer: PubKeyBytes) {
+        // The peer could not open what we sent. If that was our own unanswered first contact,
+        // the second copies are what it can open: they go out, and the session stays, because
+        // the peer adopts it from them and answers under it.
+        if self.owe_second_copies(peer) {
+            return;
+        }
         if self.delete_session(&peer).is_err() {
             return;
         }
@@ -7055,19 +7905,77 @@ impl<S: Store> Node<S> {
     /// large addressed bundle those records are every carrier chunk; for all other sends it is the
     /// bundle itself. Nothing is offered and the live ratchet is untouched until the whole Store
     /// batch succeeds.
+    ///
+    /// `second` is what the send does to our first contact with the peer: the first contact as
+    /// it stands after sealing this message with the second copy to keep back, or the giving up
+    /// of the first contact. Its rows join the same batch: the two ratchets number a message
+    /// alike only if they advance together or not at all.
     fn store_session_delivery(
         &mut self,
         peer: PubKeyBytes,
         session: PeerSession,
         bundle: Bundle,
+        second: SecondCopy<HeldCopy>,
     ) -> Result<Vec<BundleId>> {
-        let (original, custody, carrier) = self.prepare_delivery_custody(bundle)?;
-
-        let mut mutations = Vec::with_capacity(custody.len() + 2);
-        mutations.push(KvMutation::Put {
+        let mut mutations = vec![KvMutation::Put {
             key: Self::session_kv_key(&peer),
             value: postcard::to_allocvec(&session)?,
-        });
+        }];
+        let mut evicted = Vec::new();
+        let mut hold = None;
+        match &second {
+            SecondCopy::None => {}
+            SecondCopy::Sealed(contact, copy) => {
+                mutations.push(KvMutation::Put {
+                    key: Self::first_contact_kv_key(&peer),
+                    value: postcard::to_allocvec(contact)?,
+                });
+                if let Some(out) = self.held_copies_evicted_by(copy) {
+                    mutations.push(KvMutation::Put {
+                        key: Self::held_copy_kv_key(&copy.first),
+                        value: postcard::to_allocvec(copy)?,
+                    });
+                    mutations.extend(out.iter().map(|first| KvMutation::Remove {
+                        key: Self::held_copy_kv_key(first),
+                    }));
+                    evicted = out;
+                    hold = Some(copy.clone());
+                }
+            }
+            // The same rows go as when the peer answers under the first ratchet: the first
+            // contact, and what is kept back for it.
+            SecondCopy::GivenUp => {
+                mutations.extend(self.answered_first_contact_removals(&peer, Answered::First));
+            }
+        }
+        let offer = self.store_delivery(bundle, mutations)?;
+
+        self.sessions.insert(peer, session);
+        self.touch_session(peer);
+        match second {
+            SecondCopy::None => {}
+            SecondCopy::Sealed(contact, _) => {
+                self.first_contacts.insert(peer, contact);
+            }
+            SecondCopy::GivenUp => self.forget_answered_first_contact(peer, Answered::First),
+        }
+        if let Some(copy) = hold {
+            self.held_copies
+                .retain(|held| !evicted.contains(&held.first));
+            self.held_copies.push(copy);
+        }
+        Ok(offer)
+    }
+
+    /// Commit one outgoing bundle's custody records together with whatever else has to change
+    /// with them, in one Store batch, and only then activate the custody. If it fails nothing
+    /// has been offered and nothing in memory has changed.
+    fn store_delivery(
+        &mut self,
+        bundle: Bundle,
+        mut mutations: Vec<KvMutation>,
+    ) -> Result<Vec<BundleId>> {
+        let (original, custody, carrier) = self.prepare_delivery_custody(bundle)?;
         if let Some(carrier) = &carrier {
             mutations.push(KvMutation::Put {
                 key: Self::outgoing_carrier_key(&original),
@@ -7081,9 +7989,6 @@ impl<S: Store> Node<S> {
         self.store
             .apply_kv_batch(&mutations)
             .map_err(|e| Error::Other(format!("outbound persistence failed: {e}")))?;
-
-        self.sessions.insert(peer, session);
-        self.touch_session(peer);
         Ok(self.activate_delivery_custody(original, &custody, carrier))
     }
 
@@ -7749,7 +8654,8 @@ impl<S: Store> Node<S> {
             .filter_map(|id| self.store.get(id))
             .map(|b| QueuedMessage {
                 id: b.id(),
-                own: self.tx.contains_key(&b.id()) || self.carrier_owner.contains_key(&b.id()),
+                own: self.tx.contains_key(&self.display_id(&b.id()))
+                    || self.carrier_owner.contains_key(&b.id()),
                 to: match b.inner.dst {
                     Destination::Device(a) | Destination::AckTo(a, _) => Some(a),
                     Destination::Broadcast | Destination::Vaccine(..) => None,
@@ -7901,6 +8807,14 @@ impl<S: Store> Node<S> {
         self.relay_fwd.clear();
         self.ack_replicate.clear();
         self.pending.clear();
+        // Second copies kept back are part of what this node holds to send, so none of them is
+        // sent after this, also when the store does not take the removal of their rows now. The
+        // first contacts stay: they belong to sessions, which this leaves alone.
+        for copy in &mut self.held_copies {
+            copy.ended = true;
+        }
+        self.drop_ended_copies();
+        self.twins.clear();
     }
 
     /// Addresses of currently-connected, authenticated peers (handshake complete).
@@ -8123,9 +9037,12 @@ impl<S: Store> Node<S> {
         }
         // Forget carrier→original links once the carrier is no longer held (delivered/expired).
         self.carrier_owner.retain(|cid, _| self.store.contains(cid));
-        // Forget deferred-content aliases once their real bundle is gone (delivered/expired).
-        self.tx_alias
-            .retain(|real, _| self.store.contains(real) || self.pending.contains_key(real));
+        // Forget deferred-content aliases once their real bundle is gone (delivered/expired). A
+        // large one travels as carrier chunks and is still on its way for as long as they are.
+        let (store, pending, carriers) = (&self.store, &self.pending, &self.outgoing_carriers);
+        self.tx_alias.retain(|real, _| {
+            store.contains(real) || pending.contains_key(real) || carriers.contains_key(real)
+        });
         // Periodically RE-gossip adverts to every live link. Adverts (presence, and crucially
         // prekeys, §25) are otherwise offered only once per link, at link-up, so a node that
         // didn't have a peer's prekey at connect time could never open a forward-secret session to
@@ -8223,6 +9140,8 @@ impl<S: Store> Node<S> {
         } else if window_due && self.publish_window_recv_beacon() {
             self.beaconed_tick = true;
         }
+        // Second copies of first contacts: drop what can no longer be opened, send what is owed.
+        self.maintain_first_contacts();
         // Retry any content still waiting on a prekey (it gossips, §25).
         self.flush_pending_content();
         // ACK bookkeeping: forget replication tracking for ACKs no longer held, and age
@@ -9109,35 +10028,12 @@ impl<S: Store> Node<S> {
                                 self.outgoing_carriers.remove(&original_id);
                             }
                         } else {
-                            if let Some(carrier) =
-                                self.outgoing_carriers.get(&for_bundle_id).cloned()
-                            {
-                                let mut removals = vec![KvMutation::Remove {
-                                    key: Self::outgoing_carrier_key(&for_bundle_id),
-                                }];
-                                removals.extend(
-                                    carrier
-                                        .chunks
-                                        .iter()
-                                        .copied()
-                                        .map(|id| KvMutation::RemoveBundle { id }),
-                                );
-                                if self.store.apply_kv_batch(&removals).is_err() {
-                                    return false;
-                                }
-                                for chunk in &carrier.chunks {
-                                    self.pending.remove(chunk);
-                                    self.carrier_owner.remove(chunk);
-                                    self.forwarded.remove(chunk);
-                                }
-                                self.outgoing_carriers.remove(&for_bundle_id);
-                            } else {
-                                self.store.remove(&for_bundle_id);
-                            }
-                            self.pending.remove(&for_bundle_id);
                             // Carrier ACKs are transfer progress only. Only this original-bundle ACK
                             // reaches the transaction row and marks the user message Delivered.
                             let display = self.display_id(&for_bundle_id);
+                            if !self.withdraw(&for_bundle_id) {
+                                return false;
+                            }
                             if let Some(info) = self.tx.get_mut(&display) {
                                 info.delivered = true;
                                 info.delivered_hops = delivery_hops;
@@ -9147,6 +10043,8 @@ impl<S: Store> Node<S> {
                             if let Some((s, d, _)) = self.forwarded.remove(&for_bundle_id) {
                                 self.routes.learn(&s, &d, self.now_ms);
                             }
+                            // The message has been read, so its other copy has no reader left.
+                            self.end_other_copy(&for_bundle_id);
                         }
                     }
                 }
@@ -9611,8 +10509,10 @@ impl<S: Store> Node<S> {
                             }
                         }
                     }
-                    // A peer says our ratchet desynced: drop our session and re-establish so
-                    // a fresh handshake re-syncs it (DESIGN.md §25). Not surfaced to the app.
+                    // A peer says it cannot open what we send. It gets the second copies of our
+                    // own unanswered first contact, if that is what it could not open. Otherwise
+                    // we drop our session and re-establish, so that a fresh handshake re-syncs the
+                    // ratchet (DESIGN.md §25). Not surfaced to the app.
                     Ok(Payload::SessionReset) => self.handle_session_reset(bundle.inner.src),
                     _ => {
                         let item_bytes = bundle
@@ -10137,11 +11037,11 @@ impl<S: Store> Node<S> {
             self.offer_adverts_to_all();
             // A newly-learned prekey may unblock content we were holding to ratchet (§25).
             if is_prekey {
-                // A fresher prekey advert is the ONLY signal that can rescue a handshake pinned to
-                // a one-time prekey the peer no longer has (§39: on the private path the peer
+                // On the private path a fresher prekey advert is the only sign that the peer may
+                // no longer open what we sealed to one of its one-time prekeys (§39: the peer
                 // cannot tell us, since replying to an unauthenticated claimed src is a reflection
-                // vector). Check before flushing, so anything we flush re-opens against the new
-                // material instead of re-sending a doomed SessionInit.
+                // vector). It sends the second copies kept back for that peer. This runs before
+                // the flush, so that what is flushed is sealed with what the advert just told us.
                 self.heal_session_against_fresh_prekey(prekey_publisher);
                 self.flush_pending_content();
             }
@@ -10622,7 +11522,9 @@ impl<S: Store> Node<S> {
             // Our own originated messages: keep until the delivery ACK arrives (or
             // they expire), so we can re-flood if undelivered; don't release on a
             // mere handoff (DESIGN.md §6, §7).
-            let own = self.tx.contains_key(&id);
+            // A message sent after waiting on a prekey, and the second copy of a first contact,
+            // travel under another id than the one the app holds, so ask by that one.
+            let own = self.tx.contains_key(&self.display_id(&id));
 
             let to_send: Option<Bundle> = match self.router.should_forward(&meta, &peer) {
                 ForwardDecision::Drop => {
@@ -11149,7 +12051,7 @@ mod tests {
     }
 
     /// Pair pump for tests whose nodes use different Store implementations.
-    fn pump_pair<A: Store, B: Store>(
+    pub(super) fn pump_pair<A: Store, B: Store>(
         a: &mut Node<A>,
         a_link: LinkId,
         b: &mut Node<B>,
@@ -11244,15 +12146,17 @@ mod tests {
     }
 
     #[derive(Clone, Default)]
-    struct FaultStore {
+    pub(super) struct FaultStore {
         inner: MemoryStore,
         fail_bundle_puts: usize,
         fail_bundle_removes: usize,
         evict_bundle_puts: usize,
         bundle_put_calls: usize,
         bundle_remove_calls: usize,
-        fail_critical_put_prefix: Option<String>,
-        fail_critical_remove_prefix: Option<String>,
+        pub(super) fail_critical_put_prefix: Option<String>,
+        pub(super) fail_critical_remove_prefix: Option<String>,
+        /// Refuses every batch this says yes to, whole, before anything of it is applied.
+        pub(super) fail_batch_if: Option<fn(&[KvMutation]) -> bool>,
         fail_batch_after: Option<usize>,
         enforce_firestore_carrier_limits: bool,
         fail_carrier_cleanup_at: Option<usize>,
@@ -11306,6 +12210,9 @@ mod tests {
             self.inner.put_kv(key, value)
         }
         fn apply_kv_batch(&mut self, mutations: &[KvMutation]) -> std::result::Result<(), String> {
+            if self.fail_batch_if.is_some_and(|refuses| refuses(mutations)) {
+                return Err("injected batch refusal".into());
+            }
             let carrier_cleanup = !mutations.is_empty()
                 && mutations.iter().all(
                     |mutation| matches!(mutation, KvMutation::Remove { key } if key.starts_with("strm/")),
@@ -13659,8 +14566,9 @@ mod tests {
         // The §39 asymmetry, end to end. On the DEFAULT (private) path the recipient cannot answer a
         // dead-OPK handshake with a SessionReset (its `src` is an unauthenticated claim, so replying
         // would be a reflection vector), which left the sender resending an identical doomed
-        // SessionInit until lifetime expiry, with gc_idle_sessions 30 days away and refreshed by
-        // activity. The peer's fresher advert is the only signal that arrives, so it must heal it.
+        // SessionInit until lifetime expiry. The peer's fresher advert is the only signal that
+        // arrives, so it has to bring the message: the sender's second copy, which names no
+        // one-time prekey, leaves when that advert no longer lists the one the first copy named.
         let id1_secret = Identity::generate().to_secret_bytes();
         let mut nodes = [
             Node::new(Identity::generate()),
@@ -13700,11 +14608,25 @@ mod tests {
         net.connect(&mut nodes, 0, 2, 1, 2);
         net.pump(&mut nodes);
         nodes[0].tick(30_000);
+        nodes[1].tick(30_000);
+        net.pump(&mut nodes);
 
+        let mut got = Vec::new();
+        for bundle in nodes[1].take_inbox() {
+            let id = bundle.id();
+            if let Ok(Some(message)) = nodes[1].read_message(&bundle) {
+                got.push(message.body);
+            }
+            let _ = nodes[1].accept_inbox(&id);
+        }
+        assert_eq!(
+            got,
+            vec![b"doomed".to_vec()],
+            "the message sealed to the process that ended arrives, once, from its second copy"
+        );
         assert!(
-            !nodes[0].has_session(&nodes[1].address()),
-            "the doomed unconfirmed session must be dropped once the fresher advert proves the \
-             pinned OPK is gone; otherwise every send to this peer fails silently for 30 days"
+            nodes[0].has_session(&nodes[1].address()),
+            "the session stays: the peer holds it now and answers under it"
         );
     }
 
@@ -24988,3 +25910,7 @@ mod link_desync_tests {
 #[cfg(test)]
 #[path = "node_prekey_gossip_tests.rs"]
 mod prekey_gossip_tests;
+
+#[cfg(test)]
+#[path = "node_first_contact_tests.rs"]
+mod first_contact_tests;

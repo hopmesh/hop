@@ -231,9 +231,11 @@ pub enum Payload {
         /// The **one-time prekey** this handshake consumed, if any (DESIGN.md §25).
         /// `Some(id)` means the root was derived with the 4-DH form and the responder
         /// MUST use that OPK secret; the 3-DH root differs by construction, so falling
-        /// back is not possible and a reaped OPK is answered with
-        /// [`Payload::SessionReset`]. `None` is the classic SPK-only handshake and stays
-        /// fully supported (an SPK-only publisher, or a batch we exhausted).
+        /// back is not possible and a responder that no longer holds the OPK cannot open
+        /// this copy. `None` is the classic SPK-only handshake (an SPK-only publisher, or
+        /// a batch we exhausted). It is also the second copy of a first contact whose
+        /// first copy named an OPK: the same ephemeral, sealed under the 3-DH root for a
+        /// responder whose OPK secret is gone.
         ///
         /// The id is batch-local and carries no identity: it is an index, not a name.
         opk_id: Option<u32>,
@@ -401,10 +403,11 @@ pub enum Payload {
         ciphertext: Vec<u8>,
         sig: Vec<u8>,
     },
-    /// "I can't decrypt your forward-secret messages: our ratchet desynced; please drop our
-    /// session and re-establish" (DESIGN.md §25). A control message, statically sealed (it
-    /// carries no content). The sender drops its session and re-initiates a fresh handshake,
-    /// which re-syncs the ratchet so subsequent messages decrypt again.
+    /// "I can't decrypt your forward-secret messages" (DESIGN.md §25). A control message,
+    /// statically sealed (it carries no content). Whoever receives it sends the second
+    /// copies of its own unanswered first contact, if that is what could not be opened, and
+    /// keeps its session. Otherwise it drops its session and re-initiates a fresh
+    /// handshake, which re-syncs the ratchet so subsequent messages decrypt again.
     SessionReset,
 }
 
