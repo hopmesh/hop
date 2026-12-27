@@ -473,6 +473,7 @@ check_live_manifest_coverage() {
     ["core/hop-core/src/node_link_pq_tests.rs"]="unit tests for the handshake key exchange"
     ["core/hop-core/src/node_session_pq_tests.rs"]="unit tests for hybrid sessions"
     ["core/hop-core/src/node_private_reach.rs"]="private-reach state machine; the Advert and Payload layouts it encodes are hashed in discover.rs and bundle.rs"
+    ["core/hop-core/src/node_private_pace_tests.rs"]="unit tests for the pace of private bundles; they decode the records a node read off a link"
     ["core/hop-core/src/node_private_reach_tests.rs"]="unit tests for private reach"
     ["core/hop-core/src/reach.rs"]="retired byte-layout split into wire_reach.rs (ReachClaim and ReachRecord postcard layouts moved; reach.rs is verification and bounds checks)"
     ["core/hop-core/src/wire_emit_tests.rs"]="unit test module for wire_emit.rs"
