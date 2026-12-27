@@ -289,6 +289,60 @@ fn a_bundle_pulled_back_from_durable_storage_gets_room() {
     assert_eq!(node.store.have().ids.len(), 10);
 }
 
+fn vaccine(n: u8) -> Bundle {
+    Bundle::create_vaccine([n; 32], BundleOpts::default())
+}
+
+/// Minting a vaccine is free. Under the window a flood of them evicts its own oldest and never
+/// genuine carriage, and a full store must not open a way round that.
+#[test]
+fn a_vaccine_displaces_only_the_oldest_vaccine() {
+    let (mut node, ids) = relay_carrying(CappedStore::new(10, usize::MAX), 8, 64);
+    let (first, second) = (vaccine(1), vaccine(2));
+    assert_eq!(node.ingest(first.clone()), IngestOutcome::Held);
+    assert_eq!(node.ingest(second.clone()), IngestOutcome::Held);
+    assert_eq!(node.store.have().ids.len(), 10);
+    let third = vaccine(3);
+    assert_eq!(node.ingest(third.clone()), IngestOutcome::Held);
+    assert_eq!(held(&node, &ids), 8);
+    assert!(!node.store.contains(&first.id()));
+    assert!(node.store.contains(&second.id()) && node.store.contains(&third.id()));
+    assert_eq!(
+        node.relay_vaccines.iter().copied().collect::<Vec<_>>(),
+        vec![second.id(), third.id()]
+    );
+    assert_eq!(node.relay_order.len(), 10);
+}
+
+#[test]
+fn a_vaccine_displaces_nothing_when_we_hold_no_vaccine() {
+    let (mut node, ids) = relay_carrying(CappedStore::new(10, usize::MAX), 10, 64);
+    let order = node.relay_order.clone();
+    assert_eq!(node.ingest(vaccine(1)), IngestOutcome::Rejected);
+    assert_eq!(held(&node, &ids), 10);
+    assert_eq!(node.relay_order, order);
+}
+
+/// The other way round stays as under the window: a vaccine is in the eviction order like any
+/// relayed bundle, so a genuine newcomer can displace one.
+#[test]
+fn a_genuine_newcomer_can_displace_a_vaccine() {
+    let mut node = Node::with_store(Identity::generate(), CappedStore::new(3, usize::MAX));
+    node.set_max_relayed(8192);
+    let oldest = vaccine(1);
+    assert_eq!(node.ingest(oldest.clone()), IngestOutcome::Held);
+    let sender = Identity::generate();
+    for i in 0..2 {
+        let bundle = foreign(&sender, i, 64, BundleOpts::default());
+        assert_eq!(node.ingest(bundle), IngestOutcome::Held);
+    }
+    let newcomer = foreign(&Identity::generate(), 0, 64, BundleOpts::default());
+    let id = newcomer.id();
+    assert_eq!(node.ingest(newcomer), IngestOutcome::Held);
+    assert!(node.store.contains(&id));
+    assert!(!node.store.contains(&oldest.id()));
+}
+
 /// A relay that carries nothing for others has nothing to give up: the store refuses as before.
 #[test]
 fn with_nothing_relayed_the_store_refuses_as_before() {

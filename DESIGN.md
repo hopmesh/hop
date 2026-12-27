@@ -2141,7 +2141,8 @@ Everything below is built on plain datagrams; none of it requires a live end-to-
   bytes). When it is full, the node makes room before it gives a newcomer up: the newcomer
   displaces relayed bundles in the order the window would evict them, at most
   `MAX_ROOM_EVICTIONS` of them, only when that is certain to make room, and never a
-  not-yet-relayed bundle of higher utility. Under Open
+  not-yet-relayed bundle of higher utility. A vaccine displaces only the oldest vaccine
+  held, so a flood of them still cannot push genuine carriage out. Under Open
   policy, effective priority for unstamped or untenanted bundles is clamped to normal (4)
   so priority=255 from a free identity buys no eviction immunity; an Open relay cannot be
   fair against pure Sybil volume because fresh identities cost nothing, so only stamped

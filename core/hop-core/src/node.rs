@@ -11630,9 +11630,31 @@ impl<S: Store> Node<S> {
     /// - at most [`MAX_ROOM_EVICTIONS`] of them, so one large bundle cannot flush many small ones;
     /// - a bundle we have not yet relayed and held past [`EVICT_GRACE_MS`] is not displaced by a
     ///   newcomer of lower utility: then the newcomer is the one that loses, as under the window.
+    ///
+    /// A vaccine displaces only the oldest vaccine we hold, and nothing when we hold none.
+    /// Minting one is free, and [`MAX_RELAYED_VACCINES`] exists so that a flood of them evicts
+    /// its own oldest and never genuine carriage. A full store must not open a way round that.
     fn make_room_for(&mut self, bundle: &Bundle) {
         let need = self.store.shortfall(bundle);
         if need.is_none() {
+            return;
+        }
+        if matches!(bundle.inner.dst, Destination::Vaccine(_)) {
+            while let Some(stale) = self.relay_vaccines.front().copied() {
+                if self.store.contains(&stale) {
+                    break;
+                }
+                self.relay_vaccines.pop_front();
+            }
+            let Some(oldest) = self.relay_vaccines.front().copied() else {
+                return;
+            };
+            if need.bundles > 1 || self.store.held_len(&oldest).unwrap_or(0) < need.bytes {
+                return;
+            }
+            self.relay_vaccines.pop_front();
+            self.relay_order.retain(|id| *id != oldest);
+            self.drop_relayed(&oldest);
             return;
         }
         let now = self.now_ms;
