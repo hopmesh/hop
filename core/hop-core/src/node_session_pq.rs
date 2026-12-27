@@ -6,6 +6,8 @@ pub(super) struct PqInit {
     pub(super) ephemeral: XPubKeyBytes,
     pub(super) id: [u8; 8],
     pub(super) ciphertext: Vec<u8>,
+    /// The private-envelope key this handshake gives both ends (`pq::envelope_key`).
+    pub(super) envelope: Option<[u8; 32]>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -20,6 +22,43 @@ struct PqPeerState {
     active: bool,
     incoming: Option<PqInit>,
     fallback: Option<PqFallback>,
+    /// Envelope keys of replaced handshakes, kept to open what was already in flight:
+    /// `(key, expires_at_ms)`.
+    prior: Vec<([u8; 32], u64)>,
+}
+
+/// Replaced envelope keys kept per peer.
+const MAX_PRIOR_ENVELOPE_KEYS: usize = 4;
+
+impl PqPeerState {
+    /// Keep the key of a handshake that `next` replaces.
+    fn retire(&mut self, old: Option<PqInit>, next: &PqInit, now_ms: u64) {
+        let Some(key) = old
+            .filter(|old| old.envelope != next.envelope)
+            .and_then(|o| o.envelope)
+        else {
+            return;
+        };
+        self.prior.retain(|(_, expires)| now_ms <= *expires);
+        self.prior
+            .push((key, now_ms.saturating_add(PREKEY_EPOCH_MS)));
+        let excess = self.prior.len().saturating_sub(MAX_PRIOR_ENVELOPE_KEYS);
+        self.prior.drain(..excess);
+    }
+
+    fn envelope_keys(&self, now_ms: u64) -> Vec<[u8; 32]> {
+        [&self.init, &self.incoming]
+            .into_iter()
+            .flatten()
+            .filter_map(|init| init.envelope)
+            .chain(
+                self.prior
+                    .iter()
+                    .filter(|(_, expires)| now_ms <= *expires)
+                    .map(|(key, _)| *key),
+            )
+            .collect()
+    }
 }
 
 impl<S: Store> Node<S> {
@@ -100,29 +139,119 @@ impl<S: Store> Node<S> {
         self.pq_next_expiry = Some(self.pq_next_expiry.map_or(expiry, |old| old.min(expiry)));
     }
 
+    /// Drop expired fallbacks and replaced keys, rebuild the envelope recognition cache from the
+    /// store, and remember when the next one expires. Runs at start-up and on expiry.
     pub(super) fn refresh_pq_expiry(&mut self) {
         let mut next: Option<u64> = None;
+        let mut keys = HashMap::new();
         for (key, bytes) in self.store.list_kv("session-pq/") {
             let Ok(mut state) = postcard::from_bytes::<PqPeerState>(&bytes) else {
                 continue;
             };
-            let Some(fallback) = &state.fallback else {
-                continue;
-            };
-            let expires = fallback.expires_at_ms.saturating_add(1);
-            if self.now_ms >= expires {
+            let now_ms = self.now_ms;
+            let held = state.prior.len();
+            state.prior.retain(|(_, expires)| now_ms <= *expires);
+            let mut changed = state.prior.len() != held;
+            if state
+                .fallback
+                .as_ref()
+                .is_some_and(|fallback| now_ms > fallback.expires_at_ms)
+            {
                 state.fallback = None;
+                changed = true;
+            }
+            if changed {
                 let saved = postcard::to_allocvec(&state)
                     .ok()
                     .is_some_and(|value| self.store.put_kv_critical(&key, value).is_ok());
                 if !saved {
-                    next = Some(next.map_or(self.now_ms, |old| old.min(self.now_ms)));
+                    next = Some(next.map_or(now_ms, |old| old.min(now_ms)));
                 }
-            } else {
+            }
+            let expiries = state
+                .fallback
+                .iter()
+                .map(|fallback| fallback.expires_at_ms)
+                .chain(state.prior.iter().map(|(_, expires)| *expires));
+            for expires in expiries {
+                let expires = expires.saturating_add(1);
                 next = Some(next.map_or(expires, |old| old.min(expires)));
+            }
+            let peer = key
+                .strip_prefix("session-pq/")
+                .and_then(|text| bs58::decode(text).into_vec().ok())
+                .and_then(|raw| <[u8; 32]>::try_from(raw).ok());
+            if let Some(peer) = peer {
+                let held = state.envelope_keys(now_ms);
+                if !held.is_empty() {
+                    keys.insert(peer, held);
+                }
             }
         }
         self.pq_next_expiry = next;
+        self.envelope_keys = keys;
+    }
+
+    /// Reload one peer's recognition keys after its row has been committed.
+    pub(super) fn reload_envelope_keys(&mut self, peer: &PubKeyBytes) {
+        let state = self.pq_state(peer);
+        if !state.prior.is_empty() {
+            self.schedule_pq_expiry();
+        }
+        let keys = state.envelope_keys(self.now_ms);
+        if keys.is_empty() {
+            self.envelope_keys.remove(peer);
+        } else {
+            self.envelope_keys.insert(*peer, keys);
+        }
+    }
+
+    /// The key to seal a private bundle to `peer` under, once we know the peer holds it: the
+    /// responder has it from the start, the initiator once the peer has answered.
+    pub(super) fn envelope_send_key(&self, peer: &PubKeyBytes) -> Option<[u8; 32]> {
+        if !self.pq_sessions_enabled {
+            return None;
+        }
+        let session = self.sessions.get(peer)?;
+        if session.init_material.is_some() {
+            return None;
+        }
+        let ephemeral = session.established_by?;
+        let state = self.pq_state(peer);
+        [state.init, state.incoming]
+            .into_iter()
+            .flatten()
+            .find(|init| init.ephemeral == ephemeral)?
+            .envelope
+    }
+
+    /// The envelope key for a handshake between `initiator` and `responder`, one of which is us.
+    fn handshake_envelope(
+        &self,
+        peer: &PubKeyBytes,
+        secret: &[u8; 32],
+        ct: &[u8; pq::CIPHERTEXT_SIZE],
+        initiator: &PubKeyBytes,
+        responder: &PubKeyBytes,
+    ) -> Option<[u8; 32]> {
+        let peer = crate::crypto::address_to_x(peer)?;
+        let shared = x25519_dalek::StaticSecret::from(self.identity.link_secret())
+            .diffie_hellman(&x25519_dalek::PublicKey::from(peer));
+        shared
+            .was_contributory()
+            .then(|| pq::envelope_key(shared.as_bytes(), secret, ct, initiator, responder))
+    }
+
+    /// The responder's copy of the envelope key for a received hybrid first contact.
+    pub(super) fn respond_envelope(
+        &self,
+        from: &PubKeyBytes,
+        id: &[u8; 8],
+        ciphertext: &[u8],
+    ) -> Option<[u8; 32]> {
+        let ct: &[u8; pq::CIPHERTEXT_SIZE] = ciphertext.try_into().ok()?;
+        let secret = self.find_kem_prekey(|key| (key.id() == *id).then(|| key.decapsulate(ct)))?;
+        self.handshake_envelope(from, &secret, ct, from, &self.address())
     }
 
     pub(super) fn pq_init(&self, peer: &PubKeyBytes, ephemeral: &XPubKeyBytes) -> Option<PqInit> {
@@ -144,6 +273,8 @@ impl<S: Store> Node<S> {
         let mut state = self.pq_state(peer);
         if active {
             self.preserve_classical_session(peer, &mut state);
+            let old = state.incoming.take();
+            state.retire(old, &init, self.now_ms);
             state.incoming = Some(init);
             state.active = true;
         }
@@ -164,6 +295,8 @@ impl<S: Store> Node<S> {
             self.preserve_classical_session(peer, &mut state);
         }
         if let Some(init) = init {
+            let old = state.init.take();
+            state.retire(old, &init, self.now_ms);
             state.init = Some(init);
         }
         state.active |= active;
@@ -196,6 +329,7 @@ impl<S: Store> Node<S> {
             ephemeral,
             id: pq::kem_id(ek),
             ciphertext: ct.to_vec(),
+            envelope: self.handshake_envelope(peer, &secret, &ct, &self.address(), peer),
         }))
     }
 
@@ -233,18 +367,19 @@ impl<S: Store> Node<S> {
     ) -> Result<[u8; 32]> {
         let ct: &[u8; pq::CIPHERTEXT_SIZE] =
             ciphertext.try_into().map_err(|_| Error::InvalidKey)?;
-        let key = self
-            .kem_prekey_for_id(id)
-            .ok_or(Error::Crypto("unknown KEM prekey"))?;
-        let secret = key.decapsulate(ct);
-        Ok(pq::session_root(
-            root,
-            &secret,
-            ct,
-            key.public_key(),
-            from,
-            &self.address(),
-        ))
+        self.find_kem_prekey(|key| {
+            (key.id() == *id).then(|| {
+                pq::session_root(
+                    root,
+                    &key.decapsulate(ct),
+                    ct,
+                    key.public_key(),
+                    from,
+                    &self.address(),
+                )
+            })
+        })
+        .ok_or(Error::Crypto("unknown KEM prekey"))
     }
     pub(super) fn publish_kem_prekey(&mut self) -> Result<()> {
         let key = KemPreKey::derive(&self.identity, self.prekey_epoch);
@@ -262,17 +397,27 @@ impl<S: Store> Node<S> {
         Ok(())
     }
 
-    /// Reconstruct only the same epochs retained for signed prekeys, including epoch zero.
-    #[allow(dead_code)]
-    pub(super) fn kem_prekey_for_id(&self, id: &[u8; 8]) -> Option<KemPreKey> {
-        for back in 0..=PREKEY_EPOCH_WINDOW {
-            let key = KemPreKey::derive(&self.identity, self.prekey_epoch.saturating_sub(back));
-            if key.id() == *id {
-                return Some(key);
-            }
-        }
-        let base = KemPreKey::derive(&self.identity, 0);
-        (base.id() == *id).then_some(base)
+    /// Try `use_key` on each KEM prekey of the epochs retained for signed prekeys, including epoch
+    /// zero, until one yields. Each pair is derived once and kept while its epoch is retained.
+    pub(super) fn find_kem_prekey<T>(
+        &self,
+        mut use_key: impl FnMut(&KemPreKey) -> Option<T>,
+    ) -> Option<T> {
+        let newest = self.prekey_epoch;
+        let mut cache = self.kem_cache.borrow_mut();
+        cache.retain(|&epoch, _| {
+            epoch == 0 || (epoch <= newest && newest - epoch <= PREKEY_EPOCH_WINDOW)
+        });
+        (0..=PREKEY_EPOCH_WINDOW)
+            .map(|back| newest.saturating_sub(back))
+            .chain([0])
+            .find_map(|epoch| {
+                use_key(
+                    cache
+                        .entry(epoch)
+                        .or_insert_with(|| KemPreKey::derive(&self.identity, epoch)),
+                )
+            })
     }
 
     pub(super) fn pq_peer_key(peer: &PubKeyBytes) -> String {

@@ -65,18 +65,18 @@ fn publication_is_disabled_until_enabled_and_tracks_rotation() {
         node.directory.kem_prekey(&address, PREKEY_EPOCH_MS),
         Some(current.public_key().as_slice())
     );
-    assert!(node.kem_prekey_for_id(&base.id()).is_some());
+    assert!(has_kem_prekey(&node, &base.id()));
 
     node.tick(PREKEY_EPOCH_MS * (PREKEY_EPOCH_WINDOW + 2));
-    assert!(node.kem_prekey_for_id(&base.id()).is_some());
-    assert!(node.kem_prekey_for_id(&current.id()).is_none());
+    assert!(has_kem_prekey(&node, &base.id()));
+    assert!(!has_kem_prekey(&node, &current.id()));
     let seed = node.identity.to_secret_bytes();
     let mut restored = Node::new(Identity::from_secret_bytes(&seed));
     restored.tick(PREKEY_EPOCH_MS * (PREKEY_EPOCH_WINDOW + 2));
-    assert!(restored.kem_prekey_for_id(&base.id()).is_some());
-    assert!(restored.kem_prekey_for_id(&current.id()).is_none());
+    assert!(has_kem_prekey(&restored, &base.id()));
+    assert!(!has_kem_prekey(&restored, &current.id()));
     let recent = pq::KemPreKey::derive(&node.identity, PREKEY_EPOCH_WINDOW + 1);
-    assert!(restored.kem_prekey_for_id(&recent.id()).is_some());
+    assert!(has_kem_prekey(&restored, &recent.id()));
 }
 
 #[test]
@@ -559,4 +559,10 @@ fn marked_peer_without_retained_key_queues_and_legacy_peer_still_works() {
         .unwrap()
         .unwrap();
     assert!(matches!(sealed.payload, super::Payload::SessionInit { .. }));
+}
+
+/// Whether `node` can still open a KEM ciphertext made for the prekey `id`.
+fn has_kem_prekey(node: &Node, id: &[u8; 8]) -> bool {
+    node.find_kem_prekey(|key| (key.id() == *id).then_some(()))
+        .is_some()
 }

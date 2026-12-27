@@ -184,6 +184,76 @@ pub fn open(identity: &Identity, prekey: &KemPreKey, sealed: &Sealed) -> Result<
         .map_err(|_| Error::Crypto("decrypt failed"))
 }
 
+/// The key both ends of a hybrid session share for the private envelope (DESIGN.md §39).
+///
+/// It mixes the X25519 agreement of the two address keys with the handshake's ML-KEM secret, so it
+/// stays secret while either holds. It deliberately does not come from the X3DH root: a first contact
+/// travels in two forms with two roots, and this is the same for both.
+pub fn envelope_key(
+    static_shared: &[u8; 32],
+    kem_secret: &[u8; 32],
+    ct: &[u8; CIPHERTEXT_SIZE],
+    initiator: &[u8; 32],
+    responder: &[u8; 32],
+) -> [u8; 32] {
+    derive(
+        "hop session envelope v1",
+        &[
+            static_shared,
+            kem_secret,
+            blake3::hash(ct).as_bytes(),
+            initiator,
+            responder,
+        ],
+    )
+}
+
+/// The per-bundle token a relay may learn (it is what a vaccine or an ACK proof reveals). The sender
+/// address gives it a direction. It never opens the envelope: see [`envelope_cipher`].
+pub fn envelope_shared(key: &[u8; 32], sender: &[u8; 32], ephemeral: &[u8; 32]) -> [u8; 32] {
+    let mut input = [0; 64];
+    input[..32].copy_from_slice(sender);
+    input[32..].copy_from_slice(ephemeral);
+    *blake3::keyed_hash(key, &input).as_bytes()
+}
+
+/// The AEAD for one envelope, keyed apart from [`envelope_shared`] so a revealed token opens nothing.
+fn envelope_cipher(key: &[u8; 32], sender: &[u8; 32], ephemeral: &[u8; 32]) -> ChaCha20Poly1305 {
+    let seal_root = Zeroizing::new(blake3::derive_key("hop session envelope seal v1", key));
+    let key = Zeroizing::new(envelope_shared(&seal_root, sender, ephemeral));
+    ChaCha20Poly1305::new(&Key::from(*key))
+}
+
+/// A fresh real X25519 public key with no private half kept, for a header slot that must look like one.
+pub fn random_x25519_public() -> [u8; 32] {
+    let mut bytes = Zeroizing::new([0u8; 32]);
+    OsRng.fill_bytes(bytes.as_mut());
+    PublicKey::from(&StaticSecret::from(*bytes)).to_bytes()
+}
+
+/// Seal under a session's envelope key. The ephemeral is a real X25519 public key, so the result has
+/// the same shape and size as a classical private seal.
+pub fn seal_envelope(key: &[u8; 32], sender: &[u8; 32], plaintext: &[u8]) -> Result<Sealed> {
+    let ephemeral_pub = random_x25519_public();
+    let mut nonce = [0u8; 12];
+    OsRng.fill_bytes(&mut nonce);
+    let ciphertext = envelope_cipher(key, sender, &ephemeral_pub)
+        .encrypt(&Nonce::from(nonce), plaintext)
+        .map_err(|_| Error::Crypto("encrypt failed"))?;
+    Ok(Sealed {
+        ephemeral_pub,
+        nonce,
+        ciphertext,
+    })
+}
+
+/// Open an envelope sent by `sender` under `key`.
+pub fn open_envelope(key: &[u8; 32], sender: &[u8; 32], sealed: &Sealed) -> Result<Vec<u8>> {
+    envelope_cipher(key, sender, &sealed.ephemeral_pub)
+        .decrypt(&Nonce::from(sealed.nonce), sealed.ciphertext.as_slice())
+        .map_err(|_| Error::Crypto("decrypt failed"))
+}
+
 #[cfg(test)]
 #[path = "pq_tests.rs"]
 mod tests;
