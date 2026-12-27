@@ -420,12 +420,15 @@ final class RelayIntegrationTests: XCTestCase {
             "the failed dial must be reported to the pool against the endpoint that failed"
         )
 
-        // A second endpoint appears (gossip supplies it). It is added UNCONFIGURED on purpose: the
-        // pool ranks a configured endpoint above a gossiped one at equal health, so the only thing
-        // that can move the dial off the dead one is the failure just reported. Add it configured and
-        // this assertion would pass on a tie-break even with reporting broken, which is no proof.
+        // A second endpoint appears, as a shipped default. It is added UNCONFIGURED on purpose: the
+        // pool ranks a configured endpoint above it however healthy it is (DESIGN.md §19), so the
+        // only thing that can move the dial is the configured one being backed off after a second
+        // reported failure. With reporting broken the pool would stay on the dead endpoint for ever.
         XCTAssertTrue(node.relayAdd(liveURL, configured: false))
-        XCTAssertEqual(node.relayNext(), liveURL, "a just-failed endpoint must yield to a healthy one")
+        XCTAssertTrue(
+            spinWait(8) { node.relayNext() == liveURL },
+            "a backed-off configured endpoint must yield to a healthy one"
+        )
 
         // And the running bearer must actually get there, with no restart and no re-register: it asks
         // the pool again on its next backoff tick and opens a real socket to the healthy endpoint.
