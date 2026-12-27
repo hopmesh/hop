@@ -2116,7 +2116,10 @@ Everything below is built on plain datagrams; none of it requires a live end-to-
   opportunistic re-handoff. This stops a flood of big transfers from evicting legitimate
   not-yet-relayed messages, and turns a node's custody cap into a **sliding window** of
   concurrent in-flight bundles rather than a limit on transfer size. Cloud relays run a
-  large window (`set_max_relayed`) partitioned across tenants by fair share. Under Open
+  large window (`set_max_relayed`) partitioned across tenants by fair share. A node that
+  starts on a store it carried bundles in takes all of them back and trims them to its
+  window at its first tick, by which time the host has set that window, so a relay keeps
+  its custody across a restart. Under Open
   policy, effective priority for unstamped or untenanted bundles is clamped to normal (4)
   so priority=255 from a free identity buys no eviction immunity; an Open relay cannot be
   fair against pure Sybil volume because fresh identities cost nothing, so only stamped
