@@ -1,11 +1,11 @@
 {
   "repository": "hopmesh/hop-sdk-go",
-  "tag": "v0.0.6",
+  "tag": "v0.0.7",
   "assets": {
-    "aarch64-apple-darwin": {"name": "libhop-aarch64-apple-darwin.tar.gz", "sha256": "e34a26cda1fc3adde93e4cd781d6c48e63a26dd360e6b008d8b051a8b87d1b67"},
-    "x86_64-apple-darwin": {"name": "libhop-x86_64-apple-darwin.tar.gz", "sha256": "56284093d9bda93ec79e7ab1e4118af2d713cb8ee794b3effe7eccfbb71aa649"},
-    "aarch64-unknown-linux-gnu": {"name": "libhop-aarch64-unknown-linux-gnu.tar.gz", "sha256": "683e92d40e63f8a1ea8f1c9c0a6fb57e2caf291a76c1cea73640bde1ccd12f8e"},
-    "x86_64-unknown-linux-gnu": {"name": "libhop-x86_64-unknown-linux-gnu.tar.gz", "sha256": "dd6a08445d30b4a197837d960ced1f59000f4417d3bec62b7ddae702ee9f16b8"}
+    "aarch64-apple-darwin": {"name": "libhop-aarch64-apple-darwin.tar.gz", "sha256": "54bb3ff5e096afd8956d16f6434bdbc6f6cdd182286179d54138b44476320bf4"},
+    "x86_64-apple-darwin": {"name": "libhop-x86_64-apple-darwin.tar.gz", "sha256": "4c9b41ddad489eaa5f90ed84ae70cff4982730bac97f5b3b8ab375694043313f"},
+    "aarch64-unknown-linux-gnu": {"name": "libhop-aarch64-unknown-linux-gnu.tar.gz", "sha256": "efad2d81da9ca1844191eef032d55c1e854fbd464e4a79eb95bd5ff1ec0fd9f2"},
+    "x86_64-unknown-linux-gnu": {"name": "libhop-x86_64-unknown-linux-gnu.tar.gz", "sha256": "621ee9e706c89cc2f6a5ce3164de2af8604be3e5363f6014ccaf5616904c48f6"}
   },
   "legs": {"message": true, "ack": true, "service": true, "channel": true},
   "expect": {
