@@ -762,6 +762,12 @@ impl Directory {
         self.prekeys.get(address).map(|entry| entry.bundle.clone())
     }
 
+    /// Where the prekey advert held for `address` stands among its publisher's (the order of
+    /// [`prekey_order`]), so a caller can tell a later advert from the one it acted on.
+    pub(crate) fn prekey_standing(&self, address: &PubKeyBytes) -> Option<(u64, u64, AdvertId)> {
+        self.prekeys.get(address).map(PreKeyEntry::order)
+    }
+
     /// Have we already seen this advert id (for gossip offer filtering)?
     pub fn seen(&self, id: &AdvertId) -> bool {
         self.seen.contains_key(id)
