@@ -38,6 +38,14 @@ export const items = [
     ],
   },
   {
+    id: 'W6', section: 'Wire compatibility',
+    text: 'From 0.2.0 a build starts and accepts no new conversation, call or channel with a release older than 0.1.0. A chat that already exists with one continues.',
+    limit: true, evidence: [
+      { file: 'core/hop-core/src/node_classical_cutoff.rs', has: 'pub(super) fn refuses_classical(' },
+      { file: 'docs/release-engineering.md', has: 'From 0.2.0 a build starts and accepts no new classical conversation or call.' },
+    ],
+  },
+  {
     id: 'N1', section: 'Native library and SDKs',
     text: 'The C interface can change in any release.',
     limit: false, evidence: [{ file: 'core/hop-core/src/bundle.rs', has: 'the new version in the following release. The C ABI may change in any release.' }],
