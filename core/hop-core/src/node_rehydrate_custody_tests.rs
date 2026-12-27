@@ -100,10 +100,13 @@ fn a_bundle_taken_before_the_first_tick_applies_the_window_in_force() {
     let mut node = Node::with_store(Identity::generate(), stored_foreign_bundles(300));
     let incoming = stored_foreign_bundles(1);
     let id = incoming.have().ids[0];
-    node.ingest(incoming.get(&id).unwrap());
+    // It comes from another sender than the 300, so it is the 300 that give way to it.
+    assert_eq!(node.ingest(incoming.get(&id).unwrap()), IngestOutcome::Held);
+    assert!(node.store.contains(&id));
     assert_eq!(node.relay_order.len(), DEFAULT_MAX_RELAYED);
     assert_eq!(node.store.have().ids.len(), DEFAULT_MAX_RELAYED);
     node.tick(1);
+    assert!(node.store.contains(&id));
     assert_eq!(node.relay_order.len(), DEFAULT_MAX_RELAYED);
     assert_eq!(node.store.have().ids.len(), DEFAULT_MAX_RELAYED);
 }
