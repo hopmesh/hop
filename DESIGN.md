@@ -1810,15 +1810,8 @@ wake nodes.** So discovery must be *passive*, reading it cannot cause a wake:
   entry expires. **Reading the registry is just a Firestore read, it wakes no one**, and a
   sleeping node simply isn't listed. The registry is now used only for *observability* and to
   tell a peer relay from a device, not for dialing.
-- **No peer dialing.** A node never connects out to a peer (that would wake it). Cross-region
-  traffic is moved by the **cross-partition handoff** (a Firestore write into the destination
-  region's partition), so a region's only inbound connections are from its own clients.
-- **Never connect to an absent node.** Connections only ever target registry-live endpoints,
-  so a node→node connection can't be what wakes a region. Clients are the sole wake source.
-- **Offline destination ⇒ no connection at all.** For the cross-partition handoff (§28) you
-  don't dial the destination region, you **write the sealed bundle into its durable
-  partition** (a Firestore write, which does **not** wake it), and it's delivered whenever a
-  client next wakes that region.
+- **Private mail:** relays use the shared blind spool and receiver beacons rather than
+  a device-region presence lookup or cross-partition device handoff.
 
 **Infra implication:** the core need is a **passive liveness registry** (a well-known
 Firestore doc nodes heartbeat into) plus the per-region durable partitions (§27). The per-region
