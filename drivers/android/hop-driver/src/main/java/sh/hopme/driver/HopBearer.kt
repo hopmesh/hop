@@ -1133,7 +1133,12 @@ class HopBearer internal constructor(
                     runCatching { node.resolveAddress(it.toByteArray()).contentEquals(event.routingKey) }
                         .getOrDefault(false)
                 }
-                if (matches.isEmpty()) continue
+                // No contact to show it on, so nothing to persist: accept it, or unshown events
+                // fill the core's bounded event store.
+                if (matches.isEmpty()) {
+                    runCatching { node.acceptIdentityEvent(event.id) }
+                    continue
+                }
                 matches.forEach { storedIdentityWarnings[it] = label }
                 if (!saveIdentityWarnings()) {
                     reportPersistenceFailure("identity warnings")
