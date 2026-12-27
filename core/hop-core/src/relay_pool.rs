@@ -56,11 +56,9 @@ pub const MAX_POOL_ENDPOINTS: usize = 512;
 /// Consecutive failures before an endpoint is BACKED OFF (made unavailable).
 ///
 /// One failure is noise (a dropped link, a sleeping radio); two is a signal. Note the
-/// precise scope: a single failure does not make an endpoint unavailable, but it DOES
-/// drop it below a healthy peer in [`RelayEndpoint::score`], so a fresh alternative is
-/// preferred immediately while the once-failed endpoint stays dialable as a last
-/// resort. That is the intended behavior, and it is why the pool can fail over on the
-/// first failure without ever painting itself into having nothing to dial.
+/// precise scope: a single failure does not make an endpoint unavailable. A healthy
+/// endpoint of the same source ranks above it, but a lower-priority source does not.
+/// After two failures, any available alternative can be selected until backoff lapses.
 pub const FAILURES_BEFORE_BACKOFF: u32 = 2;
 
 /// First backoff step once an endpoint is failing.
@@ -71,8 +69,8 @@ pub const BACKOFF_BASE_MS: u64 = 30_000;
 /// would make an outage irreversible without a restart.
 pub const BACKOFF_MAX_MS: u64 = 1_800_000;
 
-/// How an endpoint got into the pool. Kept because it drives eviction order: an
-/// operator's explicitly configured relay should outlive a gossiped stranger.
+/// How an endpoint got into the pool. Source determines selection and eviction priority:
+/// an operator's explicitly configured relay outranks a gossiped stranger.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum EndpointSource {
     /// Learned from a signed reach record or gossip. Evicted first.
@@ -101,7 +99,7 @@ pub struct RelayEndpoint {
     pub backoff_until_ms: u64,
     /// Last time a dial to this endpoint succeeded, for scoring and observability.
     pub last_success_ms: Option<u64>,
-    /// Total successful dials, so a long-serving relay outranks a lucky newcomer.
+    /// Total successful dials, breaking ties between endpoints of the same source and health.
     pub successes: u64,
 }
 
@@ -125,10 +123,10 @@ impl RelayEndpoint {
 
     /// Preference score, higher is better. Deliberately simple and total, so selection
     /// is deterministic and testable rather than a heuristic that drifts.
-    fn score(&self) -> (u32, u64, u64) {
-        // Never-failed beats failing; then proven history; then configured-ness.
+    fn score(&self) -> (EndpointSource, u32, u64) {
+        // Source first, then health, then proven history.
         let health = if self.consecutive_failures == 0 { 1 } else { 0 };
-        (health, self.successes, self.source as u64)
+        (self.source, health, self.successes)
     }
 }
 
@@ -186,7 +184,7 @@ impl RelayPool {
             else {
                 return false;
             };
-            let newcomer = (1u32, 0u64, source as u64);
+            let newcomer = (source, 1, 0);
             if newcomer <= worst_score {
                 return false;
             }
@@ -290,6 +288,10 @@ impl RelayPool {
             .count()
     }
 }
+
+#[cfg(test)]
+#[path = "relay_pool_source_tests.rs"]
+mod source_tests;
 
 #[cfg(test)]
 mod tests {
