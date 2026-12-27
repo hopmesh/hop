@@ -175,6 +175,10 @@ pub enum Role {
 pub enum BearerEvent {
     /// A connection came up; we play `Role` on it.
     Connected(LinkId, Role),
+    /// A connection to a relay came up and we dialed it. The link authenticates with a throwaway
+    /// identity, so the relay learns no permanent address. `Some(relay)` names the relay; its
+    /// throwaway identity is reused across short reconnects. `None` is a one-off identity.
+    ConnectedPrivately(LinkId, Option<String>),
     Disconnected(LinkId),
     /// Opaque bytes arrived on a connection (one link packet).
     Data(LinkId, Vec<u8>),

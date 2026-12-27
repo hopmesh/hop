@@ -182,7 +182,7 @@ fn mixed_peers_link_in_both_roles_with_messages_released_peers_accept() {
         let mut a = node(upgraded_initiates);
         let mut b = node(!upgraded_initiates);
         let upgraded = if upgraded_initiates { &a } else { &b };
-        let payload = upgraded.auth_payload();
+        let payload = upgraded.auth_payload(upgraded.address());
         let legacy: LegacyAuth = postcard::from_bytes(&payload).unwrap();
         assert_eq!(legacy.address, upgraded.address());
         assert_eq!(payload.len(), 33);

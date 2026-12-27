@@ -112,10 +112,15 @@ fn inbound_peer_rows_are_capped_and_local_peers_survive_expiry() {
 #[test]
 fn kem_trial_budget_bounds_each_link_and_the_global_total() {
     let node = Node::new(Identity::generate());
+    // A transfer whose every bundle opens is never throttled.
+    node.pq_receive_link.set(Some(1));
+    for _ in 0..1_000 {
+        assert!(node.find_kem_prekey(|_| Some(())).is_some());
+    }
     for link in 1..=8 {
         node.pq_receive_link.set(Some(link));
         for _ in 0..32 {
-            assert!(node.find_kem_prekey(|_| Some(())).is_some());
+            assert!(node.find_kem_prekey(|_| None::<()>).is_none());
         }
         assert!(node.find_kem_prekey(|_| Some(())).is_none());
     }
@@ -126,7 +131,7 @@ fn kem_trial_budget_bounds_each_link_and_the_global_total() {
     node.pq_receive_peer.set(Some([7; 32]));
     node.pq_receive_link.set(Some(1));
     for _ in 0..32 {
-        assert!(node.find_kem_prekey(|_| Some(())).is_some());
+        assert!(node.find_kem_prekey(|_| None::<()>).is_none());
     }
     node.pq_receive_link.set(Some(2));
     assert!(node.find_kem_prekey(|_| Some(())).is_none());

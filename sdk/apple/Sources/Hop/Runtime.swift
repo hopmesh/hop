@@ -14,12 +14,19 @@ public final class HopRuntime {
 
     private final class NodeSink: LinkSink {
         unowned let node: HopNode
-        init(_ node: HopNode) { self.node = node }
-        func linkUp(_ link: LinkId, role: HopRole, peerId: Data) { node.linkUp(link, role: role) }  // node learns identity via Noise
+        unowned let bearers: BearerManager
+        init(_ node: HopNode, bearers: BearerManager) { self.node = node; self.bearers = bearers }
+        func linkUp(_ link: LinkId, role: HopRole, peerId: Data) {
+            if let relay = bearers.relayScope(of: link) {
+                node.linkUpPrivate(link, relay: relay)
+            } else {
+                node.linkUp(link, role: role)
+            }
+        }
         func linkBytes(_ link: LinkId, _ bytes: Data) { node.bytesReceived(link, bytes) }
         func linkDown(_ link: LinkId) { node.linkDown(link) }
     }
-    private lazy var nodeSink = NodeSink(node)
+    private lazy var nodeSink = NodeSink(node, bearers: bearers)
 
     public init(node: HopNode, baseLinkId: LinkId = 1_000_000,
                 clockMs: @escaping () -> UInt64 = { UInt64(Date().timeIntervalSince1970 * 1000) }) {

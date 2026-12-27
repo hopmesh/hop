@@ -125,7 +125,13 @@ public final class RelayBearer: NSObject, Bearer {
     private let reportOutcome: (String, Bool) -> Void
     /// The URL the CURRENT attempt used, so an outcome is attributed to the endpoint that earned it
     /// rather than to whatever the pool would hand out now.
-    private var currentURL: String?
+    private let urlLock = NSLock()
+    private var storedURL: String?
+    private var currentURL: String? {
+        get { urlLock.lock(); defer { urlLock.unlock() }; return storedURL }
+        set { urlLock.lock(); storedURL = newValue; urlLock.unlock() }
+    }
+    public var relayScope: String? { currentURL }
     /// Stable synthetic peer id (16 bytes) for the manager's bookkeeping. Derived from the FIRST
     /// resolved URL and then held fixed: the manager keys its bookkeeping on this, and the node
     /// identifies the relay via Noise regardless, so it must not change when we fail over.

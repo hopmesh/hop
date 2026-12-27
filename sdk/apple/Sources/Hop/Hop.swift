@@ -278,6 +278,16 @@ public final class HopNode {
         // so pass the enum's rawValue rather than the HopLinkRole enum value itself.
         hop_link_up(raw, link, (role == .dialer ? HopLinkRole_Dialer : HopLinkRole_Acceptor).rawValue)
     }
+    /// Dial a relay over a private link: the link authenticates with a throwaway identity, so the
+    /// relay learns no permanent address (DESIGN.md §39). `relay` names the relay so its throwaway
+    /// identity is reused across short reconnects; nil makes a one-off identity.
+    public func linkUpPrivate(_ link: UInt64, relay: String?) {
+        if let relay {
+            relay.withCString { hop_link_up_private(raw, link, $0) }
+        } else {
+            hop_link_up_private(raw, link, nil)
+        }
+    }
     public func linkDown(_ link: UInt64) { hop_link_down(raw, link) }
     public func isLinkUp(_ link: UInt64) -> Bool { hop_link_is_up(raw, link) }
 

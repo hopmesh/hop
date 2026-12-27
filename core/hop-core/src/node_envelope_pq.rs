@@ -85,11 +85,16 @@ impl<S: Store> Node<S> {
             .get(..pq::CIPHERTEXT_SIZE)?
             .try_into()
             .ok()?;
-        let classical: Vec<[u8; 32]> = self
-            .spk_secrets
-            .values()
-            .map(|secret| crypto::recognition_shared(secret, &header.ephemeral))
-            .collect();
+        let classical: Vec<[u8; 32]> = std::iter::once(crypto::recognition_shared(
+            &self.identity.link_secret(),
+            &header.ephemeral,
+        ))
+        .chain(
+            self.spk_secrets
+                .values()
+                .map(|secret| crypto::recognition_shared(secret, &header.ephemeral)),
+        )
+        .collect();
         self.find_kem_prekey(|key| {
             let secret = key.decapsulate(ct);
             classical.iter().find_map(|classical| {

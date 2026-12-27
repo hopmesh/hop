@@ -134,6 +134,7 @@ RCT_EXTERN_METHOD(rejectServiceRequest:(NSInteger)handle
 RCT_EXTERN_METHOD(linkUp:(NSInteger)handle
                   link:(double)link
                   role:(NSString *)role
+                  relayScope:(NSString * _Nullable)relayScope
                   resolver:(RCTPromiseResolveBlock)resolve
                   rejecter:(RCTPromiseRejectBlock)reject)
 

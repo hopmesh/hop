@@ -86,6 +86,8 @@ typedef _TickC = Void Function(Pointer<Void>, Uint64);
 typedef _TickDart = void Function(Pointer<Void>, int);
 typedef _LinkUpC = Void Function(Pointer<Void>, Uint64, Uint32);
 typedef _LinkUpDart = void Function(Pointer<Void>, int, int);
+typedef _LinkUpPrivateC = Void Function(Pointer<Void>, Uint64, Pointer<Utf8>);
+typedef _LinkUpPrivateDart = void Function(Pointer<Void>, int, Pointer<Utf8>);
 typedef _LinkDownC = Void Function(Pointer<Void>, Uint64);
 typedef _LinkDownDart = void Function(Pointer<Void>, int);
 typedef _BytesReceivedC = Void Function(
@@ -349,6 +351,9 @@ class HopFfi {
   late final _tick = _lib.lookupFunction<_TickC, _TickDart>('hop_node_tick');
   late final _linkUp =
       _lib.lookupFunction<_LinkUpC, _LinkUpDart>('hop_link_up');
+  late final _linkUpPrivate =
+      _lib.lookupFunction<_LinkUpPrivateC, _LinkUpPrivateDart>(
+          'hop_link_up_private');
   late final _linkDown =
       _lib.lookupFunction<_LinkDownC, _LinkDownDart>('hop_link_down');
   late final _bytesReceived =
@@ -888,6 +893,21 @@ class HopFfi {
 
   void connected(Pointer<Void> node, int link, bool initiator) =>
       _linkUp(node, link, initiator ? 0 : 1);
+
+  /// Dial a relay over a private link: a throwaway identity, so the relay learns no permanent
+  /// address. `relay` names the relay for identity reuse; null makes a one-off identity.
+  void connectedPrivately(Pointer<Void> node, int link, String? relay) {
+    if (relay == null) {
+      _linkUpPrivate(node, link, nullptr);
+      return;
+    }
+    final name = relay.toNativeUtf8();
+    try {
+      _linkUpPrivate(node, link, name);
+    } finally {
+      malloc.free(name);
+    }
+  }
 
   void disconnected(Pointer<Void> node, int link) => _linkDown(node, link);
 

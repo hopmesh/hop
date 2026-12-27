@@ -481,10 +481,11 @@ class HopMeshModule(private val reactContext: ReactApplicationContext) :
   // MARK: bearer seam
 
   @ReactMethod
-  fun linkUp(handle: Int, link: Double, role: String, promise: Promise) {
+  fun linkUp(handle: Int, link: Double, role: String, relayScope: String?, promise: Promise) {
     if (!validateNumber(link, "link", promise)) return
     val e = entry(handle, promise) ?: return
-    e.node.linkUp(link.toLong(), if (role == "dialer") HopRole.DIALER else HopRole.ACCEPTOR)
+    if (relayScope != null) e.node.linkUpPrivate(link.toLong(), relayScope)
+    else e.node.linkUp(link.toLong(), if (role == "dialer") HopRole.DIALER else HopRole.ACCEPTOR)
     promise.resolve(null)
   }
 

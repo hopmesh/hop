@@ -518,13 +518,18 @@ impl<S: Store> Node<S> {
         Ok(())
     }
 
+    /// The link whose traffic a KEM trial is charged to, if it came from outside.
+    fn kem_charged_link(&self) -> Option<LinkId> {
+        self.pq_receive_link
+            .get()
+            .filter(|link| *link != LOCAL_LINK)
+    }
+
+    /// Whether this link, this peer and the node as a whole have misses left this minute.
     fn allow_kem_trial(&self) -> bool {
-        let Some(link) = self.pq_receive_link.get() else {
+        let Some(link) = self.kem_charged_link() else {
             return true;
         };
-        if link == LOCAL_LINK {
-            return true;
-        }
         let mut budget = self.pq_trials.borrow_mut();
         if self.now_ms.saturating_sub(budget.start_ms) >= 60_000 {
             *budget = PqTrialBudget {
@@ -533,18 +538,23 @@ impl<S: Store> Node<S> {
             };
         }
         let peer = self.pq_receive_peer.get();
-        if budget.total >= 256
-            || budget.links.get(&link).copied().unwrap_or(0) >= 32
-            || peer.is_some_and(|peer| budget.peers.get(&peer).copied().unwrap_or(0) >= 32)
-        {
-            return false;
-        }
+        budget.total < 256
+            && budget.links.get(&link).copied().unwrap_or(0) < 32
+            && !peer.is_some_and(|peer| budget.peers.get(&peer).copied().unwrap_or(0) >= 32)
+    }
+
+    /// Count a lookup that no retained key could use. A lookup that succeeds is never counted,
+    /// so a long transfer of hybrid chunks is not throttled, while traffic we cannot open is.
+    fn charge_kem_miss(&self) {
+        let Some(link) = self.kem_charged_link() else {
+            return;
+        };
+        let mut budget = self.pq_trials.borrow_mut();
         budget.total += 1;
         *budget.links.entry(link).or_default() += 1;
-        if let Some(peer) = peer {
+        if let Some(peer) = self.pq_receive_peer.get() {
             *budget.peers.entry(peer).or_default() += 1;
         }
-        true
     }
 
     /// Try `use_key` on each KEM prekey of the epochs retained for signed prekeys, including epoch
@@ -553,24 +563,28 @@ impl<S: Store> Node<S> {
         &self,
         mut use_key: impl FnMut(&KemPreKey) -> Option<T>,
     ) -> Option<T> {
+        if !self.allow_kem_trial() {
+            return None;
+        }
         let newest = self.prekey_epoch;
         let mut cache = self.kem_cache.borrow_mut();
         cache.retain(|&epoch, _| {
             epoch == 0 || (epoch <= newest && newest - epoch <= PREKEY_EPOCH_WINDOW)
         });
-        (newest.saturating_sub(PREKEY_EPOCH_WINDOW)..=newest)
+        let found = (newest.saturating_sub(PREKEY_EPOCH_WINDOW)..=newest)
             .rev()
             .chain((newest > PREKEY_EPOCH_WINDOW).then_some(0))
             .find_map(|epoch| {
-                if !self.allow_kem_trial() {
-                    return None;
-                }
                 use_key(
                     cache
                         .entry(epoch)
                         .or_insert_with(|| KemPreKey::derive(&self.identity, epoch)),
                 )
-            })
+            });
+        if found.is_none() {
+            self.charge_kem_miss();
+        }
+        found
     }
 
     pub(super) fn pq_peer_key(peer: &PubKeyBytes) -> String {

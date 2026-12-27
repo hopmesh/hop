@@ -5,9 +5,15 @@ git-cliff. Do not edit by hand.
 ## Unreleased
 
 ### Chore
+- pin CHop to the published v0.0.7 archive (3aea98f)
+## 0.0.7 (2026-12-27)
+
+### Chore
+- 0.0.7 (068426b)
 - pin CHop to the published v0.0.6 archive (f6a5e94)
 
 ### Documentation
+- regenerate from conventional commits (c13f54d)
 - regenerate from conventional commits (fab215f)
 - regenerate from conventional commits (b5d1bf0)
 ## 0.0.6 (2026-12-24)

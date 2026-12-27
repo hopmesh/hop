@@ -74,7 +74,7 @@ Buffer caps prevent memory exhaustion when high-volume bursts occur across regio
 Concurrency throttles keep single-instance CPU utilization within stable operating ranges.
 State cleanup tasks remove expired records before storage costs accumulate.
 Failover policies ensure alternative paths exist if an individual region degrades.
-Handoff routing points traffic directly to the recipient's observed regional presence.
+Private mailbox delivery uses a shared blind spool and receiver beacons, not device presence handoff.
 Access tokens authenticate tenants before regional resources are allocated.
 Metering reconciliation accurately aggregates gross usage into billable dimensions.
 Auditing hooks log changes to operational thresholds and configuration limits.

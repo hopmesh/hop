@@ -633,6 +633,8 @@ public protocol HopNodeProtocol: AnyObject, Sendable {
      */
     func acceptInbox(id: Data) throws  -> Bool
 
+    func acceptServiceRequest(id: Data) throws  -> Bool
+
     func acceptServiceResponse(id: Data) throws  -> Bool
 
     /**
@@ -661,6 +663,12 @@ public protocol HopNodeProtocol: AnyObject, Sendable {
      * A bearer connection came up; `initiator` = we dialed it (BLE central).
      */
     func connected(link: UInt64, initiator: Bool)
+
+    /**
+     * A connection to a relay came up, and we dialed it. It authenticates with a throwaway identity
+     * (see `BearerEvent::ConnectedPrivately`). `relay` names the relay for identity reuse.
+     */
+    func connectedPrivate(link: UInt64, relay: String?)
 
     /**
      * A bearer connection dropped.
@@ -749,6 +757,11 @@ public protocol HopNodeProtocol: AnyObject, Sendable {
      * the subscribe request's bundle id.
      */
     func hpsSubscribe(host: Data, path: String) throws  -> Data
+
+    /**
+     * True only when the store is SQLCipher-keyed at rest (F-25, audit-001).
+     */
+    func isEncrypted()  -> Bool
 
     /**
      * Whether this device is marked internet-connected.
@@ -844,6 +857,8 @@ public protocol HopNodeProtocol: AnyObject, Sendable {
      * (e.g. queued sends or sessions were lost) instead of it vanishing silently.
      */
     func rehydrateDropped()  -> UInt32
+
+    func rejectServiceRequest(id: Data) throws  -> Bool
 
     /**
      * Offer a relay endpoint to the pool. `configured` marks an operator/user choice, which a
@@ -1104,8 +1119,8 @@ public static func `open`(dbPath: String, secret: Data, appSecret: Data) -> HopN
     /**
      * Like [`HopNode::open`], but ENCRYPTS the store at rest with a raw 32-byte `key` the host derives
      * and stores in the platform Keychain/Keystore (F-25). Real encryption requires the store's
-     * `sqlcipher` cargo feature; without it the key is accepted but the db stays plain. An empty key
-     * behaves exactly like `open`.
+     * `sqlcipher` cargo feature; without it a non-empty key fails closed (ABI-014), refusing to
+     * silently write plaintext. An empty key behaves exactly like `open`.
      *
      * core-ffi-03: on the `minimal` embedded build there is no SQLite, so `db_path`/`key` are accepted
      * for ABI compatibility but the node runs EPHEMERAL (in-memory); `is_persistent()` reports false so
@@ -1115,6 +1130,35 @@ public static func openKeyed(dbPath: String, secret: Data, appSecret: Data, key:
     return try!  FfiConverterTypeHopNode_lift(try! rustCall() {
         uniffiCallStatus in
     uniffi_hop_fn_constructor_hopnode_open_keyed(
+        FfiConverterString.lower(dbPath),
+        FfiConverterData.lower(secret),
+        FfiConverterData.lower(appSecret),
+        FfiConverterData.lower(key),uniffiCallStatus
+    )
+})
+}
+
+    /**
+     * Attempt to open a persistent node, returning an error if the database schema is unsupported.
+     */
+public static func tryOpen(dbPath: String, secret: Data, appSecret: Data)throws  -> HopNode  {
+    return try  FfiConverterTypeHopNode_lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_hop_fn_constructor_hopnode_try_open(
+        FfiConverterString.lower(dbPath),
+        FfiConverterData.lower(secret),
+        FfiConverterData.lower(appSecret),uniffiCallStatus
+    )
+})
+}
+
+    /**
+     * Attempt to open an encrypted persistent node, returning an error if the database schema is unsupported.
+     */
+public static func tryOpenKeyed(dbPath: String, secret: Data, appSecret: Data, key: Data)throws  -> HopNode  {
+    return try  FfiConverterTypeHopNode_lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_hop_fn_constructor_hopnode_try_open_keyed(
         FfiConverterString.lower(dbPath),
         FfiConverterData.lower(secret),
         FfiConverterData.lower(appSecret),
@@ -1166,6 +1210,16 @@ open func acceptInbox(id: Data)throws  -> Bool  {
     return try  FfiConverterBool.lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
         uniffiCallStatus in
     uniffi_hop_fn_method_hopnode_accept_inbox(
+            self.uniffiCloneHandle(),
+        FfiConverterData.lower(id),uniffiCallStatus
+    )
+})
+}
+
+open func acceptServiceRequest(id: Data)throws  -> Bool  {
+    return try  FfiConverterBool.lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_hop_fn_method_hopnode_accept_service_request(
             self.uniffiCloneHandle(),
         FfiConverterData.lower(id),uniffiCallStatus
     )
@@ -1242,6 +1296,20 @@ open func connected(link: UInt64, initiator: Bool)  {try! rustCall() {
             self.uniffiCloneHandle(),
         FfiConverterUInt64.lower(link),
         FfiConverterBool.lower(initiator),uniffiCallStatus
+    )
+}
+}
+
+    /**
+     * A connection to a relay came up, and we dialed it. It authenticates with a throwaway identity
+     * (see `BearerEvent::ConnectedPrivately`). `relay` names the relay for identity reuse.
+     */
+open func connectedPrivate(link: UInt64, relay: String?)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_hop_fn_method_hopnode_connected_private(
+            self.uniffiCloneHandle(),
+        FfiConverterUInt64.lower(link),
+        FfiConverterOptionString.lower(relay),uniffiCallStatus
     )
 }
 }
@@ -1466,6 +1534,18 @@ open func hpsSubscribe(host: Data, path: String)throws  -> Data  {
 }
 
     /**
+     * True only when the store is SQLCipher-keyed at rest (F-25, audit-001).
+     */
+open func isEncrypted() -> Bool  {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_hop_fn_method_hopnode_is_encrypted(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+
+    /**
      * Whether this device is marked internet-connected.
      */
 open func isInternet() -> Bool  {
@@ -1682,6 +1762,16 @@ open func rehydrateDropped() -> UInt32  {
         uniffiCallStatus in
     uniffi_hop_fn_method_hopnode_rehydrate_dropped(
             self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+
+open func rejectServiceRequest(id: Data)throws  -> Bool  {
+    return try  FfiConverterBool.lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_hop_fn_method_hopnode_reject_service_request(
+            self.uniffiCloneHandle(),
+        FfiConverterData.lower(id),uniffiCallStatus
     )
 })
 }
@@ -4012,6 +4102,30 @@ public func FfiConverterTypeHpsVisibility_lower(_ value: HpsVisibility) -> RustB
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionString: FfiConverterRustBuffer {
+    typealias SwiftType = String?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterString.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterString.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeIdentityInfo: FfiConverterRustBuffer {
     typealias SwiftType = IdentityInfo?
 
@@ -4597,6 +4711,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_hop_checksum_method_hopnode_accept_inbox() != 19378) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_hop_checksum_method_hopnode_accept_service_request() != 24104) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_hop_checksum_method_hopnode_accept_service_response() != 62879) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -4613,6 +4730,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_hop_checksum_method_hopnode_connected() != 31490) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_hop_checksum_method_hopnode_connected_private() != 34537) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_hop_checksum_method_hopnode_disconnected() != 51113) {
@@ -4663,6 +4783,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_hop_checksum_method_hopnode_hps_subscribe() != 29145) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_hop_checksum_method_hopnode_is_encrypted() != 30839) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_hop_checksum_method_hopnode_is_internet() != 44688) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -4709,6 +4832,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_hop_checksum_method_hopnode_rehydrate_dropped() != 26481) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_hop_checksum_method_hopnode_reject_service_request() != 12172) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_hop_checksum_method_hopnode_relay_add() != 34285) {
@@ -4801,7 +4927,13 @@ private let initializationResult: InitializationResult = {
     if (uniffi_hop_checksum_constructor_hopnode_open() != 57447) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_hop_checksum_constructor_hopnode_open_keyed() != 54913) {
+    if (uniffi_hop_checksum_constructor_hopnode_open_keyed() != 17501) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_hop_checksum_constructor_hopnode_try_open() != 33323) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_hop_checksum_constructor_hopnode_try_open_keyed() != 56336) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_hop_checksum_constructor_hopnode_with_secret() != 52263) {

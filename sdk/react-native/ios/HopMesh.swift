@@ -496,13 +496,21 @@ final class HopMesh: RCTEventEmitter {
 
   // MARK: bearer seam
 
-  @objc(linkUp:link:role:resolver:rejecter:)
-  func linkUp(_ handle: Int, link: Double, role: String, resolver resolve: RCTPromiseResolveBlock, rejecter reject: RCTPromiseRejectBlock) {
+  @objc(linkUp:link:role:relayScope:resolver:rejecter:)
+  func linkUp(
+    _ handle: Int, link: Double, role: String, relayScope: String?,
+    resolver resolve: RCTPromiseResolveBlock, rejecter reject: RCTPromiseRejectBlock
+  ) {
     guard let node = node(handle) else { return reject("hop_error", "unknown node handle", nil) }
     guard !link.isNaN, !link.isInfinite, link >= 0, link.rounded() == link, link <= 9007199254740991.0 else {
       return reject("hop_error", "link must be a safe non-negative integer", nil)
     }
-    node.linkUp(UInt64(link), role: role == "dialer" ? .dialer : .acceptor); resolve(nil)
+    if let relayScope {
+      node.linkUpPrivate(UInt64(link), relay: relayScope)
+    } else {
+      node.linkUp(UInt64(link), role: role == "dialer" ? .dialer : .acceptor)
+    }
+    resolve(nil)
   }
 
   @objc(linkDown:link:resolver:rejecter:)

@@ -976,6 +976,13 @@ impl HopNode {
         self.node().handle(BearerEvent::Connected(link, role));
     }
 
+    /// A connection to a relay came up, and we dialed it. It authenticates with a throwaway identity
+    /// (see `BearerEvent::ConnectedPrivately`). `relay` names the relay for identity reuse.
+    pub fn connected_private(&self, link: u64, relay: Option<String>) {
+        self.node()
+            .handle(BearerEvent::ConnectedPrivately(link, relay));
+    }
+
     /// A bearer connection dropped.
     pub fn disconnected(&self, link: u64) {
         self.node().handle(BearerEvent::Disconnected(link));
