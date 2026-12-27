@@ -121,6 +121,22 @@ class DialStateTest {
         assertEquals(1, d.nextInstance("AA"))
     }
 
+    @Test fun successfulPrefixedVisitDoesNotClearPeerFailure() {
+        val d = DialState()
+        val p = peer(9)
+        val key = p.copyOfRange(0, 6).toHex()
+        assertTrue(d.tryClaim("AA", key, 0, never))
+        d.instances("AA", 1)
+        assertTrue(d.readPeer("AA", p, 0, never))
+        d.peerFailed(p, 1, 0)
+        d.endVisit("AA", 2, false, 0)
+        assertEquals(0, d.failCountOf(key))
+        assertTrue("device remains visitable", d.tryClaim("AA", key, 3, never))
+        d.instances("AA", 1)
+        assertFalse("peer failure survives device success", d.readPeer("AA", p, 3, never))
+        assertTrue("peer becomes eligible after its backoff", d.readPeer("BB", p, 2_001, never))
+    }
+
     @Test fun peerFailuresAreIndependentAndInstancesAreCapped() {
         val d = DialState()
         d.tryClaim("AA", "AA", 0, never)

@@ -25,13 +25,16 @@ internal class DialState(
     private val pendingWaits = mutableSetOf<String>()
 
     private fun peerKey(peer: ByteArray) = peer.copyOfRange(0, 6).toHex()
+    private fun peerBackoffKey(key: String) = "peer:$key"
 
     fun tryClaim(addr: String, bkey: String, now: Long, haveLinkTo: (ByteArray) -> Boolean): Boolean {
         if (inFlight.size >= maxDials || addr in inFlight || now < (backoff[bkey] ?: 0L)) return false
         val visit = visits[addr]
         if (bkey == addr && visit != null && visit.time != Long.MIN_VALUE &&
             now - visit.time < BACKOFF_QUARANTINE_MS && visit.peers.isNotEmpty() &&
-            visit.peers.all { (key, peer) -> haveLinkTo(peer) || key in awaitingHello || now < (backoff[key] ?: 0L) }) return false
+            visit.peers.all { (key, peer) ->
+                haveLinkTo(peer) || key in awaitingHello || now < (backoff[peerBackoffKey(key)] ?: 0L)
+            }) return false
         if (bkey != addr && visit?.peers?.get(bkey)?.let(haveLinkTo) == true) return false
         addrToBkey[addr] = bkey
         visits[addr]?.peers?.clear()
@@ -70,8 +73,8 @@ internal class DialState(
         val key = peerKey(peerId)
         val duplicate = key in v.peers
         promote(addr, peerId)
-        if (linked(peerId)) { clear(key); return false }
-        if (duplicate || key in awaitingHello || now < (backoff[key] ?: 0L)) return false
+        if (linked(peerId)) { clear(peerBackoffKey(key)); return false }
+        if (duplicate || key in awaitingHello || now < (backoff[peerBackoffKey(key)] ?: 0L)) return false
         awaitingHello += key
         return true
     }
@@ -86,11 +89,11 @@ internal class DialState(
         inFlight -= addr
     }
 
-    fun peerUp(peerId: ByteArray) { val key = peerKey(peerId); awaitingHello -= key; clear(key) }
+    fun peerUp(peerId: ByteArray) { val key = peerKey(peerId); awaitingHello -= key; clear(peerBackoffKey(key)) }
     fun peerFailed(peerId: ByteArray, now: Long, jitter: Long) {
         val key = peerKey(peerId)
         awaitingHello -= key
-        charge(key, now, jitter)
+        charge(peerBackoffKey(key), now, jitter)
     }
     fun peerCancelled(peerId: ByteArray) { awaitingHello -= peerKey(peerId) }
     fun peerIdFor(addr: String): ByteArray? = visits[addr]?.peers?.values?.lastOrNull()
