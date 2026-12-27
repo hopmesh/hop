@@ -218,11 +218,14 @@ export default function App(): React.JSX.Element {
                          event.kind === 'request_expired') {
                 const label = event.kind === 'conflict' ? 'Identity conflict' :
                   event.kind === 'outdated_peer' ? 'Peer needs an update' : 'Request expired';
+                let shown = false;
                 for (const item of peersRef.current) {
                   if (await mine.resolveAddress(item.address) === event.routingKey) {
                     setIdentityWarnings(previous => ({...previous, [item.address]: label}));
+                    shown = true;
                   }
                 }
+                if (shown) await mine.acceptIdentityEvent(event.id);
               }
             }
           } catch (e) {

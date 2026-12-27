@@ -8,6 +8,7 @@ import android.os.Looper
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.mutableStateMapOf
+import org.json.JSONObject
 import uniffi.hop.HopNode
 import uniffi.hop.HopNodeInterface
 import uniffi.hop.TraceHopInfo
@@ -115,6 +116,7 @@ class HopBearer internal constructor(
     private val contacts = HashMap<List<Byte>, Peer>()
     val seen = mutableStateListOf<Peer>()
     val identityWarnings = mutableStateMapOf<List<Byte>, String>()
+    private val storedIdentityWarnings = HashMap<List<Byte>, String>()
     /// Directly-linked peer address → the transport carrying it ("BT" / "Relay"); mesh peers
     /// (reached multi-hop) have no entry. Mirrors iOS's link-type indicators.
     val linkTransports = mutableStateMapOf<List<Byte>, String>()
@@ -374,6 +376,7 @@ class HopBearer internal constructor(
         notifier.ensureChannel()
         loadMessages()      // restore chat history from the previous run
         loadContacts()      // restore the address book so past conversations are reachable when offline
+        loadIdentityWarnings()
         applyIdentityEvents()
         hps.loadChannels()  // restore channel (hps) message threads
         hps.loadTopics()    // restore hosted/subscribed channels (the node persists them)
@@ -1061,6 +1064,27 @@ class HopBearer internal constructor(
         nameByAddr[p.address.toList()] = p.name
         saveContacts(force = true)
     }
+    private fun loadIdentityWarnings() {
+        val text = mirror.read(mirror.file("identity-warnings.json")) ?: return
+        val warnings = runCatching { JSONObject(text) }.getOrNull() ?: return
+        for (key in warnings.keys()) {
+            val address = runCatching { addressFromBase58(key) }.getOrNull() ?: continue
+            if (address.size == 32) storedIdentityWarnings[address.toList()] = warnings.optString(key)
+        }
+        val snapshot = storedIdentityWarnings.toMap()
+        onUi { identityWarnings.putAll(snapshot) }
+    }
+
+    private fun saveIdentityWarnings(): Boolean {
+        val json = JSONObject()
+        for ((address, warning) in storedIdentityWarnings) {
+            json.put(addressBase58(address.toByteArray()), warning)
+        }
+        return mirror.writeNow("identity-warnings") {
+            mirror.write(mirror.file("identity-warnings.json"), json.toString().toByteArray())
+        }
+    }
+
     private fun applyIdentityEvents() {
         val events = runCatching { node.pollIdentityEvents() }.getOrElse {
             reportPersistenceFailure("identity events")
@@ -1109,7 +1133,14 @@ class HopBearer internal constructor(
                     runCatching { node.resolveAddress(it.toByteArray()).contentEquals(event.routingKey) }
                         .getOrDefault(false)
                 }
+                if (matches.isEmpty()) continue
+                matches.forEach { storedIdentityWarnings[it] = label }
+                if (!saveIdentityWarnings()) {
+                    reportPersistenceFailure("identity warnings")
+                    continue
+                }
                 onUi { matches.forEach { identityWarnings[it] = label } }
+                runCatching { node.acceptIdentityEvent(event.id) }
             }
         }
     }

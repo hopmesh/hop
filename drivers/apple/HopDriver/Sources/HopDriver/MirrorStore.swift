@@ -99,6 +99,9 @@ enum MirrorStore {
     static var messagesFileURL: URL { try! HopStorage.applicationSupportURL(fileName: "messages.json") }
     static var channelsFileURL: URL { try! HopStorage.applicationSupportURL(fileName: "channels.json") }
     static var contactsFileURL: URL { try! HopStorage.applicationSupportURL(fileName: "contacts.json") }
+    static var identityWarningsFileURL: URL {
+        try! HopStorage.applicationSupportURL(fileName: "identity-warnings.json")
+    }
     static var messagesJournalURL: URL { try! HopStorage.applicationSupportURL(fileName: "messages.delta") }
     static var channelsJournalURL: URL { try! HopStorage.applicationSupportURL(fileName: "channels.delta") }
     private static let messagesJournal = DeltaJournal(
@@ -499,6 +502,28 @@ enum MirrorStore {
                 completion?(true)
             } catch { completion?(false) }
         }
+    }
+
+    static func saveIdentityWarnings(_ warnings: [Data: String]) -> Bool {
+        writer.runNow(key: "identity-warnings") {
+            guard let data = try? JSONEncoder().encode(warnings),
+                data.count <= RetentionPolicy.defaults.contactMirrorBytes
+            else { return false }
+            do {
+                try writeDurable(data, to: identityWarningsFileURL)
+                return true
+            } catch { return false }
+        }
+    }
+
+    static func loadIdentityWarnings() -> [Data: String] {
+        guard
+            let data = readBounded(
+                identityWarningsFileURL,
+                maximum: RetentionPolicy.defaults.contactMirrorBytes),
+            let warnings = try? JSONDecoder().decode([Data: String].self, from: data)
+        else { return [:] }
+        return warnings
     }
 
     static func saveContactsNow(_ peers: [HopBearer.Peer]) -> Bool {

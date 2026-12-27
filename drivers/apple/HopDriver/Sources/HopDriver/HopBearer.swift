@@ -1,14 +1,14 @@
 import Foundation
 import CoreBluetooth
 import MultipeerConnectivity
+// The shared cross-platform transport layer (sibling SwiftPM package). Core = Bearer/LinkSink contract
+// + BearerManager registry + randomNodeId/log; Ble/Lan/Relay = the proven clean-room bearers. The
+// driver forms BLE + LAN + cloud-relay links through these (one BearerManager, role-aware).
 import Network
 import UserNotifications
 import CryptoKit
 import HopObjC
 import HopContract
-// The shared cross-platform transport layer (sibling SwiftPM package). Core = Bearer/LinkSink contract
-// + BearerManager registry + randomNodeId/log; Ble/Lan/Relay = the proven clean-room bearers. The
-// driver forms BLE + LAN + cloud-relay links through these (one BearerManager, role-aware).
 import HopBearerBle
 // Re-export the generated FFI types (HopNode records like HpsTopicInfo, HpsAccess, TraceHopInfo…)
 // so a host that imports HopDriver sees them without importing HopFFIBindings directly.
@@ -449,6 +449,7 @@ public final class HopBearer: NSObject, ObservableObject {
         started = true
         loadMessages()   // restore chat history from the previous run
         loadContacts()   // restore the address book so past conversations are reachable when offline
+        identityWarnings = MirrorStore.loadIdentityWarnings()
         let identityEvents = core.sync { (try? node.pollIdentityEvents()) ?? [] }
         applyIdentityEvents(identityEvents)
         loadChannels()   // restore channel (hps) message threads
@@ -824,7 +825,15 @@ public final class HopBearer: NSObject, ObservableObject {
                         (try? self.node.resolveAddress(address: $0)) == event.routingKey
                     }
                     DispatchQueue.main.async {
-                        for key in matches { self.identityWarnings[key] = label }
+                        guard !matches.isEmpty else { return }
+                        var warnings = self.identityWarnings
+                        for key in matches { warnings[key] = label }
+                        guard MirrorStore.saveIdentityWarnings(warnings) else {
+                            self.persistenceError = "failed to persist identity warning"
+                            return
+                        }
+                        self.identityWarnings = warnings
+                        self.core.async { _ = try? self.node.acceptIdentityEvent(id: event.id) }
                     }
                 }
             }
