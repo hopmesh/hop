@@ -551,6 +551,25 @@ pub const MAX_HNS_TTL_MS: u64 = 86_400_000;
 /// How often to re-attempt a still-unresolved HNS query (delay-tolerant resolution, §30).
 pub const HNS_RETRY_INTERVAL_MS: u64 = 15_000;
 
+/// What this node keeps about one message its app sent, under the id the app holds, for as long
+/// as the message lives.
+///
+/// Nothing else in the store says it. A private bundle names no sender (§39), so a new process
+/// cannot tell the ones it sent from those it carries for others. And a message that waited for a
+/// prekey, or the second copy of a first contact, travels under another id than the app's.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct SentMessage {
+    /// The bundles that carry it: the one sent first and, for a first contact, its second copy.
+    copies: Vec<BundleId>,
+    /// Hops and forward latency as the receipt gave them, once one has come.
+    receipt: Option<(u8, u32)>,
+    expires_at_ms: u64,
+}
+
+/// Receipts kept for an app that has not looked since. Past this the oldest go. A message still on
+/// its way always keeps its row.
+const MAX_KEPT_RECEIPTS: usize = 1_024;
+
 /// Delivery tracking for a message we originated (for status: Sending/Sent N/Delivered).
 #[derive(Default)]
 struct TxInfo {
@@ -1556,6 +1575,8 @@ pub struct Node<S: Store = MemoryStore> {
     /// The two sent copies of one first-contact message, each id to the other, so a receipt for
     /// either withdraws the other. Memory only.
     twins: HashMap<BundleId, BundleId>,
+    /// The messages our app sent, by the id it holds. Every entry has its `sent/` row.
+    sent: HashMap<BundleId, SentMessage>,
     /// Sent copies of first-contact messages whose other copy has been read, and whose
     /// withdrawal the store refused. Upkeep tries again. Memory only.
     withdrawals_owed: Vec<BundleId>,
@@ -1930,6 +1951,7 @@ impl<S: Store> Node<S> {
             first_contacts: HashMap::new(),
             held_copies: Vec::new(),
             twins: HashMap::new(),
+            sent: HashMap::new(),
             withdrawals_owed: Vec::new(),
             pending_seq: 0,
             last_reset_req: HashMap::new(),
@@ -2426,6 +2448,8 @@ impl<S: Store> Node<S> {
             }
         }
 
+        self.rehydrate_sent();
+
         // Restore receiver-only dedup before the decrypted inbox. The two records and any receive
         // session advance were committed in one Store batch, so a valid inbox row always has its
         // matching seen row and can be redelivered without touching the ratchet.
@@ -2520,9 +2544,13 @@ impl<S: Store> Node<S> {
                 self.store.remove(&id);
                 self.store.rehydrate(b.clone(), self.now_ms);
             }
-            if b.inner.src == me && !b.inner.flags.is_ack {
+            let display = self.display_id(&id);
+            let sent = self
+                .sent
+                .get(&display)
+                .is_some_and(|message| message.copies.contains(&id));
+            if sent || (b.inner.src == me && !b.inner.flags.is_ack) {
                 // Our own message that wasn't yet ACKed (delivered ones were purged).
-                let display = self.carrier_owner.get(&id).copied().unwrap_or(id);
                 self.tx.entry(display).or_default();
                 if b.inner.flags.request_ack {
                     self.pending.insert(
@@ -2540,6 +2568,73 @@ impl<S: Store> Node<S> {
             }
         }
         self.evict_relayed_if_needed();
+    }
+
+    /// Restore what we keep about the messages our app sent. It comes before the bundles
+    /// themselves, because it is what tells our own private ones from those we carry.
+    fn rehydrate_sent(&mut self) {
+        for (key, bytes) in self.store.list_kv("sent/") {
+            let display = key
+                .strip_prefix("sent/")
+                .and_then(|name| bs58::decode(name).into_vec().ok())
+                .and_then(|raw| BundleId::try_from(raw).ok());
+            match (display, postcard::from_bytes::<SentMessage>(&bytes)) {
+                (Some(display), Ok(message)) => {
+                    self.sent.insert(display, message);
+                }
+                _ => self.rehydrate_report.note("sent"),
+            }
+        }
+        // A store last written by 0.0.7 has no such rows. The second copy it kept back for a
+        // first contact names the first copy and the id the app holds.
+        let mut adopted = Vec::new();
+        for copy in &self.held_copies {
+            if self.sent.contains_key(&copy.display_id) {
+                continue;
+            }
+            let message = SentMessage {
+                copies: vec![copy.first],
+                receipt: None,
+                expires_at_ms: copy
+                    .held_at_ms
+                    .saturating_add(u64::from(self.default_lifetime_ms)),
+            };
+            if let Ok(value) = postcard::to_allocvec(&message) {
+                let key = Self::sent_kv_key(&copy.display_id);
+                adopted.push(KvMutation::Put { key, value });
+            }
+            self.sent.insert(copy.display_id, message);
+        }
+        if !adopted.is_empty() {
+            let _ = self.store.apply_kv_batch(&adopted);
+        }
+        for (display, message) in self.sent.clone() {
+            let info = self.tx.entry(display).or_default();
+            if let Some((hops, ms)) = message.receipt {
+                info.delivered = true;
+                info.delivered_hops = hops;
+                info.delivered_ms = ms;
+                // The process that took the receipt may have ended before it stopped carrying the
+                // message.
+                for copy in message.copies {
+                    if !self.withdraw(&copy) {
+                        self.withdrawals_owed.push(copy);
+                    }
+                }
+                for copy in &mut self.held_copies {
+                    copy.ended |= copy.display_id == display;
+                }
+                continue;
+            }
+            for copy in message.copies.iter().filter(|copy| **copy != display) {
+                self.tx_alias.insert(*copy, display);
+            }
+            if let [first, second] = message.copies[..] {
+                self.twins.insert(first, second);
+                self.twins.insert(second, first);
+            }
+        }
+        self.drop_ended_copies();
     }
 
     /// Export this node's identity secret so it can be persisted and restored.
@@ -2944,8 +3039,14 @@ impl<S: Store> Node<S> {
             false,
             self.now_ms,
         );
-        let offer =
-            self.store_session_delivery(dst, sealed.session, bundle, second, sealed.pq_init)?;
+        let offer = self.store_session_delivery(
+            dst,
+            sealed.session,
+            bundle,
+            second,
+            sealed.pq_init,
+            display,
+        )?;
         if display != real {
             self.tx_alias.insert(real, display);
         }
@@ -3039,8 +3140,14 @@ impl<S: Store> Node<S> {
         let display = display_id.unwrap_or(real);
         let (second, owed) =
             Self::second_copy_to_hold(sealed.second, real, display, request_ack, true, self.now_ms);
-        let offer =
-            self.store_session_delivery(dst, sealed.session, bundle, second, sealed.pq_init)?;
+        let offer = self.store_session_delivery(
+            dst,
+            sealed.session,
+            bundle,
+            second,
+            sealed.pq_init,
+            display,
+        )?;
         if display != real {
             self.tx_alias.insert(real, display);
         }
@@ -3314,6 +3421,104 @@ impl<S: Store> Node<S> {
         format!("first-contact/{}", bs58::encode(peer).into_string())
     }
 
+    /// Durable KV key for a message our app sent, by the id the app holds.
+    fn sent_kv_key(display: &BundleId) -> String {
+        format!("sent/{}", bs58::encode(display).into_string())
+    }
+
+    /// The message `display` once `real` carries it too, and its row, which belongs in the batch
+    /// that stores that bundle.
+    fn sent_with_copy(
+        &self,
+        display: BundleId,
+        real: BundleId,
+        lifetime_ms: u32,
+    ) -> Result<(SentMessage, KvMutation)> {
+        let mut message = self.sent.get(&display).cloned().unwrap_or_default();
+        if !message.copies.contains(&real) {
+            message.copies.push(real);
+        }
+        message.expires_at_ms = self.now_ms.saturating_add(u64::from(lifetime_ms));
+        let row = KvMutation::Put {
+            key: Self::sent_kv_key(&display),
+            value: postcard::to_allocvec(&message)?,
+        };
+        Ok((message, row))
+    }
+
+    /// A receipt has come for the message our app knows as `display`. Its row says so before any
+    /// bundle of it is removed: a process that ends in between finishes when it starts again.
+    fn record_receipt(&mut self, display: &BundleId, hops: u8, ms: u32) {
+        let Some(mut message) = self.sent.get(display).cloned() else {
+            return;
+        };
+        if message.receipt.is_some() {
+            return;
+        }
+        message.receipt = Some((hops, ms));
+        let Ok(value) = postcard::to_allocvec(&message) else {
+            return;
+        };
+        let key = Self::sent_kv_key(display);
+        if self.store.put_kv_critical(&key, value).is_ok() {
+            self.sent.insert(*display, message);
+        }
+    }
+
+    /// Write the receipts the store refused when they came. Forget the messages whose life is
+    /// over, and the oldest receipts past [`MAX_KEPT_RECEIPTS`].
+    fn maintain_sent_messages(&mut self) {
+        let unwritten: Vec<(BundleId, u8, u32)> = self
+            .sent
+            .iter()
+            .filter(|(_, message)| message.receipt.is_none())
+            .filter_map(|(display, _)| {
+                let info = self.tx.get(display).filter(|info| info.delivered)?;
+                Some((*display, info.delivered_hops, info.delivered_ms))
+            })
+            .collect();
+        for (display, hops, ms) in unwritten {
+            self.record_receipt(&display, hops, ms);
+        }
+        let mut gone: Vec<BundleId> = self
+            .sent
+            .iter()
+            .filter(|(_, message)| message.expires_at_ms <= self.now_ms)
+            .map(|(display, _)| *display)
+            .collect();
+        if self.sent.len() - gone.len() > MAX_KEPT_RECEIPTS {
+            let mut receipted: Vec<(u64, BundleId)> = self
+                .sent
+                .iter()
+                .filter(|(_, message)| {
+                    message.receipt.is_some() && message.expires_at_ms > self.now_ms
+                })
+                .map(|(display, message)| (message.expires_at_ms, *display))
+                .collect();
+            receipted.sort_unstable();
+            let over = receipted.len().saturating_sub(MAX_KEPT_RECEIPTS);
+            gone.extend(receipted[..over].iter().map(|(_, display)| *display));
+        }
+        self.forget_sent(&gone);
+    }
+
+    fn forget_sent(&mut self, gone: &[BundleId]) {
+        if gone.is_empty() {
+            return;
+        }
+        let rows: Vec<KvMutation> = gone
+            .iter()
+            .map(|display| KvMutation::Remove {
+                key: Self::sent_kv_key(display),
+            })
+            .collect();
+        if self.store.apply_kv_batch(&rows).is_ok() {
+            for display in gone {
+                self.sent.remove(display);
+            }
+        }
+    }
+
     /// Durable KV key for a second copy kept back, by the id of its first copy.
     fn held_copy_kv_key(first: &BundleId) -> String {
         format!("first-contact-copy/{}", bs58::encode(first).into_string())
@@ -3464,9 +3669,16 @@ impl<S: Store> Node<S> {
             let recorded = record.take();
             let first_to_leave = recorded.is_some();
             rows.extend(recorded);
+            let Ok((message, row)) =
+                self.sent_with_copy(copy.display_id, real, bundle.inner.lifetime_ms)
+            else {
+                return;
+            };
+            rows.push(row);
             let Ok(offer) = self.store_delivery(bundle, rows) else {
                 return;
             };
+            self.sent.insert(copy.display_id, message);
             if first_to_leave {
                 if let Some(contact) = self.first_contacts.get_mut(&peer) {
                     contact.left = true;
@@ -4327,6 +4539,7 @@ impl<S: Store> Node<S> {
     /// metadata, which stays at its last-known values).
     fn apply_vaccine_delivery(&mut self, delivered: BundleId) {
         let display = self.display_id(&delivered);
+        self.record_receipt(&display, 0, 0);
         if let Some(info) = self.tx.get_mut(&display) {
             if !info.delivered {
                 info.delivered = true;
@@ -4693,9 +4906,10 @@ impl<S: Store> Node<S> {
                 // r12-01: only a proof-valid ACK counts as handled, a bad-proof forgery returns above
                 // without marking the id, so a genuine ACK that arrives later is still treated as first.
                 self.delivered_private.insert(*id);
+                let display = self.display_id(&for_bundle_id);
+                self.record_receipt(&display, delivery_hops, delivery_ms);
                 self.pending.remove(&for_bundle_id);
                 self.store.remove(&for_bundle_id);
-                let display = self.display_id(&for_bundle_id);
                 let newly = self.tx.get(&display).is_some_and(|i| !i.delivered);
                 if let Some(info) = self.tx.get_mut(&display) {
                     info.delivered = true;
@@ -8101,6 +8315,7 @@ impl<S: Store> Node<S> {
         bundle: Bundle,
         second: SecondCopy<HeldCopy>,
         pq_init: Option<node_session_pq::PqInit>,
+        display: BundleId,
     ) -> Result<Vec<BundleId>> {
         let replacing_classical = pq_init.is_some()
             && self.sessions.contains_key(&peer)
@@ -8146,7 +8361,10 @@ impl<S: Store> Node<S> {
                 mutations.extend(self.answered_first_contact_removals(&peer, Answered::First));
             }
         }
+        let (message, row) = self.sent_with_copy(display, bundle.id(), bundle.inner.lifetime_ms)?;
+        mutations.push(row);
         let offer = self.store_delivery(bundle, mutations)?;
+        self.sent.insert(display, message);
         if replacing_classical {
             self.schedule_pq_expiry();
         }
@@ -9019,6 +9237,13 @@ impl<S: Store> Node<S> {
         }
         self.drop_ended_copies();
         self.twins.clear();
+        let undelivered: Vec<BundleId> = self
+            .sent
+            .iter()
+            .filter(|(_, message)| message.receipt.is_none())
+            .map(|(display, _)| *display)
+            .collect();
+        self.forget_sent(&undelivered);
     }
 
     /// Addresses of currently-connected, authenticated peers (handshake complete).
@@ -9174,6 +9399,7 @@ impl<S: Store> Node<S> {
             }
         }
         self.store.prune(now_ms);
+        self.maintain_sent_messages();
         self.expire_outgoing_carriers();
         // Accepted receiver dedup expires with the bundle window, cleaned up in bounded batches.
         self.prune_expired_receiver_seen();
@@ -10302,6 +10528,7 @@ impl<S: Store> Node<S> {
                             // Carrier ACKs are transfer progress only. Only this original-bundle ACK
                             // reaches the transaction row and marks the user message Delivered.
                             let display = self.display_id(&for_bundle_id);
+                            self.record_receipt(&display, delivery_hops, delivery_ms);
                             if !self.withdraw(&for_bundle_id) {
                                 return false;
                             }

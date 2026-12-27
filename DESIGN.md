@@ -1410,6 +1410,18 @@ longer its session only until the next tick, unless copies are still kept back f
 After that such an answer is treated as any message that does not open, and on the
 traced path that draws a reset.
 
+**What a sender keeps about its own messages.** A private bundle names no sender, so a
+store does not say which of its private bundles are the node's own, and a message can
+travel under another id than the one the app holds. For every message the app sends, the
+node keeps a row, `sent/<id the app holds>`, for the life of the message: the bundles that
+carry it and, once it has come, the receipt. The row is written in the batch that stores
+the bundle, and the receipt is written before any bundle is removed. From it a new process
+knows which bundles it still has to deliver, which two are copies of one message, and what
+to tell the app, a receipt the last process took included. A store last written by 0.0.7
+has no such rows. A first contact is then recovered from its second copy, as long as that
+is still kept back. Other private messages that were on their way at the upgrade are
+carried on, and their receipts are lost.
+
 **What is kept back, and for how long.** A receipt for either copy of a message ends the
 other. A second copy still kept back is dropped. If the store refuses to drop its row,
 the copy is still never sent, and the removal is tried again at every tick. A copy
