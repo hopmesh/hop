@@ -98,6 +98,8 @@ data class HopMessage(val from: ByteArray, val contentType: String, val body: By
 
 /** Delivery status of a message we sent. Mirrors Swift `HopStatus` (hop_message_status out-params).
  *  All fields are immutable primitives (no mutable ByteArray), so there is no shared-state hazard here. */
+class UnknownIdentity : IllegalArgumentException("Unknown identity: learn the contact code first.")
+
 data class HopStatus(
     /** Distinct peers handed a copy. */
     val relayed: Int,
@@ -580,6 +582,9 @@ class HopNode private constructor(rawPtr: Pointer) : AutoCloseable {
         if (C.hop_node_resolve_address(handle, require32(address, "address"), out).toBool()) out else null
     }
 
+    fun resolveAddressChecked(address: ByteArray): ByteArray =
+        resolveAddress(address) ?: throw UnknownIdentity()
+
     fun contactCode(): String = native { handle ->
         val size = C.hop_node_contact_code(handle, null, NativeLong(0)).toInt()
         check(size > 0)
@@ -674,6 +679,61 @@ class HopNode private constructor(rawPtr: Pointer) : AutoCloseable {
         return native { handle ->
             if (C.hop_send_message(handle, dst, contentType, body, NativeLong(body.size.toLong()), requestAck.toCBool(), id).toBool()) id else null
         }
+    }
+
+    fun sendChecked(dst: ByteArray, contentType: String = "text/plain", body: ByteArray, requestAck: Boolean = false): ByteArray? {
+        resolveAddressChecked(dst)
+        return send(dst, contentType, body, requestAck)
+    }
+
+    fun sendServiceRequestChecked(dst: ByteArray, service: String, method: String, args: ByteArray): ByteArray? {
+        resolveAddressChecked(dst)
+        return sendServiceRequest(dst, service, method, args)
+    }
+
+    fun sendToChecked(dst: ByteArray, contentType: String = "text/plain", body: ByteArray, requestAck: Boolean = false): ByteArray? {
+        resolveAddressChecked(dst)
+        return sendTo(dst, contentType, body, requestAck)
+    }
+
+    fun sendServiceResponseChecked(to: ByteArray, forRequestId: ByteArray, status: Int, body: ByteArray): Boolean {
+        resolveAddressChecked(to)
+        return sendServiceResponse(to, forRequestId, status, body)
+    }
+
+    fun hpsSubscribeChecked(host: ByteArray, path: String): ByteArray? {
+        resolveAddressChecked(host)
+        return hpsSubscribe(host, path)
+    }
+
+    fun hpsInviteChecked(path: String, dest: ByteArray): ByteArray? {
+        resolveAddressChecked(dest)
+        return hpsInvite(path, dest)
+    }
+
+    fun hpsAcceptInviteChecked(host: ByteArray, path: String): ByteArray? {
+        resolveAddressChecked(host)
+        return hpsAcceptInvite(host, path)
+    }
+
+    fun hpsDeclineInviteChecked(host: ByteArray, path: String): Boolean {
+        resolveAddressChecked(host)
+        return hpsDeclineInvite(host, path)
+    }
+
+    fun hpsApproveChecked(path: String, requester: ByteArray): ByteArray? {
+        resolveAddressChecked(requester)
+        return hpsApprove(path, requester)
+    }
+
+    fun hpsDenyChecked(path: String, requester: ByteArray): Boolean {
+        resolveAddressChecked(requester)
+        return hpsDeny(path, requester)
+    }
+
+    fun hpsRekeyChecked(path: String, newPath: String = "", remove: List<ByteArray> = emptyList()): List<ByteArray> {
+        remove.forEach { resolveAddressChecked(it) }
+        return hpsRekey(path, newPath, remove)
     }
 
     /** Poll durable messages without accepting them. Items repeat until [acceptInbox] succeeds. */

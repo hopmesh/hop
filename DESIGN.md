@@ -636,6 +636,37 @@ hop/
   churn/partition) without phones, essential, because field-testing a mesh by hand
   is brutal.
 
+### ABI identity-address audit
+
+The ABI accepts a routing key or a known v2 address as a peer input. `resolve_peer`
+maps it to the routing key before core uses it. An unknown v2 address is rejected.
+For a peer output, `public_peer_address` returns the pinned v2 address when known,
+the node's own v2 address for itself, and otherwise the routing key. Wire slots,
+identity events and signed reach claims retain their explicitly named routing keys.
+
+| Function or surface | Direction | Address treatment |
+|---|---|---|
+| `hop_node_address` | out | Own v2 address. |
+| `hop_node_legacy_address` | out | Routing key, explicitly requested for legacy interoperability. |
+| `hop_node_contact_code` | out | Contact code containing the routing key and commitment. |
+| `hop_learn_contact_code` | in, out | Validated code in; learned v2 address out. |
+| `hop_node_resolve_address` | in, out | Known v2 or routing key in; routing key out for explicit resolution. |
+| `hop_poll_identity_events` | out | Routing key, old and new addresses are distinct fields required for contact migration. |
+| `hop_send_message`, `hop_send_to`, `hop_is_secured` | in | Destination or peer mapped with `resolve_peer`. |
+| `hop_send_service_request`, `hop_send_service_response` | in | Destination or requester mapped with `resolve_peer`. |
+| `hop_cluster_mark_done`, `hop_cluster_would_drop` | in | Requester's address mapped with `resolve_peer` to preserve cluster dedup keys. |
+| `hop_poll_inbox`, `hop_poll_service_requests`, `hop_poll_service_responses` | out | Sender mapped with `public_peer_address`. |
+| `hop_hps_subscribe`, `hop_hps_invite`, `hop_hps_accept_invite`, `hop_hps_decline_invite` | in | Host or destination mapped with `resolve_peer`. |
+| `hop_hps_approve`, `hop_hps_deny`, `hop_hps_rekey` | in | Requester or each removed member mapped with `resolve_peer`. |
+| `hop_poll_hps_messages`, `hop_poll_hps_invites` | out | Sender or host mapped with `public_peer_address`. |
+| `hop_hps_pending`, `hop_hps_members`, `hop_hps_my_topics`, `hop_hps_browse` | out | Requester, member or host mapped with `public_peer_address`. |
+| UniFFI `peers`, `peer_links`, `browse`, `queue`, HNS results and cache | out | Known identities mapped with `public_peer_address`; unknown routing keys remain usable. |
+| UniFFI `is_secured`, `knows_route`, `send_to`, HTTP and HPS operations | in | Peer addresses mapped with `resolve_peer`. |
+| `hop_address_to_base58`, `hop_address_from_base58` | in, out | Byte encoding only; neither changes nor validates identity mappings. |
+| `hop_sign_reach_record`, `hop_verify_reach_record`, `hop_sign_tls_reach_record`, `hop_tls_reach_contact_code` | in, out | Signed claim and expected address use the routing key required for signature verification; TLS contact-code extraction emits the v2 binding. |
+| Message trace hops and relay link identities | out | Routing keys identify wire-level forwarding hops, not contact identities. |
+| Bundle ids, event ids, topic keys, request ids, secrets and mailbox prefixes | in, out | Not peer addresses; passed unchanged. |
+
 ---
 
 ## 13. Open questions to resolve next

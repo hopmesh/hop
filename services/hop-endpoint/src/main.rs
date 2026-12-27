@@ -89,9 +89,12 @@ fn well_known_body() -> &'static Mutex<Vec<u8>> {
 /// base64 / a bare wss URL, so the JSON is safe to build by hand (no embedded quotes to escape).
 fn sign_well_known<S: hop_core::store::Store>(node: &Endpoint<S>, public_url: &str) -> Vec<u8> {
     let rec = node.sign_reach_record(public_url.to_string(), WELL_KNOWN_TTL_SECS);
-    let code = node.contact_code().expect("endpoint contact code derivation failed");
+    let code = node
+        .contact_code()
+        .expect("endpoint contact code derivation failed");
     let commitment = hop_core::pq_identity::ContactCode::decode(&code)
-        .expect("endpoint contact code invalid").commitment;
+        .expect("endpoint contact code invalid")
+        .commitment;
     let reach = base64::engine::general_purpose::STANDARD.encode(rec.to_tls_bytes(&commitment));
     let address = bs58::encode(node.address()).into_string();
     format!("{{\"address\":\"{address}\",\"endpoint\":\"{public_url}\",\"reach\":\"{reach}\"}}")

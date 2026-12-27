@@ -102,7 +102,9 @@ impl<S: Store> Node<S> {
         } else {
             None
         };
-        let needs_proof = self.identity_pin(&to)?.is_some()
+        // Sign for any peer whose card we hold, pinned or not: they may have pinned us first, and
+        // would refuse an unsigned answer.
+        let needs_proof = self.holds_identity_card(&to)?
             && !super::session_proven::provenance_exempt(payload)
             && (session_key.is_none() || super::session_proven::is_service_grant(payload));
         let protected = if needs_proof {
@@ -199,8 +201,12 @@ impl<S: Store> Node<S> {
                 self.report_outdated_peer(bundle.inner.src);
                 return Err(Error::Crypto("classical peer refused"));
             }
-            if !proven && !enveloped && !old_ratchet
-                && self.refuses_unsigned(&bundle.inner.src, payload).unwrap_or(true)
+            if !proven
+                && !enveloped
+                && !old_ratchet
+                && self
+                    .refuses_unsigned(&bundle.inner.src, payload)
+                    .unwrap_or(true)
             {
                 self.tell_private_prekey(bundle.inner.src);
                 return Err(Error::Crypto("unsigned pinned peer refused"));

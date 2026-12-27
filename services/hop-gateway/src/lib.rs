@@ -1207,7 +1207,11 @@ mod tests {
         for _ in 0..1000 {
             let mut packets = Vec::new();
             for (index, node) in nodes.iter_mut().enumerate() {
-                packets.extend(node.drain_outgoing().into_iter().map(|(link, data)| (index, link, data)));
+                packets.extend(
+                    node.drain_outgoing()
+                        .into_iter()
+                        .map(|(link, data)| (index, link, data)),
+                );
             }
             if packets.is_empty() {
                 break;
@@ -1233,7 +1237,9 @@ mod tests {
             Node::new(Identity::generate()),
             Node::new(Identity::from_secret_bytes(&identity.to_secret_bytes())),
         ];
-        for node in &mut nodes { node.tick(1000); }
+        for node in &mut nodes {
+            node.tick(1000);
+        }
         let client = nodes[0].address();
         let server = nodes[2].address();
         let client_code = nodes[0].contact_code().unwrap();
@@ -1246,22 +1252,50 @@ mod tests {
         nodes[1].handle(BearerEvent::Connected(2, Role::Initiator));
         nodes[2].handle(BearerEvent::Connected(2, Role::Responder));
         pump(&mut nodes);
-        nodes[0].send_message(server, "text/plain".into(), b"hello".to_vec(), true).unwrap();
-        nodes[2].send_message(client, "text/plain".into(), b"hello".to_vec(), true).unwrap();
+        nodes[0]
+            .send_message(server, "text/plain".into(), b"hello".to_vec(), true)
+            .unwrap();
+        nodes[2]
+            .send_message(client, "text/plain".into(), b"hello".to_vec(), true)
+            .unwrap();
         for tick in 1..=20 {
-            for node in &mut nodes { node.tick(1000 + tick * 1000); }
+            for node in &mut nodes {
+                node.tick(1000 + tick * 1000);
+            }
             pump(&mut nodes);
-            if nodes[0].session_is_proven(&server) && nodes[2].session_is_proven(&client) { break; }
+            if nodes[0].session_is_proven(&server) && nodes[2].session_is_proven(&client) {
+                break;
+            }
         }
         assert!(nodes[0].session_is_proven(&server));
         assert!(nodes[2].session_is_proven(&client));
         nodes
     }
 
-    fn request(client: &mut Node, gw_x: &PubKeyBytes, method: &str, url: &str, body: Vec<u8>) -> Bundle {
-        let id = client.send_hops_request(*gw_x, String::new(), method.into(), url.into(), vec![], body, 64_000).unwrap();
-        let bytes = client.undeliverable_device_bundles().into_iter()
-            .find(|(candidate, _, _, _)| *candidate == id).unwrap().2;
+    fn request(
+        client: &mut Node,
+        gw_x: &PubKeyBytes,
+        method: &str,
+        url: &str,
+        body: Vec<u8>,
+    ) -> Bundle {
+        let id = client
+            .send_hops_request(
+                *gw_x,
+                String::new(),
+                method.into(),
+                url.into(),
+                vec![],
+                body,
+                64_000,
+            )
+            .unwrap();
+        let bytes = client
+            .undeliverable_device_bundles()
+            .into_iter()
+            .find(|(candidate, _, _, _)| *candidate == id)
+            .unwrap()
+            .2;
         Bundle::from_bytes(&bytes).unwrap()
     }
 
@@ -1270,7 +1304,13 @@ mod tests {
         let identity = Identity::generate();
         let mut nodes = connected_nodes(&identity);
         let mut gw = Gateway::new(identity, FakeHttp, AllowAll);
-        let req = request(&mut nodes[0], &gw.address(), "GET", "https://example.com", vec![]);
+        let req = request(
+            &mut nodes[0],
+            &gw.address(),
+            "GET",
+            "https://example.com",
+            vec![],
+        );
 
         match gw.fulfill(&mut nodes[2], &req, 1).unwrap() {
             FulfillOutcome::Response(resp) => {
@@ -1293,8 +1333,12 @@ mod tests {
         ));
         // ...but after the TTL elapses, the id is forgotten and it's served again.
         assert!(matches!(
-            gw.fulfill(&mut nodes[2], &req, 2 + GatewayConfig::default().dedup_ttl_ms)
-                .unwrap(),
+            gw.fulfill(
+                &mut nodes[2],
+                &req,
+                2 + GatewayConfig::default().dedup_ttl_ms
+            )
+            .unwrap(),
             FulfillOutcome::Response(_)
         ));
     }
@@ -1310,9 +1354,27 @@ mod tests {
         let mut gw = Gateway::with_config(identity, FakeHttp, AllowAll, cfg);
 
         // Three distinct requests (different bodies → different ids) from one source.
-        let r1 = request(&mut nodes[0], &gw.address(), "GET", "https://a.com", vec![1]);
-        let r2 = request(&mut nodes[0], &gw.address(), "GET", "https://a.com", vec![2]);
-        let r3 = request(&mut nodes[0], &gw.address(), "GET", "https://a.com", vec![3]);
+        let r1 = request(
+            &mut nodes[0],
+            &gw.address(),
+            "GET",
+            "https://a.com",
+            vec![1],
+        );
+        let r2 = request(
+            &mut nodes[0],
+            &gw.address(),
+            "GET",
+            "https://a.com",
+            vec![2],
+        );
+        let r3 = request(
+            &mut nodes[0],
+            &gw.address(),
+            "GET",
+            "https://a.com",
+            vec![3],
+        );
 
         assert!(matches!(
             gw.fulfill(&mut nodes[2], &r1, 0).unwrap(),
@@ -1337,43 +1399,33 @@ mod tests {
         let gx = gw.address();
 
         // Allowed: GET https to an allowed host (and a subdomain).
-        let req = request(&mut nodes[0], &gx, "GET", "https://api.example.com/x", vec![]);
+        let req = request(
+            &mut nodes[0],
+            &gx,
+            "GET",
+            "https://api.example.com/x",
+            vec![],
+        );
         assert!(matches!(
-            gw.fulfill(
-                &mut nodes[2],
-                &req,
-                0
-            )
-            .unwrap(),
+            gw.fulfill(&mut nodes[2], &req, 0).unwrap(),
             FulfillOutcome::Response(_)
         ));
         // Wrong method.
         let req = request(&mut nodes[0], &gx, "POST", "https://example.com", vec![]);
         assert!(matches!(
-            gw.fulfill(
-                &mut nodes[2],
-                &req,
-                1
-            )
-            .unwrap(),
+            gw.fulfill(&mut nodes[2], &req, 1).unwrap(),
             FulfillOutcome::PolicyDenied
         ));
         // Not https.
         let req = request(&mut nodes[0], &gx, "GET", "http://example.com", vec![]);
         assert!(matches!(
-            gw.fulfill(
-                &mut nodes[2],
-                &req,
-                2
-            )
-            .unwrap(),
+            gw.fulfill(&mut nodes[2], &req, 2).unwrap(),
             FulfillOutcome::PolicyDenied
         ));
         // Disallowed host.
         let req = request(&mut nodes[0], &gx, "GET", "https://evil.com", vec![]);
         assert!(matches!(
-            gw.fulfill(&mut nodes[2], &req, 3)
-                .unwrap(),
+            gw.fulfill(&mut nodes[2], &req, 3).unwrap(),
             FulfillOutcome::PolicyDenied
         ));
     }
@@ -1424,13 +1476,7 @@ mod tests {
         for (index, (raw, _, _, _)) in allowed.iter().enumerate() {
             let req = request(&mut nodes[0], &address, "GET", raw, vec![index as u8]);
             assert!(matches!(
-                gateway
-                    .fulfill(
-                        &mut nodes[2],
-                        &req,
-                        index as u64
-                    )
-                    .unwrap(),
+                gateway.fulfill(&mut nodes[2], &req, index as u64).unwrap(),
                 FulfillOutcome::Response(_)
             ));
         }
@@ -1458,14 +1504,16 @@ mod tests {
         .iter()
         .enumerate()
         {
-            let req = request(&mut nodes[0], &address, "GET", raw, vec![0x80 | index as u8]);
+            let req = request(
+                &mut nodes[0],
+                &address,
+                "GET",
+                raw,
+                vec![0x80 | index as u8],
+            );
             assert!(matches!(
                 gateway
-                    .fulfill(
-                        &mut nodes[2],
-                        &req,
-                        100 + index as u64
-                    )
+                    .fulfill(&mut nodes[2], &req, 100 + index as u64)
                     .unwrap(),
                 FulfillOutcome::PolicyDenied
             ));
@@ -1520,11 +1568,16 @@ mod tests {
         let policy = Allowlist::new(&["GET"], &["example.com"], true);
         let mut gw = Gateway::new(identity, FakeHttp, policy);
         let gx = gw.address();
-        let req = request(&mut nodes[0], &gx, "GET", "https://example.com:x@evil.com/", vec![]);
+        let req = request(
+            &mut nodes[0],
+            &gx,
+            "GET",
+            "https://example.com:x@evil.com/",
+            vec![],
+        );
         assert!(
             matches!(
-                gw.fulfill(&mut nodes[2], &req, 0)
-                .unwrap(),
+                gw.fulfill(&mut nodes[2], &req, 0).unwrap(),
                 FulfillOutcome::PolicyDenied
             ),
             "userinfo trick must not smuggle an off-allowlist host past the policy"

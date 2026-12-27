@@ -72,7 +72,8 @@ pub fn pq_corpus() -> PqCorpus {
                     "wss://example.test/_hop",
                     3600,
                     1_000,
-                ).to_tls_bytes(&[0x42; 32])),
+                )
+                .to_tls_bytes(&[0x42; 32])),
             },
             encoded("advert-kind", "KemPreKey", &advert),
             encoded("payload", "SessionInitPq", &payload),

@@ -301,6 +301,13 @@ impl<S: Store> Node<S> {
 
     /// Remember that this peer has signed to us with its ML-DSA key.
     pub(super) fn note_signed_peer(&mut self, peer: &PubKeyBytes) {
+        if matches!(self.identity_pin(peer), Ok(None)) {
+            if let Some(card) = self.pending_identity_card(peer).cloned() {
+                if self.persist_identity_card(&card, true).is_ok() {
+                    self.private_reach.identity.pending.remove(peer);
+                }
+            }
+        }
         let key = Self::identity_signed_key(peer);
         if self.identity_pin(peer).ok().flatten().is_some() && self.store.get_kv(&key).is_none() {
             let _ = self.store.apply_kv_batch(&[KvMutation::Put {
@@ -319,6 +326,30 @@ impl<S: Store> Node<S> {
                 .store
                 .get_kv(&Self::identity_signed_key(peer))
                 .is_some()
+    }
+
+    pub(super) fn holds_identity_card(&self, peer: &PubKeyBytes) -> Result<bool> {
+        Ok(match self.identity_pin(peer)? {
+            Some(pin) => pin.mldsa_pk.is_some(),
+            None => self.pending_identity_card(peer).is_some(),
+        })
+    }
+
+    /// The commitment to sign towards: the pinned one, else that of the card the peer sent.
+    pub(super) fn recipient_commit(&self, peer: &PubKeyBytes) -> Result<[u8; 32]> {
+        if let Some(pin) = self.identity_pin(peer)? {
+            return match pin.mldsa_pk {
+                Some(_) => Ok(pin.commit),
+                None => Err(Error::Crypto("peer identity card unavailable")),
+            };
+        }
+        let card = self.pending_identity_card(peer).ok_or(Error::InvalidKey)?;
+        let key: MldsaPublicKey = card
+            .mldsa_pk
+            .as_slice()
+            .try_into()
+            .map_err(|_| Error::InvalidKey)?;
+        Ok(pq_identity::commitment(&key))
     }
 
     pub(super) fn await_identity_card(&mut self, peer: PubKeyBytes) {

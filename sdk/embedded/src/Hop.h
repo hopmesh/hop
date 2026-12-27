@@ -33,8 +33,10 @@ struct HopNode;
 namespace hop {
 
 constexpr size_t kIdSize = 32;
-constexpr uint64_t kMinPlausibleUnixEpochMs = 1577836800000ULL; // 2020-01-01 UTC
-constexpr uint64_t kMaxPlausibleUnixEpochMs = 4102444800000ULL; // 2100-01-01 UTC
+constexpr uint64_t kMinPlausibleUnixEpochMs =
+    1577836800000ULL; // 2020-01-01 UTC
+constexpr uint64_t kMaxPlausibleUnixEpochMs =
+    4102444800000ULL; // 2100-01-01 UTC
 
 // The protocol clock gate. WaitingForSync is the safe bootstrap state after
 // begin(). A clock error closes the gate until a later valid, non-regressing
@@ -60,6 +62,7 @@ enum class OperationStatus : uint8_t {
   ClockNotReady,
   InvalidArgument,
   CoreError,
+  UnknownIdentity,
 };
 
 struct SendResult {
@@ -120,16 +123,19 @@ struct ServiceResponse {
 // OutgoingHandler during tick(). `link` is the bearer link id you reported to
 // linkUp(); `data`/`len` is one opaque frame. The bytes are borrowed for the
 // call only.
-using OutgoingHandler = std::function<void(uint64_t link, const uint8_t *data, size_t len)>;
+using OutgoingHandler =
+    std::function<void(uint64_t link, const uint8_t *data, size_t len)>;
 
 // Return true only after the application has accepted the copied message. False
 // leaves it queued in libhop for redelivery on a later tick.
 using MessageHandler = std::function<bool(const Message &msg)>;
-using ServiceRequestHandler = std::function<bool(const ServiceRequest &request)>;
+using ServiceRequestHandler =
+    std::function<bool(const ServiceRequest &request)>;
 // Return true for synchronous acceptance. Return false after copying the
 // response for asynchronous work, then call acceptServiceResponse() when that
 // work is durable.
-using ServiceResponseHandler = std::function<bool(const ServiceResponse &response)>;
+using ServiceResponseHandler =
+    std::function<bool(const ServiceResponse &response)>;
 using UnixTimeProvider = std::function<bool(uint64_t &unix_epoch_ms)>;
 
 class CallbackGuard;
@@ -156,14 +162,18 @@ public:
   // True once the C node is open. ready() additionally requires a trusted
   // protocol clock.
   bool initialized() const { return node_ != nullptr; }
-  bool ready() const { return node_ != nullptr && clock_status_ == ClockStatus::Ready; }
+  bool ready() const {
+    return node_ != nullptr && clock_status_ == ClockStatus::Ready;
+  }
   ClockStatus clockStatus() const { return clock_status_; }
 
   // Supply a trusted Unix epoch-millisecond source. tick() samples it
   // synchronously. Once a valid sample has anchored the clock, temporary
   // provider unavailability is bridged by monotonic elapsed time. An
   // implausible, stale, or regressing sample closes the protocol gate safely.
-  void setUnixTimeProvider(UnixTimeProvider provider) { unix_time_provider_ = std::move(provider); }
+  void setUnixTimeProvider(UnixTimeProvider provider) {
+    unix_time_provider_ = std::move(provider);
+  }
 
   // Explicitly anchor protocol time after an RTC, GNSS, host, or SNTP
   // synchronization event. The monotonic value is a local wrapping millisecond
@@ -185,74 +195,89 @@ public:
   // ratcheted bundle was emitted; Deferred means it was safely queued pending
   // the peer's prekey/session. Both return a stable 32-byte id. This path never
   // falls back to addressed service RPC.
-  SendResult sendMessage(const uint8_t *dst, size_t dst_len, const char *content_type,
-                         const uint8_t *body, size_t body_len, bool request_ack = false);
+  SendResult sendMessage(const uint8_t *dst, size_t dst_len,
+                         const char *content_type, const uint8_t *body,
+                         size_t body_len, bool request_ack = false);
 
   template <size_t N>
-  SendResult sendMessage(const uint8_t (&dst)[N], const char *content_type, const uint8_t *body,
-                         size_t body_len, bool request_ack = false) {
+  SendResult sendMessage(const uint8_t (&dst)[N], const char *content_type,
+                         const uint8_t *body, size_t body_len,
+                         bool request_ack = false) {
     return sendMessage(dst, N, content_type, body, body_len, request_ack);
   }
 
   // Convenience: base58 destination and text body.
   SendResult sendMessage(const std::string &dst_base58, const std::string &body,
-                         bool request_ack = false, const char *content_type = "text/plain");
+                         bool request_ack = false,
+                         const char *content_type = "text/plain");
 
   // Addressed hops:// RPC. This is intentionally named and separate from user
   // messaging.
-  SendResult sendServiceRequest(const uint8_t *dst, size_t dst_len, const char *service,
-                                const char *method, const uint8_t *body, size_t body_len);
+  SendResult sendServiceRequest(const uint8_t *dst, size_t dst_len,
+                                const char *service, const char *method,
+                                const uint8_t *body, size_t body_len);
 
   template <size_t N>
-  SendResult sendServiceRequest(const uint8_t (&dst)[N], const char *service, const char *method,
-                                const uint8_t *body, size_t body_len) {
+  SendResult sendServiceRequest(const uint8_t (&dst)[N], const char *service,
+                                const char *method, const uint8_t *body,
+                                size_t body_len) {
     return sendServiceRequest(dst, N, service, method, body, body_len);
   }
 
-  SendResult sendServiceRequest(const std::string &dst_base58, const char *service,
-                                const char *method, const std::string &body);
+  SendResult sendServiceRequest(const std::string &dst_base58,
+                                const char *service, const char *method,
+                                const std::string &body);
 
   OperationStatus sendServiceResponse(const uint8_t *to, size_t to_len,
-                                      const uint8_t *request_id, size_t request_id_len,
-                                      uint16_t status, const uint8_t *body, size_t body_len);
+                                      const uint8_t *request_id,
+                                      size_t request_id_len, uint16_t status,
+                                      const uint8_t *body, size_t body_len);
 
   template <size_t ToN, size_t RequestN>
   OperationStatus sendServiceResponse(const uint8_t (&to)[ToN],
-                                      const uint8_t (&request_id)[RequestN], uint16_t status,
-                                      const uint8_t *body, size_t body_len) {
-    return sendServiceResponse(to, ToN, request_id, RequestN, status, body, body_len);
+                                      const uint8_t (&request_id)[RequestN],
+                                      uint16_t status, const uint8_t *body,
+                                      size_t body_len) {
+    return sendServiceResponse(to, ToN, request_id, RequestN, status, body,
+                               body_len);
   }
 
-  OperationStatus sendServiceResponse(const ServiceRequest &request, uint16_t status,
-                                      const std::string &body);
+  OperationStatus sendServiceResponse(const ServiceRequest &request,
+                                      uint16_t status, const std::string &body);
 
   bool acceptServiceResponse(const uint8_t *request_id, size_t request_id_len);
 
-  template <size_t N> bool acceptServiceResponse(const uint8_t (&request_id)[N]) {
+  template <size_t N>
+  bool acceptServiceResponse(const uint8_t (&request_id)[N]) {
     return acceptServiceResponse(request_id, N);
   }
 
   bool acceptServiceResponse(const ServiceResponse &response) {
-    return acceptServiceResponse(response.correlationId.data(), response.correlationId.size());
+    return acceptServiceResponse(response.correlationId.data(),
+                                 response.correlationId.size());
   }
 
   bool acceptServiceRequest(const uint8_t *request_id, size_t request_id_len);
 
-  template <size_t N> bool acceptServiceRequest(const uint8_t (&request_id)[N]) {
+  template <size_t N>
+  bool acceptServiceRequest(const uint8_t (&request_id)[N]) {
     return acceptServiceRequest(request_id, N);
   }
   bool acceptServiceRequest(const ServiceRequest &request) {
-    return acceptServiceRequest(request.requestId.data(), request.requestId.size());
+    return acceptServiceRequest(request.requestId.data(),
+                                request.requestId.size());
   }
 
   bool rejectServiceRequest(const uint8_t *request_id, size_t request_id_len);
 
-  template <size_t N> bool rejectServiceRequest(const uint8_t (&request_id)[N]) {
+  template <size_t N>
+  bool rejectServiceRequest(const uint8_t (&request_id)[N]) {
     return rejectServiceRequest(request_id, N);
   }
 
   bool rejectServiceRequest(const ServiceRequest &request) {
-    return rejectServiceRequest(request.requestId.data(), request.requestId.size());
+    return rejectServiceRequest(request.requestId.data(),
+                                request.requestId.size());
   }
 
   bool isEncrypted() const;
@@ -271,7 +296,9 @@ public:
   // Set the callback invoked (inside tick()) for each outbound packet, so you
   // can ship it over your radio. Without it, outbound packets are dropped and
   // nothing leaves the device.
-  void onOutgoing(OutgoingHandler handler) { on_outgoing_ = std::move(handler); }
+  void onOutgoing(OutgoingHandler handler) {
+    on_outgoing_ = std::move(handler);
+  }
 
   // Bearer seam: initialize the radio whenever needed, but do not enter the Hop
   // protocol until the clock gate is ready. linkDown remains available after a
@@ -306,7 +333,9 @@ public:
   // Returns bytes written (32), or 0 before begin().
   size_t secret(uint8_t *out, size_t out_len) const;
 
-  template <size_t N> size_t secret(uint8_t (&out)[N]) const { return secret(out, N); }
+  template <size_t N> size_t secret(uint8_t (&out)[N]) const {
+    return secret(out, N);
+  }
 
   // Human-readable name reported via presence.
   void setName(const char *name);
@@ -339,15 +368,19 @@ private:
   // Trampolines: the C ABI sinks are plain C function pointers taking a void*
   // context. Each casts the context back to this Hop and calls the stored
   // std::function.
-  static void outgoingTrampoline(void *ctx, uint64_t link, const uint8_t *bytes, size_t len);
-  static bool messageTrampoline(void *ctx, const uint8_t *inbox_id, const uint8_t *from,
-                                const char *content_type, const uint8_t *body, size_t body_len,
+  static void outgoingTrampoline(void *ctx, uint64_t link, const uint8_t *bytes,
+                                 size_t len);
+  static bool messageTrampoline(void *ctx, const uint8_t *inbox_id,
+                                const uint8_t *from, const char *content_type,
+                                const uint8_t *body, size_t body_len,
                                 uint8_t hops, uint64_t created_at_ms);
-  static bool requestTrampoline(void *ctx, const uint8_t *from, const uint8_t *request_id,
-                                const char *service, const char *method, const uint8_t *args,
+  static bool requestTrampoline(void *ctx, const uint8_t *from,
+                                const uint8_t *request_id, const char *service,
+                                const char *method, const uint8_t *args,
                                 size_t args_len);
-  static bool responseTrampoline(void *ctx, const uint8_t *from, const uint8_t *request_id,
-                                 uint16_t status, const uint8_t *body, size_t body_len);
+  static bool responseTrampoline(void *ctx, const uint8_t *from,
+                                 const uint8_t *request_id, uint16_t status,
+                                 const uint8_t *body, size_t body_len);
 
   friend class CallbackGuard;
 

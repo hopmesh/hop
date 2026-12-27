@@ -7741,7 +7741,12 @@ impl<S: Store> Node<S> {
         body: Vec<u8>,
         opts: BundleOpts,
     ) -> Result<Bundle> {
-        let payload = Payload::HttpResponse { status, headers, body, for_bundle_id: for_id };
+        let payload = Payload::HttpResponse {
+            status,
+            headers,
+            body,
+            for_bundle_id: for_id,
+        };
         self.create_addressed(to, &payload, opts)
     }
 

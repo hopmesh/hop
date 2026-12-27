@@ -9,6 +9,10 @@ int main() {
   uint8_t address[32], expected[32], routing[32], legacy[32];
   const auto code = alice.contactCode();
   assert(!code.empty());
+  assert(alice.addressBytes(expected, sizeof(expected)));
+  assert(bob.synchronizeClock(1700000000000ULL, 0) == hop::ClockStatus::Ready);
+  assert(bob.sendMessage(expected, sizeof(expected), "text/plain", nullptr, 0)
+             .status == hop::OperationStatus::UnknownIdentity);
   assert(bob.learnContactCode(code.c_str(), address, sizeof(address)));
   assert(alice.addressBytes(expected, sizeof(expected)));
   assert(std::memcmp(address, expected, sizeof(address)) == 0);

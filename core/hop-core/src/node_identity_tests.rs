@@ -393,6 +393,68 @@ fn pq_session_upgrade_preserves_inflight_old_reply() {
 }
 
 #[test]
+fn proven_request_pins_pending_card_before_reply() {
+    let mut client = Node::new(Identity::generate());
+    let mut server = Node::new(Identity::generate());
+    client.tick(1000);
+    server.tick(1000);
+    let client_address = client.address();
+    let server_address = server.address();
+    client
+        .learn_contact_code(&server.contact_code().unwrap())
+        .unwrap();
+    let client_kem = crate::pq::KemPreKey::derive(&client.identity, client.prekey_epoch);
+    let server_kem = crate::pq::KemPreKey::derive(&server.identity, server.prekey_epoch);
+    let client_card = client.make_identity_card(client_kem.public_key()).unwrap();
+    let server_card = server.make_identity_card(server_kem.public_key()).unwrap();
+    client.persist_identity_card(&server_card, false).unwrap();
+    server.admit_identity_card(client_card, false).unwrap();
+    assert!(server.identity_pin(&client_address).unwrap().is_none());
+    let server_advert = Advert::publish(
+        &server.identity,
+        AdvertKind::KemPreKey {
+            ek: server_kem.public_key().to_vec(),
+        },
+        1000,
+        60_000,
+        1,
+    )
+    .unwrap();
+    let client_advert = Advert::publish(
+        &client.identity,
+        AdvertKind::KemPreKey {
+            ek: client_kem.public_key().to_vec(),
+        },
+        1000,
+        60_000,
+        1,
+    )
+    .unwrap();
+    client.directory.ingest(server_advert, 1000).unwrap();
+    server.directory.ingest(client_advert, 1000).unwrap();
+    let id = client
+        .send_service_request(server_address, "echo".into(), "get".into(), vec![])
+        .unwrap();
+    let request = client.store.get(&id).unwrap();
+    server.process_bundle(LOCAL_LINK, request);
+    let pin = server
+        .identity_pin(&client_address)
+        .unwrap()
+        .expect("verified sender is pinned");
+    assert_eq!(pin.source, identity::IdentitySource::FirstSeen);
+    assert!(server.must_sign_sessions(&client_address, &pin));
+    let request = server.take_service_requests().pop().unwrap();
+    let reply = server
+        .send_service_response(client_address, request.id, 200, b"ok".to_vec())
+        .unwrap();
+    client.process_bundle(LOCAL_LINK, server.store.get(&reply).unwrap());
+    assert!(client
+        .take_service_responses()
+        .iter()
+        .any(|response| response.for_id == id && response.body == b"ok"));
+}
+
+#[test]
 fn proven_signatures_bind_both_peers_and_bundle_timing() {
     let mut sender = Node::new(Identity::generate());
     let mut receiver = Node::new(Identity::generate());

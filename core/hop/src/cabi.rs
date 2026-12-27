@@ -530,7 +530,9 @@ pub unsafe extern "C" fn hop_node_address(node: *const HopNode, out: *mut u8) ->
             return false;
         };
         let addr = node.address();
-        if addr.len() != 32 { return false }
+        if addr.len() != 32 {
+            return false;
+        }
         std::ptr::copy_nonoverlapping(addr.as_ptr(), out, 32);
         true
     })
@@ -540,7 +542,9 @@ pub unsafe extern "C" fn hop_node_address(node: *const HopNode, out: *mut u8) ->
 #[no_mangle]
 pub unsafe extern "C" fn hop_node_legacy_address(node: *const HopNode, out: *mut u8) -> bool {
     catch(false, || {
-        let (Some(node), false) = (node_ref(node), out.is_null()) else { return false };
+        let (Some(node), false) = (node_ref(node), out.is_null()) else {
+            return false;
+        };
         let address = node.legacy_address();
         std::ptr::copy_nonoverlapping(address.as_ptr(), out, 32);
         true
@@ -549,11 +553,21 @@ pub unsafe extern "C" fn hop_node_legacy_address(node: *const HopNode, out: *mut
 
 /// Resolve a routing key or known v2 address into the 32-byte routing key.
 #[no_mangle]
-pub unsafe extern "C" fn hop_node_resolve_address(node: *const HopNode, address: *const u8, out: *mut u8) -> bool {
+pub unsafe extern "C" fn hop_node_resolve_address(
+    node: *const HopNode,
+    address: *const u8,
+    out: *mut u8,
+) -> bool {
     catch(false, || {
-        let Some(node) = node_ref(node) else { return false };
-        if address.is_null() || out.is_null() { return false }
-        let Ok(routing) = node.resolve_address(slice(address, 32).to_vec()) else { return false };
+        let Some(node) = node_ref(node) else {
+            return false;
+        };
+        if address.is_null() || out.is_null() {
+            return false;
+        }
+        let Ok(routing) = node.resolve_address(slice(address, 32).to_vec()) else {
+            return false;
+        };
         std::ptr::copy_nonoverlapping(routing.as_ptr(), out, 32);
         true
     })
@@ -561,10 +575,16 @@ pub unsafe extern "C" fn hop_node_resolve_address(node: *const HopNode, address:
 
 /// Copy the contact code including its NUL terminator. Returns required capacity, or 0 on error.
 #[no_mangle]
-pub unsafe extern "C" fn hop_node_contact_code(node: *const HopNode, out: *mut c_char, capacity: usize) -> usize {
+pub unsafe extern "C" fn hop_node_contact_code(
+    node: *const HopNode,
+    out: *mut c_char,
+    capacity: usize,
+) -> usize {
     catch(0, || {
         let Some(node) = node_ref(node) else { return 0 };
-        let Ok(code) = node.contact_code() else { return 0 };
+        let Ok(code) = node.contact_code() else {
+            return 0;
+        };
         let bytes = code.as_bytes();
         let required = bytes.len() + 1;
         if !out.is_null() && capacity >= required {
@@ -577,10 +597,18 @@ pub unsafe extern "C" fn hop_node_contact_code(node: *const HopNode, out: *mut c
 
 /// Learn a contact code and write the resulting v2 address to `out`.
 #[no_mangle]
-pub unsafe extern "C" fn hop_learn_contact_code(node: *const HopNode, code: *const c_char, out: *mut u8) -> bool {
+pub unsafe extern "C" fn hop_learn_contact_code(
+    node: *const HopNode,
+    code: *const c_char,
+    out: *mut u8,
+) -> bool {
     catch(false, || {
-        let (Some(node), Some(code), false) = (node_ref(node), cstr(code), out.is_null()) else { return false };
-        let Ok(address) = node.learn_contact_code(code.to_string()) else { return false };
+        let (Some(node), Some(code), false) = (node_ref(node), cstr(code), out.is_null()) else {
+            return false;
+        };
+        let Ok(address) = node.learn_contact_code(code.to_string()) else {
+            return false;
+        };
         std::ptr::copy_nonoverlapping(address.as_ptr(), out, 32);
         true
     })
@@ -590,16 +618,50 @@ pub unsafe extern "C" fn hop_learn_contact_code(node: *const HopNode, code: *con
 #[no_mangle]
 pub unsafe extern "C" fn hop_poll_identity_events(
     node: *const HopNode,
-    sink: Option<extern "C" fn(*mut c_void, *const u8, *const c_char, *const u8, *const u8, *const u8, *const u8, *const u8, *const u8)>,
+    sink: Option<
+        extern "C" fn(
+            *mut c_void,
+            *const u8,
+            *const c_char,
+            *const u8,
+            *const u8,
+            *const u8,
+            *const u8,
+            *const u8,
+            *const u8,
+        ),
+    >,
     ctx: *mut c_void,
 ) -> bool {
-    let (Some((node, _guard)), Some(sink)) = (node_guard(node), sink) else { return false };
-    let Ok(events) = catch(Err(crate::FfiError::Hop("identity event polling failed".into())), || node.poll_identity_events()) else { return false };
+    let (Some((node, _guard)), Some(sink)) = (node_guard(node), sink) else {
+        return false;
+    };
+    let Ok(events) = catch(
+        Err(crate::FfiError::Hop("identity event polling failed".into())),
+        || node.poll_identity_events(),
+    ) else {
+        return false;
+    };
     for event in events {
         let kind = c_string_lossy(event.kind);
-        let ptr = |value: &[u8]| if value.is_empty() { std::ptr::null() } else { value.as_ptr() };
-        sink(ctx, event.id.as_ptr(), kind.as_ptr(), ptr(&event.routing_key), ptr(&event.old_address),
-            ptr(&event.new_address), ptr(&event.expected), ptr(&event.received), ptr(&event.request_id));
+        let ptr = |value: &[u8]| {
+            if value.is_empty() {
+                std::ptr::null()
+            } else {
+                value.as_ptr()
+            }
+        };
+        sink(
+            ctx,
+            event.id.as_ptr(),
+            kind.as_ptr(),
+            ptr(&event.routing_key),
+            ptr(&event.old_address),
+            ptr(&event.new_address),
+            ptr(&event.expected),
+            ptr(&event.received),
+            ptr(&event.request_id),
+        );
     }
     true
 }
@@ -608,9 +670,14 @@ pub unsafe extern "C" fn hop_poll_identity_events(
 #[no_mangle]
 pub unsafe extern "C" fn hop_accept_identity_event(node: *const HopNode, id: *const u8) -> bool {
     catch(false, || {
-        let Some(node) = node_ref(node) else { return false };
-        if id.is_null() { return false }
-        node.accept_identity_event(slice(id, 32).to_vec()).unwrap_or(false)
+        let Some(node) = node_ref(node) else {
+            return false;
+        };
+        if id.is_null() {
+            return false;
+        }
+        node.accept_identity_event(slice(id, 32).to_vec())
+            .unwrap_or(false)
     })
 }
 
@@ -2005,7 +2072,9 @@ pub unsafe extern "C" fn hop_sign_tls_reach_record(
         return;
     };
     let bytes = catch(Vec::new(), || {
-        let Ok(code) = node.contact_code() else { return Vec::new() };
+        let Ok(code) = node.contact_code() else {
+            return Vec::new();
+        };
         let Ok(code) = hop_core::pq_identity::ContactCode::decode(&code) else {
             return Vec::new();
         };
@@ -2085,7 +2154,8 @@ pub unsafe extern "C" fn hop_tls_reach_contact_code(
         if record.claim.address.as_slice() != slice(expected_address, 32) {
             return 0;
         }
-        let Ok((_, trailer)) = postcard::take_from_bytes::<hop_core::reach::ReachRecord>(bytes) else {
+        let Ok((_, trailer)) = postcard::take_from_bytes::<hop_core::reach::ReachRecord>(bytes)
+        else {
             return 0;
         };
         let Ok(commitment) = <[u8; 32]>::try_from(trailer) else {
@@ -2125,18 +2195,30 @@ mod tests {
         let bytes = record.to_tls_bytes(&[42; 32]);
         let extract = |data: &[u8], address: &[u8; 32], now| unsafe {
             hop_tls_reach_contact_code(
-                data.as_ptr(), data.len(), address.as_ptr(), now, std::ptr::null_mut(), 0,
+                data.as_ptr(),
+                data.len(),
+                address.as_ptr(),
+                now,
+                std::ptr::null_mut(),
+                0,
             )
         };
         let needed = extract(&bytes, &expected, 1001);
         assert!(needed > 1);
         let mut out = vec![0u8; needed];
-        assert_eq!(unsafe {
-            hop_tls_reach_contact_code(
-                bytes.as_ptr(), bytes.len(), expected.as_ptr(), 1001,
-                out.as_mut_ptr().cast(), out.len(),
-            )
-        }, needed);
+        assert_eq!(
+            unsafe {
+                hop_tls_reach_contact_code(
+                    bytes.as_ptr(),
+                    bytes.len(),
+                    expected.as_ptr(),
+                    1001,
+                    out.as_mut_ptr().cast(),
+                    out.len(),
+                )
+            },
+            needed
+        );
         let code = std::str::from_utf8(&out[..needed - 1]).unwrap();
         let parsed = hop_core::pq_identity::ContactCode::decode(code).unwrap();
         assert_eq!(parsed.routing_key, expected);
@@ -3580,7 +3662,11 @@ mod tests {
             let code = node_ref(b).unwrap().contact_code().unwrap();
             let code = std::ffi::CString::new(code).unwrap();
             let mut learned = [0u8; 32];
-            assert!(hop_learn_contact_code(a, code.as_ptr(), learned.as_mut_ptr()));
+            assert!(hop_learn_contact_code(
+                a,
+                code.as_ptr(),
+                learned.as_mut_ptr()
+            ));
             // A dials (0). B accepts via a GARBAGE role int (7) -> must behave as Acceptor.
             hop_link_up(a, 11, 0);
             hop_link_up(b, 22, 7);

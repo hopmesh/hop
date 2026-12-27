@@ -91,11 +91,7 @@ impl<S: Store> Node<S> {
         if matches!(payload, Payload::Proven { .. } | Payload::Private { .. }) {
             return Err(Error::Crypto("nested proven payload"));
         }
-        let pin = self.identity_pin(peer)?.ok_or(Error::InvalidKey)?;
-        if pin.mldsa_pk.is_none() {
-            return Err(Error::Crypto("peer identity card unavailable"));
-        }
-        let recipient = pq_identity::address(peer, &pin.commit)?;
+        let recipient = pq_identity::address(peer, &self.recipient_commit(peer)?)?;
         let signer = self.own_v2_address()?;
         let mut inner = postcard::to_allocvec(&payload)?;
         let service_key = match &payload {

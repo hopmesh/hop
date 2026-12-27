@@ -209,6 +209,61 @@ fn a_chat_started_before_the_cutoff_keeps_working_both_ways() {
 }
 
 #[test]
+fn a_channel_joined_before_any_link_gets_its_key_once_adverts_arrive() {
+    let app = crate::app::AppKeys::from_secret([4u8; 32]);
+    let node = || {
+        let mut n = Node::with_store_app(Identity::generate(), MemoryStore::new(), app.clone());
+        n.tick(1000);
+        n.publish_prekey().unwrap();
+        n
+    };
+    let (mut host, mut relay, mut member) = (node(), node(), node());
+    host.register_service(
+        "ch",
+        hps::ServiceKind::Channel,
+        hps::AccessMode::Open,
+        hps::Visibility::Private,
+    )
+    .unwrap();
+    member.hps_subscribe(host.address(), "ch").unwrap();
+    // The member meets the relay, which later meets the host: they are never linked directly.
+    member.handle(BearerEvent::Connected(1, Role::Initiator));
+    relay.handle(BearerEvent::Connected(1, Role::Responder));
+    relay.handle(BearerEvent::Connected(2, Role::Initiator));
+    host.handle(BearerEvent::Connected(2, Role::Responder));
+    let mut now = 1000;
+    for _ in 0..60 {
+        now += 1000;
+        for n in [&mut host, &mut relay, &mut member] {
+            n.tick(now);
+        }
+        loop {
+            let mut moved = false;
+            for (link, bytes) in member.drain_outgoing() {
+                moved = true;
+                relay.handle(BearerEvent::Data(link, bytes));
+            }
+            for (link, bytes) in relay.drain_outgoing() {
+                moved = true;
+                let to = if link == 1 { &mut member } else { &mut host };
+                to.handle(BearerEvent::Data(link, bytes));
+            }
+            for (link, bytes) in host.drain_outgoing() {
+                moved = true;
+                relay.handle(BearerEvent::Data(link, bytes));
+            }
+            if !moved {
+                break;
+            }
+        }
+    }
+    // The member pinned the host from its answer; the host, which pinned nobody, signed the key
+    // grant all the same, so it was accepted.
+    assert!(member.identity_pin(&host.address()).unwrap().is_some());
+    member.hps_publish("ch", b"hello").unwrap();
+}
+
+#[test]
 fn legacy_pending_content_is_readable() {
     let old = vec![LegacyPendingContent {
         display_id: [1; 32],

@@ -48,11 +48,17 @@ public struct HopServiceResponse {
 /// Errors produced across the C ABI wrapper boundary.
 public enum HopError: Error, LocalizedError, Equatable {
     case hpsRekeyFailed(path: String)
+    case unknownIdentity
+    case invalidAddress
 
     public var errorDescription: String? {
         switch self {
         case .hpsRekeyFailed(let path):
             return "hop_hps_rekey failed for path: \(path)"
+        case .unknownIdentity:
+            return "Unknown identity: learn the contact code first."
+        case .invalidAddress:
+            return "An address must contain 32 bytes."
         }
     }
 }
@@ -254,6 +260,12 @@ public final class HopNode {
         return ok ? out : nil
     }
 
+    public func resolveAddressChecked(_ address: Data) throws -> Data {
+        guard address.count == 32 else { throw HopError.invalidAddress }
+        guard let routing = resolveAddress(address) else { throw HopError.unknownIdentity }
+        return routing
+    }
+
     public func learnContactCode(_ code: String) -> Data? {
         var out = Data(count: 32)
         let ok = code.withCString { c in
@@ -395,6 +407,65 @@ public final class HopNode {
     @discardableResult
     public func send(to dst: Data, contentType: String = "text/plain", body: Data, requestAck: Bool = false) -> Data? {
         send(dst: dst, contentType: contentType, body: body, requestAck: requestAck, direct: false)
+    }
+
+    @discardableResult
+    public func sendChecked(to dst: Data, contentType: String = "text/plain", body: Data, requestAck: Bool = false) throws -> Data? {
+        _ = try resolveAddressChecked(dst)
+        return send(to: dst, contentType: contentType, body: body, requestAck: requestAck)
+    }
+
+    @discardableResult
+    public func sendServiceRequestChecked(to dst: Data, service: String, method: String, args: Data) throws -> Data? {
+        _ = try resolveAddressChecked(dst)
+        return sendServiceRequest(to: dst, service: service, method: method, args: args)
+    }
+
+    @discardableResult
+    public func sendToChecked(peer dst: Data, contentType: String = "text/plain", body: Data, requestAck: Bool = false) throws -> Data? {
+        _ = try resolveAddressChecked(dst)
+        return sendTo(peer: dst, contentType: contentType, body: body, requestAck: requestAck)
+    }
+
+    @discardableResult
+    public func sendServiceResponseChecked(to: Data, forRequestId: Data, status: UInt16, body: Data) throws -> Bool {
+        _ = try resolveAddressChecked(to)
+        return sendServiceResponse(to: to, forRequestId: forRequestId, status: status, body: body)
+    }
+
+    public func hpsSubscribeChecked(host: Data, path: String) throws -> Data? {
+        _ = try resolveAddressChecked(host)
+        return hpsSubscribe(host: host, path: path)
+    }
+
+    public func hpsInviteChecked(path: String, dest: Data) throws -> Data? {
+        _ = try resolveAddressChecked(dest)
+        return hpsInvite(path: path, dest: dest)
+    }
+
+    public func hpsAcceptInviteChecked(host: Data, path: String) throws -> Data? {
+        _ = try resolveAddressChecked(host)
+        return hpsAcceptInvite(host: host, path: path)
+    }
+
+    public func hpsDeclineInviteChecked(host: Data, path: String) throws -> Bool {
+        _ = try resolveAddressChecked(host)
+        return hpsDeclineInvite(host: host, path: path)
+    }
+
+    public func hpsApproveChecked(path: String, requester: Data) throws -> Data? {
+        _ = try resolveAddressChecked(requester)
+        return hpsApprove(path: path, requester: requester)
+    }
+
+    public func hpsDenyChecked(path: String, requester: Data) throws -> Bool {
+        _ = try resolveAddressChecked(requester)
+        return hpsDeny(path: path, requester: requester)
+    }
+
+    public func hpsRekeyChecked(path: String, newPath: String = "", remove: [Data] = []) throws -> [Data] {
+        for address in remove { _ = try resolveAddressChecked(address) }
+        return try hpsRekey(path: path, newPath: newPath, remove: remove)
     }
 
     /// Send to a directly-connected peer (the directed §27 path). Returns the bundle id, or nil.

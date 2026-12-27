@@ -195,14 +195,38 @@ pub struct WasmIdentityEvent {
 
 #[wasm_bindgen]
 impl WasmIdentityEvent {
-    #[wasm_bindgen(getter)] pub fn id(&self) -> Vec<u8> { self.id.clone() }
-    #[wasm_bindgen(getter)] pub fn kind(&self) -> String { self.kind.clone() }
-    #[wasm_bindgen(getter)] pub fn routing_key(&self) -> Vec<u8> { self.routing_key.clone() }
-    #[wasm_bindgen(getter)] pub fn old_address(&self) -> Vec<u8> { self.old_address.clone() }
-    #[wasm_bindgen(getter)] pub fn new_address(&self) -> Vec<u8> { self.new_address.clone() }
-    #[wasm_bindgen(getter)] pub fn expected(&self) -> Vec<u8> { self.expected.clone() }
-    #[wasm_bindgen(getter)] pub fn received(&self) -> Vec<u8> { self.received.clone() }
-    #[wasm_bindgen(getter)] pub fn request_id(&self) -> Vec<u8> { self.request_id.clone() }
+    #[wasm_bindgen(getter)]
+    pub fn id(&self) -> Vec<u8> {
+        self.id.clone()
+    }
+    #[wasm_bindgen(getter)]
+    pub fn kind(&self) -> String {
+        self.kind.clone()
+    }
+    #[wasm_bindgen(getter)]
+    pub fn routing_key(&self) -> Vec<u8> {
+        self.routing_key.clone()
+    }
+    #[wasm_bindgen(getter)]
+    pub fn old_address(&self) -> Vec<u8> {
+        self.old_address.clone()
+    }
+    #[wasm_bindgen(getter)]
+    pub fn new_address(&self) -> Vec<u8> {
+        self.new_address.clone()
+    }
+    #[wasm_bindgen(getter)]
+    pub fn expected(&self) -> Vec<u8> {
+        self.expected.clone()
+    }
+    #[wasm_bindgen(getter)]
+    pub fn received(&self) -> Vec<u8> {
+        self.received.clone()
+    }
+    #[wasm_bindgen(getter)]
+    pub fn request_id(&self) -> Vec<u8> {
+        self.request_id.clone()
+    }
 }
 
 /// A real Hop node, one per person on the map.
@@ -223,9 +247,13 @@ impl WasmNode {
             .map(|b| Identity::from_secret_bytes(&b))
             .unwrap_or_else(|_| Identity::generate());
         let node = Node::with_store(identity, JsStore::new(bridge));
-        let code = node.contact_code().expect("node contact code derivation failed");
+        let code = node
+            .contact_code()
+            .expect("node contact code derivation failed");
         let addr = hop_core::pq_identity::ContactCode::decode(&code)
-            .and_then(|code| code.address()).expect("node address derivation failed").to_vec();
+            .and_then(|code| code.address())
+            .expect("node address derivation failed")
+            .to_vec();
         WasmNode { node, addr }
     }
 
@@ -236,59 +264,102 @@ impl WasmNode {
     }
 
     #[wasm_bindgen(getter)]
-    pub fn legacy_address(&self) -> Vec<u8> { self.node.address().to_vec() }
+    pub fn legacy_address(&self) -> Vec<u8> {
+        self.node.address().to_vec()
+    }
 
     pub fn contact_code(&self) -> Result<String, JsValue> {
-        self.node.contact_code().map_err(|e| JsValue::from_str(&e.to_string()))
+        self.node
+            .contact_code()
+            .map_err(|e| JsValue::from_str(&e.to_string()))
     }
 
     pub fn learn_contact_code(&mut self, code: &str) -> Result<Vec<u8>, JsValue> {
         let parsed = hop_core::pq_identity::ContactCode::decode(code)
             .map_err(|e| JsValue::from_str(&e.to_string()))?;
-        let address = parsed.address().map_err(|e| JsValue::from_str(&e.to_string()))?;
-        self.node.learn_contact_code(code).map_err(|e| JsValue::from_str(&e.to_string()))?;
+        let address = parsed
+            .address()
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        self.node
+            .learn_contact_code(code)
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
         Ok(address.to_vec())
     }
 
     pub fn poll_identity_events(&self) -> Result<Vec<WasmIdentityEvent>, JsValue> {
         use hop_core::node::identity::IdentityEvent;
-        let items = self.node.poll_identity_events().map_err(|e| JsValue::from_str(&e.to_string()))?;
-        Ok(items.into_iter().map(|item| {
-            let mut event = WasmIdentityEvent {
-                id: item.id.to_vec(), kind: String::new(), routing_key: Vec::new(),
-                old_address: Vec::new(), new_address: Vec::new(), expected: Vec::new(),
-                received: Vec::new(), request_id: Vec::new(),
-            };
-            match item.event {
-                IdentityEvent::Moved { routing_key, old_address, new_address } => {
-                    event.kind = "moved".into(); event.routing_key = routing_key.to_vec();
-                    event.old_address = old_address.to_vec(); event.new_address = new_address.to_vec();
+        let items = self
+            .node
+            .poll_identity_events()
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        Ok(items
+            .into_iter()
+            .map(|item| {
+                let mut event = WasmIdentityEvent {
+                    id: item.id.to_vec(),
+                    kind: String::new(),
+                    routing_key: Vec::new(),
+                    old_address: Vec::new(),
+                    new_address: Vec::new(),
+                    expected: Vec::new(),
+                    received: Vec::new(),
+                    request_id: Vec::new(),
+                };
+                match item.event {
+                    IdentityEvent::Moved {
+                        routing_key,
+                        old_address,
+                        new_address,
+                    } => {
+                        event.kind = "moved".into();
+                        event.routing_key = routing_key.to_vec();
+                        event.old_address = old_address.to_vec();
+                        event.new_address = new_address.to_vec();
+                    }
+                    IdentityEvent::Conflict {
+                        routing_key,
+                        expected,
+                        received,
+                    } => {
+                        event.kind = "conflict".into();
+                        event.routing_key = routing_key.to_vec();
+                        event.expected = expected.to_vec();
+                        event.received = received.to_vec();
+                    }
+                    IdentityEvent::OutdatedPeer { routing_key } => {
+                        event.kind = "outdated_peer".into();
+                        event.routing_key = routing_key.to_vec();
+                    }
+                    IdentityEvent::RequestExpired { routing_key, id } => {
+                        event.kind = "request_expired".into();
+                        event.routing_key = routing_key.to_vec();
+                        event.request_id = id.to_vec();
+                    }
                 }
-                IdentityEvent::Conflict { routing_key, expected, received } => {
-                    event.kind = "conflict".into(); event.routing_key = routing_key.to_vec();
-                    event.expected = expected.to_vec(); event.received = received.to_vec();
-                }
-                IdentityEvent::OutdatedPeer { routing_key } => {
-                    event.kind = "outdated_peer".into(); event.routing_key = routing_key.to_vec();
-                }
-                IdentityEvent::RequestExpired { routing_key, id } => {
-                    event.kind = "request_expired".into(); event.routing_key = routing_key.to_vec();
-                    event.request_id = id.to_vec();
-                }
-            }
-            event
-        }).collect())
+                event
+            })
+            .collect())
     }
 
     pub fn accept_identity_event(&mut self, id: &[u8]) -> Result<bool, JsValue> {
-        let id = id.try_into().map_err(|_| JsValue::from_str("event id must be 32 bytes"))?;
-        self.node.accept_identity_event(&id).map_err(|e| JsValue::from_str(&e.to_string()))
+        let id = id
+            .try_into()
+            .map_err(|_| JsValue::from_str("event id must be 32 bytes"))?;
+        self.node
+            .accept_identity_event(&id)
+            .map_err(|e| JsValue::from_str(&e.to_string()))
     }
 
     pub fn resolve_address(&self, address: &[u8]) -> Result<Vec<u8>, JsValue> {
-        let address: [u8; 32] = address.try_into().map_err(|_| JsValue::from_str("address must be 32 bytes"))?;
-        if let Some(routing) = self.node.routing_for_address(&address) { return Ok(routing.to_vec()); }
-        if hop_core::crypto::address_to_x(&address).is_some() { return Ok(address.to_vec()); }
+        let address: [u8; 32] = address
+            .try_into()
+            .map_err(|_| JsValue::from_str("address must be 32 bytes"))?;
+        if let Some(routing) = self.node.routing_for_address(&address) {
+            return Ok(routing.to_vec());
+        }
+        if hop_core::crypto::address_to_x(&address).is_some() {
+            return Ok(address.to_vec());
+        }
         Err(JsValue::from_str("UnknownIdentity"))
     }
 
@@ -448,7 +519,9 @@ impl WasmNode {
 
     /// Join `host`'s channel at `path` (requests the content key over the mesh).
     pub fn channel_subscribe(&mut self, host: &[u8], path: &str) -> Result<(), JsValue> {
-        let h: PubKeyBytes = self.resolve_address(host)?.try_into()
+        let h: PubKeyBytes = self
+            .resolve_address(host)?
+            .try_into()
             .map_err(|_| JsValue::from_str("host must be 32 bytes"))?;
         self.node
             .hps_subscribe(h, path)
@@ -491,7 +564,9 @@ impl WasmNode {
     /// Send a real message to a 32-byte destination address (private/untraceable path, ACK requested).
     /// Returns the created bundle's id so the sim can track just THIS message's flood (not gossip/ACKs).
     pub fn send(&mut self, dst: &[u8], body: &[u8]) -> Result<Vec<u8>, JsValue> {
-        let d: PubKeyBytes = self.resolve_address(dst)?.try_into()
+        let d: PubKeyBytes = self
+            .resolve_address(dst)?
+            .try_into()
             .map_err(|_| JsValue::from_str("dst must be 32 bytes"))?;
         self.node
             .send_message(d, "text/plain".to_string(), body.to_vec(), true)
@@ -501,7 +576,9 @@ impl WasmNode {
 
     /// Send via the opt-in TRACED path (cleartext src/dst, directed routing), no prekey needed.
     pub fn send_traced(&mut self, dst: &[u8], body: &[u8]) -> Result<(), JsValue> {
-        let d: PubKeyBytes = self.resolve_address(dst)?.try_into()
+        let d: PubKeyBytes = self
+            .resolve_address(dst)?
+            .try_into()
             .map_err(|_| JsValue::from_str("dst must be 32 bytes"))?;
         self.node
             .send_message_traced(d, "text/plain".to_string(), body.to_vec(), true)
@@ -532,10 +609,16 @@ impl WasmNode {
             .inbox_items()
             .into_iter()
             .map(|item| Delivered {
-                from: self.node.identity_pin(&item.from).expect("identity pin could not be read")
-                    .map(|pin| hop_core::pq_identity::address(&item.from, &pin.commit)
-                        .expect("peer address derivation failed"))
-                    .unwrap_or(item.from).to_vec(),
+                from: self
+                    .node
+                    .identity_pin(&item.from)
+                    .expect("identity pin could not be read")
+                    .map(|pin| {
+                        hop_core::pq_identity::address(&item.from, &pin.commit)
+                            .expect("peer address derivation failed")
+                    })
+                    .unwrap_or(item.from)
+                    .to_vec(),
                 content_type: item.content_type,
                 body: item.body,
                 bundle: item.id.to_vec(),

@@ -76,6 +76,10 @@
     "hop_verify_reach_record_sink": {
       "return_type": "void",
       "arguments": "void *ctx, const uint8_t *address, const char *endpoint, uint64_t issued_at, uint32_t ttl_secs"
+    },
+    "hop_sign_tls_reach_record_sink": {
+      "return_type": "void",
+      "arguments": "void *ctx, const uint8_t *bytes, uintptr_t len"
     }
   },
   "functions": {
@@ -3088,6 +3092,132 @@
           "width_bits": 64,
           "signed": false,
           "name": "ctx",
+          "is_callback": false
+        }
+      ]
+    },
+    "hop_sign_tls_reach_record": {
+      "name": "hop_sign_tls_reach_record",
+      "return_type": {
+        "raw": "void",
+        "is_pointer": false,
+        "is_const": false,
+        "width_bits": 0,
+        "signed": false
+      },
+      "parameter_count": 5,
+      "parameters": [
+        {
+          "raw": "const struct HopNode *",
+          "is_pointer": true,
+          "is_const": true,
+          "width_bits": 64,
+          "signed": false,
+          "name": "node",
+          "is_callback": false
+        },
+        {
+          "raw": "const char *",
+          "is_pointer": true,
+          "is_const": true,
+          "width_bits": 64,
+          "signed": false,
+          "name": "endpoint",
+          "is_callback": false
+        },
+        {
+          "raw": "uint32_t",
+          "is_pointer": false,
+          "is_const": false,
+          "width_bits": 32,
+          "signed": false,
+          "name": "ttl_secs",
+          "is_callback": false
+        },
+        {
+          "name": "sink",
+          "raw": "void (*sink)(void *ctx, const uint8_t *bytes, uintptr_t len)",
+          "is_callback": true,
+          "is_pointer": true,
+          "is_const": false,
+          "width_bits": 64,
+          "signed": false,
+          "callback_id": "hop_sign_tls_reach_record_sink"
+        },
+        {
+          "raw": "void *",
+          "is_pointer": true,
+          "is_const": false,
+          "width_bits": 64,
+          "signed": false,
+          "name": "ctx",
+          "is_callback": false
+        }
+      ]
+    },
+    "hop_tls_reach_contact_code": {
+      "name": "hop_tls_reach_contact_code",
+      "return_type": {
+        "raw": "uintptr_t",
+        "is_pointer": false,
+        "is_const": false,
+        "width_bits": 64,
+        "signed": false
+      },
+      "parameter_count": 6,
+      "parameters": [
+        {
+          "raw": "const uint8_t *",
+          "is_pointer": true,
+          "is_const": true,
+          "width_bits": 64,
+          "signed": false,
+          "name": "bytes",
+          "is_callback": false
+        },
+        {
+          "raw": "uintptr_t",
+          "is_pointer": false,
+          "is_const": false,
+          "width_bits": 64,
+          "signed": false,
+          "name": "len",
+          "is_callback": false
+        },
+        {
+          "raw": "const uint8_t *",
+          "is_pointer": true,
+          "is_const": true,
+          "width_bits": 64,
+          "signed": false,
+          "name": "expected_address",
+          "is_callback": false
+        },
+        {
+          "raw": "uint64_t",
+          "is_pointer": false,
+          "is_const": false,
+          "width_bits": 64,
+          "signed": false,
+          "name": "now_secs",
+          "is_callback": false
+        },
+        {
+          "raw": "char *",
+          "is_pointer": true,
+          "is_const": false,
+          "width_bits": 64,
+          "signed": false,
+          "name": "out",
+          "is_callback": false
+        },
+        {
+          "raw": "uintptr_t",
+          "is_pointer": false,
+          "is_const": false,
+          "width_bits": 64,
+          "signed": false,
+          "name": "capacity",
           "is_callback": false
         }
       ]

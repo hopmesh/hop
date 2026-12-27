@@ -889,18 +889,18 @@ func signTLSReach(n *node, endpoint string, ttlSecs uint32) []byte {
 	return out
 }
 
-func tlsReachContactCode(record, address []byte, nowSecs uint64) string {
+func tlsReachContactCode(record, address []byte, now uint64) string {
 	if len(record) == 0 || len(address) != 32 {
 		return ""
 	}
 	p := (*C.uint8_t)(unsafe.Pointer(&record[0]))
 	a := (*C.uint8_t)(unsafe.Pointer(&address[0]))
-	size := C.hop_tls_reach_contact_code(p, C.uintptr_t(len(record)), a, C.uint64_t(nowSecs), nil, 0)
+	size := C.hop_tls_reach_contact_code(p, C.uintptr_t(len(record)), a, C.uint64_t(now), nil, 0)
 	if size == 0 {
 		return ""
 	}
 	out := make([]byte, int(size))
-	if C.hop_tls_reach_contact_code(p, C.uintptr_t(len(record)), a, C.uint64_t(nowSecs), (*C.char)(unsafe.Pointer(&out[0])), size) != size {
+	if C.hop_tls_reach_contact_code(p, C.uintptr_t(len(record)), a, C.uint64_t(now), (*C.char)(unsafe.Pointer(&out[0])), size) != size {
 		return ""
 	}
 	runtime.KeepAlive(record)

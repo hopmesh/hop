@@ -24,7 +24,12 @@ class HopNodeIntegrationTest {
         assumeLibhop()
         HopNode.ephemeral().use { alice ->
             HopNode.ephemeral().use { bob ->
+                assertFailsWith<UnknownIdentity> { bob.resolveAddressChecked(alice.address()) }
+                assertFailsWith<UnknownIdentity> { bob.sendChecked(alice.address(), body = byteArrayOf(1)) }
+                assertFailsWith<UnknownIdentity> { bob.sendServiceRequestChecked(alice.address(), "svc", "get", byteArrayOf()) }
+                assertFailsWith<UnknownIdentity> { bob.hpsSubscribeChecked(alice.address(), "topic") }
                 val address = assertNotNull(bob.learnContactCode(alice.contactCode()))
+                assertTrue(bob.resolveAddressChecked(address).contentEquals(alice.legacyAddress()))
                 assertTrue(address.contentEquals(alice.address()))
                 assertTrue(assertNotNull(bob.resolveAddress(address)).contentEquals(alice.legacyAddress()))
                 val event = bob.pollIdentityEvents().single()
@@ -131,9 +136,10 @@ class HopNodeIntegrationTest {
         assumeLibhop()
         HopNode.ephemeral().use { a ->
             HopNode.ephemeral().use { b ->
+                val bAddr = assertNotNull(a.learnContactCode(b.contactCode()))
+                assertNotNull(b.learnContactCode(a.contactCode()))
                 val loop = DirectLoopback(a, b)
                 loop.handshake()
-                val bAddr = b.address()
 
                 val text = "hello over the C ABI from a Kotlin integration test"
                 val id = a.send(bAddr, body = text.toByteArray(), requestAck = true)
@@ -207,10 +213,10 @@ class HopNodeIntegrationTest {
         assumeLibhop()
         HopNode.ephemeral().use { a ->
             HopNode.ephemeral().use { b ->
+                val aAddr = assertNotNull(b.learnContactCode(a.contactCode()))
+                val bAddr = assertNotNull(a.learnContactCode(b.contactCode()))
                 val loop = DirectLoopback(a, b)
                 loop.handshake()
-                val aAddr = a.address()
-                val bAddr = b.address()
 
                 val reqId = a.sendServiceRequest(bAddr, "weather", "get", "kar".toByteArray())
                 assertNotNull(reqId)
