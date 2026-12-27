@@ -688,38 +688,44 @@ fn later_messages_reach_a_peer_that_opened_the_second_copy() {
 
 #[test]
 fn an_answer_under_the_second_ratchet_sends_what_is_still_kept_back() {
-    let mut w = World::new();
-    w.close(BOB);
-    w.send_traced(ALICE, BOB, b"one");
-    w.pass(5);
-    w.open(BOB);
-    w.pass(60);
-    assert_eq!(w.read(BOB), bodies(&[b"one"]));
+    let (mut alice, alice_link, bob, bob_link) = pair_on_a_faulty_store();
+    let (me, peer) = (alice.address(), bob.address());
+    let mut bob = bob;
+    alice.handle(BearerEvent::Disconnected(alice_link));
+    bob.handle(BearerEvent::Disconnected(bob_link));
+    for body in [b"one", b"two"] {
+        alice
+            .send_message(peer, "text/plain".into(), body.to_vec(), false)
+            .unwrap();
+    }
+    assert_eq!(alice.held_copies.len(), 2);
 
-    // Alice's app is restarted with no link yet, and she writes again. The session is on her
-    // phone, so the message is sealed. Nothing has told this process that second copies are
-    // owed, so its second copy is kept back.
-    w.close(ALICE);
-    w.open_offline(ALICE);
-    w.send_traced(ALICE, BOB, b"two");
-    assert_eq!(w.nodes[ALICE].held_copies.len(), 1);
+    // Bob's app is closed and opened again, and the two meet. Alice's store refuses the batch
+    // that would send the second of the two copies, so that one stays kept back.
+    let mut bob = reopened(&bob, START_MS + 1_000);
+    alice.store.fail_critical_remove_prefix = Some(Node::<FaultStore>::held_copy_kv_key(
+        &alice.held_copies[1].first,
+    ));
+    alice.handle(BearerEvent::Connected(93, Role::Initiator));
+    bob.handle(BearerEvent::Connected(94, Role::Responder));
+    pump_pair(&mut alice, 93, &mut bob, 94);
+    assert_eq!(alice.held_copies.len(), 1, "one of the two could not leave");
+    assert_eq!(read_all(&mut bob), bodies(&[b"one"]));
+    alice.store.fail_critical_remove_prefix = None;
 
-    // Bob's answer reaches her before any advert of his does.
-    let reply = w.send_traced(BOB, ALICE, b"reply");
-    let answer = w.nodes[BOB]
-        .store
-        .get(&reply)
-        .expect("Bob carries his answer");
-    w.nodes[ALICE].ingest(answer);
-    assert_eq!(w.read(ALICE), bodies(&[b"reply"]));
+    // Bob answers before Alice's next tick would send it. He reads second copies only, so the
+    // one still kept back goes to him with his answer.
+    bob.send_message(me, "text/plain".into(), b"reply".to_vec(), false)
+        .unwrap();
+    pump_pair(&mut alice, 93, &mut bob, 94);
+    assert_eq!(read_all(&mut alice), bodies(&[b"reply"]));
+    assert!(alice.first_contacts.is_empty());
     assert!(
-        w.nodes[ALICE].held_copies.is_empty(),
+        alice.held_copies.is_empty(),
         "Bob reads second copies only, so the one kept back goes to him"
     );
-
-    w.dial(ALICE);
-    w.pass(30);
-    assert_eq!(w.read(BOB), bodies(&[b"two"]));
+    pump_pair(&mut alice, 93, &mut bob, 94);
+    assert_eq!(read_all(&mut bob), bodies(&[b"two"]));
 }
 
 #[test]
@@ -988,6 +994,505 @@ fn what_is_kept_back_for_all_peers_together_is_bounded_and_the_oldest_goes_first
         "the peer written to first lost its oldest copies"
     );
     assert_eq!(kept_for(&addresses[peers - 1]), each);
+}
+
+/// Hand Bob every bundle Alice carries that is not in `known` yet, with no relay in between,
+/// and remember them.
+fn hand_over_what_is_new(w: &mut World, known: &mut HashSet<BundleId>) -> usize {
+    let new: Vec<Bundle> = w.nodes[ALICE]
+        .store
+        .have()
+        .ids
+        .into_iter()
+        .filter(|id| known.insert(*id))
+        .filter_map(|id| w.nodes[ALICE].store.get(&id))
+        .collect();
+    let handed = new.len();
+    for bundle in new {
+        w.nodes[BOB].ingest(bundle);
+    }
+    handed
+}
+
+/// Bob's app has opened again as a new process, and its prekey advert reaches Alice.
+fn bobs_new_advert_reaches_alice(w: &mut World) {
+    let bob = w.address(BOB);
+    let advert = prekey_advert_held(&w.nodes[BOB], &bob);
+    let now = w.now;
+    assert!(w.nodes[ALICE].directory.ingest(advert, now).unwrap());
+    w.nodes[ALICE].heal_session_against_fresh_prekey(bob);
+}
+
+#[test]
+fn the_last_second_copies_a_new_process_can_reach_are_read_and_the_conversation_goes_on() {
+    let mut w = World::new();
+    w.close(BOB);
+    // Nothing goes over the relay here: the test hands Bob what he gets.
+    w.drop_link(ALICE);
+    let sent = MAX_UNSENT_FIRST_CONTACT as usize;
+    let mut known = HashSet::new();
+    for n in 0..sent {
+        known.insert(w.send_quietly(ALICE, BOB, format!("message {n}").as_bytes()));
+    }
+    let numbers: Vec<u32> = w.nodes[ALICE]
+        .held_copies
+        .iter()
+        .map(|copy| copy.msg.header.n)
+        .collect();
+    let newest: Vec<u32> = ((sent - MAX_HELD_COPIES_PER_PEER) as u32..sent as u32).collect();
+    assert_eq!(
+        numbers, newest,
+        "the last message a first contact may seal unsent still has its second copy"
+    );
+
+    w.open_offline(BOB);
+    bobs_new_advert_reaches_alice(&mut w);
+    assert_eq!(
+        hand_over_what_is_new(&mut w, &mut known),
+        MAX_HELD_COPIES_PER_PEER
+    );
+    let mut got = w.read(BOB);
+    got.sort();
+    let mut expected: Vec<Vec<u8>> = (sent - MAX_HELD_COPIES_PER_PEER..sent)
+        .map(|n| format!("message {n}").into_bytes())
+        .collect();
+    expected.sort();
+    assert_eq!(
+        got, expected,
+        "a process with nothing steps over the numbers that never reach it"
+    );
+
+    // The numbers go on past the bound once second copies have left: Bob follows them.
+    w.send_quietly(ALICE, BOB, b"after");
+    assert_eq!(
+        hand_over_what_is_new(&mut w, &mut known),
+        2,
+        "both copies leave"
+    );
+    assert_eq!(w.read(BOB), bodies(&[b"after"]));
+}
+
+#[test]
+fn more_unanswered_messages_than_a_peer_could_step_over_do_not_end_the_conversation() {
+    let mut w = World::new();
+    let bob = w.address(BOB);
+    w.close(BOB);
+    w.drop_link(ALICE);
+    let bound = MAX_UNSENT_FIRST_CONTACT as usize;
+    for n in 0..bound {
+        w.send_quietly(ALICE, BOB, format!("message {n}").as_bytes());
+    }
+    assert!(w.nodes[ALICE].first_contacts.contains_key(&bob));
+
+    // One more with none of them sent, and the first contact is given up: the copies still kept
+    // back would soon be out of reach of a process that has nothing, and with them all that
+    // follows. From here on this is a session like any from before first contacts were recorded.
+    w.send_quietly(ALICE, BOB, b"one more");
+    assert!(w.nodes[ALICE].first_contacts.is_empty() && w.nodes[ALICE].held_copies.is_empty());
+    assert!(w.nodes[ALICE].store.list_kv("first-contact").is_empty());
+    for n in bound + 1..crate::session::MAX_SKIP + MAX_HELD_COPIES_PER_PEER + 25 {
+        w.send_quietly(ALICE, BOB, format!("message {n}").as_bytes());
+    }
+    assert!(w.nodes[ALICE].first_contacts.is_empty() && w.nodes[ALICE].held_copies.is_empty());
+
+    // Bob's app opens again. Nothing of the run can be opened by it, as before this change. The
+    // old repair still works: his advert drops the session, and the next message starts over.
+    w.open_offline(BOB);
+    let mut known: HashSet<BundleId> = w.nodes[ALICE].store.have().ids.into_iter().collect();
+    bobs_new_advert_reaches_alice(&mut w);
+    assert!(!w.nodes[ALICE].has_session(&bob));
+    w.send_quietly(ALICE, BOB, b"after");
+    assert_eq!(hand_over_what_is_new(&mut w, &mut known), 1);
+    assert_eq!(w.read(BOB), bodies(&[b"after"]));
+}
+
+#[test]
+fn second_copies_that_have_left_are_remembered_across_a_restart_of_the_sender() {
+    let mut w = World::new();
+    let bob = w.address(BOB);
+    w.close(BOB);
+    w.drop_link(ALICE);
+    // Traced sends, because a traced message is sealed at once by a process that has not yet
+    // heard of the peer's prekey again. A private one waits for it.
+    let sent = MAX_UNSENT_FIRST_CONTACT as usize;
+    let mut known = HashSet::new();
+    for n in 0..sent {
+        known.insert(w.send_traced(ALICE, BOB, format!("message {n}").as_bytes()));
+    }
+    w.open_offline(BOB);
+    bobs_new_advert_reaches_alice(&mut w);
+    assert_eq!(
+        hand_over_what_is_new(&mut w, &mut known),
+        MAX_HELD_COPIES_PER_PEER
+    );
+    assert_eq!(w.read(BOB).len(), MAX_HELD_COPIES_PER_PEER);
+
+    // Alice's app is restarted with no link, before she writes again. Bob holds the session of
+    // the second copies now, so giving the first contact up here would leave him unable to read
+    // her and unable to tell her so. That second copies have left is on her phone.
+    w.close(ALICE);
+    w.open_offline(ALICE);
+    w.send_traced(ALICE, BOB, b"after");
+    assert!(
+        w.nodes[ALICE].first_contacts.contains_key(&bob),
+        "a first contact whose second copies have left is never given up"
+    );
+    assert!(
+        w.nodes[ALICE].held_copies.is_empty(),
+        "and the second copy leaves with the first, as before the restart"
+    );
+    assert_eq!(hand_over_what_is_new(&mut w, &mut known), 2);
+    assert_eq!(w.read(BOB), bodies(&[b"after"]));
+}
+
+/// A node's app closed and opened again: a new process on the node's store, with a new batch of
+/// one-time prekeys and its prekey published, as an app does at launch.
+fn reopened(node: &Node, now: u64) -> Node {
+    let identity = Identity::from_secret_bytes(&node.identity.to_secret_bytes());
+    let mut next = Node::with_store(identity, node.clone_store());
+    next.tick(now);
+    begin_run(&mut next, RUN_STEP);
+    next.publish_prekey().unwrap();
+    next
+}
+
+/// Read everything in a node's inbox, the way an app does.
+fn read_all<S: Store>(node: &mut Node<S>) -> Vec<Vec<u8>> {
+    let mut bodies = Vec::new();
+    for bundle in node.take_inbox() {
+        let id = bundle.id();
+        if let Ok(Some(message)) = node.read_message(&bundle) {
+            bodies.push(message.body);
+        }
+        let _ = node.accept_inbox(&id);
+    }
+    bodies
+}
+
+/// Alice, on a store that can be made to refuse, linked to Bob, whose prekey she has.
+fn pair_on_a_faulty_store() -> (Node<FaultStore>, LinkId, Node, LinkId) {
+    let mut alice = Node::with_store(Identity::generate(), FaultStore::default());
+    let mut bob = Node::new(Identity::generate());
+    let (alice_link, bob_link) = (91, 92);
+    alice.tick(START_MS);
+    bob.tick(START_MS);
+    alice.handle(BearerEvent::Connected(alice_link, Role::Initiator));
+    bob.handle(BearerEvent::Connected(bob_link, Role::Responder));
+    pump_pair(&mut alice, alice_link, &mut bob, bob_link);
+    alice.publish_prekey().unwrap();
+    bob.publish_prekey().unwrap();
+    pump_pair(&mut alice, alice_link, &mut bob, bob_link);
+    (alice, alice_link, bob, bob_link)
+}
+
+#[test]
+fn a_receipt_ends_the_copy_kept_back_even_when_the_store_refuses_to_drop_its_row() {
+    let (mut alice, alice_link, mut bob, bob_link) = pair_on_a_faulty_store();
+    let peer = bob.address();
+    let id = alice
+        .send_message(peer, "text/plain".into(), b"first".to_vec(), true)
+        .unwrap();
+    assert_eq!(alice.held_copies.len(), 1);
+    pump_pair(&mut alice, alice_link, &mut bob, bob_link);
+
+    // Bob reads it, and his receipt reaches Alice while her store refuses the removal.
+    alice.store.fail_critical_remove_prefix = Some("first-contact-copy/".into());
+    for bundle in bob.take_inbox() {
+        let id = bundle.id();
+        bob.read_message(&bundle).unwrap();
+        bob.accept_inbox(&id).unwrap();
+    }
+    pump_pair(&mut alice, alice_link, &mut bob, bob_link);
+    assert!(alice
+        .message_status(&id)
+        .is_some_and(|(_, delivered, _, _)| delivered));
+    alice.store.fail_critical_remove_prefix = None;
+
+    // A message that was read has no second copy to send, whatever the peer signals next.
+    let carried = alice.store.have().ids.len();
+    alice.handle_session_reset(peer);
+    assert_eq!(
+        alice.store.have().ids.len(),
+        carried,
+        "nothing leaves for a message Bob has read"
+    );
+    alice.tick(START_MS + 1_000);
+    assert!(alice.held_copies.is_empty());
+    assert!(
+        alice.store.list_kv("first-contact-copy/").is_empty(),
+        "and the row goes once the store takes the removal"
+    );
+}
+
+#[test]
+fn a_queue_cleared_while_the_store_refuses_sends_nothing_later() {
+    let (mut alice, alice_link, mut bob, bob_link) = pair_on_a_faulty_store();
+    let peer = bob.address();
+    alice.handle(BearerEvent::Disconnected(alice_link));
+    bob.handle(BearerEvent::Disconnected(bob_link));
+    alice
+        .send_message(peer, "text/plain".into(), b"first".to_vec(), false)
+        .unwrap();
+    assert_eq!(alice.held_copies.len(), 1);
+
+    alice.store.fail_critical_remove_prefix = Some("first-contact-copy/".into());
+    alice.clear_queue();
+    alice.store.fail_critical_remove_prefix = None;
+    alice.handle_session_reset(peer);
+    assert!(
+        alice.store.have().ids.is_empty(),
+        "what the user cleared is not sent later"
+    );
+    alice.tick(START_MS + 1_000);
+    assert!(alice.held_copies.is_empty());
+    assert!(alice.store.list_kv("first-contact-copy/").is_empty());
+}
+
+#[test]
+fn a_reset_ends_the_session_when_the_handshake_that_lost_has_nothing_left_to_send() {
+    // Both say hello while offline, and Bob's handshake has to be the one both keep. Alice then
+    // takes his hello, so her own handshake is no longer her session with him.
+    let (mut alice, peer) = loop {
+        let (mut alice, alice_link, mut bob, bob_link) = pair_on_a_faulty_store();
+        let (me, peer) = (alice.address(), bob.address());
+        alice.handle(BearerEvent::Disconnected(alice_link));
+        bob.handle(BearerEvent::Disconnected(bob_link));
+        alice
+            .send_message(
+                peer,
+                "text/plain".into(),
+                b"hello from alice".to_vec(),
+                false,
+            )
+            .unwrap();
+        let his = bob
+            .send_message(me, "text/plain".into(), b"hello from bob".to_vec(), false)
+            .unwrap();
+        if bob.sessions[&me].established_by > alice.sessions[&peer].established_by {
+            let hello = bob.store.get(&his).expect("Bob carries his hello");
+            alice.ingest(hello);
+            break (alice, peer);
+        }
+    };
+    assert!(!alice.first_contact_is_live(&peer));
+
+    // The user clears the queue while the store refuses to drop the row of the copy kept back:
+    // the copy has ended and is still there. Her first contact goes at the next tick.
+    alice.store.fail_critical_remove_prefix = Some("first-contact-copy/".into());
+    alice.clear_queue();
+    alice.store.fail_critical_remove_prefix = None;
+    assert!(alice.first_contacts.contains_key(&peer));
+    assert_eq!(alice.held_copies.len(), 1);
+
+    // Bob asks to start over before that tick. Nothing of Alice's first contact can answer
+    // him, so the reset ends the session he cannot read under.
+    let kept = alice.sessions[&peer].established_by;
+    alice.handle_session_reset(peer);
+    assert!(
+        alice
+            .sessions
+            .get(&peer)
+            .map(|session| session.established_by)
+            != Some(kept),
+        "the reset is acted on"
+    );
+}
+
+#[test]
+fn a_copy_whose_withdrawal_the_store_refused_is_withdrawn_at_the_next_tick() {
+    let (mut alice, alice_link, mut bob, bob_link) = pair_on_a_faulty_store();
+    let peer = bob.address();
+    alice.handle(BearerEvent::Disconnected(alice_link));
+    bob.handle(BearerEvent::Disconnected(bob_link));
+    // Large enough to be carried in chunks, whose removal is a batch the store can refuse.
+    let body = vec![0x5a_u8; 100 * 1024];
+    alice
+        .send_message_traced(peer, "text/plain".into(), body, true)
+        .unwrap();
+    let first = alice.held_copies[0].first;
+    assert!(alice.outgoing_carriers.contains_key(&first));
+    alice.handle_session_reset(peer);
+    let second = alice.twins[&first];
+
+    // Bob reads the second copy, and his receipt reaches Alice while her store refuses to drop
+    // the first.
+    alice.store.fail_critical_remove_prefix =
+        Some(Node::<FaultStore>::outgoing_carrier_key(&first));
+    alice.end_other_copy(&second);
+    alice.store.fail_critical_remove_prefix = None;
+    assert!(
+        alice.outgoing_carriers.contains_key(&first),
+        "the store refused"
+    );
+    alice.tick(START_MS + 1_000);
+    assert!(
+        !alice.outgoing_carriers.contains_key(&first),
+        "a copy nobody is left to read is not carried on"
+    );
+    assert!(alice.withdrawals_owed.is_empty());
+}
+
+#[test]
+fn a_message_remembered_in_two_rows_is_taken_only_with_room_for_both() {
+    // Both say hello while offline, so each holds a session of its own making, and here Bob's
+    // has to be the one both keep. He then opens Alice's hello without keeping its session, and
+    // remembers it in two rows: one for the bundle, one for the message itself.
+    let (mut w, hello) = loop {
+        let mut w = World::new();
+        let (alice, bob) = (w.address(ALICE), w.address(BOB));
+        w.drop_link(ALICE);
+        w.drop_link(BOB);
+        let id = w.send_quietly(ALICE, BOB, b"hello from alice");
+        w.send_quietly(BOB, ALICE, b"hello from bob");
+        let hers = w.nodes[ALICE].sessions[&bob].established_by;
+        let his = w.nodes[BOB].sessions[&alice].established_by;
+        if his > hers {
+            let hello = w.nodes[ALICE]
+                .store
+                .get(&id)
+                .expect("Alice carries her hello");
+            break (w, hello);
+        }
+    };
+    let alice = w.address(ALICE);
+    let rows = w.nodes[BOB].receiver_seen.len();
+
+    // One row short of what Bob remembers for one sender.
+    w.nodes[BOB]
+        .receiver_seen_sender_count
+        .insert(alice, MAX_RECEIVER_SEEN_PER_SENDER - 1);
+    w.nodes[BOB].ingest(hello.clone());
+    assert_eq!(w.read(BOB), bodies(&[]));
+    assert_eq!(
+        w.nodes[BOB].receiver_seen.len(),
+        rows,
+        "nothing is remembered for a message that was not taken"
+    );
+    assert!(w.nodes[BOB].store.list_kv("inbox-seen/").len() == rows);
+
+    // With room for both he takes it: it was left with whoever carries it, not lost.
+    w.nodes[BOB]
+        .receiver_seen_sender_count
+        .insert(alice, MAX_RECEIVER_SEEN_PER_SENDER - 2);
+    w.nodes[BOB].ingest(hello);
+    assert_eq!(w.read(BOB), bodies(&[b"hello from alice"]));
+    assert_eq!(w.nodes[BOB].receiver_seen.len(), rows + 2);
+    assert_eq!(
+        w.nodes[BOB].receiver_seen_sender_count[&alice],
+        MAX_RECEIVER_SEEN_PER_SENDER
+    );
+}
+
+#[test]
+fn an_old_answer_under_the_second_ratchet_does_not_replace_a_newer_session() {
+    loop {
+        let mut w = World::new();
+        let bob = w.address(BOB);
+        w.close(BOB);
+        w.send_traced(ALICE, BOB, b"first");
+        w.pass(5);
+        w.open(BOB);
+        w.pass(60);
+        assert_eq!(w.read(BOB), bodies(&[b"first"]));
+
+        // Bob answers while Alice is out of reach, and his answer waits somewhere.
+        w.drop_link(ALICE);
+        let answer = w.send_traced(BOB, ALICE, b"old answer");
+        let old_answer = w.nodes[BOB]
+            .store
+            .get(&answer)
+            .expect("Bob carries his answer");
+
+        // Then Bob loses his store, and says hello again from an empty one.
+        w.close(BOB);
+        w.nodes[BOB] = Node::from_identity_secret(&w.secrets[BOB]);
+        w.open(BOB);
+        w.pass(5);
+        let hello = w.send_traced(BOB, ALICE, b"hello again");
+        let hello = w.nodes[BOB]
+            .store
+            .get(&hello)
+            .expect("Bob has Alice's prekey from the relay, so the hello is sealed");
+        let own = w.nodes[ALICE].sessions[&bob].established_by;
+        w.nodes[ALICE].ingest(hello);
+        let newer = w.nodes[ALICE].sessions[&bob].established_by;
+        if newer == own {
+            // Alice's own handshake won this time, which is not the case under test.
+            continue;
+        }
+
+        // The old answer reaches Alice now. It opens under the second ratchet of a handshake
+        // that is no longer her session with Bob.
+        w.nodes[ALICE].ingest(old_answer);
+        assert!(
+            w.nodes[ALICE].sessions[&bob].established_by == newer,
+            "the session Bob holds now stays"
+        );
+        w.dial(ALICE);
+        w.pass(10);
+        w.read(ALICE);
+        w.send_traced(ALICE, BOB, b"after");
+        w.pass(30);
+        assert_eq!(w.read(BOB), bodies(&[b"after"]));
+        return;
+    }
+}
+
+#[test]
+fn a_signed_reset_alone_brings_the_second_copy() {
+    // The clock stays in epoch 0 here, so that a restarted node publishes no advert of its own
+    // at its first tick: nothing but the reset can tell Alice.
+    let bob_secret = Identity::generate().to_secret_bytes();
+    let mut alice = Node::new(Identity::generate());
+    let mut bob = Node::from_identity_secret(&bob_secret);
+    alice.tick(1_000);
+    bob.tick(1_000);
+    alice.handle(BearerEvent::Connected(71, Role::Initiator));
+    bob.handle(BearerEvent::Connected(72, Role::Responder));
+    pump_pair(&mut alice, 71, &mut bob, 72);
+    alice.publish_prekey().unwrap();
+    bob.publish_prekey().unwrap();
+    pump_pair(&mut alice, 71, &mut bob, 72);
+    let peer = bob.address();
+    alice.handle(BearerEvent::Disconnected(71));
+    bob.handle(BearerEvent::Disconnected(72));
+
+    let id = alice
+        .send_message_traced(peer, "text/plain".into(), b"first".to_vec(), true)
+        .unwrap();
+    assert_eq!(alice.held_copies.len(), 1);
+    let standing = alice.directory.prekey_standing(&peer);
+
+    // Bob's app is restarted, and the two meet again before it has published anything.
+    let store = bob.clone_store();
+    let mut bob = Node::with_store(Identity::from_secret_bytes(&bob_secret), store);
+    alice.tick(2_000);
+    bob.tick(2_000);
+    alice.handle(BearerEvent::Connected(73, Role::Initiator));
+    bob.handle(BearerEvent::Connected(74, Role::Responder));
+    pump_pair(&mut alice, 73, &mut bob, 74);
+
+    let mut got = Vec::new();
+    for bundle in bob.take_inbox() {
+        let id = bundle.id();
+        if let Ok(Some(message)) = bob.read_message(&bundle) {
+            got.push(message.body);
+        }
+        let _ = bob.accept_inbox(&id);
+    }
+    pump_pair(&mut alice, 73, &mut bob, 74);
+    assert_eq!(got, bodies(&[b"first"]));
+    assert!(
+        !bob.last_reset_req.is_empty(),
+        "Bob could not open the first copy and asked"
+    );
+    assert!(
+        alice.directory.prekey_standing(&peer) == standing,
+        "and no advert of his told Alice"
+    );
+    assert!(alice
+        .message_status(&id)
+        .is_some_and(|(_, delivered, _, _)| delivered));
 }
 
 #[test]

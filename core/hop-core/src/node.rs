@@ -368,6 +368,17 @@ const MAX_HELD_COPIES: usize = 256;
 /// Bytes of second copies kept back across all peers: the budget receiver-side dedup has
 /// ([`MAX_RECEIVER_SEEN_BYTES`]).
 const MAX_HELD_BYTES: usize = 16 * 1024 * 1024;
+/// How many messages a first contact may seal before any of its second copies has been sent.
+///
+/// A peer that starts from second copies steps over every number that never reaches it, and a
+/// ratchet steps over [`crate::session::MAX_SKIP`] of them in its whole life. What is kept back
+/// is bounded, so a long run of unanswered messages loses the second copies of its oldest, and
+/// past the skip limit the peer could open none of those that are left, nor anything sent to
+/// it afterwards. Half of the limit is spent here and half is left for what the network loses.
+/// A first contact that gets this far is given up ([`SecondCopy::GivenUp`]), and its session
+/// goes on as one from before first contacts were recorded: the peer's next advert that lacks
+/// its one-time prekey drops it, and the next message opens a new handshake.
+const MAX_UNSENT_FIRST_CONTACT: u32 = (crate::session::MAX_SKIP / 2) as u32;
 
 /// Cap on distinct tenants the in-memory §35 usage map tracks between host flushes. Every
 /// entry is backed by a VERIFIED stamp (forgeries never reach the meter), so this only bounds a
@@ -660,11 +671,13 @@ struct FirstContact {
     /// advert can be told from that one.
     standing: (u64, u64, AdvertId),
     /// The ratchet of the second copies. It advances with the session's on every seal, so a
-    /// message has the same number in both copies.
+    /// message has the same number in both copies. A recipient that opens both copies without
+    /// keeping their session knows them for one message by that number
+    /// (`handshake_message_id`), so the two ratchets may never number a message differently.
     second: Session,
     /// The peer has shown that first copies may not open, so second copies leave as they are
-    /// sealed. Not persisted: the peer's next advert, or its reset, says it again.
-    #[serde(skip)]
+    /// sealed. It is written with the first copy that leaves and stays until the peer answers,
+    /// so it is also the record that second copies of this first contact have been sent.
     owed: bool,
 }
 
@@ -682,6 +695,11 @@ struct HeldCopy {
     request_ack: bool,
     private: bool,
     held_at_ms: u64,
+    /// The message was read, or the user cleared the queue: this copy is never sent. It is only
+    /// still here because the store has not yet taken the removal of its row, which upkeep
+    /// tries again. Not persisted: a row that outlives the process is a copy kept back again.
+    #[serde(skip)]
+    ended: bool,
 }
 
 impl HeldCopy {
@@ -695,10 +713,22 @@ impl HeldCopy {
 struct SealedContent {
     payload: Payload,
     session: PeerSession,
-    /// The second copy of a first-contact message, with the first contact as it stands after
-    /// sealing it. `None` once the peer has answered, and for a handshake that names no one-time
-    /// prekey.
-    second: Option<(FirstContact, crate::session::RatchetMessage)>,
+    second: SecondCopy<crate::session::RatchetMessage>,
+}
+
+/// What a send does to our unanswered first contact with the peer. `C` is the second copy: the
+/// ratchet message as it was sealed, and then the copy as it is kept back.
+// One of these exists per send, on the stack, from sealing to the Store batch. Boxing the large
+// variant would allocate on every first-contact send to save nothing.
+#[allow(clippy::large_enum_variant)]
+enum SecondCopy<C> {
+    /// Nothing: the peer has answered, or the handshake names no one-time prekey.
+    None,
+    /// The first contact as it stands after sealing the message, with the second copy.
+    Sealed(FirstContact, C),
+    /// The first contact is given up with this message ([`MAX_UNSENT_FIRST_CONTACT`]). What is
+    /// kept back for it goes with it, and this message has no second copy.
+    GivenUp,
 }
 
 /// Which of the two ratchets of our own unanswered first contact a peer answered under.
@@ -1506,6 +1536,9 @@ pub struct Node<S: Store = MemoryStore> {
     /// The two sent copies of one first-contact message, each id to the other, so a receipt for
     /// either withdraws the other. Memory only.
     twins: HashMap<BundleId, BundleId>,
+    /// Sent copies of first-contact messages whose other copy has been read, and whose
+    /// withdrawal the store refused. Upkeep tries again. Memory only.
+    withdrawals_owed: Vec<BundleId>,
     /// Monotonic counter making each deferred-content handle id unique.
     pending_seq: u64,
     /// Last time we asked a peer to reset a desynced session, throttles reset requests so a
@@ -1866,6 +1899,7 @@ impl<S: Store> Node<S> {
             first_contacts: HashMap::new(),
             held_copies: Vec::new(),
             twins: HashMap::new(),
+            withdrawals_owed: Vec::new(),
             pending_seq: 0,
             last_reset_req: HashMap::new(),
             internet: false,
@@ -2918,15 +2952,17 @@ impl<S: Store> Node<S> {
     /// The second copy of a first-contact message as it is kept back, and whether the peer is
     /// already owed second copies, in which case the caller sends it straight after the first.
     fn second_copy_to_hold(
-        second: Option<(FirstContact, crate::session::RatchetMessage)>,
+        second: SecondCopy<crate::session::RatchetMessage>,
         first: BundleId,
         display_id: BundleId,
         request_ack: bool,
         private: bool,
         now_ms: u64,
-    ) -> (Option<(FirstContact, HeldCopy)>, bool) {
-        let Some((contact, msg)) = second else {
-            return (None, false);
+    ) -> (SecondCopy<HeldCopy>, bool) {
+        let (contact, msg) = match second {
+            SecondCopy::Sealed(contact, msg) => (contact, msg),
+            SecondCopy::None => return (SecondCopy::None, false),
+            SecondCopy::GivenUp => return (SecondCopy::GivenUp, false),
         };
         let owed = contact.owed;
         let copy = HeldCopy {
@@ -2939,8 +2975,9 @@ impl<S: Store> Node<S> {
             request_ack,
             private,
             held_at_ms: now_ms,
+            ended: false,
         };
-        (Some((contact, copy)), owed)
+        (SecondCopy::Sealed(contact, copy), owed)
     }
 
     /// Build + flood a §39 private bundle: wrap the (already forward-secret) `inner` payload
@@ -3116,14 +3153,19 @@ impl<S: Store> Node<S> {
             let sealed = match candidate.init_material {
                 Some((ek_pub, spk_pub, opk_id)) => {
                     // The same bytes under the second ratchet, so the two copies of this message
-                    // carry the same number.
+                    // carry the same number. Until a second copy has left, the numbers stay
+                    // below what a peer with nothing can step over.
                     let second = match self.first_contacts.get(dst) {
                         Some(contact) if contact.ek_pub == ek_pub => {
                             let mut contact = contact.clone();
                             let copy = contact.second.encrypt(&inner)?;
-                            Some((contact, copy))
+                            if contact.owed || copy.header.n < MAX_UNSENT_FIRST_CONTACT {
+                                SecondCopy::Sealed(contact, copy)
+                            } else {
+                                SecondCopy::GivenUp
+                            }
                         }
-                        _ => None,
+                        _ => SecondCopy::None,
                     };
                     SealedContent {
                         payload: Payload::SessionInit {
@@ -3139,7 +3181,7 @@ impl<S: Store> Node<S> {
                 None => SealedContent {
                     payload: Payload::SessionMessage { msg },
                     session: candidate,
-                    second: None,
+                    second: SecondCopy::None,
                 },
             };
             return Ok(Some(sealed));
@@ -3178,9 +3220,9 @@ impl<S: Store> Node<S> {
                         second,
                         owed: false,
                     };
-                    Some((contact, copy))
+                    SecondCopy::Sealed(contact, copy)
                 }
-                _ => None,
+                _ => SecondCopy::None,
             };
             let candidate = PeerSession {
                 session,
@@ -3295,7 +3337,10 @@ impl<S: Store> Node<S> {
         if self.first_contact_outlived(contact) {
             return false;
         }
-        let holding = self.held_copies.iter().any(|copy| copy.peer == peer);
+        let holding = self
+            .held_copies
+            .iter()
+            .any(|copy| copy.peer == peer && !copy.ended);
         if !holding && !self.first_contact_is_live(&peer) {
             return false;
         }
@@ -3313,9 +3358,20 @@ impl<S: Store> Node<S> {
         let due: Vec<HeldCopy> = self
             .held_copies
             .iter()
-            .filter(|copy| copy.peer == peer)
+            .filter(|copy| copy.peer == peer && !copy.ended)
             .cloned()
             .collect();
+        // That second copies of this first contact have left is written with the first that
+        // does: a first contact is given up only while none has (`MAX_UNSENT_FIRST_CONTACT`).
+        let mut owed = self
+            .first_contacts
+            .get(&peer)
+            .filter(|contact| contact.owed)
+            .and_then(|contact| postcard::to_allocvec(contact).ok())
+            .map(|value| KvMutation::Put {
+                key: Self::first_contact_kv_key(&peer),
+                value,
+            });
         for copy in due {
             let payload = Payload::SessionInit {
                 ek_pub: copy.ek_pub,
@@ -3335,10 +3391,11 @@ impl<S: Store> Node<S> {
                 return;
             };
             let real = bundle.id();
-            let removal = vec![KvMutation::Remove {
+            let mut rows = vec![KvMutation::Remove {
                 key: Self::held_copy_kv_key(&copy.first),
             }];
-            let Ok(offer) = self.store_delivery(bundle, removal) else {
+            rows.extend(owed.take());
+            let Ok(offer) = self.store_delivery(bundle, rows) else {
                 return;
             };
             self.held_copies.retain(|held| held.first != copy.first);
@@ -3361,23 +3418,40 @@ impl<S: Store> Node<S> {
     /// A receipt for one copy of a first-contact message ends the other: the message has been
     /// read. A second copy still kept back is dropped, and a copy already sent is withdrawn.
     fn end_other_copy(&mut self, receipted: &BundleId) {
-        if let Some(at) = self
+        if let Some(copy) = self
             .held_copies
-            .iter()
-            .position(|copy| copy.first == *receipted)
+            .iter_mut()
+            .find(|copy| copy.first == *receipted)
         {
-            if self
-                .store
-                .remove_kv_critical(&Self::held_copy_kv_key(receipted))
-                .is_ok()
-            {
-                self.held_copies.remove(at);
-            }
+            // Ended from here on, whether or not the store drops the row now: a message that
+            // was read has no second copy to send, and its receipt does not come twice.
+            copy.ended = true;
+            self.drop_ended_copies();
             return;
         }
         if let Some(twin) = self.twins.remove(receipted) {
             self.twins.remove(&twin);
-            self.withdraw(&twin);
+            if !self.withdraw(&twin) {
+                // The message has been read, so this copy has no reader left. A withdrawal the
+                // store refused is owed, and upkeep makes it.
+                self.withdrawals_owed.push(twin);
+            }
+        }
+    }
+
+    /// Drop the rows of the copies that have ended, and then the copies. If the store refuses,
+    /// they stay marked: never sent, and tried again at the next tick.
+    fn drop_ended_copies(&mut self) {
+        let removals: Vec<KvMutation> = self
+            .held_copies
+            .iter()
+            .filter(|copy| copy.ended)
+            .map(|copy| KvMutation::Remove {
+                key: Self::held_copy_kv_key(&copy.first),
+            })
+            .collect();
+        if !removals.is_empty() && self.store.apply_kv_batch(&removals).is_ok() {
+            self.held_copies.retain(|copy| !copy.ended);
         }
     }
 
@@ -3449,8 +3523,18 @@ impl<S: Store> Node<S> {
 
     /// Upkeep of first contacts, once a tick (DESIGN.md §25).
     fn maintain_first_contacts(&mut self) {
-        if self.first_contacts.is_empty() && self.held_copies.is_empty() && self.twins.is_empty() {
+        if self.first_contacts.is_empty()
+            && self.held_copies.is_empty()
+            && self.twins.is_empty()
+            && self.withdrawals_owed.is_empty()
+        {
             return;
+        }
+        self.drop_ended_copies();
+        for id in std::mem::take(&mut self.withdrawals_owed) {
+            if !self.withdraw(&id) {
+                self.withdrawals_owed.push(id);
+            }
         }
         // A second copy the peer can no longer open is not worth keeping: the signed prekey it
         // rests on was current no later than when the copy was sealed.
@@ -3473,7 +3557,7 @@ impl<S: Store> Node<S> {
         // Send what is owed and could not leave earlier, and what has lost the first contact that
         // would have released it: a copy is sent rather than dropped.
         let mut due: Vec<PubKeyBytes> = Vec::new();
-        for copy in &self.held_copies {
+        for copy in self.held_copies.iter().filter(|copy| !copy.ended) {
             let release = self
                 .first_contacts
                 .get(&copy.peer)
@@ -3561,6 +3645,35 @@ impl<S: Store> Node<S> {
         self.sessions.insert(peer, candidate);
         self.touch_session(peer);
         Ok(())
+    }
+
+    /// Whether `rows` more receiver-seen rows for messages from `from` fit the bounds, after
+    /// dropping what has expired if they do not.
+    fn receiver_seen_admits(&mut self, from: &PubKeyBytes, rows: usize) -> bool {
+        if self.receiver_seen_fits(from, rows) {
+            return true;
+        }
+        self.prune_expired_receiver_seen();
+        self.receiver_seen_fits(from, rows)
+    }
+
+    fn receiver_seen_fits(&self, from: &PubKeyBytes, rows: usize) -> bool {
+        const EST_SEEN_BYTES: usize = 200;
+        let bytes = rows.saturating_mul(EST_SEEN_BYTES);
+        let sender_count = self
+            .receiver_seen_sender_count
+            .get(from)
+            .copied()
+            .unwrap_or(0);
+        let sender_bytes = self
+            .receiver_seen_sender_bytes
+            .get(from)
+            .copied()
+            .unwrap_or(0);
+        self.receiver_seen.len().saturating_add(rows) <= MAX_RECEIVER_SEEN_COUNT
+            && self.receiver_seen_total_bytes.saturating_add(bytes) <= MAX_RECEIVER_SEEN_BYTES
+            && sender_count.saturating_add(rows) <= MAX_RECEIVER_SEEN_PER_SENDER
+            && sender_bytes.saturating_add(bytes) <= MAX_RECEIVER_SEEN_BYTES_PER_SENDER
     }
 
     fn insert_receiver_seen_entry(
@@ -4796,46 +4909,8 @@ impl<S: Store> Node<S> {
                 }
             }
         }
-        let est_seen_bytes = 200;
-        let sender_count = self
-            .receiver_seen_sender_count
-            .get(&from)
-            .copied()
-            .unwrap_or(0);
-        let sender_bytes = self
-            .receiver_seen_sender_bytes
-            .get(&from)
-            .copied()
-            .unwrap_or(0);
-        if self.receiver_seen.len() >= MAX_RECEIVER_SEEN_COUNT
-            || self
-                .receiver_seen_total_bytes
-                .saturating_add(est_seen_bytes)
-                > MAX_RECEIVER_SEEN_BYTES
-            || sender_count >= MAX_RECEIVER_SEEN_PER_SENDER
-            || sender_bytes.saturating_add(est_seen_bytes) > MAX_RECEIVER_SEEN_BYTES_PER_SENDER
-        {
-            self.prune_expired_receiver_seen();
-            let sender_count = self
-                .receiver_seen_sender_count
-                .get(&from)
-                .copied()
-                .unwrap_or(0);
-            let sender_bytes = self
-                .receiver_seen_sender_bytes
-                .get(&from)
-                .copied()
-                .unwrap_or(0);
-            if self.receiver_seen.len() >= MAX_RECEIVER_SEEN_COUNT
-                || self
-                    .receiver_seen_total_bytes
-                    .saturating_add(est_seen_bytes)
-                    > MAX_RECEIVER_SEEN_BYTES
-                || sender_count >= MAX_RECEIVER_SEEN_PER_SENDER
-                || sender_bytes.saturating_add(est_seen_bytes) > MAX_RECEIVER_SEEN_BYTES_PER_SENDER
-            {
-                return Err(Error::Other("receiver seen capacity reached".into()));
-            }
+        if !self.receiver_seen_admits(&from, 1) {
+            return Err(Error::Other("receiver seen capacity reached".into()));
         }
 
         let mut prepared = self.prepare_inbound_message(from, payload, authenticated)?;
@@ -4870,6 +4945,11 @@ impl<S: Store> Node<S> {
             )),
             _ => None,
         };
+        // Such a message is remembered in two rows, and room has been made for one. Nothing has
+        // changed yet, so a message there is no room for is left with whoever carries it.
+        if opened_seen.is_some() && !self.receiver_seen_admits(&from, 2) {
+            return Err(Error::Other("receiver seen capacity reached".into()));
+        }
         let seen = ReceiverSeen {
             expires_at_ms: self
                 .now_ms
@@ -5249,7 +5329,14 @@ impl<S: Store> Node<S> {
                     Err(e) => {
                         // A peer that could only open second copies of our first contact answers
                         // under their ratchet, which then becomes the session (DESIGN.md §25).
-                        if let Some(contact) = self.first_contacts.get(&from) {
+                        // Only while that handshake is still our session with the peer: once a
+                        // newer one has taken its place, an answer under the old one comes late
+                        // from a peer that has moved on, and may not put the old one back.
+                        if let Some(contact) = self
+                            .first_contacts
+                            .get(&from)
+                            .filter(|_| self.first_contact_is_live(&from))
+                        {
                             let mut second = PeerSession {
                                 session: contact.second.clone(),
                                 init_material: None,
@@ -7775,15 +7862,16 @@ impl<S: Store> Node<S> {
     /// bundle itself. Nothing is offered and the live ratchet is untouched until the whole Store
     /// batch succeeds.
     ///
-    /// `second` is the first contact as it stands after sealing this message, with the second
-    /// copy to keep back. Its rows join the same batch: the two ratchets number a message alike
-    /// only if they advance together or not at all.
+    /// `second` is what the send does to our first contact with the peer: the first contact as
+    /// it stands after sealing this message with the second copy to keep back, or the giving up
+    /// of the first contact. Its rows join the same batch: the two ratchets number a message
+    /// alike only if they advance together or not at all.
     fn store_session_delivery(
         &mut self,
         peer: PubKeyBytes,
         session: PeerSession,
         bundle: Bundle,
-        second: Option<(FirstContact, HeldCopy)>,
+        second: SecondCopy<HeldCopy>,
     ) -> Result<Vec<BundleId>> {
         let mut mutations = vec![KvMutation::Put {
             key: Self::session_kv_key(&peer),
@@ -7791,29 +7879,41 @@ impl<S: Store> Node<S> {
         }];
         let mut evicted = Vec::new();
         let mut hold = None;
-        if let Some((contact, copy)) = &second {
-            mutations.push(KvMutation::Put {
-                key: Self::first_contact_kv_key(&peer),
-                value: postcard::to_allocvec(contact)?,
-            });
-            if let Some(out) = self.held_copies_evicted_by(copy) {
+        match &second {
+            SecondCopy::None => {}
+            SecondCopy::Sealed(contact, copy) => {
                 mutations.push(KvMutation::Put {
-                    key: Self::held_copy_kv_key(&copy.first),
-                    value: postcard::to_allocvec(copy)?,
+                    key: Self::first_contact_kv_key(&peer),
+                    value: postcard::to_allocvec(contact)?,
                 });
-                mutations.extend(out.iter().map(|first| KvMutation::Remove {
-                    key: Self::held_copy_kv_key(first),
-                }));
-                evicted = out;
-                hold = Some(copy.clone());
+                if let Some(out) = self.held_copies_evicted_by(copy) {
+                    mutations.push(KvMutation::Put {
+                        key: Self::held_copy_kv_key(&copy.first),
+                        value: postcard::to_allocvec(copy)?,
+                    });
+                    mutations.extend(out.iter().map(|first| KvMutation::Remove {
+                        key: Self::held_copy_kv_key(first),
+                    }));
+                    evicted = out;
+                    hold = Some(copy.clone());
+                }
+            }
+            // The same rows go as when the peer answers under the first ratchet: the first
+            // contact, and what is kept back for it.
+            SecondCopy::GivenUp => {
+                mutations.extend(self.answered_first_contact_removals(&peer, Answered::First));
             }
         }
         let offer = self.store_delivery(bundle, mutations)?;
 
         self.sessions.insert(peer, session);
         self.touch_session(peer);
-        if let Some((contact, _)) = second {
-            self.first_contacts.insert(peer, contact);
+        match second {
+            SecondCopy::None => {}
+            SecondCopy::Sealed(contact, _) => {
+                self.first_contacts.insert(peer, contact);
+            }
+            SecondCopy::GivenUp => self.forget_answered_first_contact(peer, Answered::First),
         }
         if let Some(copy) = hold {
             self.held_copies
@@ -8663,18 +8763,13 @@ impl<S: Store> Node<S> {
         self.relay_fwd.clear();
         self.ack_replicate.clear();
         self.pending.clear();
-        // Second copies kept back are part of what this node holds to send. The first contacts
-        // stay: they belong to sessions, which this leaves alone.
-        let removals: Vec<KvMutation> = self
-            .held_copies
-            .iter()
-            .map(|copy| KvMutation::Remove {
-                key: Self::held_copy_kv_key(&copy.first),
-            })
-            .collect();
-        if removals.is_empty() || self.store.apply_kv_batch(&removals).is_ok() {
-            self.held_copies.clear();
+        // Second copies kept back are part of what this node holds to send, so none of them is
+        // sent after this, also when the store does not take the removal of their rows now. The
+        // first contacts stay: they belong to sessions, which this leaves alone.
+        for copy in &mut self.held_copies {
+            copy.ended = true;
         }
+        self.drop_ended_copies();
         self.twins.clear();
     }
 

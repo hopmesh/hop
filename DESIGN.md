@@ -1332,8 +1332,14 @@ first copies are lost.**
   `a_private_first_message_nobody_can_open_draws_no_answer`).
 
 Once a signal has come, second copies leave as they are sealed, until the peer answers.
-The sender does not drop its session for either signal: the peer may hold it and answer
-under it.
+That is recorded on the sender's device with the first copy that leaves, so a restart of
+the sender's app does not keep copies back again. The sender does not drop its session
+for either signal: the peer may hold it and answer under it.
+
+One kind of second copy leaves with no signal. A copy whose first contact cannot be read
+from the sender's store when its app starts (a row that does not decode, or one whose
+session is gone) is sent at the first tick rather than dropped
+(`a_copy_kept_back_whose_first_contact_cannot_be_read_is_sent_rather_than_dropped`).
 
 **The responder opens one of the two.** It keeps the session of the copy it opened, under
 the handshake's ephemeral, and the other copy of any message then fails its AEAD under
@@ -1341,19 +1347,35 @@ that session. Such a copy is put aside with no reset and no acknowledgement: a r
 would make the sender withdraw the copy that can be read. A responder whose own
 simultaneous handshake won (the arbitration above) opens the other side's copies without
 keeping their session. It remembers each of those messages by sender, ephemeral and
-message number, so the other copy is not shown a second time. The peer's first answer
-opens under either ratchet, and the sender keeps the one it opened under.
+message number, so the other copy is not shown a second time. That is why the two copies
+of a message always carry the same number. A recipient on 0.0.6 or older has no such
+memory: when its own handshake won and it read the first copy, a second copy that
+follows is shown as a second message. The peer's first answer opens under either
+ratchet, and the sender keeps the one it opened under. An answer under a ratchet of a
+handshake that is no longer the sender's session with that peer is not taken.
 
 **What is kept back, and for how long.** A receipt for either copy of a message ends the
 other: a second copy still kept back is dropped, and a copy already sent is withdrawn
-from the sender's store. An answer under the first ratchet drops whatever is still kept
-back. A first contact whose SPK is past what the peer keeps (the epoch after its own)
-sends nothing more, and the next message starts over against the peer's current advert.
+from the sender's store. If the store refuses either, the copy is still never sent, and
+the removal is tried again at every tick. An answer under the first ratchet drops
+whatever is still kept back, and one under the second sends it. A first contact whose
+SPK is past what the peer keeps (the epoch after its own) sends nothing more, and the
+next message starts over against the peer's current advert.
+
 A sender keeps at most 64 copies and 4 MiB per peer, and 256 copies and 16 MiB in all,
 and drops the oldest first: a message that lost its second copy this way is not recovered
-if its first copy cannot be opened. A session written before first contacts were recorded
-has no second copy. For those the unanswered session is still dropped when a fresher
-advert lacks its OPK, and what was sent under it stays lost.
+if its first copy cannot be opened. A dropped copy leaves a gap in the numbers of the
+second ratchet, and a peer that starts from second copies can step over 1,024 numbers in
+the life of that ratchet (`MAX_SKIP`). The numbers cannot be closed up, because the two
+copies of a message have to carry the same one. So a first contact seals at most 512
+messages before any of its second copies has left (`MAX_UNSENT_FIRST_CONTACT`), which
+leaves the other half of what a peer can step over for what the network loses. The
+message after that gives the first contact up: what is kept back for it is dropped, and
+none of it was ever sent.
+
+A session whose first contact was given up has no second copy, and neither has one
+written before first contacts were recorded. For those the unanswered session is still
+dropped when a fresher advert lacks its OPK, and what was sent under it stays lost.
 
 **What the second copy costs.** A second copy that has left is protected as an SPK-only
 handshake is, and no better (next paragraph), though its message was first sealed to an
@@ -1376,10 +1398,11 @@ epoch 0. That bounds what one leaked SPK secret opens. It does not bound what th
 opens: whoever records an SPK-only handshake and later obtains the recipient's identity
 seed can derive its root, and read what the initiator sent before it had the recipient's
 first answer. With an OPK, the root also depends on a secret that exists only in the
-memory of the process that published it and is wiped within `OPK_RETAIN_AFTER_USE_MS`
-of first use, so a first copy is out of reach of a later compromise within hours. A
-second copy that has left does not have that protection. One that never left was never
-on the wire.
+memory of the process that published it. The secret is wiped at the first tick that
+comes `OPK_RETAIN_AFTER_USE_MS` or more after its first use, or when the process ends.
+A process that is not ticking, a suspended app for one, still holds it. From that wipe
+on, a first copy is out of reach of a later compromise. A second copy that has left does
+not have that protection. One that never left was never on the wire.
 
 **What it does not buy, and must not be claimed: uniqueness.** With no dispenser, two
 senders can pick the same OPK. Mitigations, both necessary:
