@@ -3020,6 +3020,11 @@ whatever gradient it has, or, lacking one, hold it. It builds on primitives Hop 
 `topic_tag` recognition of §32, the `Broadcast` flood of §5/§7, the X3DH prekeys of §4/§25, the
 demand-summoned regions of §28, the anti-entropy of §38, and the §27 trace machinery (now opt-in).
 
+Sealed bundle plaintext is padded into size buckets before encryption, except above 983,040
+bytes where it is left unpadded to preserve the bundle size limit. Bucket size still leaks an
+approximate length. Channel posts have an additional inner ciphertext that remains unpadded,
+so its length remains visible to subscribers.
+
 ### What a private bundle exposes (and doesn't)
 
 - **No `dst`.** Replaced by a per-message **recognition tag** only the recipient can match, plus an

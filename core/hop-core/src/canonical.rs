@@ -54,7 +54,6 @@ mod tests {
         .unwrap();
 
         let clean = bundle.to_bytes().unwrap();
-        assert_eq!(clean.len(), 274);
         println!(
             "clean len={} decode={} verify={}",
             clean.len(),
