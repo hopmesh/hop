@@ -351,8 +351,9 @@ class HopFfi {
   late final _tick = _lib.lookupFunction<_TickC, _TickDart>('hop_node_tick');
   late final _linkUp =
       _lib.lookupFunction<_LinkUpC, _LinkUpDart>('hop_link_up');
-  late final _linkUpPrivate = _lib
-      .lookupFunction<_LinkUpPrivateC, _LinkUpPrivateDart>('hop_link_up_private');
+  late final _linkUpPrivate =
+      _lib.lookupFunction<_LinkUpPrivateC, _LinkUpPrivateDart>(
+          'hop_link_up_private');
   late final _linkDown =
       _lib.lookupFunction<_LinkDownC, _LinkDownDart>('hop_link_down');
   late final _bytesReceived =
