@@ -29,9 +29,13 @@ impl<S: Store> Node<S> {
         mailbox: Option<crate::crypto::MailboxRoute>,
         opts: BundleOpts,
     ) -> Result<Bundle> {
-        match self.envelope_send_key(to) {
-            Some(key) => {
-                Bundle::create_private_enveloped(&key, &self.address(), payload, mailbox, opts)
+        if let Some(key) = self.envelope_send_key(to) {
+            return Bundle::create_private_enveloped(&key, &self.address(), payload, mailbox, opts);
+        }
+        if self.pq_sessions_enabled {
+            if let Some(ek) = self.directory.kem_prekey(to, self.now_ms) {
+                let ek = ek.try_into().map_err(|_| Error::InvalidKey)?;
+                return Bundle::create_private_hybrid(to, spk_pub, ek, payload, mailbox, opts);
             }
             if self.peer_supports_pq(to) {
                 return Err(Error::Other("hybrid peer key unavailable".into()));

@@ -74,6 +74,9 @@ mod node_session_pq;
 #[cfg(test)]
 #[path = "node_session_pq_tests.rs"]
 mod node_session_pq_tests;
+#[cfg(test)]
+#[path = "pq_harvest_tests.rs"]
+mod pq_harvest_tests;
 
 struct Handshaking {
     hs: LinkHandshake,
