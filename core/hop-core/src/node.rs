@@ -25939,3 +25939,7 @@ mod prekey_gossip_tests;
 #[cfg(test)]
 #[path = "node_first_contact_tests.rs"]
 mod first_contact_tests;
+
+#[cfg(test)]
+#[path = "node_receipt_tests.rs"]
+mod receipt_tests;
