@@ -634,14 +634,15 @@ class HopBearer internal constructor(
         val msg = Message(localId = nextMsgId.getAndIncrement(), peer = peerKey, text = "", incoming = false,
             bundleId = null, contentType = "image/jpeg", imageData = data)
         if (!reservePending(msg)) return SendResult.OVERLOADED
-        val durable = RetentionPolicy.retain(messageSnapshot(listOf(msg)), retentionLimits)
+        val considered = messageSnapshot(listOf(msg))
+        val durable = RetentionPolicy.retain(considered, retentionLimits)
         if (!persistMessagesNow(durable)) {
             pendingQuota.release(msg.localId)
             return SendResult.OVERLOADED
         }
-        val retainedIds = durable.mapTo(HashSet()) { it.localId }
+        val dropped = droppedIds(considered, durable)
         onUi {
-            messages.removeAll { it.localId !in retainedIds }
+            messages.removeAll { it.localId in dropped }
             messages.add(msg)
         }
         core.post {
@@ -673,14 +674,15 @@ class HopBearer internal constructor(
             pendingQuota.release(msg.localId)
             return SendResult.INVALID
         }
-        val durable = RetentionPolicy.retain(messageSnapshot(listOf(msg)), retentionLimits)
+        val considered = messageSnapshot(listOf(msg))
+        val durable = RetentionPolicy.retain(considered, retentionLimits)
         if (!persistMessagesNow(durable)) {
             pendingQuota.release(msg.localId)
             return SendResult.OVERLOADED
         }
-        val retainedIds = durable.mapTo(HashSet()) { it.localId }
+        val dropped = droppedIds(considered, durable)
         onUi {
-            messages.removeAll { it.localId !in retainedIds }
+            messages.removeAll { it.localId in dropped }
             messages.add(msg)
         }
         core.post {
@@ -740,7 +742,8 @@ class HopBearer internal constructor(
             bearerMgr.send(pkt.bytes, pkt.link.toLong())
         }
         scheduleRefresh()
-        var workingMessages = messageSnapshot()
+        val considered = messageSnapshot()
+        var workingMessages = considered
         val stagedMessages = ArrayList<Message>()
         val stagedNotifications = ArrayList<Triple<Message, String, String>>()
         var journalChanged = false
@@ -836,7 +839,7 @@ class HopBearer internal constructor(
         }
         if (journalChanged) {
             val retainedIds = workingMessages.mapTo(HashSet()) { it.localId }
-            reconcileVisibleMessages(workingMessages)
+            reconcileVisibleMessages(considered, workingMessages)
             onUi {
                 for ((msg, who, notifyText) in stagedNotifications) {
                     if (msg.localId !in retainedIds || messages.any { it.localId == msg.localId }) continue
@@ -1107,8 +1110,9 @@ class HopBearer internal constructor(
     /// separate content-addressed files (android-12) and referenced by name, so the mirror stays small
     /// and the debounced rewrite never re-base64s photo bytes on the core/main path.
     private fun writeMessages() {
-        val snapshot = RetentionPolicy.retain(messageSnapshot(), retentionLimits)
-        reconcileVisibleMessages(snapshot)
+        val considered = messageSnapshot()
+        val snapshot = RetentionPolicy.retain(considered, retentionLimits)
+        reconcileVisibleMessages(considered, snapshot)
         mirror.enqueueMessages(snapshot) { success ->
             if (success) durableInboxIds.replaceAll(snapshot.mapNotNull { it.inboxId?.toList() })
             else reportPersistenceFailure("messages")
@@ -1185,10 +1189,19 @@ class HopBearer internal constructor(
         }
     }
 
-    private fun reconcileVisibleMessages(snapshot: List<Message>) {
-        val retained = snapshot.mapTo(HashSet()) { it.localId }
-        startupMessages = startupMessages.filter { it.localId in retained }
-        onUi { messages.removeAll { it.localId !in retained } }
+    /// Take the rows retention dropped off the screen. The list was read on core and this lands on
+    /// main later, so main may have added a row in between (a message just sent). That row is in
+    /// neither list, and it stays: without it nobody asks the node whether the message was delivered.
+    private fun reconcileVisibleMessages(considered: List<Message>, retained: List<Message>) {
+        val dropped = droppedIds(considered, retained)
+        if (dropped.isEmpty()) return
+        startupMessages = startupMessages.filter { it.localId !in dropped }
+        onUi { messages.removeAll { it.localId in dropped } }
+    }
+
+    private fun droppedIds(considered: List<Message>, retained: List<Message>): Set<Long> {
+        val kept = retained.mapTo(HashSet()) { it.localId }
+        return considered.map { it.localId }.filterNotTo(HashSet()) { it in kept }
     }
 
     private fun reportPersistenceFailure(area: String) {
@@ -1219,13 +1232,18 @@ class HopBearer internal constructor(
     }
 
     private fun mutateHistory(transform: (List<Message>) -> List<Message>) = core.post {
-        val updated = transform(messageSnapshot())
+        val current = messageSnapshot()
+        val updated = transform(current)
         if (!persistMessagesNow(updated)) return@post
         pendingQuota.reconcile(updated)
         startupMessages = updated
+        val known = current.mapTo(HashSet()) { it.localId }
         onUi {
+            // The rows as they stand now: main may have stamped one, or added one, since they were
+            // read on core.
+            val (old, added) = messages.toList().partition { it.localId in known }
             messages.clear()
-            messages.addAll(updated)
+            messages.addAll(transform(old) + added)
             core.post { startupMessages = emptyList() }
         }
     }
