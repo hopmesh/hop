@@ -475,6 +475,7 @@ check_live_manifest_coverage() {
     ["core/hop-core/src/access.rs"]="retired byte-layout split into wire_stamp.rs (CarriageStamp and stamp producers moved; access.rs is admission and metering policy)"
     ["core/hop-core/src/bundle_padding_tests.rs"]="unit tests for sealed plaintext size buckets"
     ["core/hop-core/src/node_addressed_pq_tests.rs"]="unit tests for hybrid addressed traffic"
+    ["core/hop-core/src/node_receipt_tests.rs"]="unit tests for delivery receipts; they encode the sender's own store rows, which never go on a link"
     ["core/hop-core/src/node.rs"]="retired byte-layout split into wire_emit.rs (link framing, identify body, and carrier chunking moved; node.rs is state machine and node storage)"
     ["core/hop-core/src/node_addressed_pq.rs"]="chooses a seal for addressed payloads; every layout it encodes or decodes is defined in bundle.rs"
     ["core/hop-core/src/node_envelope_pq.rs"]="chooses and recognizes private envelopes; every layout it decodes is defined in bundle.rs"

@@ -1475,14 +1475,30 @@ longer its session only until the next tick, unless copies are still kept back f
 After that such an answer is treated as any message that does not open, and on the
 traced path that draws a reset.
 
+**What a sender keeps about its own messages.** The sender's device keeps a `sent/` row
+for each message its app sends, naming its copies and recording a receipt when one arrives.
+A new process uses the row to restore delivery status, receipt hops and latency, the app's
+message ID, and the pairing of first-contact copies. The record is bounded: after expiry,
+rows are removed, and at most 1,024 unexpired receipts are retained when no kept-back copy
+requires a row. When space is needed, the earliest deadline goes first. A kept-back copy
+whose removal is refused keeps its row until that removal succeeds.
+
+When the store refuses a receipt write, the app still sees delivery, but the sender keeps
+the message and its copies until a later write succeeds. If the process stops first, it
+starts again without that receipt. Another receipt is not guaranteed: a peer may suppress
+a repeat offer, a duplicate receipt may be throttled, and a vaccine already seen is not
+rescanned. From a 0.0.7 store, only first contacts with a kept-back second copy can be
+taken over; other private messages sent before the upgrade have no status afterwards.
+Receipts for chunks of a large traced message indicate progress, not final delivery.
+When removal of a receipted copy is refused, the sender retries; the store can continue
+offering that copy until its lifetime ends.
+
 **What is kept back, and for how long.** A receipt for either copy of a message ends the
 other. A second copy still kept back is dropped. If the store refuses to drop its row,
 the copy is still never sent, and the removal is tried again at every tick. A copy
 already sent is withdrawn from the sender's store, so that the sender stops carrying it.
-A copy sent in pieces whose withdrawal the store refuses stays carried by the sender
-until a tick withdraws it. A copy sent as one bundle is removed with a call that cannot
-report a failure (`Store::remove`), so one the store did not remove stays in the
-sender's store until its lifetime ends. An answer under the first ratchet drops whatever
+A copy whose withdrawal the store refuses stays carried by the sender until a tick
+withdraws it or its lifetime ends. An answer under the first ratchet drops whatever
 is still kept back, and one under the second sends it. A first contact whose SPK is past
 what the peer keeps (the epoch after its own) sends nothing more. What is kept back for
 it is dropped at the next tick and not sent, also when second copies were owed, and the

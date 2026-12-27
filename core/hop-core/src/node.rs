@@ -625,6 +625,25 @@ pub const MAX_HNS_TTL_MS: u64 = 86_400_000;
 /// How often to re-attempt a still-unresolved HNS query (delay-tolerant resolution, §30).
 pub const HNS_RETRY_INTERVAL_MS: u64 = 15_000;
 
+/// What this node keeps about one message its app sent, under the id the app holds, for as long
+/// as the message lives.
+///
+/// Nothing else in the store says it. A private bundle names no sender (§39), so a new process
+/// cannot tell the ones it sent from those it carries for others. And a message that waited for a
+/// prekey, or the second copy of a first contact, travels under another id than the app's.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct SentMessage {
+    /// The bundles that carry it: the one sent first and, for a first contact, its second copy.
+    copies: Vec<BundleId>,
+    /// Hops and forward latency as the receipt gave them, once one has come.
+    receipt: Option<(u8, u32)>,
+    expires_at_ms: u64,
+}
+
+/// Receipts kept for an app that has not looked since. Past this the oldest go. A message still on
+/// its way always keeps its row.
+const MAX_KEPT_RECEIPTS: usize = 1_024;
+
 /// Delivery tracking for a message we originated (for status: Sending/Sent N/Delivered).
 #[derive(Default)]
 struct TxInfo {
@@ -1658,6 +1677,10 @@ pub struct Node<S: Store = MemoryStore> {
     /// The two sent copies of one first-contact message, each id to the other, so a receipt for
     /// either withdraws the other. Memory only.
     twins: HashMap<BundleId, BundleId>,
+    /// The messages our app sent, by the id it holds.
+    sent: HashMap<BundleId, SentMessage>,
+    /// Rows whose in-memory state still needs a durable write.
+    sent_dirty: HashSet<BundleId>,
     /// Sent copies of first-contact messages whose other copy has been read, and whose
     /// withdrawal the store refused. Upkeep tries again. Memory only.
     withdrawals_owed: Vec<BundleId>,
@@ -2034,6 +2057,8 @@ impl<S: Store> Node<S> {
             first_contacts: HashMap::new(),
             held_copies: Vec::new(),
             twins: HashMap::new(),
+            sent: HashMap::new(),
+            sent_dirty: HashSet::new(),
             withdrawals_owed: Vec::new(),
             pending_seq: 0,
             last_reset_req: HashMap::new(),
@@ -2451,6 +2476,13 @@ impl<S: Store> Node<S> {
             self.service_response_charges.insert(item.id, charge);
             self.service_responses.push(item);
         }
+        // The sequence and its queue entry are committed together.
+        if let Some(bytes) = self.store.get_kv("pending_seq") {
+            match postcard::from_bytes::<u64>(&bytes) {
+                Ok(seq) => self.pending_seq = seq,
+                Err(_) => self.rehydrate_report.note("pending_seq"),
+            }
+        }
         // Restore the deferred-content queue (sent messages awaiting a prekey, §25).
         if let Some(b) = self.store.get_kv("pending_content") {
             match Self::decode_pending_content(&b) {
@@ -2532,6 +2564,8 @@ impl<S: Store> Node<S> {
                 _ => self.rehydrate_report.note("first-contact-copy/cap"),
             }
         }
+
+        self.rehydrate_sent();
 
         // Restore receiver-only dedup before the decrypted inbox. The two records and any receive
         // session advance were committed in one Store batch, so a valid inbox row always has its
@@ -2622,14 +2656,25 @@ impl<S: Store> Node<S> {
             let Some(mut b) = self.store.get(&id) else {
                 continue;
             };
+            let display = self.display_id(&id);
+            if self
+                .sent
+                .get(&display)
+                .is_some_and(|message| message.receipt.is_some())
+            {
+                continue;
+            }
             if b.is_private() && !b.env.trace.is_empty() {
                 b.env.trace.clear();
                 self.store.remove(&id);
                 self.store.rehydrate(b.clone(), self.now_ms);
             }
-            if b.inner.src == me && !b.inner.flags.is_ack {
+            let sent = self
+                .sent
+                .get(&display)
+                .is_some_and(|message| message.copies.contains(&id));
+            if sent || (b.inner.src == me && !b.inner.flags.is_ack) {
                 // Our own message that wasn't yet ACKed (delivered ones were purged).
-                let display = self.carrier_owner.get(&id).copied().unwrap_or(id);
                 self.tx.entry(display).or_default();
                 if b.inner.flags.request_ack {
                     self.pending.insert(
@@ -2647,6 +2692,67 @@ impl<S: Store> Node<S> {
             }
         }
         self.evict_relayed_if_needed();
+    }
+
+    /// Restore what we keep about the messages our app sent. It comes before the bundles
+    /// themselves, because it is what tells our own private ones from those we carry.
+    fn rehydrate_sent(&mut self) {
+        for (key, bytes) in self.store.list_kv("sent/") {
+            let display = key
+                .strip_prefix("sent/")
+                .and_then(|name| bs58::decode(name).into_vec().ok())
+                .and_then(|raw| BundleId::try_from(raw).ok());
+            match (display, postcard::from_bytes::<SentMessage>(&bytes)) {
+                (Some(display), Ok(message)) => {
+                    self.sent.insert(display, message);
+                }
+                _ => self.rehydrate_report.note("sent"),
+            }
+        }
+        // A 0.0.7 first-contact copy provides the pairing for adoption. A keyed read is
+        // necessary because a namespace scan may not have returned every existing row.
+        for copy in &self.held_copies {
+            if self.sent.contains_key(&copy.display_id) {
+                continue;
+            }
+            let key = Self::sent_kv_key(&copy.display_id);
+            if let Some(bytes) = self.store.get_kv(&key) {
+                match postcard::from_bytes::<SentMessage>(&bytes) {
+                    Ok(message) => {
+                        self.sent.insert(copy.display_id, message);
+                    }
+                    Err(_) => self.rehydrate_report.note("sent"),
+                }
+                continue;
+            }
+            let message = SentMessage {
+                copies: vec![copy.first],
+                receipt: None,
+                expires_at_ms: copy
+                    .held_at_ms
+                    .saturating_add(u64::from(self.default_lifetime_ms)),
+            };
+            self.sent.insert(copy.display_id, message);
+            self.sent_dirty.insert(copy.display_id);
+        }
+        self.persist_dirty_sent();
+        for (display, message) in self.sent.clone() {
+            let info = self.tx.entry(display).or_default();
+            for copy in message.copies.iter().filter(|copy| **copy != display) {
+                self.tx_alias.insert(*copy, display);
+            }
+            if let Some((hops, ms)) = message.receipt {
+                info.delivered = true;
+                info.delivered_hops = hops;
+                info.delivered_ms = ms;
+                self.finish_sent_delivery(&display);
+                continue;
+            }
+            if let [first, second] = message.copies[..] {
+                self.twins.insert(first, second);
+                self.twins.insert(second, first);
+            }
+        }
     }
 
     /// Export this node's identity secret so it can be persisted and restored.
@@ -3002,17 +3108,29 @@ impl<S: Store> Node<S> {
         request_ack: bool,
         private: bool,
     ) -> Result<BundleId> {
-        let pending_seq = self.pending_seq.saturating_add(1);
-        let h = blake3::hash(
-            &[
-                &dst[..],
-                content_type.as_bytes(),
-                &body,
-                &pending_seq.to_be_bytes(),
-            ]
-            .concat(),
-        );
-        let display_id: BundleId = *h.as_bytes();
+        let mut pending_seq = self.pending_seq;
+        let display_id = loop {
+            pending_seq = pending_seq
+                .checked_add(1)
+                .ok_or_else(|| Error::Other("deferred content sequence exhausted".into()))?;
+            let h = blake3::hash(
+                &[
+                    &dst[..],
+                    content_type.as_bytes(),
+                    &body,
+                    &pending_seq.to_be_bytes(),
+                ]
+                .concat(),
+            );
+            let id = *h.as_bytes();
+            if !self.sent.contains_key(&id)
+                && !self.tx.contains_key(&id)
+                && !self.pending_content.iter().any(|pc| pc.display_id == id)
+                && self.store.get_kv(&Self::sent_kv_key(&id)).is_none()
+            {
+                break id;
+            }
+        };
         let pending = PendingContent {
             display_id,
             dst,
@@ -3024,7 +3142,19 @@ impl<S: Store> Node<S> {
         };
         let mut candidate = self.pending_content.clone();
         candidate.push(pending);
-        self.persist_pending_content(&candidate)?;
+        let rows = [
+            KvMutation::Put {
+                key: "pending_content".into(),
+                value: postcard::to_allocvec(&candidate)?,
+            },
+            KvMutation::Put {
+                key: "pending_seq".into(),
+                value: postcard::to_allocvec(&pending_seq)?,
+            },
+        ];
+        self.store
+            .apply_kv_batch(&rows)
+            .map_err(|e| Error::Other(format!("deferred content persistence failed: {e}")))?;
 
         self.pending_seq = pending_seq;
         self.pending_content = candidate;
@@ -3054,8 +3184,14 @@ impl<S: Store> Node<S> {
             false,
             self.now_ms,
         );
-        let offer =
-            self.store_session_delivery(dst, sealed.session, bundle, second, sealed.pq_init)?;
+        let offer = self.store_session_delivery(
+            dst,
+            sealed.session,
+            bundle,
+            second,
+            sealed.pq_init,
+            display,
+        )?;
         if display != real {
             self.tx_alias.insert(real, display);
         }
@@ -3186,8 +3322,14 @@ impl<S: Store> Node<S> {
         let display = display_id.unwrap_or(real);
         let (second, owed) =
             Self::second_copy_to_hold(sealed.second, real, display, request_ack, true, self.now_ms);
-        let offer =
-            self.store_session_delivery(dst, sealed.session, bundle, second, sealed.pq_init)?;
+        let offer = self.store_session_delivery(
+            dst,
+            sealed.session,
+            bundle,
+            second,
+            sealed.pq_init,
+            display,
+        )?;
         if display != real {
             self.tx_alias.insert(real, display);
         }
@@ -3347,6 +3489,14 @@ impl<S: Store> Node<S> {
                 if sent.is_err() {
                     still.push(pc);
                 }
+                continue;
+            }
+            if self.sent.contains_key(&pc.display_id)
+                || self
+                    .store
+                    .get_kv(&Self::sent_kv_key(&pc.display_id))
+                    .is_some()
+            {
                 continue;
             }
             // A §39 private send also needs the recipient's prekey for its recognition tag;
@@ -3574,6 +3724,189 @@ impl<S: Store> Node<S> {
         format!("first-contact/{}", bs58::encode(peer).into_string())
     }
 
+    /// Durable KV key for a message our app sent, by the id the app holds.
+    fn sent_kv_key(display: &BundleId) -> String {
+        format!("sent/{}", bs58::encode(display).into_string())
+    }
+
+    /// The message `display` once `real` carries it too, and its row, which belongs in the batch
+    /// that stores that bundle.
+    fn sent_with_copy(
+        &self,
+        display: BundleId,
+        real: BundleId,
+        lifetime_ms: u32,
+    ) -> Result<(SentMessage, KvMutation)> {
+        let mut message = self.sent.get(&display).cloned().unwrap_or_default();
+        if !message.copies.contains(&real) {
+            message.copies.push(real);
+        }
+        message.expires_at_ms = message
+            .expires_at_ms
+            .max(self.now_ms.saturating_add(u64::from(lifetime_ms)));
+        let row = KvMutation::Put {
+            key: Self::sent_kv_key(&display),
+            value: postcard::to_allocvec(&message)?,
+        };
+        Ok((message, row))
+    }
+
+    /// Return false only when an existing row could not be durably updated.
+    fn record_receipt(&mut self, display: &BundleId, hops: u8, ms: u32) -> bool {
+        let Some(message) = self.sent.get_mut(display) else {
+            return true;
+        };
+        if message.receipt.is_none() {
+            message.receipt = Some((hops, ms));
+            self.sent_dirty.insert(*display);
+        }
+        if !self.sent_dirty.contains(display) {
+            return true;
+        }
+        let Ok(value) = postcard::to_allocvec(message) else {
+            return false;
+        };
+        if self
+            .store
+            .put_kv_critical(&Self::sent_kv_key(display), value)
+            .is_err()
+        {
+            return false;
+        }
+        self.sent_dirty.remove(display);
+        true
+    }
+
+    /// Persist newer in-memory rows in bounded batches. Only committed rows leave the set.
+    fn persist_dirty_sent(&mut self) {
+        let dirty: Vec<BundleId> = self.sent_dirty.iter().copied().collect();
+        for ids in dirty.chunks(128) {
+            let rows: Vec<KvMutation> = ids
+                .iter()
+                .filter_map(|id| {
+                    let message = self.sent.get(id)?;
+                    let value = postcard::to_allocvec(message).ok()?;
+                    Some(KvMutation::Put {
+                        key: Self::sent_kv_key(id),
+                        value,
+                    })
+                })
+                .collect();
+            if rows.len() != ids.len() || self.store.apply_kv_batch(&rows).is_err() {
+                continue;
+            }
+            for id in ids {
+                self.sent_dirty.remove(id);
+                if self
+                    .sent
+                    .get(id)
+                    .is_some_and(|message| message.receipt.is_some())
+                {
+                    self.finish_sent_delivery(id);
+                }
+            }
+        }
+    }
+
+    /// Keep the legacy source row until its adopted send row is durable.
+    fn preserve_dirty_copies_for(&mut self, peer: &PubKeyBytes) -> bool {
+        if self
+            .held_copies
+            .iter()
+            .any(|copy| copy.peer == *peer && self.sent_dirty.contains(&copy.display_id))
+        {
+            self.persist_dirty_sent();
+        }
+        !self
+            .held_copies
+            .iter()
+            .any(|copy| copy.peer == *peer && self.sent_dirty.contains(&copy.display_id))
+    }
+
+    /// Finish cleanup only after the receipt is durable. Refused withdrawals remain owed.
+    fn finish_sent_delivery(&mut self, display: &BundleId) {
+        let Some(message) = self.sent.get(display).cloned() else {
+            return;
+        };
+        for id in message.copies {
+            if !self.withdraw(&id) && !self.withdrawals_owed.contains(&id) {
+                self.withdrawals_owed.push(id);
+            }
+            if let Some(twin) = self.twins.remove(&id) {
+                self.twins.remove(&twin);
+            }
+        }
+        for copy in &mut self.held_copies {
+            copy.ended |= copy.display_id == *display;
+        }
+        self.drop_ended_copies();
+    }
+
+    /// Retry newer rows and retain rows while a second copy still has a store record.
+    fn maintain_sent_messages(&mut self) {
+        self.persist_dirty_sent();
+        let protected: HashSet<BundleId> = self
+            .held_copies
+            .iter()
+            .map(|copy| copy.display_id)
+            .collect();
+        let mut gone: Vec<BundleId> = self
+            .sent
+            .iter()
+            .filter(|(id, message)| {
+                !protected.contains(*id)
+                    && !self.sent_dirty.contains(*id)
+                    && message.expires_at_ms <= self.now_ms
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        let mut receipted: Vec<(u64, BundleId)> = self
+            .sent
+            .iter()
+            .filter(|(id, message)| {
+                message.receipt.is_some()
+                    && message.expires_at_ms > self.now_ms
+                    && !protected.contains(*id)
+                    && !self.sent_dirty.contains(*id)
+            })
+            .map(|(id, message)| (message.expires_at_ms, *id))
+            .collect();
+        receipted.sort_unstable();
+        let protected_receipts = self
+            .sent
+            .iter()
+            .filter(|(id, message)| {
+                message.receipt.is_some()
+                    && message.expires_at_ms > self.now_ms
+                    && (protected.contains(*id) || self.sent_dirty.contains(*id))
+            })
+            .count();
+        let over = receipted
+            .len()
+            .saturating_add(protected_receipts)
+            .saturating_sub(MAX_KEPT_RECEIPTS)
+            .min(receipted.len());
+        gone.extend(receipted[..over].iter().map(|(_, id)| *id));
+        self.forget_sent(&gone);
+    }
+
+    fn forget_sent(&mut self, gone: &[BundleId]) {
+        for ids in gone.chunks(128) {
+            let rows: Vec<KvMutation> = ids
+                .iter()
+                .map(|display| KvMutation::Remove {
+                    key: Self::sent_kv_key(display),
+                })
+                .collect();
+            if self.store.apply_kv_batch(&rows).is_ok() {
+                for display in ids {
+                    self.sent.remove(display);
+                    self.sent_dirty.remove(display);
+                }
+            }
+        }
+    }
+
     /// Durable KV key for a second copy kept back, by the id of its first copy.
     fn held_copy_kv_key(first: &BundleId) -> String {
         format!("first-contact-copy/{}", bs58::encode(first).into_string())
@@ -3675,6 +4008,9 @@ impl<S: Store> Node<S> {
     /// in one Store batch with the removal of its row, so a copy is either kept back or on its
     /// way, never both and never neither. One the store refuses stays kept back for the next try.
     fn send_second_copies(&mut self, peer: PubKeyBytes) {
+        if !self.preserve_dirty_copies_for(&peer) {
+            return;
+        }
         let due: Vec<HeldCopy> = self
             .held_copies
             .iter()
@@ -3724,9 +4060,17 @@ impl<S: Store> Node<S> {
             let recorded = record.take();
             let first_to_leave = recorded.is_some();
             rows.extend(recorded);
+            let Ok((message, row)) =
+                self.sent_with_copy(copy.display_id, real, bundle.inner.lifetime_ms)
+            else {
+                return;
+            };
+            rows.push(row);
             let Ok(offer) = self.store_delivery(bundle, rows) else {
                 return;
             };
+            self.sent.insert(copy.display_id, message);
+            self.sent_dirty.remove(&copy.display_id);
             if first_to_leave {
                 if let Some(contact) = self.first_contacts.get_mut(&peer) {
                     contact.left = true;
@@ -3776,16 +4120,22 @@ impl<S: Store> Node<S> {
     /// Drop the rows of the copies that have ended, and then the copies. If the store refuses,
     /// they stay marked: never sent, and tried again at the next tick.
     fn drop_ended_copies(&mut self) {
-        let removals: Vec<KvMutation> = self
+        let ended: Vec<BundleId> = self
             .held_copies
             .iter()
-            .filter(|copy| copy.ended)
-            .map(|copy| KvMutation::Remove {
-                key: Self::held_copy_kv_key(&copy.first),
-            })
+            .filter(|copy| copy.ended && !self.sent_dirty.contains(&copy.display_id))
+            .map(|copy| copy.first)
             .collect();
-        if !removals.is_empty() && self.store.apply_kv_batch(&removals).is_ok() {
-            self.held_copies.retain(|copy| !copy.ended);
+        for ids in ended.chunks(128) {
+            let removals: Vec<KvMutation> = ids
+                .iter()
+                .map(|first| KvMutation::Remove {
+                    key: Self::held_copy_kv_key(first),
+                })
+                .collect();
+            if self.store.apply_kv_batch(&removals).is_ok() {
+                self.held_copies.retain(|copy| !ids.contains(&copy.first));
+            }
         }
     }
 
@@ -3813,8 +4163,12 @@ impl<S: Store> Node<S> {
                 self.forwarded.remove(chunk);
             }
             self.outgoing_carriers.remove(id);
-        } else {
-            self.store.remove(id);
+        } else if self
+            .store
+            .apply_kv_batch(&[KvMutation::RemoveBundle { id: *id }])
+            .is_err()
+        {
+            return false;
         }
         self.pending.remove(id);
         self.relay_order.retain(|held| held != id);
@@ -3874,11 +4228,12 @@ impl<S: Store> Node<S> {
             .held_copies
             .iter()
             .filter(|copy| {
-                epoch > prekey_epoch(copy.held_at_ms).saturating_add(PREKEY_EPOCH_WINDOW)
-                    || self
-                        .first_contacts
-                        .get(&copy.peer)
-                        .is_some_and(|contact| self.first_contact_outlived(contact))
+                !self.sent_dirty.contains(&copy.display_id)
+                    && (epoch > prekey_epoch(copy.held_at_ms).saturating_add(PREKEY_EPOCH_WINDOW)
+                        || self
+                            .first_contacts
+                            .get(&copy.peer)
+                            .is_some_and(|contact| self.first_contact_outlived(contact)))
             })
             .map(|copy| copy.first)
             .collect();
@@ -4087,6 +4442,9 @@ impl<S: Store> Node<S> {
     /// nothing without its session, so its row and the second copies kept back for it go in the
     /// same batch.
     fn delete_session(&mut self, peer: &PubKeyBytes) -> Result<()> {
+        if !self.preserve_dirty_copies_for(peer) {
+            return Err(Error::Other("sent row persistence failed".into()));
+        }
         let mut removals = vec![KvMutation::Remove {
             key: Self::session_kv_key(peer),
         }];
@@ -4587,21 +4945,29 @@ impl<S: Store> Node<S> {
     /// metadata, which stays at its last-known values).
     fn apply_vaccine_delivery(&mut self, delivered: BundleId) {
         let display = self.display_id(&delivered);
+        let persisted = self.record_receipt(&display, 0, 0);
         if let Some(info) = self.tx.get_mut(&display) {
             if !info.delivered {
                 info.delivered = true;
-                self.pending.remove(&delivered);
-                self.pending.remove(&display);
                 if self.observe {
                     self.sends_delivered.push(display);
                 }
             }
         }
+        if !persisted {
+            return;
+        }
+        if self.sent.contains_key(&display) {
+            self.finish_sent_delivery(&display);
+        } else {
+            self.pending.remove(&delivered);
+            self.pending.remove(&display);
+            self.store.remove(&delivered);
+            self.relay_order.retain(|x| *x != delivered);
+        }
         // §35: a §39 delivery vaccine proves this relay's held private bundle was delivered (the
         // same delivery-justified atom, on the untraceable path).
         self.meter_delivered(&delivered);
-        self.store.remove(&delivered);
-        self.relay_order.retain(|x| *x != delivered);
         self.relay_vaccines.retain(|x| *x != delivered);
         self.immune.insert(delivered, self.now_ms);
         // For a first-contact message of ours this is the receipt, so its other copy ends too.
@@ -5017,9 +5383,8 @@ impl<S: Store> Node<S> {
                 // r12-01: only a proof-valid ACK counts as handled, a bad-proof forgery returns above
                 // without marking the id, so a genuine ACK that arrives later is still treated as first.
                 self.delivered_private.insert(*id);
-                self.pending.remove(&for_bundle_id);
-                self.store.remove(&for_bundle_id);
                 let display = self.display_id(&for_bundle_id);
+                let persisted = self.record_receipt(&display, delivery_hops, delivery_ms);
                 let newly = self.tx.get(&display).is_some_and(|i| !i.delivered);
                 if let Some(info) = self.tx.get_mut(&display) {
                     info.delivered = true;
@@ -5031,8 +5396,15 @@ impl<S: Store> Node<S> {
                 if newly && self.observe {
                     self.sends_delivered.push(display);
                 }
-                // The message has been read, so its other copy has no reader left.
-                self.end_other_copy(&for_bundle_id);
+                if persisted {
+                    if self.sent.contains_key(&display) {
+                        self.finish_sent_delivery(&display);
+                    } else {
+                        self.pending.remove(&for_bundle_id);
+                        self.store.remove(&for_bundle_id);
+                        self.end_other_copy(&for_bundle_id);
+                    }
+                }
                 true
             }
             Payload::Ack { .. } => true, // a duplicate ACK, already handled
@@ -5311,6 +5683,9 @@ impl<S: Store> Node<S> {
             return Err(Error::Other("receiver seen capacity reached".into()));
         }
 
+        if !self.preserve_dirty_copies_for(&from) {
+            return Err(Error::Other("sent row persistence failed".into()));
+        }
         let mut prepared =
             self.prepare_inbound_message_with_proof(from, payload, authenticated, proven)?;
         let used_opk = prepared.used_opk;
@@ -5532,6 +5907,9 @@ impl<S: Store> Node<S> {
         payload: Payload,
         authenticated: bool,
     ) -> Result<Option<ReadMessage>> {
+        if !self.preserve_dirty_copies_for(&from) {
+            return Err(Error::Other("sent row persistence failed".into()));
+        }
         let prepared = self.prepare_inbound_message(from, payload, authenticated)?;
         let replacing_classical = prepared.pq_authenticated.is_some()
             && prepared.session.is_some()
@@ -8573,7 +8951,23 @@ impl<S: Store> Node<S> {
         bundle: Bundle,
         second: SecondCopy<HeldCopy>,
         pq_init: Option<node_session_pq::PqInit>,
+        display: BundleId,
     ) -> Result<Vec<BundleId>> {
+        // The global kept-copy cap may evict a different peer's oldest copy.
+        if self
+            .held_copies
+            .iter()
+            .any(|copy| self.sent_dirty.contains(&copy.display_id))
+        {
+            self.persist_dirty_sent();
+        }
+        if self
+            .held_copies
+            .iter()
+            .any(|copy| self.sent_dirty.contains(&copy.display_id))
+        {
+            return Err(Error::Other("sent row persistence failed".into()));
+        }
         let replacing_classical = pq_init.is_some()
             && self.sessions.contains_key(&peer)
             && (!self.current_session_is_pq(&peer)
@@ -8632,7 +9026,11 @@ impl<S: Store> Node<S> {
                 mutations.extend(self.answered_first_contact_removals(&peer, Answered::First));
             }
         }
+        let (message, row) = self.sent_with_copy(display, bundle.id(), bundle.inner.lifetime_ms)?;
+        mutations.push(row);
         let offer = self.store_delivery(bundle, mutations)?;
+        self.sent.insert(display, message);
+        self.sent_dirty.remove(&display);
         if replacing_classical {
             self.schedule_pq_expiry();
         }
@@ -9505,6 +9903,15 @@ impl<S: Store> Node<S> {
         }
         self.drop_ended_copies();
         self.twins.clear();
+        let undelivered: Vec<BundleId> = self
+            .sent
+            .iter()
+            .filter(|(display, message)| {
+                message.receipt.is_none() && !self.sent_dirty.contains(*display)
+            })
+            .map(|(display, _)| *display)
+            .collect();
+        self.forget_sent(&undelivered);
     }
 
     /// Addresses of currently-connected, authenticated peers (handshake complete).
@@ -9660,6 +10067,7 @@ impl<S: Store> Node<S> {
             }
         }
         self.store.prune(now_ms);
+        self.maintain_sent_messages();
         self.expire_outgoing_carriers();
         // Accepted receiver dedup expires with the bundle window, cleaned up in bounded batches.
         self.prune_expired_receiver_seen();
@@ -10822,13 +11230,26 @@ impl<S: Store> Node<S> {
                             // Carrier ACKs are transfer progress only. Only this original-bundle ACK
                             // reaches the transaction row and marks the user message Delivered.
                             let display = self.display_id(&for_bundle_id);
-                            if !self.withdraw(&for_bundle_id) {
+                            let persisted =
+                                self.record_receipt(&display, delivery_hops, delivery_ms);
+                            let has_row = self.sent.contains_key(&display);
+                            if persisted && !has_row && !self.withdraw(&for_bundle_id) {
                                 return false;
                             }
+                            let newly = self.tx.get(&display).is_some_and(|info| !info.delivered);
                             if let Some(info) = self.tx.get_mut(&display) {
                                 info.delivered = true;
                                 info.delivered_hops = delivery_hops;
                                 info.delivered_ms = delivery_ms;
+                            }
+                            if newly && self.observe {
+                                self.sends_delivered.push(display);
+                            }
+                            if !persisted {
+                                return true;
+                            }
+                            if has_row {
+                                self.finish_sent_delivery(&display);
                             }
                             // Our message reached its destination: learn the route (§27).
                             if let Some((s, d, _)) = self.forwarded.remove(&for_bundle_id) {
@@ -13294,6 +13715,7 @@ mod tests {
         pub(super) fail_critical_remove_prefix: Option<String>,
         /// Refuses every batch this says yes to, whole, before anything of it is applied.
         pub(super) fail_batch_if: Option<fn(&[KvMutation]) -> bool>,
+        pub(super) omit_sent_list: bool,
         fail_batch_after: Option<usize>,
         enforce_firestore_carrier_limits: bool,
         fail_carrier_cleanup_at: Option<usize>,
@@ -13441,7 +13863,11 @@ mod tests {
             self.inner.remove_kv_critical(key)
         }
         fn list_kv(&self, prefix: &str) -> Vec<(String, Vec<u8>)> {
-            self.inner.list_kv(prefix)
+            if self.omit_sent_list && prefix == "sent/" {
+                Vec::new()
+            } else {
+                self.inner.list_kv(prefix)
+            }
         }
         fn list_kv_page(
             &self,
@@ -24524,9 +24950,8 @@ mod tests {
         // `flags.is_ack` + authorized) mutates FOUR pieces of paired bookkeeping in sequence:
         // `pending`, `store`, `tx` (delivered flag), and `forwarded` (+ route learning). Every
         // one of those is an infallible HashMap/Vec primitive (none can panic on its own), so
-        // this test injects a panic via a stubbed store's `remove` (standing in for a
-        // hypothetical future change that makes bundle removal fallible) at the exact point
-        // between the FIRST paired mutation (`pending.remove`) and the rest, and asserts the
+        // this test injects a panic through the store's bundle-removal batch before it changes
+        // custody or the associated in-memory tracking, and asserts the
         // surviving state is not exploitable: specifically, a message can never end up shown as
         // "Delivered" in the UI (`tx.delivered`) while `pending` still independently tracks it
         // as outstanding-and-retransmitting (which would be a confusing but harmless double
@@ -24568,6 +24993,11 @@ mod tests {
                 &mut self,
                 mutations: &[KvMutation],
             ) -> std::result::Result<(), String> {
+                if mutations.iter().any(|mutation|
+                    matches!(mutation, KvMutation::RemoveBundle { id } if *id == self.panic_id))
+                {
+                    panic!("PanicOnRemove: simulated panic removing the acked bundle");
+                }
                 self.inner.apply_kv_batch(mutations)
             }
             fn put_kv_critical(
@@ -24615,9 +25045,8 @@ mod tests {
 
         // Build Alice directly on the panic-injecting store (Rust's generics don't allow
         // swapping a `Node<S>`'s store for a different concrete `S` after construction), so the
-        // panic fires exactly where a REAL future change could introduce one: removing the acked
-        // bundle, between `pending.remove(&for_bundle_id)` (already applied) and the rest of the
-        // traced-ACK arm's paired mutations (`store.remove`/tx-flip/`forwarded.remove`).
+        // panic fires at the batch that removes the acknowledged bundle, before the in-memory
+        // tracking is changed for this legacy send without a sent row.
         let alice_identity = Identity::generate();
         let alice_addr = alice_identity.address();
         let mut alice = Node::with_store(
