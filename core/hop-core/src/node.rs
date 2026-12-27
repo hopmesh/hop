@@ -676,9 +676,15 @@ struct FirstContact {
     /// (`handshake_message_id`), so the two ratchets may never number a message differently.
     second: Session,
     /// The peer has shown that first copies may not open, so second copies leave as they are
-    /// sealed. It is written with the first copy that leaves and stays until the peer answers,
-    /// so it is also the record that second copies of this first contact have been sent.
+    /// sealed. Memory only: a new process owes them again if one has left (`left`), and
+    /// otherwise the peer's next advert, or its reset, says it again.
+    #[serde(skip)]
     owed: bool,
+    /// A second copy of this first contact has left: the store has taken the batch that sent
+    /// one. Written with that batch and kept until the peer answers. A first contact is given
+    /// up only while this is false, so the peer never holds the session of the second copies of
+    /// a first contact its sender has dropped.
+    left: bool,
 }
 
 /// A second copy that has not left yet, with all that is needed to send it.
@@ -695,9 +701,10 @@ struct HeldCopy {
     request_ack: bool,
     private: bool,
     held_at_ms: u64,
-    /// The message was read, or the user cleared the queue: this copy is never sent. It is only
-    /// still here because the store has not yet taken the removal of its row, which upkeep
-    /// tries again. Not persisted: a row that outlives the process is a copy kept back again.
+    /// The message was read, the user cleared the queue, or the peer can no longer open this
+    /// copy: it is never sent. It is only still here because the store has not yet taken the
+    /// removal of its row, which upkeep tries again. Not persisted: a row that outlives the
+    /// process is a copy kept back again, until upkeep or a receipt ends it again.
     #[serde(skip)]
     ended: bool,
 }
@@ -838,6 +845,9 @@ struct PreparedInbound {
     /// for. It is refused without a trace: no state changes and no acknowledgement, since an
     /// acknowledgement would make the sender withdraw the copy that can be read.
     other_copy: bool,
+    /// The one-time prekey of ours that the handshake in this payload named and the AEAD
+    /// authenticated. Its first use is recorded once the message has been taken.
+    used_opk: Option<u32>,
 }
 
 /// One id for both copies of a first-contact message: the handshake's ephemeral and the
@@ -2368,7 +2378,8 @@ impl<S: Store> Node<S> {
         // here: the peer's next advert, its reset, or the first tick decides.
         for (_, bytes) in self.store.list_kv("first-contact/") {
             match postcard::from_bytes::<FirstContact>(&bytes) {
-                Ok(contact) if self.sessions.contains_key(&contact.peer) => {
+                Ok(mut contact) if self.sessions.contains_key(&contact.peer) => {
+                    contact.owed = contact.left;
                     self.first_contacts.insert(contact.peer, contact);
                 }
                 Ok(_) => self.rehydrate_report.note("first-contact/no-session"),
@@ -3159,7 +3170,7 @@ impl<S: Store> Node<S> {
                         Some(contact) if contact.ek_pub == ek_pub => {
                             let mut contact = contact.clone();
                             let copy = contact.second.encrypt(&inner)?;
-                            if contact.owed || copy.header.n < MAX_UNSENT_FIRST_CONTACT {
+                            if contact.left || copy.header.n < MAX_UNSENT_FIRST_CONTACT {
                                 SecondCopy::Sealed(contact, copy)
                             } else {
                                 SecondCopy::GivenUp
@@ -3219,6 +3230,7 @@ impl<S: Store> Node<S> {
                         standing,
                         second,
                         owed: false,
+                        left: false,
                     };
                     SecondCopy::Sealed(contact, copy)
                 }
@@ -3361,13 +3373,18 @@ impl<S: Store> Node<S> {
             .filter(|copy| copy.peer == peer && !copy.ended)
             .cloned()
             .collect();
-        // That second copies of this first contact have left is written with the first that
-        // does: a first contact is given up only while none has (`MAX_UNSENT_FIRST_CONTACT`).
-        let mut owed = self
+        // That a second copy of this first contact has left is written in the batch that sends
+        // the first one, and is true in memory only once the store has taken that batch: a
+        // first contact is given up only while none has left (`MAX_UNSENT_FIRST_CONTACT`).
+        let mut record = self
             .first_contacts
             .get(&peer)
-            .filter(|contact| contact.owed)
-            .and_then(|contact| postcard::to_allocvec(contact).ok())
+            .filter(|contact| !contact.left)
+            .map(|contact| FirstContact {
+                left: true,
+                ..contact.clone()
+            })
+            .and_then(|contact| postcard::to_allocvec(&contact).ok())
             .map(|value| KvMutation::Put {
                 key: Self::first_contact_kv_key(&peer),
                 value,
@@ -3394,10 +3411,17 @@ impl<S: Store> Node<S> {
             let mut rows = vec![KvMutation::Remove {
                 key: Self::held_copy_kv_key(&copy.first),
             }];
-            rows.extend(owed.take());
+            let recorded = record.take();
+            let first_to_leave = recorded.is_some();
+            rows.extend(recorded);
             let Ok(offer) = self.store_delivery(bundle, rows) else {
                 return;
             };
+            if first_to_leave {
+                if let Some(contact) = self.first_contacts.get_mut(&peer) {
+                    contact.left = true;
+                }
+            }
             self.held_copies.retain(|held| held.first != copy.first);
             self.twins.insert(real, copy.first);
             self.twins.insert(copy.first, real);
@@ -3530,29 +3554,34 @@ impl<S: Store> Node<S> {
         {
             return;
         }
+        // A second copy the peer can no longer open is not worth keeping, and is never sent. Its
+        // first contact says when the signed prekey it rests on was current. A copy that has
+        // lost its first contact has only its own age, and that prekey was current no later
+        // than when the copy was sealed. Such a copy has ended before its row is dropped, so a
+        // store that refuses the removal does not get it sent below.
+        let epoch = prekey_epoch(self.now_ms);
+        let gone: Vec<BundleId> = self
+            .held_copies
+            .iter()
+            .filter(|copy| {
+                epoch > prekey_epoch(copy.held_at_ms).saturating_add(PREKEY_EPOCH_WINDOW)
+                    || self
+                        .first_contacts
+                        .get(&copy.peer)
+                        .is_some_and(|contact| self.first_contact_outlived(contact))
+            })
+            .map(|copy| copy.first)
+            .collect();
+        for copy in &mut self.held_copies {
+            if gone.contains(&copy.first) {
+                copy.ended = true;
+            }
+        }
         self.drop_ended_copies();
         for id in std::mem::take(&mut self.withdrawals_owed) {
             if !self.withdraw(&id) {
                 self.withdrawals_owed.push(id);
             }
-        }
-        // A second copy the peer can no longer open is not worth keeping: the signed prekey it
-        // rests on was current no later than when the copy was sealed.
-        let epoch = prekey_epoch(self.now_ms);
-        let outlived: Vec<KvMutation> = self
-            .held_copies
-            .iter()
-            .filter(|copy| {
-                epoch > prekey_epoch(copy.held_at_ms).saturating_add(PREKEY_EPOCH_WINDOW)
-            })
-            .map(|copy| KvMutation::Remove {
-                key: Self::held_copy_kv_key(&copy.first),
-            })
-            .collect();
-        if !outlived.is_empty() && self.store.apply_kv_batch(&outlived).is_ok() {
-            self.held_copies.retain(|copy| {
-                epoch <= prekey_epoch(copy.held_at_ms).saturating_add(PREKEY_EPOCH_WINDOW)
-            });
         }
         // Send what is owed and could not leave earlier, and what has lost the first contact that
         // would have released it: a copy is sent rather than dropped.
@@ -4914,6 +4943,7 @@ impl<S: Store> Node<S> {
         }
 
         let mut prepared = self.prepare_inbound_message(from, payload, authenticated)?;
+        let used_opk = prepared.used_opk;
         // The other copy of a message this node opened under a handshake whose session it did
         // not keep. Opening it again would show the message twice.
         if prepared
@@ -5025,6 +5055,7 @@ impl<S: Store> Node<S> {
             return Err(Error::Other(format!("inbox persistence failed: {error}")));
         }
 
+        self.note_opk_used(used_opk);
         if let Some(candidate) = prepared.session {
             self.sessions.insert(from, candidate);
             self.touch_session(from);
@@ -5095,6 +5126,7 @@ impl<S: Store> Node<S> {
         authenticated: bool,
     ) -> Result<Option<ReadMessage>> {
         let prepared = self.prepare_inbound_message(from, payload, authenticated)?;
+        self.note_opk_used(prepared.used_opk);
         if let Some(candidate) = prepared.session {
             self.commit_session(from, candidate)?;
         }
@@ -5108,6 +5140,16 @@ impl<S: Store> Node<S> {
             self.flush_pending_content();
         }
         Ok(prepared.message)
+    }
+
+    /// The first real use of one of our one-time prekeys: start its `OPK_RETAIN_AFTER_USE_MS`
+    /// clock and let it count against the replenish trigger. Called once the message whose
+    /// handshake named it has been taken, so a message that is refused for room and handed
+    /// over again later still finds the secret.
+    fn note_opk_used(&mut self, id: Option<u32>) {
+        if let Some(id) = id {
+            self.opk_used_at.entry(id).or_insert(self.now_ms);
+        }
     }
 
     /// Build a candidate receive state without mutating the live ratchet. Ingress persists this
@@ -5257,15 +5299,13 @@ impl<S: Store> Node<S> {
                 match decrypted {
                     Ok(inner) => {
                         // The AEAD has now authenticated the handshake, so this is the first REAL
-                        // use of the one-time prekey: start its OPK_RETAIN_AFTER_USE_MS clock and
-                        // let it count against the replenish trigger. Anyone who cannot open the
-                        // ratchet can no longer spend a key.
-                        if let Some(id) = consumed_opk {
-                            self.opk_used_at.entry(id).or_insert(self.now_ms);
-                        }
+                        // use of the one-time prekey. Anyone who cannot open the ratchet can no
+                        // longer spend a key. The caller records the use once it has taken the
+                        // message (`note_opk_used`).
                         let message = self.surface_session_inner(from, &inner)?;
                         Ok(PreparedInbound {
                             message,
+                            used_opk: consumed_opk,
                             session: if retain_existing {
                                 None
                             } else {
@@ -5329,20 +5369,24 @@ impl<S: Store> Node<S> {
                     Err(e) => {
                         // A peer that could only open second copies of our first contact answers
                         // under their ratchet, which then becomes the session (DESIGN.md §25).
-                        // Only while that handshake is still our session with the peer: once a
-                        // newer one has taken its place, an answer under the old one comes late
-                        // from a peer that has moved on, and may not put the old one back.
-                        if let Some(contact) = self
-                            .first_contacts
-                            .get(&from)
-                            .filter(|_| self.first_contact_is_live(&from))
-                        {
+                        if let Some(contact) = self.first_contacts.get(&from) {
                             let mut second = PeerSession {
                                 session: contact.second.clone(),
                                 init_material: None,
                                 established_by: Some(contact.ek_pub),
                             };
                             if let Ok(inner) = second.session.decrypt(&msg) {
+                                // Only while that handshake is still our session with the peer.
+                                // Once a newer one has taken its place, an answer under the old
+                                // one comes late from a peer that has moved on. It is put aside:
+                                // taking it would put the old session back, and asking the peer
+                                // to start over would end the session that works.
+                                if !self.first_contact_is_live(&from) {
+                                    return Ok(PreparedInbound {
+                                        other_copy: true,
+                                        ..Default::default()
+                                    });
+                                }
                                 let message = self.surface_session_inner(from, &inner)?;
                                 return Ok(PreparedInbound {
                                     message,
@@ -12111,6 +12155,8 @@ mod tests {
         bundle_remove_calls: usize,
         pub(super) fail_critical_put_prefix: Option<String>,
         pub(super) fail_critical_remove_prefix: Option<String>,
+        /// Refuses every batch this says yes to, whole, before anything of it is applied.
+        pub(super) fail_batch_if: Option<fn(&[KvMutation]) -> bool>,
         fail_batch_after: Option<usize>,
         enforce_firestore_carrier_limits: bool,
         fail_carrier_cleanup_at: Option<usize>,
@@ -12164,6 +12210,9 @@ mod tests {
             self.inner.put_kv(key, value)
         }
         fn apply_kv_batch(&mut self, mutations: &[KvMutation]) -> std::result::Result<(), String> {
+            if self.fail_batch_if.is_some_and(|refuses| refuses(mutations)) {
+                return Err("injected batch refusal".into());
+            }
             let carrier_cleanup = !mutations.is_empty()
                 && mutations.iter().all(
                     |mutation| matches!(mutation, KvMutation::Remove { key } if key.starts_with("strm/")),

@@ -1298,6 +1298,105 @@ fn a_reset_ends_the_session_when_the_handshake_that_lost_has_nothing_left_to_sen
     );
 }
 
+/// A store that refuses every batch that would let a second copy leave, and takes every send.
+fn refuses_to_let_a_copy_leave(batch: &[KvMutation]) -> bool {
+    let drops_a_copy_row = batch.iter().any(
+        |change| matches!(change, KvMutation::Remove { key } if key.starts_with("first-contact-copy/")),
+    );
+    let stores_a_send = batch
+        .iter()
+        .any(|change| matches!(change, KvMutation::Put { key, .. } if key.starts_with("session/")));
+    drops_a_copy_row && !stores_a_send
+}
+
+/// A store that refuses to drop the rows of copies kept back, and takes every other batch: one
+/// that lets a copy leave also stores the copy.
+fn refuses_to_drop_copy_rows(batch: &[KvMutation]) -> bool {
+    !batch.is_empty()
+        && batch.iter().all(
+            |change| matches!(change, KvMutation::Remove { key } if key.starts_with("first-contact-copy/")),
+        )
+}
+
+#[test]
+fn a_first_contact_whose_copies_could_not_leave_is_given_up_at_the_bound_all_the_same() {
+    let (mut alice, alice_link, mut bob, bob_link) = pair_on_a_faulty_store();
+    let peer = bob.address();
+    alice.handle(BearerEvent::Disconnected(alice_link));
+    bob.handle(BearerEvent::Disconnected(bob_link));
+    let send = |alice: &mut Node<FaultStore>, n: usize| {
+        alice
+            .send_message(
+                peer,
+                "text/plain".into(),
+                format!("message {n}").into_bytes(),
+                false,
+            )
+            .unwrap();
+    };
+    send(&mut alice, 0);
+
+    // Bob signals that first copies may not open, and from here on the store refuses every
+    // batch that would let a second copy leave. Alice owes them and none has left.
+    alice.store.fail_batch_if = Some(refuses_to_let_a_copy_leave);
+    alice.handle_session_reset(peer);
+    let bound = MAX_UNSENT_FIRST_CONTACT as usize;
+    for n in 1..bound {
+        send(&mut alice, n);
+    }
+    assert!(alice.first_contacts.contains_key(&peer));
+    assert_eq!(alice.held_copies.len(), MAX_HELD_COPIES_PER_PEER);
+    assert!(alice.twins.is_empty(), "no copy has left");
+
+    // The bound is on copies that have left, not on the wish to send them: one more message and
+    // the first contact is given up. Otherwise the copies still kept back would climb past what
+    // a process with nothing can reach.
+    send(&mut alice, bound);
+    assert!(alice.first_contacts.is_empty() && alice.held_copies.is_empty());
+    assert!(alice.twins.is_empty());
+}
+
+#[test]
+fn a_copy_of_a_first_contact_the_peer_can_no_longer_open_is_dropped_and_not_sent() {
+    let (mut alice, alice_link, mut bob, bob_link) = pair_on_a_faulty_store();
+    let peer = bob.address();
+    alice.handle(BearerEvent::Disconnected(alice_link));
+    bob.handle(BearerEvent::Disconnected(bob_link));
+    // Traced sends: a traced message is sealed whether or not Alice still has Bob's prekey.
+    alice
+        .send_message_traced(peer, "text/plain".into(), b"week one".to_vec(), false)
+        .unwrap();
+
+    // A week on Alice writes again, still to the prekey Bob published in the first week. Bob
+    // signals, and her store refuses to let any copy leave.
+    alice.tick(START_MS + PREKEY_EPOCH_MS);
+    alice.store.fail_critical_remove_prefix = Some("first-contact-copy/".into());
+    alice.handle_session_reset(peer);
+    alice
+        .send_message_traced(peer, "text/plain".into(), b"week two".to_vec(), false)
+        .unwrap();
+    alice.store.fail_critical_remove_prefix = None;
+    assert_eq!(alice.held_copies.len(), 2);
+    assert!(alice.first_contacts[&peer].owed);
+
+    // Another week, and Bob has wiped the signed prekey both copies rest on. The copy of the
+    // second week is not old by its own age, but its first contact says what it rests on. For
+    // one tick the store also refuses to drop the rows, and takes everything else.
+    alice.store.fail_batch_if = Some(refuses_to_drop_copy_rows);
+    alice.tick(START_MS + 2 * PREKEY_EPOCH_MS);
+    assert_eq!(alice.held_copies.len(), 2, "the rows could not be dropped");
+    assert!(
+        alice.twins.is_empty(),
+        "and still nothing was sent to a peer that can open neither copy"
+    );
+
+    alice.store.fail_batch_if = None;
+    alice.tick(START_MS + 2 * PREKEY_EPOCH_MS + 1_000);
+    assert!(alice.held_copies.is_empty());
+    assert!(alice.store.list_kv("first-contact-copy/").is_empty());
+    assert!(alice.twins.is_empty());
+}
+
 #[test]
 fn a_copy_whose_withdrawal_the_store_refused_is_withdrawn_at_the_next_tick() {
     let (mut alice, alice_link, mut bob, bob_link) = pair_on_a_faulty_store();
@@ -1369,6 +1468,11 @@ fn a_message_remembered_in_two_rows_is_taken_only_with_room_for_both() {
         "nothing is remembered for a message that was not taken"
     );
     assert!(w.nodes[BOB].store.list_kv("inbox-seen/").len() == rows);
+    assert!(
+        w.nodes[BOB].opk_used_at.is_empty(),
+        "and the one-time prekey it names is not yet counted as used, so its secret is \
+         still there when the message is handed over again"
+    );
 
     // With room for both he takes it: it was left with whoever carries it, not lost.
     w.nodes[BOB]
@@ -1377,6 +1481,7 @@ fn a_message_remembered_in_two_rows_is_taken_only_with_room_for_both() {
     w.nodes[BOB].ingest(hello);
     assert_eq!(w.read(BOB), bodies(&[b"hello from alice"]));
     assert_eq!(w.nodes[BOB].receiver_seen.len(), rows + 2);
+    assert_eq!(w.nodes[BOB].opk_used_at.len(), 1);
     assert_eq!(
         w.nodes[BOB].receiver_seen_sender_count[&alice],
         MAX_RECEIVER_SEEN_PER_SENDER
@@ -1427,6 +1532,10 @@ fn an_old_answer_under_the_second_ratchet_does_not_replace_a_newer_session() {
         assert!(
             w.nodes[ALICE].sessions[&bob].established_by == newer,
             "the session Bob holds now stays"
+        );
+        assert!(
+            !w.nodes[ALICE].last_reset_req.contains_key(&bob),
+            "and Bob is not asked to start over: that would end the session that works"
         );
         w.dial(ALICE);
         w.pass(10);

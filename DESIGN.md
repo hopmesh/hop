@@ -1332,14 +1332,21 @@ first copies are lost.**
   `a_private_first_message_nobody_can_open_draws_no_answer`).
 
 Once a signal has come, second copies leave as they are sealed, until the peer answers.
-That is recorded on the sender's device with the first copy that leaves, so a restart of
-the sender's app does not keep copies back again. The sender does not drop its session
-for either signal: the peer may hold it and answer under it.
+A copy has left when the sender's store has taken the batch that sends it. That one has
+left is recorded on the sender's device in that same batch, so a restart of the sender's
+app does not keep copies back again. A signal that came while the store let no copy
+leave is not recorded: in the same process the copies leave at the first tick at which
+the store allows it, and a new process keeps them back until a signal comes again. The
+sender does not drop its session for either signal: the peer may hold it and answer
+under it.
 
 One kind of second copy leaves with no signal. A copy whose first contact cannot be read
 from the sender's store when its app starts (a row that does not decode, or one whose
-session is gone) is sent at the first tick rather than dropped
+session is gone) is sent at the first tick at which the store lets it leave, rather than
+dropped
 (`a_copy_kept_back_whose_first_contact_cannot_be_read_is_sent_rather_than_dropped`).
+Until it has left, a `SessionReset` from the peer drops it: with no first contact to act
+on, a reset deletes the session and what is kept back for that peer.
 
 **The responder opens one of the two.** It keeps the session of the copy it opened, under
 the handshake's ephemeral, and the other copy of any message then fails its AEAD under
@@ -1352,14 +1359,25 @@ of a message always carry the same number. A recipient on 0.0.6 or older has no 
 memory: when its own handshake won and it read the first copy, a second copy that
 follows is shown as a second message. The peer's first answer opens under either
 ratchet, and the sender keeps the one it opened under. An answer under a ratchet of a
-handshake that is no longer the sender's session with that peer is not taken.
+handshake that is no longer the sender's session with that peer is not taken, and it is
+not shown. While the sender still holds that first contact it recognizes such an answer
+under the second ratchet and puts it aside with no reset, because a reset would make the
+peer drop the session the two now share. The sender holds a first contact that is no
+longer its session only until the next tick, unless copies are still kept back for it.
+After that such an answer is treated as any message that does not open, and on the
+traced path that draws a reset.
 
 **What is kept back, and for how long.** A receipt for either copy of a message ends the
-other: a second copy still kept back is dropped, and a copy already sent is withdrawn
-from the sender's store. If the store refuses either, the copy is still never sent, and
-the removal is tried again at every tick. An answer under the first ratchet drops
-whatever is still kept back, and one under the second sends it. A first contact whose
-SPK is past what the peer keeps (the epoch after its own) sends nothing more, and the
+other. A second copy still kept back is dropped. If the store refuses to drop its row,
+the copy is still never sent, and the removal is tried again at every tick. A copy
+already sent is withdrawn from the sender's store, so that the sender stops carrying it.
+A copy sent in pieces whose withdrawal the store refuses stays carried by the sender
+until a tick withdraws it. A copy sent as one bundle is removed with a call that cannot
+report a failure (`Store::remove`), so one the store did not remove stays in the
+sender's store until its lifetime ends. An answer under the first ratchet drops whatever
+is still kept back, and one under the second sends it. A first contact whose SPK is past
+what the peer keeps (the epoch after its own) sends nothing more. What is kept back for
+it is dropped at the next tick and not sent, also when second copies were owed, and the
 next message starts over against the peer's current advert.
 
 A sender keeps at most 64 copies and 4 MiB per peer, and 256 copies and 16 MiB in all,
@@ -1371,7 +1389,9 @@ copies of a message have to carry the same one. So a first contact seals at most
 messages before any of its second copies has left (`MAX_UNSENT_FIRST_CONTACT`), which
 leaves the other half of what a peer can step over for what the network loses. The
 message after that gives the first contact up: what is kept back for it is dropped, and
-none of it was ever sent.
+none of it was ever sent. The bound counts copies that have left, not copies that are
+owed: a signal does not lift it, so a store that takes sends and refuses to let a copy
+leave still ends at 512.
 
 A session whose first contact was given up has no second copy, and neither has one
 written before first contacts were recorded. For those the unanswered session is still
@@ -1399,10 +1419,16 @@ opens: whoever records an SPK-only handshake and later obtains the recipient's i
 seed can derive its root, and read what the initiator sent before it had the recipient's
 first answer. With an OPK, the root also depends on a secret that exists only in the
 memory of the process that published it. The secret is wiped at the first tick that
-comes `OPK_RETAIN_AFTER_USE_MS` or more after its first use, or when the process ends.
-A process that is not ticking, a suspended app for one, still holds it. From that wipe
-on, a first copy is out of reach of a later compromise. A second copy that has left does
-not have that protection. One that never left was never on the wire.
+comes `OPK_RETAIN_AFTER_USE_MS` (6 hours) or more after its first use, or when the
+process ends. Its first use is the first message naming it that the node takes. A
+message the node opens and then cannot take, for want of room or because its store
+refuses the write, does not count, so that the secret is still there when that message
+is handed over again. The 6 hours are the longest a used
+secret is kept by a ticking process, not the shortest: a node holds at most 64 OPK
+secrets (`MAX_RETAINED_OPK_SECRETS`) and wipes the oldest, used or not, when a new batch
+takes it past that. A process that is not ticking, a suspended app for one, still holds
+it. From that wipe on, a first copy is out of reach of a later compromise. A second copy
+that has left does not have that protection. One that never left was never on the wire.
 
 **What it does not buy, and must not be claimed: uniqueness.** With no dispenser, two
 senders can pick the same OPK. Mitigations, both necessary:
