@@ -463,6 +463,99 @@ internal fun interface HpsTopicInfoSink : Callback {
     fun invoke(ctx: Pointer?, host: Pointer?, path: String?, kind: Int, title: String?, summary: String?, access: Int)
 }
 
+// ---- standing callbacks (#562) -----------------------------------------------------------------
+//
+// JNA allocates a native trampoline and a JNI global reference for every callback OBJECT it is
+// handed, and gives them back only after that object has been garbage collected. A callback made
+// per call is a few bytes of Java heap, so nothing prompts a collection, while the global
+// references pile up: a host that drains and polls six functions four times a second reached
+// Android's limit of 51,200 in about forty minutes, and the process was aborted.
+//
+// So a node hands C the SAME callback object for a given function every time: one [StandingSink]
+// per function, made with the node and kept for its life. The caller's sink is lent to it for the
+// length of one native call.
+
+/** A native callback that lives as long as its node and serves one caller's sink at a time.
+ *
+ *  Only touched inside [HopNode]'s lifecycle lock, which also covers the C call that invokes it, so
+ *  there is no second thread to race. That lock is reentrant: a sink may call the same function
+ *  again from inside itself, which is why [serving] puts the outer sink back when the inner call
+ *  returns instead of clearing it. */
+internal abstract class StandingSink<S : Any> {
+    /** The sink of the native call in progress, null between calls. */
+    protected var current: S? = null
+
+    /** Run [call] with [sink] receiving whatever the native side hands this callback. */
+    fun <T> serving(sink: S, call: () -> T): T {
+        val outer = current
+        current = sink
+        try {
+            return call()
+        } finally {
+            current = outer
+        }
+    }
+}
+
+// A call that arrives with no sink being served has nowhere to go: it is dropped, and where the C
+// side asks whether the item was accepted the answer is no, which leaves the item queued.
+
+internal class StandingDrainSink : StandingSink<DrainSink>(), DrainSink {
+    override fun invoke(ctx: Pointer?, link: Long, bytes: Pointer?, len: NativeLong) {
+        current?.invoke(ctx, link, bytes, len)
+    }
+}
+
+internal class StandingInboxSink : StandingSink<InboxSink>(), InboxSink {
+    override fun invoke(ctx: Pointer?, inboxId: Pointer?, from: Pointer?, contentType: String?, body: Pointer?, bodyLen: NativeLong, hops: Byte, createdAt: Long): Byte =
+        current?.invoke(ctx, inboxId, from, contentType, body, bodyLen, hops, createdAt) ?: 0
+}
+
+internal class StandingServiceReqSink : StandingSink<ServiceReqSink>(), ServiceReqSink {
+    override fun invoke(ctx: Pointer?, from: Pointer?, requestId: Pointer?, service: String?, method: String?, args: Pointer?, argsLen: NativeLong): Byte =
+        current?.invoke(ctx, from, requestId, service, method, args, argsLen) ?: 0
+}
+
+internal class StandingServiceRespSink : StandingSink<ServiceRespSink>(), ServiceRespSink {
+    override fun invoke(ctx: Pointer?, from: Pointer?, forRequestId: Pointer?, status: Short, body: Pointer?, bodyLen: NativeLong): Byte =
+        current?.invoke(ctx, from, forRequestId, status, body, bodyLen) ?: 0
+}
+
+internal class StandingHpsMessageSink : StandingSink<HpsMessageSink>(), HpsMessageSink {
+    override fun invoke(ctx: Pointer?, id: Pointer?, path: String?, sender: Pointer?, body: Pointer?, bodyLen: NativeLong): Byte =
+        current?.invoke(ctx, id, path, sender, body, bodyLen) ?: 0
+}
+
+internal class StandingHpsInviteSink : StandingSink<HpsInviteSink>(), HpsInviteSink {
+    override fun invoke(ctx: Pointer?, host: Pointer?, path: String?, kind: Int) {
+        current?.invoke(ctx, host, path, kind)
+    }
+}
+
+internal class StandingHpsAddrSink : StandingSink<HpsAddrSink>(), HpsAddrSink {
+    override fun invoke(ctx: Pointer?, addr: Pointer?) {
+        current?.invoke(ctx, addr)
+    }
+}
+
+internal class StandingHpsIdSink : StandingSink<HpsIdSink>(), HpsIdSink {
+    override fun invoke(ctx: Pointer?, id: Pointer?) {
+        current?.invoke(ctx, id)
+    }
+}
+
+internal class StandingHpsTopicSink : StandingSink<HpsTopicSink>(), HpsTopicSink {
+    override fun invoke(ctx: Pointer?, host: Pointer?, path: String?, kind: Int, hosting: Byte, access: Int) {
+        current?.invoke(ctx, host, path, kind, hosting, access)
+    }
+}
+
+internal class StandingHpsTopicInfoSink : StandingSink<HpsTopicInfoSink>(), HpsTopicInfoSink {
+    override fun invoke(ctx: Pointer?, host: Pointer?, path: String?, kind: Int, title: String?, summary: String?, access: Int) {
+        current?.invoke(ctx, host, path, kind, title, summary, access)
+    }
+}
+
 /** One owner for native handle acquisition, calls, reentrant callbacks, and destruction. */
 internal class NativeHandleLifecycle(
     raw: Pointer,
@@ -511,6 +604,18 @@ class HopNode private constructor(rawPtr: Pointer) : AutoCloseable {
     private val cleanable = cleaner.register(this, lifecycle)
 
     private fun <T> native(block: (Pointer) -> T): T = lifecycle.call(block)
+
+    // One native callback per C function for the life of the node. See [StandingSink].
+    private val drainSink = StandingDrainSink()
+    private val inboxSink = StandingInboxSink()
+    private val serviceReqSink = StandingServiceReqSink()
+    private val serviceRespSink = StandingServiceRespSink()
+    private val hpsMessageSink = StandingHpsMessageSink()
+    private val hpsInviteSink = StandingHpsInviteSink()
+    private val hpsAddrSink = StandingHpsAddrSink()
+    private val hpsIdSink = StandingHpsIdSink()
+    private val hpsTopicSink = StandingHpsTopicSink()
+    private val hpsTopicInfoSink = StandingHpsTopicInfoSink()
 
     /** Frees the native node. Idempotent; safe to call more than once. */
     override fun close() {
@@ -605,9 +710,9 @@ class HopNode private constructor(rawPtr: Pointer) : AutoCloseable {
 
     fun drainOutgoing(sink: (Long, ByteArray) -> Unit) {
         native { handle ->
-            C.hop_drain_outgoing(handle, DrainSink { _, link, bytes, len ->
+            drainSink.serving(DrainSink { _, link, bytes, len ->
                 sink(link, bytes?.getByteArray(0, len.toInt()) ?: ByteArray(0))
-            }, null)
+            }) { C.hop_drain_outgoing(handle, drainSink, null) }
         }
     }
 
@@ -631,7 +736,7 @@ class HopNode private constructor(rawPtr: Pointer) : AutoCloseable {
     /** Poll durable inbox items, accepting each only when [sink] returns true. */
     fun pollInboxAccepting(sink: (HopMessage) -> Boolean) {
         native { handle ->
-            C.hop_poll_inbox(handle, InboxSink { _, inboxId, from, ct, body, blen, hops, created ->
+            inboxSink.serving(InboxSink { _, inboxId, from, ct, body, blen, hops, created ->
                 val accepted = sink(HopMessage(
                     from = from?.getByteArray(0, 32) ?: ByteArray(32),
                     contentType = ct ?: "",
@@ -639,7 +744,7 @@ class HopNode private constructor(rawPtr: Pointer) : AutoCloseable {
                     hops = hops.toUByte(), createdAt = created,
                     id = inboxId?.getByteArray(0, 32) ?: ByteArray(32)))
                 if (accepted) 1 else 0
-            }, null)
+            }) { C.hop_poll_inbox(handle, inboxSink, null) }
         }
     }
 
@@ -733,7 +838,7 @@ class HopNode private constructor(rawPtr: Pointer) : AutoCloseable {
     fun pollServiceRequestsAccepting(sink: (HopServiceRequest) -> Boolean) {
         native { handle ->
             var err: Throwable? = null
-            C.hop_poll_service_requests(handle, ServiceReqSink { _, from, reqId, service, method, args, alen ->
+            serviceReqSink.serving(ServiceReqSink { _, from, reqId, service, method, args, alen ->
                 try {
                     val accepted = sink(HopServiceRequest(
                         from = from?.getByteArray(0, 32) ?: ByteArray(32),
@@ -745,7 +850,7 @@ class HopNode private constructor(rawPtr: Pointer) : AutoCloseable {
                     err = t
                     0.toByte()
                 }
-            }, null)
+            }) { C.hop_poll_service_requests(handle, serviceReqSink, null) }
             err?.let { throw it }
         }
     }
@@ -761,14 +866,14 @@ class HopNode private constructor(rawPtr: Pointer) : AutoCloseable {
     /** Poll responses, accepting each only when [sink] returns true synchronously. */
     fun pollServiceResponsesAccepting(sink: (HopServiceResponse) -> Boolean) {
         native { handle ->
-            C.hop_poll_service_responses(handle, ServiceRespSink { _, from, forId, status, body, blen ->
+            serviceRespSink.serving(ServiceRespSink { _, from, forId, status, body, blen ->
                 val accepted = sink(HopServiceResponse(
                     from = from?.getByteArray(0, 32) ?: ByteArray(32),
                     forRequestId = forId?.getByteArray(0, 32) ?: ByteArray(32),
                     status = status.toInt() and 0xffff,
                     body = body?.getByteArray(0, blen.toInt()) ?: ByteArray(0)))
                 if (accepted) 1 else 0
-            }, null)
+            }) { C.hop_poll_service_responses(handle, serviceRespSink, null) }
         }
     }
 
@@ -864,14 +969,14 @@ class HopNode private constructor(rawPtr: Pointer) : AutoCloseable {
     /** Poll publications, accepting each only when [sink] returns true synchronously. */
     fun pollHpsMessagesAccepting(sink: (HopHpsMessage) -> Boolean) {
         native { handle ->
-            C.hop_poll_hps_messages(handle, HpsMessageSink { _, id, path, sender, body, blen ->
+            hpsMessageSink.serving(HpsMessageSink { _, id, path, sender, body, blen ->
                 val accepted = sink(HopHpsMessage(
                     id = id?.getByteArray(0, 32) ?: ByteArray(32),
                     path = path ?: "",
                     sender = sender?.getByteArray(0, 32) ?: ByteArray(32),
                     body = body?.getByteArray(0, blen.toInt()) ?: ByteArray(0)))
                 if (accepted) 1 else 0
-            }, null)
+            }) { C.hop_poll_hps_messages(handle, hpsMessageSink, null) }
         }
     }
 
@@ -909,12 +1014,12 @@ class HopNode private constructor(rawPtr: Pointer) : AutoCloseable {
      *  surface before returning. */
     fun pollHpsInvites(sink: (HopHpsInvite) -> Unit) {
         native { handle ->
-            C.hop_poll_hps_invites(handle, HpsInviteSink { _, host, path, kind ->
+            hpsInviteSink.serving(HpsInviteSink { _, host, path, kind ->
                 sink(HopHpsInvite(
                     host = host?.getByteArray(0, 32) ?: ByteArray(32),
                     path = path ?: "",
                     kind = hpsKindOf(kind)))
-            }, null)
+            }) { C.hop_poll_hps_invites(handle, hpsInviteSink, null) }
         }
     }
 
@@ -933,9 +1038,9 @@ class HopNode private constructor(rawPtr: Pointer) : AutoCloseable {
     fun hpsPending(path: String): List<ByteArray> {
         val out = ArrayList<ByteArray>()
         native { handle ->
-            C.hop_hps_pending(handle, path, HpsAddrSink { _, addr ->
+            hpsAddrSink.serving(HpsAddrSink { _, addr ->
                 out.add(addr?.getByteArray(0, 32) ?: ByteArray(32))
-            }, null)
+            }) { C.hop_hps_pending(handle, path, hpsAddrSink, null) }
         }
         return out
     }
@@ -970,8 +1075,9 @@ class HopNode private constructor(rawPtr: Pointer) : AutoCloseable {
         }
         val ids = ArrayList<ByteArray>()
         val count = native { handle ->
-            C.hop_hps_rekey(handle, path, newPath, packed, NativeLong(remove.size.toLong()),
-                HpsIdSink { _, id -> ids.add(id?.getByteArray(0, 32) ?: ByteArray(32)) }, null)
+            hpsIdSink.serving(HpsIdSink { _, id -> ids.add(id?.getByteArray(0, 32) ?: ByteArray(32)) }) {
+                C.hop_hps_rekey(handle, path, newPath, packed, NativeLong(remove.size.toLong()), hpsIdSink, null)
+            }
         }
         if (count.toLong() < 0) {
             error("hop_hps_rekey(\"$path\") failed")
@@ -988,9 +1094,9 @@ class HopNode private constructor(rawPtr: Pointer) : AutoCloseable {
     fun hpsMembers(path: String): List<ByteArray> {
         val out = ArrayList<ByteArray>()
         native { handle ->
-            C.hop_hps_members(handle, path, HpsAddrSink { _, addr ->
+            hpsAddrSink.serving(HpsAddrSink { _, addr ->
                 out.add(addr?.getByteArray(0, 32) ?: ByteArray(32))
-            }, null)
+            }) { C.hop_hps_members(handle, path, hpsAddrSink, null) }
         }
         return out
     }
@@ -1000,14 +1106,14 @@ class HopNode private constructor(rawPtr: Pointer) : AutoCloseable {
     fun hpsMyTopics(): List<HopHpsTopic> {
         val out = ArrayList<HopHpsTopic>()
         native { handle ->
-            C.hop_hps_my_topics(handle, HpsTopicSink { _, host, path, kind, hosting, access ->
+            hpsTopicSink.serving(HpsTopicSink { _, host, path, kind, hosting, access ->
                 out.add(HopHpsTopic(
                     host = host?.getByteArray(0, 32) ?: ByteArray(32),
                     path = path ?: "",
                     kind = hpsKindOf(kind),
                     hosting = hosting.toBool(),
                     access = hpsAccessOf(access)))
-            }, null)
+            }) { C.hop_hps_my_topics(handle, hpsTopicSink, null) }
         }
         return out
     }
@@ -1017,7 +1123,7 @@ class HopNode private constructor(rawPtr: Pointer) : AutoCloseable {
     fun hpsBrowse(): List<HopHpsTopicInfo> {
         val out = ArrayList<HopHpsTopicInfo>()
         native { handle ->
-            C.hop_hps_browse(handle, HpsTopicInfoSink { _, host, path, kind, title, summary, access ->
+            hpsTopicInfoSink.serving(HpsTopicInfoSink { _, host, path, kind, title, summary, access ->
                 out.add(HopHpsTopicInfo(
                     host = host?.getByteArray(0, 32) ?: ByteArray(32),
                     path = path ?: "",
@@ -1025,7 +1131,7 @@ class HopNode private constructor(rawPtr: Pointer) : AutoCloseable {
                     title = title ?: "",
                     summary = summary ?: "",
                     access = hpsAccessOf(access)))
-            }, null)
+            }) { C.hop_hps_browse(handle, hpsTopicInfoSink, null) }
         }
         return out
     }
