@@ -160,5 +160,6 @@ fn first_noise_packet_does_not_expose_address() {
         panic!("expected handshake")
     };
     assert!(!first.windows(address.len()).any(|window| window == address));
-    assert_eq!(first.len(), 32);
+    // The ephemeral key and the hybrid offer byte.
+    assert_eq!(first.len(), 33);
 }

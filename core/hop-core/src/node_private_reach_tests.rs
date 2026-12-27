@@ -442,6 +442,12 @@ fn run_traffic(nodes: &mut [Node; 3], private: bool) {
 #[test]
 fn a_private_relay_link_never_carries_either_phones_permanent_address() {
     let mut nodes = phones_and_relay(true);
+    for (phone, link) in [(0, 1), (2, 2)] {
+        assert!(
+            matches!(nodes[phone].links.get(&link), Some(LinkState::Up(est)) if est.private && est.hybrid)
+        );
+        assert!(matches!(nodes[1].links.get(&link), Some(LinkState::Up(est)) if est.hybrid));
+    }
     run_traffic(&mut nodes, true);
     let alice = nodes[0].address();
     let bob = nodes[2].address();
@@ -455,6 +461,80 @@ fn a_private_relay_link_never_carries_either_phones_permanent_address() {
             );
         }
     }
+}
+
+#[test]
+fn private_relay_first_message_negotiates_hybrid_and_is_acknowledged() {
+    let mut nodes = phones_and_relay(true);
+    let alice = nodes[0].address();
+    let bob = nodes[2].address();
+    assert!(!nodes[0].knows_prekey(&bob));
+    assert!(!nodes[2].knows_prekey(&alice));
+    assert!(nodes[0]
+        .directory
+        .kem_prekey(&bob, nodes[0].now_ms)
+        .is_none());
+    let id = nodes[0]
+        .send_message(bob, "text/plain".into(), b"hybrid first".to_vec(), true)
+        .unwrap();
+    pump(&mut nodes);
+    assert!(nodes[0]
+        .directory
+        .kem_prekey(&bob, nodes[0].now_ms)
+        .is_some());
+    assert!(nodes[2]
+        .directory
+        .kem_prekey(&alice, nodes[2].now_ms)
+        .is_some());
+    assert!(nodes[1]
+        .directory
+        .kem_prekey(&alice, nodes[1].now_ms)
+        .is_none());
+    assert!(nodes[1]
+        .directory
+        .kem_prekey(&bob, nodes[1].now_ms)
+        .is_none());
+    assert!(nodes[0].has_session(&bob));
+    assert!(nodes[2].has_session(&alice));
+    assert!(nodes[0].envelope_keys.contains_key(&bob));
+    assert!(nodes[2].envelope_keys.contains_key(&alice));
+    let inbox = nodes[2].inbox_items();
+    assert_eq!(inbox.len(), 1);
+    assert_eq!(inbox[0].body, b"hybrid first");
+    assert!(nodes[2].accept_inbox(&inbox[0].id).unwrap());
+    pump(&mut nodes);
+    assert!(nodes[0].message_status(&id).unwrap().1);
+}
+
+#[test]
+fn private_wrapper_uses_hybrid_when_kem_key_is_known() {
+    let mut nodes = phones_and_relay(true);
+    let bob = nodes[2].address();
+    nodes[0].ask_private_prekey(bob);
+    pump(&mut nodes);
+    assert!(nodes[0]
+        .directory
+        .kem_prekey(&bob, nodes[0].now_ms)
+        .is_some());
+    let inner = Bundle::create(
+        &nodes[0].identity,
+        Destination::Device(bob),
+        &bob,
+        &Payload::ServiceRequest {
+            service: "test".into(),
+            method: "test".into(),
+            args: vec![],
+        },
+        BundleOpts::default(),
+    )
+    .unwrap();
+    let wrapper = nodes[0].wrap_for_private_peer(&inner, bob).unwrap();
+    assert!(nodes[2].envelope_match(&wrapper).is_some());
+    assert!(!wrapper.recognized_by(&nodes[2].identity.link_secret()));
+    assert!(matches!(
+        nodes[2].open_addressed(&wrapper),
+        Ok(Payload::Private { .. })
+    ));
 }
 
 #[test]

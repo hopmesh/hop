@@ -113,6 +113,16 @@ export const items = [
     ],
   },
   {
+    id: 'P3', section: 'Message protection',
+    text: 'Between two updated devices, keys are agreed with X25519 and ML-KEM-1024 together, so recorded traffic stays closed unless both are broken. Traffic with a device that has not updated uses X25519 alone.',
+    limit: false, evidence: [
+      { file: 'core/hop-core/src/pq_harvest_tests.rs', has: 'a_hybrid_recording_stays_closed_when_only_x25519_breaks' },
+      { file: 'core/hop-core/src/node_link_pq.rs', has: 'Hybrid key exchange inside the link handshake.' },
+    ],
+  },
+  {
+    id: 'L6', section: 'Limits', text: 'Addresses and signatures are still Ed25519. The hybrid key agreement does not protect identity.', limit: true, evidence: [] },
+  {
     id: 'V1', section: 'Support',
     text: 'Fixes go to the latest release and to main. Older releases are not patched.',
     limit: false, evidence: [{ file: 'SECURITY.md', has: 'the latest tagged release plus the current `main`. Older tags are not patched;' }],

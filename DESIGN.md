@@ -120,6 +120,53 @@ fully unit-testable without a radio). Only the Bearer is native per-platform.
   globally unique. Nodes keep a dedup set of seen IDs (bloom + LRU) bounded by
   bundle lifetime.
 
+### Post-quantum protection
+
+Someone who records Hop traffic today and later breaks X25519 should still not be able to read
+what two updated peers exchanged. Every place that agrees a key therefore mixes X25519 with
+ML-KEM-1024 (FIPS 203, `libcrux-ml-kem`), so reading it takes breaking both.
+
+- **Links.** ML-KEM runs inside the Noise XX handshake and the transport keys change before the
+  first record. The initiator announces support in message one, which released peers ignore; only a
+  peer that announced it is sent the large second and third messages. The extra cost is about
+  3.3 KB per link (`node_link_pq.rs`).
+- **KEM prekey.** `AdvertKind::KemPreKey` on the `_keys` topic, signed like any advert, derived
+  from the identity seed and rotated and retained with the signed prekey. It is offered only over
+  links that announced support, so released relays do not carry it. There are no one-time KEM keys.
+- **Sessions.** The first contact mixes an ML-KEM secret into the X3DH root
+  (`Payload::SessionInitPq`). Later ratchet steps stay X25519 and inherit that root; healing after
+  a device compromise is therefore still classical.
+- **Private envelope.** Before the peer replies, a private bundle is sealed hybrid
+  (`Sealed.ciphertext = kem_ct || AEAD`) and its recognition token mixes the KEM secret. Once both
+  ends hold the session's envelope key, bundles are sealed and recognized under it at the classical
+  size.
+- **Addressed traffic.** Service, HTTP, stream and channel-key payloads are sealed hybrid when the
+  destination's KEM key is known. A channel host rotates its content key when every retained member's
+  KEM key is known. Failed local queueing retries the same persisted generation. Queueing does not
+  prove delivery to an offline member. Admitting a legacy member rotates again before granting keys.
+- **No downgrade after local use.** A peer counts as hybrid while its KEM advert is held, and is
+  pinned after a local send uses its key or session. Inbound-only peer state is bounded and expires.
+  Adverts alone write nothing durable, so gossip cannot fill the store. A message to a pinned peer
+  waits for a usable key. An addressed call fails rather than using a cached key past its deadline.
+- **Advert-only downgrade exception.** Learning a verified KEM advert alone does not pin the peer.
+  If that advert expires, is evicted, or is lost on restart before a hybrid send or session,
+  a later send can use classical encryption, including when only an older relay supplies a
+  classical prekey.
+
+**What stays exposed**
+
+- Traffic with peers that have not updated.
+- Every service call, and any first contact, made before the destination's KEM key has arrived.
+  This includes both copies of a first contact made from the signed prekey alone.
+- The outer seal of a traced message. Its content is inside the hybrid ratchet.
+- A peer we have only heard an advert from, once that advert has left the directory.
+- Traced ACKs and `SessionReset`, which are static seals and carry no message content.
+- Recorded first contacts, to someone who later takes the identity seed and also breaks X25519.
+- Identity. Addresses and signatures are still Ed25519, so a later break allows forgery from that
+  point on. It does not open recorded traffic.
+- Timing and the mailbox bucket, which this does not change.
+- The fact of a first contact: at about 3.5 KB it is recognizable by size.
+
 **Egress addressing nuance (A):** an internet bundle is sealed to a *gateway
 capability*, not a specific gateway. v1 approach: payload is sealed per-gateway at
 fulfillment time using an ephemeral key carried in the bundle, OR (simpler v1) the
@@ -182,7 +229,7 @@ SignedInner {                 // bundle.rs `SignedInner`, field order is wire or
   lifetime_ms:  u32           // discard after created_at + lifetime
   flags:        BundleFlags   // { request_ack, is_ack, custody_requested }
   priority:     u8            // service priority, 0 = lowest, 4 = normal; drives relay eviction
-  payload:      SealedPayload // Sealed { ephemeral_pub, nonce, ciphertext }: X25519 + ChaCha20-Poly1305
+  payload:      SealedPayload // Sealed { ephemeral_pub, nonce, ciphertext }: X25519 (with ML-KEM between updated peers, §4) + ChaCha20-Poly1305
 }
 
 Envelope {                    // bundle.rs `Envelope`, rewritten in flight, NOT covered by `sig`
@@ -504,6 +551,7 @@ without a prior shared secret. Candidate approaches, to decide before coding §4
 | Property | v1 | Notes |
 |---|---|---|
 | Payload confidentiality from relays | ✅ | X25519 + ChaCha20-Poly1305 seal |
+| Recorded traffic stays closed if X25519 breaks | ⚠️ | X25519 + ML-KEM-1024 between updated peers; exposures listed in §4 |
 | Payload integrity / origin auth | ✅ | Ed25519 bundle signature |
 | Link confidentiality from BLE sniffers | ✅ | Noise XX per link |
 | Replay safety | ✅ | dedup by bundle ID + lifetime |
@@ -1295,6 +1343,10 @@ root = KDF("hop session x3dh v2", n_dh ‖ DH1 ‖ DH2 ‖ DH3 [‖ DH4])
 and the classic 3-DH form when it is not. The DH **count** is folded into the preimage so
 the two can never collide: a responder that has reaped the referenced OPK derives a
 different root by construction, so there is no silent downgrade.
+
+Between updated peers the root also takes an ML-KEM-1024 secret, encapsulated to the
+recipient's KEM prekey (`Payload::SessionInitPq`, §4). Both first-message copies below carry the
+same ciphertext.
 
 **A first message leaves in one copy and can follow in a second.** OPK secrets live in
 memory (below), so only the process that published an advert can open a handshake that
@@ -3027,6 +3079,9 @@ operator's relay service.
 
 Privacy needs one tag; being *reachable* needs another. They trade differently, so they are separate:
 
+- **Hybrid between updated peers (§4).** The shared secret below also takes an ML-KEM secret on a
+  first contact, and comes from the session's envelope key once the peer has replied. Relays treat
+  all three forms alike.
 - **Ephemeral recognition tag (per message), unlinkable.** `tag = KDF(g^{e·P_recipient}, content_id)`,
   with the ephemeral public `g^e` in the header. The key is the §5 **content id**, not the wire id:
   the content id exists before the wire id (which hashes the header the tag sits in), so keying on it

@@ -20,6 +20,13 @@ Two versions travel independently and MUST NOT be conflated:
      non-Rust client binds. Wrappers assert `hop_abi_version() == HOP_ABI_VERSION`
      at load, so a mismatch fails loudly at app launch.
 
+The two-release rule has one kind of exception: a new form that is sent only to a peer that has
+announced it can read it, such as the hybrid post-quantum handshake, advert and payload
+(`PQ_WIRE_VERSION`, `core/hop-core/vectors/pq-v1.json`). Old builds never receive it, so `BUNDLE_VERSION` and
+`ADVERT_VERSION` stay put. Such a change still ships in a minor release, which the patch gate
+below does not check. In 0.2.0 builds are to stop starting new classical conversations; that
+refusal is not written yet.
+
 Rule: a product-version bump does NOT imply a wire/ABI bump, and vice versa. State
 both in the release notes. The [compatibility policy](https://hopme.sh/docs/compatibility/)
 describes the tested release, platform minimums, and limits.

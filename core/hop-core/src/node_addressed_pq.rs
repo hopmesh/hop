@@ -1,0 +1,134 @@
+//! Hybrid sealing for addressed payloads.
+use super::*;
+use crate::pq;
+
+impl<S: Store> Node<S> {
+    pub(super) fn hps_pq_rotation_key(path: &str) -> String {
+        format!("hps/pq-rotation/{path}")
+    }
+
+    pub(super) fn maybe_rotate_pq_channel(&mut self, path: &str) -> Result<()> {
+        if self
+            .store
+            .get_kv(&Self::hps_pq_rotation_key(path))
+            .is_some()
+        {
+            self.retry_pq_channel_rotation(path)?;
+            return Ok(());
+        }
+        if !self.pq_sessions_enabled
+            || !self
+                .services
+                .get(path)
+                .is_some_and(|config| config.kind == hps::ServiceKind::Channel)
+        {
+            return Ok(());
+        }
+        let mut members = self.hps_members.get(path).cloned().unwrap_or_default();
+        if let Some(reach) = self.hps_reach.get(path) {
+            members.extend(reach.iter().copied());
+        }
+        members.remove(&self.address());
+        if members.is_empty()
+            || members
+                .iter()
+                .any(|member| self.directory.kem_prekey(member, self.now_ms).is_none())
+        {
+            return Ok(());
+        }
+        self.hps_rekey_inner(path, None, &[], true)?;
+        Ok(())
+    }
+
+    pub(super) fn retry_pq_channel_rotation(&mut self, path: &str) -> Result<Vec<BundleId>> {
+        let key = Self::hps_pq_rotation_key(path);
+        let Some(bytes) = self.store.get_kv(&key) else {
+            return Ok(Vec::new());
+        };
+        if bytes == [1] {
+            return Ok(Vec::new());
+        }
+        let members: Vec<PubKeyBytes> = postcard::from_bytes(&bytes)?;
+        let cfg = self
+            .services
+            .get(path)
+            .cloned()
+            .ok_or_else(|| Error::Other("pending channel rotation has no service".into()))?;
+        let mut pending = Vec::new();
+        let mut ids = Vec::new();
+        for member in members {
+            let payload = Payload::HpsRekey {
+                old_path: path.to_string(),
+                new_path: path.to_string(),
+                epoch: cfg.epoch,
+                content_key: cfg.content_key,
+                service_pubkey: cfg.service_pubkey(),
+                proof: self.hps_proof(path, &self.address()),
+            };
+            match self.send_to_host(member, payload) {
+                Ok(id) => ids.push(id),
+                Err(_) => pending.push(member),
+            }
+        }
+        let value = if pending.is_empty() {
+            vec![1]
+        } else {
+            postcard::to_allocvec(&pending)?
+        };
+        self.store
+            .put_kv_critical(&key, value)
+            .map_err(|e| Error::Other(format!("recording a channel rotation failed: {e}")))?;
+        Ok(ids)
+    }
+
+    pub(super) fn rotate_ready_pq_channels(&mut self) {
+        if !self.pq_sessions_enabled {
+            return;
+        }
+        let paths: Vec<String> = self.services.keys().cloned().collect();
+        for path in paths {
+            let _ = self.maybe_rotate_pq_channel(&path);
+        }
+    }
+
+    pub(super) fn create_addressed(
+        &mut self,
+        to: PubKeyBytes,
+        payload: &Payload,
+        opts: BundleOpts,
+    ) -> Result<Bundle> {
+        if self.pq_sessions_enabled {
+            if let Some(key) = self.kem_key_for(&to)? {
+                return Bundle::create_hybrid(
+                    &self.identity,
+                    Destination::Device(to),
+                    &to,
+                    &key,
+                    payload,
+                    opts,
+                );
+            }
+        }
+        if self.peer_supports_pq(&to) {
+            return Err(Error::Other("hybrid peer key unavailable".into()));
+        }
+        Bundle::create(&self.identity, Destination::Device(to), &to, payload, opts)
+    }
+
+    pub(super) fn open_addressed(&self, bundle: &Bundle) -> Result<Payload> {
+        if let Some(found) = self.envelope_match(bundle) {
+            return self.open_enveloped(bundle, &found);
+        }
+        // Classical first: it costs one Diffie-Hellman, and a traditional seal would otherwise pay
+        // for a decapsulation per retained KEM prekey.
+        let classical = bundle.open(&self.identity);
+        if classical.is_err() && bundle.inner.payload.ciphertext.len() >= pq::CIPHERTEXT_SIZE + 16 {
+            let hybrid = self
+                .find_kem_prekey(|key| pq::open(&self.identity, key, &bundle.inner.payload).ok());
+            if let Some(plaintext) = hybrid {
+                return Ok(postcard::from_bytes(&plaintext)?);
+            }
+        }
+        classical
+    }
+}

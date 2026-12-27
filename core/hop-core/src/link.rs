@@ -98,6 +98,13 @@ impl LinkHandshake {
             .and_then(|s| s.try_into().ok())
     }
 
+    pub(crate) fn handshake_hash(&self) -> [u8; 32] {
+        self.inner
+            .get_handshake_hash()
+            .try_into()
+            .expect("Noise BLAKE2s hash")
+    }
+
     /// Promote a finished handshake into an encrypted transport [`LinkSession`].
     pub fn into_session(self) -> Result<LinkSession> {
         let transport = self.inner.into_transport_mode().map_err(noise_err)?;
@@ -133,6 +140,14 @@ impl LinkSession {
             .map_err(noise_err)?;
         buf.truncate(n);
         Ok(buf)
+    }
+
+    pub(crate) fn set_directional_keys(
+        &mut self,
+        initiator: Option<&[u8; 32]>,
+        responder: Option<&[u8; 32]>,
+    ) {
+        self.inner.rekey_manually(initiator, responder);
     }
 
     /// The peer's authenticated X25519 static key.

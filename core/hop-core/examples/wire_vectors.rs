@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use hop_core::bundle::wire_vectors::{corpus, CORPUS_FILE};
+use hop_core::bundle::wire_vectors::{corpus, pq_corpus, CORPUS_FILE, PQ_CORPUS_FILE};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -32,6 +32,16 @@ fn main() {
             std::process::exit(1);
         }
         println!("wire corpus matches {}", path.display());
+    }
+
+    let pq_path = Path::new(env!("CARGO_MANIFEST_DIR")).join(PQ_CORPUS_FILE);
+    let pq_rendered =
+        serde_json::to_string_pretty(&pq_corpus()).expect("PQ corpus serializes") + "\n";
+    if args.first().map(String::as_str) == Some("--generate") {
+        std::fs::write(&pq_path, &pq_rendered).expect("write PQ wire corpus");
+    } else if std::fs::read_to_string(&pq_path).ok().as_deref() != Some(pq_rendered.as_str()) {
+        eprintln!("wire vector drift in {}", pq_path.display());
+        std::process::exit(1);
     }
 
     let mut families = BTreeMap::<&str, usize>::new();

@@ -160,7 +160,8 @@ fn framing_thresholds_are_pinned() {
     assert_eq!(MAX_REASSEMBLED_RECORD, 1 << 20);
     assert_eq!(MAX_RECORD_FRAGMENTS, 18);
     assert_eq!(MAX_LINK_PACKET_BYTES, 64 * 1024);
-    assert_eq!(MAX_HANDSHAKE_MESSAGE_BYTES, 1024);
+    // Older builds stop at 1024, so only a peer that offered the hybrid exchange is sent more.
+    assert_eq!(MAX_HANDSHAKE_MESSAGE_BYTES, 2048);
     assert_eq!(STREAM_CHUNK, 48 * 1024);
 }
 
@@ -171,6 +172,20 @@ fn frame_record_emits_one_data_packet_below_the_threshold() {
     assert_eq!(framed.len(), 1);
     let packet = decode_link_packet(&framed[0]).expect("decodes");
     assert!(matches!(packet, LinkPacket::Data(_)));
+}
+
+#[test]
+fn emitted_packets_fit_meshtastic_with_noise_tags() {
+    let record = Wire::Have(crate::store::HaveSet {
+        ids: vec![[0x5au8; 32]; 1_650],
+    });
+    let framed = frame_record(&record, |piece| {
+        let mut ciphertext = piece.to_vec();
+        ciphertext.extend_from_slice(&[0; 16]);
+        Some(ciphertext)
+    });
+    assert!(framed.len() > 1);
+    assert!(framed.iter().all(|packet| packet.len() <= 51_000));
 }
 
 #[test]

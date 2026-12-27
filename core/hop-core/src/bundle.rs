@@ -409,6 +409,15 @@ pub enum Payload {
     /// keeps its session. Otherwise it drops its session and re-initiates a fresh
     /// handshake, which re-syncs the ratchet so subsequent messages decrypt again.
     SessionReset,
+    /// Hybrid first-contact message, sealed for the recipient.
+    SessionInitPq {
+        ek_pub: XPubKeyBytes,
+        spk_pub: XPubKeyBytes,
+        opk_id: Option<u32>,
+        kem_id: [u8; 8],
+        kem_ct: Vec<u8>,
+        msg: crate::session::RatchetMessage,
+    },
 }
 
 /// §39 private-bundle header. Present iff this is an **untraceable** bundle (DESIGN.md
@@ -558,7 +567,30 @@ impl Bundle {
         let mut plaintext = postcard::to_allocvec(payload)?;
         plaintext.resize(padded_len(plaintext.len()), 0);
         let sealed = crypto::seal(seal_to, &plaintext)?;
+        Self::create_sealed(from, dst, sealed, opts)
+    }
 
+    /// Build an addressed bundle with a hybrid seal to the retained KEM prekey.
+    pub(crate) fn create_hybrid(
+        from: &Identity,
+        dst: Destination,
+        seal_to: &PubKeyBytes,
+        kem_key: &[u8; crate::pq::PUBLIC_KEY_SIZE],
+        payload: &Payload,
+        opts: BundleOpts,
+    ) -> Result<Self> {
+        let mut plaintext = postcard::to_allocvec(payload)?;
+        plaintext.resize(padded_len(plaintext.len()), 0);
+        let sealed = crate::pq::seal(seal_to, kem_key, &plaintext)?;
+        Self::create_sealed(from, dst, sealed, opts)
+    }
+
+    fn create_sealed(
+        from: &Identity,
+        dst: Destination,
+        sealed: Sealed,
+        opts: BundleOpts,
+    ) -> Result<Self> {
         let src = from.address();
         let id = compute_id(&src, &sealed);
 
@@ -616,7 +648,17 @@ impl Bundle {
             ephemeral,
             mailbox,
         };
+        Ok(Self::assemble_private(sealed, header, &shared, opts))
+    }
 
+    /// The unsigned, broadcast envelope both private constructors share.
+    fn assemble_private(
+        sealed: Sealed,
+        header: PrivateHeader,
+        shared: &[u8; 32],
+        opts: BundleOpts,
+    ) -> Self {
+        let content_id = compute_private_content_id(&sealed);
         let mut inner = SignedInner {
             version: BUNDLE_VERSION,
             app: opts.app,
@@ -639,15 +681,66 @@ impl Bundle {
             // first node to see this bundle cannot read `hops == 0` and conclude its (Noise-identified)
             // link peer is the origin. Derived from the recognition secret, so it costs no wire bytes
             // and the recipient recovers the true count by subtracting; see `hop_blind_from_shared`.
-            hops: crypto::hop_blind_from_shared(&shared, &content_id),
+            hops: crypto::hop_blind_from_shared(shared, &content_id),
             trace: Vec::new(),
             access: None,
         };
-        Ok(Bundle {
+        Bundle {
             inner,
             env,
             sig: Vec::new(),
-        })
+        }
+    }
+
+    /// A private bundle sealed with the hybrid construction, for a peer whose ML-KEM key we know
+    /// but with whom no envelope key is shared yet. Its recognition token mixes in the ML-KEM secret.
+    pub(crate) fn create_private_hybrid(
+        seal_to: &PubKeyBytes,
+        recipient_spk_pub: &XPubKeyBytes,
+        kem_key: &[u8; crate::pq::PUBLIC_KEY_SIZE],
+        payload: &Payload,
+        mailbox: Option<crate::crypto::MailboxRoute>,
+        opts: BundleOpts,
+    ) -> Result<Self> {
+        let mut plaintext = postcard::to_allocvec(payload)?;
+        plaintext.resize(padded_len(plaintext.len()), 0);
+        let (sealed, kem_secret) = crate::pq::seal_with_secret(seal_to, kem_key, &plaintext)?;
+        let content_id = compute_private_content_id(&sealed);
+        let (ephemeral, _, classical) =
+            crypto::recognition_sender_material(recipient_spk_pub, &content_id);
+        let shared = crate::pq::hybrid_recognition(&classical, &kem_secret);
+        let tag = crypto::recognition_tag_from_shared(&shared, &content_id);
+        let header = PrivateHeader {
+            tag,
+            ephemeral,
+            mailbox,
+        };
+        Ok(Self::assemble_private(sealed, header, &shared, opts))
+    }
+
+    /// A private bundle under a hybrid session's envelope key. It has the shape and size of
+    /// [`Bundle::create_private`]'s: the header ephemeral and the seal ephemeral are separate
+    /// real X25519 public keys, and the recognition token is what a vaccine reveals.
+    pub(crate) fn create_private_enveloped(
+        key: &[u8; 32],
+        sender: &PubKeyBytes,
+        payload: &Payload,
+        mailbox: Option<crate::crypto::MailboxRoute>,
+        opts: BundleOpts,
+    ) -> Result<Self> {
+        let mut plaintext = postcard::to_allocvec(payload)?;
+        plaintext.resize(padded_len(plaintext.len()), 0);
+        let sealed = crate::pq::seal_envelope(key, sender, &plaintext)?;
+        let content_id = compute_private_content_id(&sealed);
+        let ephemeral = crate::pq::random_x25519_public();
+        let shared = crate::pq::envelope_shared(key, sender, &ephemeral);
+        let tag = crypto::recognition_tag_from_shared(&shared, &content_id);
+        let header = PrivateHeader {
+            tag,
+            ephemeral,
+            mailbox,
+        };
+        Ok(Self::assemble_private(sealed, header, &shared, opts))
     }
 
     /// Is this a §39 private (untraceable) bundle?

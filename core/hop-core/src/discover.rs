@@ -104,6 +104,8 @@ pub enum AdvertKind {
     /// key, so only same-app nodes can read it. A foreign app can carry/relay it but can't
     /// enumerate the topic. Never carries the content key.
     HpsTopic { nonce: [u8; 12], ct: Vec<u8> },
+    /// Identity-signed ML-KEM prekey, advertised on the key topic.
+    KemPreKey { ek: Vec<u8> },
     // NOTE: there is deliberately no receiver-beacon kind here any more. A `RecvBeacon { mailbox:
     // Tag }` advert used to flood three hops carrying the recipient's FULL mailbox tag inside a body
     // whose `publisher` field is its real address in cleartext, identity-signed: "address P owns
@@ -250,7 +252,7 @@ impl Advert {
     pub fn topic(&self) -> &str {
         match &self.body.kind {
             AdvertKind::Service { service, .. } => service,
-            AdvertKind::PreKey { .. } => TOPIC_KEYS,
+            AdvertKind::PreKey { .. } | AdvertKind::KemPreKey { .. } => TOPIC_KEYS,
             AdvertKind::Tombstone { .. } => TOPIC_CONTROL,
             AdvertKind::HpsTopic { .. } => TOPIC_HPS,
         }
@@ -287,6 +289,7 @@ fn validate_kind_structure(kind: &AdvertKind) -> Result<()> {
         }
         AdvertKind::Tombstone { .. } => true,
         AdvertKind::HpsTopic { ct, .. } => ct.len() <= MAX_HPS_TOPIC_BYTES,
+        AdvertKind::KemPreKey { ek } => ek.len() == crate::pq::PUBLIC_KEY_SIZE,
     };
     if valid {
         Ok(())
@@ -748,6 +751,27 @@ impl Directory {
             self.index_prekey(&advert, *spk_pub, spk_sig, opks, opk_sig, retained);
         }
 
+        // Like signed prekeys, retain only the newest KEM advert for each publisher.
+        if retained && matches!(advert.body.kind, AdvertKind::KemPreKey { .. }) {
+            let held = self
+                .subscribed
+                .values()
+                .filter(|a| {
+                    a.body.publisher == advert.body.publisher
+                        && matches!(a.body.kind, AdvertKind::KemPreKey { .. })
+                })
+                .max_by_key(|a| prekey_order(a))
+                .map(prekey_order);
+            if let Some(held) = held {
+                if prekey_order(&advert) < held {
+                    return Ok(false);
+                }
+                if held.2 != advert.id && self.remove_held_advert(&held.2).is_some() {
+                    self.evicted.push(held.2);
+                }
+            }
+        }
+
         if retained {
             self.insert_subscribed(advert);
         } else {
@@ -760,6 +784,31 @@ impl Directory {
     /// open a forward-secret session without a live round-trip (DESIGN.md §25).
     pub fn prekey(&self, address: &PubKeyBytes) -> Option<PreKeyBundle> {
         self.prekeys.get(address).map(|entry| entry.bundle.clone())
+    }
+
+    /// The newest retained, unexpired KEM prekey signed by this publisher.
+    pub(crate) fn kem_prekey(&self, address: &PubKeyBytes, now_ms: u64) -> Option<&[u8]> {
+        self.kem_prekey_with_time(address, now_ms)
+            .map(|(key, _)| key)
+    }
+
+    pub(crate) fn kem_prekey_with_time(
+        &self,
+        address: &PubKeyBytes,
+        now_ms: u64,
+    ) -> Option<(&[u8], u64)> {
+        self.subscribed
+            .values()
+            .filter(|advert| {
+                advert.body.publisher == *address
+                    && !advert.is_expired(now_ms)
+                    && matches!(advert.body.kind, AdvertKind::KemPreKey { .. })
+            })
+            .max_by_key(|advert| prekey_order(advert))
+            .and_then(|advert| match &advert.body.kind {
+                AdvertKind::KemPreKey { ek } => Some((ek.as_slice(), advert.body.created_at)),
+                _ => None,
+            })
     }
 
     /// Where the prekey advert held for `address` stands among its publisher's (the order of

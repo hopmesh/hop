@@ -21,6 +21,44 @@ use crate::store::HaveSet;
 
 pub const CORPUS_SCHEMA: u32 = 1;
 pub const CORPUS_FILE: &str = "vectors/bundle-v16.json";
+pub const PQ_CORPUS_FILE: &str = "vectors/pq-v1.json";
+
+#[derive(Serialize)]
+pub struct PqCorpus {
+    pub pq_wire_version: u8,
+    pub vectors: Vec<EncodingVector>,
+}
+
+/// Deterministic representations of every post-quantum wire variant.
+pub fn pq_corpus() -> PqCorpus {
+    use crate::wire_pq::PQ_WIRE_VERSION;
+
+    let ek = vec![0x41; crate::pq::PUBLIC_KEY_SIZE];
+    let ct = vec![0x62; crate::pq::CIPHERTEXT_SIZE];
+    let advert = AdvertKind::KemPreKey { ek: ek.clone() };
+    let payload = Payload::SessionInitPq {
+        ek_pub: bytes32(0x11),
+        spk_pub: bytes32(0x31),
+        opk_id: Some(7),
+        kem_id: bytes8(0x51),
+        kem_ct: ct.clone(),
+        msg: RatchetMessage {
+            header: Header {
+                dh: bytes32(0x71),
+                pn: 2,
+                n: 3,
+            },
+            ciphertext: vec![1, 2, 3],
+        },
+    };
+    PqCorpus {
+        pq_wire_version: PQ_WIRE_VERSION,
+        vectors: vec![
+            encoded("advert-kind", "KemPreKey", &advert),
+            encoded("payload", "SessionInitPq", &payload),
+        ],
+    }
+}
 
 const CREATED_AT: u64 = 1_725_000_123_456;
 const LIFETIME_MS: u32 = 604_800_000;
@@ -487,6 +525,7 @@ pub fn payload_name(payload: &Payload) -> &'static str {
         Payload::HpsReachAck { .. } => "HpsReachAck",
         Payload::HpsPublish { .. } => "HpsPublish",
         Payload::SessionReset => "SessionReset",
+        Payload::SessionInitPq { .. } => "SessionInitPq",
     }
 }
 
@@ -1251,6 +1290,7 @@ fn advert_kind_name(kind: &AdvertKind) -> &'static str {
         AdvertKind::PreKey { .. } => "PreKey",
         AdvertKind::Tombstone { .. } => "Tombstone",
         AdvertKind::HpsTopic { .. } => "HpsTopic",
+        AdvertKind::KemPreKey { .. } => "KemPreKey",
     }
 }
 

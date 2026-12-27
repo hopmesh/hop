@@ -150,6 +150,21 @@ impl<S: Store> Node<S> {
             PREKEY_TTL_MS,
             self.advert_seq,
         )?;
+        let kem = if self.pq_sessions_enabled {
+            self.advert_seq = self.advert_seq.saturating_add(1);
+            let key = crate::pq::KemPreKey::derive(&self.identity, self.prekey_epoch);
+            Some(Advert::publish(
+                &self.identity,
+                AdvertKind::KemPreKey {
+                    ek: key.public_key().to_vec(),
+                },
+                self.now_ms,
+                PREKEY_TTL_MS,
+                self.advert_seq,
+            )?)
+        } else {
+            None
+        };
         let bundle = Bundle::create(
             &self.identity,
             Destination::Device(peer),
@@ -157,7 +172,7 @@ impl<S: Store> Node<S> {
             &Payload::ServiceRequest {
                 service: crate::wire_emit::SERVICE_PREKEY.to_string(),
                 method: method.to_string(),
-                args: postcard::to_allocvec(&advert)?,
+                args: postcard::to_allocvec(&(advert, kem))?,
             },
             BundleOpts {
                 created_at: self.now_ms,
@@ -190,57 +205,89 @@ impl<S: Store> Node<S> {
         if self.now_ms.saturating_sub(window.0) >= 1_000 {
             *window = (self.now_ms, 0);
         }
-        if window.1 >= 64 {
+        let (advert, kem) = match postcard::from_bytes::<(Advert, Option<Advert>)>(args) {
+            Ok(pair) => pair,
+            Err(_) => match postcard::from_bytes::<Advert>(args) {
+                Ok(advert) => (advert, None),
+                Err(_) => return false,
+            },
+        };
+        let count = 1 + u32::from(kem.is_some());
+        if window.1.saturating_add(count) > 64 {
             return false;
         }
-        window.1 += 1;
-        let digest = *blake3::hash(args).as_bytes();
-        let verified = self
-            .private_reach
-            .verified_adverts
-            .contains(&(from, digest));
-        let Ok(advert) = postcard::from_bytes::<Advert>(args) else {
-            return false;
-        };
-        if advert.body.publisher != from
-            || !matches!(advert.body.kind, AdvertKind::PreKey { .. })
-            || advert.body.created_at
-                > self
-                    .now_ms
-                    .saturating_add(crate::discover::MAX_ADVERT_FUTURE_SKEW_MS)
-            || self.now_ms
-                > advert
-                    .body
-                    .created_at
-                    .saturating_add(advert.body.ttl_ms as u64)
+        window.1 += count;
+        if !matches!(advert.body.kind, AdvertKind::PreKey { .. })
+            || kem
+                .as_ref()
+                .is_some_and(|a| !matches!(a.body.kind, AdvertKind::KemPreKey { .. }))
         {
             return false;
         }
-        let id = advert.id;
-        let accepted = if verified && self.directory.contains(&id) {
-            false
-        } else {
-            let Ok(accepted) = self.directory.ingest(advert, self.now_ms) else {
+        let adverts = std::iter::once(advert).chain(kem);
+        let mut accepted_any = false;
+        let mut accepted_kem = false;
+        for advert in adverts {
+            if advert.body.publisher != from
+                || advert.body.created_at
+                    > self
+                        .now_ms
+                        .saturating_add(crate::discover::MAX_ADVERT_FUTURE_SKEW_MS)
+                || self.now_ms
+                    > advert
+                        .body
+                        .created_at
+                        .saturating_add(advert.body.ttl_ms as u64)
+            {
+                return false;
+            }
+            let Ok(bytes) = postcard::to_allocvec(&advert) else {
                 return false;
             };
-            if !verified {
-                if self.private_reach.verified_adverts.len() >= 256 {
-                    self.private_reach.verified_adverts.pop_front();
+            let digest = *blake3::hash(&bytes).as_bytes();
+            let verified = self
+                .private_reach
+                .verified_adverts
+                .contains(&(from, digest));
+            let id = advert.id;
+            let is_kem = matches!(advert.body.kind, AdvertKind::KemPreKey { .. });
+            let accepted = if verified && self.directory.contains(&id) {
+                false
+            } else {
+                let Ok(accepted) = self.directory.ingest(advert, self.now_ms) else {
+                    return false;
+                };
+                if !verified {
+                    if self.private_reach.verified_adverts.len() >= 256 {
+                        self.private_reach.verified_adverts.pop_front();
+                    }
+                    self.private_reach
+                        .verified_adverts
+                        .push_back((from, digest));
                 }
+                accepted
+            };
+            if accepted {
                 self.private_reach
-                    .verified_adverts
-                    .push_back((from, digest));
+                    .private_adverts
+                    .retain(|id| self.directory.contains(id));
+                self.private_reach.private_adverts.insert(id);
+                accepted_any = true;
+                accepted_kem |= is_kem;
             }
-            accepted
-        };
-        if accepted {
-            self.private_reach
-                .private_adverts
-                .retain(|id| self.directory.contains(id));
-            self.private_reach.private_adverts.insert(id);
+        }
+        if accepted_any {
             self.forget_evicted_adverts();
+            if accepted_kem {
+                self.private_reach.wrappers.retain(|id, _| {
+                    self.store.get(id).and_then(|bundle| addressed_to(&bundle)) != Some(from)
+                });
+            }
             self.heal_session_against_fresh_prekey(from);
             self.flush_pending_content();
+            if accepted_kem {
+                self.rotate_ready_pq_channels();
+            }
         }
         if !self.note_private_peer(from) {
             return false;
@@ -328,23 +375,24 @@ impl<S: Store> Node<S> {
                 fin: true,
             }),
         };
-        let mut wrapper = Bundle::create_private(
-            &dst,
-            &key,
-            &payload,
-            Some(crypto::mailbox_route(&crypto::mailbox_tag(
+        let mut wrapper = self
+            .seal_private(
                 &dst,
-                MAILBOX_EPOCH,
-            ))),
-            BundleOpts {
-                created_at: inner.inner.created_at,
-                lifetime_ms: inner.inner.lifetime_ms,
-                hop_limit: inner.env.hop_limit,
-                priority: inner.inner.priority,
-                ..Default::default()
-            },
-        )
-        .ok()?;
+                &key,
+                &payload,
+                Some(crypto::mailbox_route(&crypto::mailbox_tag(
+                    &dst,
+                    MAILBOX_EPOCH,
+                ))),
+                BundleOpts {
+                    created_at: inner.inner.created_at,
+                    lifetime_ms: inner.inner.lifetime_ms,
+                    hop_limit: inner.env.hop_limit,
+                    priority: inner.inner.priority,
+                    ..Default::default()
+                },
+            )
+            .ok()?;
         if wrapper.to_bytes().ok()?.len() > MAX_BUNDLE_WIRE_BYTES {
             return None;
         }

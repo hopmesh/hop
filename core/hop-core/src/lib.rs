@@ -18,6 +18,7 @@ pub mod error;
 pub mod hps;
 pub mod link;
 pub mod node;
+pub mod pq;
 pub mod reach;
 pub mod relay;
 pub mod relay_pool;
@@ -32,6 +33,7 @@ pub mod util;
 pub mod wire_emit;
 /// Wire-byte determination for the `Wire::Have` custody beacon. Hashed by the wire-version guard.
 pub mod wire_have;
+pub mod wire_pq;
 /// Wire-byte determination for self-certifying reach records. Hashed by the wire-version guard.
 pub mod wire_reach;
 /// Wire-byte determination for §35 carriage stamps. Hashed by the wire-version guard.

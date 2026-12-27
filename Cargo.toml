@@ -50,6 +50,7 @@ hop-store-firestore = { path = "core/stores/hop-store-firestore", version = "0.0
 serde = { version = "1", features = ["derive"] }
 postcard = { version = "1", default-features = false, features = ["use-std"] }
 blake3 = "1"
+libcrux-ml-kem = { version = "=0.0.13", default-features = false, features = ["mlkem1024"] }
 sha2 = "0.11"
 ed25519-dalek = { version = "3", features = ["rand_core"] }
 x25519-dalek = { version = "3", features = ["static_secrets"] }
