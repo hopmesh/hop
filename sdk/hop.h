@@ -47,7 +47,11 @@
 //
 // v6 -> v7: added explicit service-request acceptance (`hop_accept_service_request`,
 // `hop_reject_service_request`) and storage encryption inspection (`hop_node_is_encrypted`).
-#define HOP_ABI_VERSION 7
+//
+// v7 -> v8: identity codes, address resolution and durable identity events:
+// `hop_node_legacy_address`, `hop_node_resolve_address`, `hop_node_contact_code`,
+// `hop_learn_contact_code`, `hop_poll_identity_events`, `hop_accept_identity_event`.
+#define HOP_ABI_VERSION 8
 
 // Which side opened a bearer link (the Noise role). Mirrors hop-core's internal `Role`.
 typedef enum HopLinkRole {
@@ -167,6 +171,32 @@ void hop_node_free(const struct HopNode *node);
 
 // Write this node's 32-byte address into `out` (must have room for 32 bytes). False on NULL.
 bool hop_node_address(const struct HopNode *node, uint8_t *out);
+
+// Write this node's legacy routing address into a 32-byte output buffer.
+bool hop_node_legacy_address(const struct HopNode *node, uint8_t *out);
+
+// Resolve a routing key or known v2 address into the 32-byte routing key.
+bool hop_node_resolve_address(const struct HopNode *node, const uint8_t *address, uint8_t *out);
+
+// Copy the contact code including its NUL terminator. Returns required capacity, or 0 on error.
+uintptr_t hop_node_contact_code(const struct HopNode *node, char *out, uintptr_t capacity);
+
+// Learn a contact code and write the resulting v2 address to `out`.
+bool hop_learn_contact_code(const struct HopNode *node, const char *code, uint8_t *out);
+
+// Poll identity events. Each byte field is valid only during the callback; absent fields are NULL.
+bool hop_poll_identity_events(const struct HopNode *node, void (*sink)(void*,
+                                                                       const uint8_t*,
+                                                                       const char*,
+                                                                       const uint8_t*,
+                                                                       const uint8_t*,
+                                                                       const uint8_t*,
+                                                                       const uint8_t*,
+                                                                       const uint8_t*,
+                                                                       const uint8_t*), void *ctx);
+
+// Acknowledge an identity event after the host has durably acted on it.
+bool hop_accept_identity_event(const struct HopNode *node, const uint8_t *id);
 
 // Write this node's 32-byte identity secret into `out` (room for 32 bytes) so the host can persist
 // it (e.g. in the Keychain) and restore the node later with `hop_node_with_secret`/`hop_node_open`.

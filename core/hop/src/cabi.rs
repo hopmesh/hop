@@ -256,7 +256,11 @@ unsafe fn write_id(out: *mut u8, id: &[u8]) {
 ///
 /// v6 -> v7: added explicit service-request acceptance (`hop_accept_service_request`,
 /// `hop_reject_service_request`) and storage encryption inspection (`hop_node_is_encrypted`).
-pub const HOP_ABI_VERSION: u32 = 7;
+///
+/// v7 -> v8: identity codes, address resolution and durable identity events:
+/// `hop_node_legacy_address`, `hop_node_resolve_address`, `hop_node_contact_code`,
+/// `hop_learn_contact_code`, `hop_poll_identity_events`, `hop_accept_identity_event`.
+pub const HOP_ABI_VERSION: u32 = 8;
 
 /// Returns the ABI version this shared library implements (see [`HOP_ABI_VERSION`]).
 #[no_mangle]
@@ -526,7 +530,19 @@ pub unsafe extern "C" fn hop_node_address(node: *const HopNode, out: *mut u8) ->
             return false;
         };
         let addr = node.address();
-        std::ptr::copy_nonoverlapping(addr.as_ptr(), out, addr.len().min(32));
+        if addr.len() != 32 { return false }
+        std::ptr::copy_nonoverlapping(addr.as_ptr(), out, 32);
+        true
+    })
+}
+
+/// Write this node's legacy routing address into a 32-byte output buffer.
+#[no_mangle]
+pub unsafe extern "C" fn hop_node_legacy_address(node: *const HopNode, out: *mut u8) -> bool {
+    catch(false, || {
+        let (Some(node), false) = (node_ref(node), out.is_null()) else { return false };
+        let address = node.legacy_address();
+        std::ptr::copy_nonoverlapping(address.as_ptr(), out, 32);
         true
     })
 }

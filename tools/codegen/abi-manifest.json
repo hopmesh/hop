@@ -1,5 +1,5 @@
 {
-  "version": 7,
+  "version": 8,
   "source": "sdk/hop.h",
   "enums": {
     "HopLinkRole": {
@@ -21,6 +21,10 @@
     }
   },
   "callbacks": {
+    "hop_poll_identity_events_sink": {
+      "return_type": "void",
+      "arguments": "void*, const uint8_t*, const char*, const uint8_t*, const uint8_t*, const uint8_t*, const uint8_t*, const uint8_t*, const uint8_t*"
+    },
     "hop_drain_outgoing_sink": {
       "return_type": "void",
       "arguments": "void *ctx, uint64_t link, const uint8_t *bytes, uintptr_t len"
@@ -428,6 +432,229 @@
           "width_bits": 64,
           "signed": false,
           "name": "out",
+          "is_callback": false
+        }
+      ]
+    },
+    "hop_node_legacy_address": {
+      "name": "hop_node_legacy_address",
+      "return_type": {
+        "raw": "bool",
+        "is_pointer": false,
+        "is_const": false,
+        "width_bits": 8,
+        "signed": false
+      },
+      "parameter_count": 2,
+      "parameters": [
+        {
+          "raw": "const struct HopNode *",
+          "is_pointer": true,
+          "is_const": true,
+          "width_bits": 64,
+          "signed": false,
+          "name": "node",
+          "is_callback": false
+        },
+        {
+          "raw": "uint8_t *",
+          "is_pointer": true,
+          "is_const": false,
+          "width_bits": 64,
+          "signed": false,
+          "name": "out",
+          "is_callback": false
+        }
+      ]
+    },
+    "hop_node_resolve_address": {
+      "name": "hop_node_resolve_address",
+      "return_type": {
+        "raw": "bool",
+        "is_pointer": false,
+        "is_const": false,
+        "width_bits": 8,
+        "signed": false
+      },
+      "parameter_count": 3,
+      "parameters": [
+        {
+          "raw": "const struct HopNode *",
+          "is_pointer": true,
+          "is_const": true,
+          "width_bits": 64,
+          "signed": false,
+          "name": "node",
+          "is_callback": false
+        },
+        {
+          "raw": "const uint8_t *",
+          "is_pointer": true,
+          "is_const": true,
+          "width_bits": 64,
+          "signed": false,
+          "name": "address",
+          "is_callback": false
+        },
+        {
+          "raw": "uint8_t *",
+          "is_pointer": true,
+          "is_const": false,
+          "width_bits": 64,
+          "signed": false,
+          "name": "out",
+          "is_callback": false
+        }
+      ]
+    },
+    "hop_node_contact_code": {
+      "name": "hop_node_contact_code",
+      "return_type": {
+        "raw": "uintptr_t",
+        "is_pointer": false,
+        "is_const": false,
+        "width_bits": 64,
+        "signed": false
+      },
+      "parameter_count": 3,
+      "parameters": [
+        {
+          "raw": "const struct HopNode *",
+          "is_pointer": true,
+          "is_const": true,
+          "width_bits": 64,
+          "signed": false,
+          "name": "node",
+          "is_callback": false
+        },
+        {
+          "raw": "char *",
+          "is_pointer": true,
+          "is_const": false,
+          "width_bits": 64,
+          "signed": false,
+          "name": "out",
+          "is_callback": false
+        },
+        {
+          "raw": "uintptr_t",
+          "is_pointer": false,
+          "is_const": false,
+          "width_bits": 64,
+          "signed": false,
+          "name": "capacity",
+          "is_callback": false
+        }
+      ]
+    },
+    "hop_learn_contact_code": {
+      "name": "hop_learn_contact_code",
+      "return_type": {
+        "raw": "bool",
+        "is_pointer": false,
+        "is_const": false,
+        "width_bits": 8,
+        "signed": false
+      },
+      "parameter_count": 3,
+      "parameters": [
+        {
+          "raw": "const struct HopNode *",
+          "is_pointer": true,
+          "is_const": true,
+          "width_bits": 64,
+          "signed": false,
+          "name": "node",
+          "is_callback": false
+        },
+        {
+          "raw": "const char *",
+          "is_pointer": true,
+          "is_const": true,
+          "width_bits": 64,
+          "signed": false,
+          "name": "code",
+          "is_callback": false
+        },
+        {
+          "raw": "uint8_t *",
+          "is_pointer": true,
+          "is_const": false,
+          "width_bits": 64,
+          "signed": false,
+          "name": "out",
+          "is_callback": false
+        }
+      ]
+    },
+    "hop_poll_identity_events": {
+      "name": "hop_poll_identity_events",
+      "return_type": {
+        "raw": "bool",
+        "is_pointer": false,
+        "is_const": false,
+        "width_bits": 8,
+        "signed": false
+      },
+      "parameter_count": 3,
+      "parameters": [
+        {
+          "raw": "const struct HopNode *",
+          "is_pointer": true,
+          "is_const": true,
+          "width_bits": 64,
+          "signed": false,
+          "name": "node",
+          "is_callback": false
+        },
+        {
+          "name": "sink",
+          "raw": "void (*sink)(void*, const uint8_t*, const char*, const uint8_t*, const uint8_t*, const uint8_t*, const uint8_t*, const uint8_t*, const uint8_t*)",
+          "is_callback": true,
+          "is_pointer": true,
+          "is_const": false,
+          "width_bits": 64,
+          "signed": false,
+          "callback_id": "hop_poll_identity_events_sink"
+        },
+        {
+          "raw": "void *",
+          "is_pointer": true,
+          "is_const": false,
+          "width_bits": 64,
+          "signed": false,
+          "name": "ctx",
+          "is_callback": false
+        }
+      ]
+    },
+    "hop_accept_identity_event": {
+      "name": "hop_accept_identity_event",
+      "return_type": {
+        "raw": "bool",
+        "is_pointer": false,
+        "is_const": false,
+        "width_bits": 8,
+        "signed": false
+      },
+      "parameter_count": 2,
+      "parameters": [
+        {
+          "raw": "const struct HopNode *",
+          "is_pointer": true,
+          "is_const": true,
+          "width_bits": 64,
+          "signed": false,
+          "name": "node",
+          "is_callback": false
+        },
+        {
+          "raw": "const uint8_t *",
+          "is_pointer": true,
+          "is_const": true,
+          "width_bits": 64,
+          "signed": false,
+          "name": "id",
           "is_callback": false
         }
       ]
