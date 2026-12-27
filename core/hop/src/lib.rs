@@ -2168,6 +2168,10 @@ mod tests {
         a.connected(1, true);
         b.connected(1, false);
         pump(a, b);
+        // Apps publish a prekey when they start, so linked nodes hold each other's ML-KEM key.
+        a.publish_prekey().unwrap();
+        b.publish_prekey().unwrap();
+        pump(a, b);
     }
 
     #[test]
@@ -2260,7 +2264,8 @@ mod tests {
         // One app-scoped node drives the whole scalar/host-side surface. `peer` is a real 32-byte
         // address for the "good key" arms so seals to it never fail on an invalid curve point.
         let node = HopNode::open(":memory:".into(), Vec::new(), vec![7u8; 32]);
-        let peer = HopNode::new().address();
+        let peer_node = HopNode::new();
+        let peer = peer_node.address();
         node.tick(1);
 
         // send_message_traced: wrong-length dst -> BadKey; good dst -> Ok(id) (defers, no prekey).
@@ -2318,6 +2323,8 @@ mod tests {
             ),
             Err(FfiError::BadKey)
         ));
+        // The request leaves only once we hold the peer's ML-KEM key.
+        link(&node, &peer_node);
         node.send_hops_request(
             peer.clone(),
             "example.com".into(),

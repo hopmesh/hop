@@ -266,7 +266,7 @@ impl<S: Store> Node<S> {
         method: &str,
         args: &[u8],
     ) -> bool {
-        if method != "ask" && method != "tell" {
+        if method != "ask" && method != "tell" || self.is_old_build() {
             return false;
         }
         if method == "tell"

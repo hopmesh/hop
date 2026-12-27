@@ -62,6 +62,9 @@ pub struct IdentityEventItem {
 pub(super) struct IdentityState {
     pending: HashMap<PubKeyBytes, IdentityCard>,
     user_sends: HashSet<PubKeyBytes>,
+    /// Peers that signed to us before we held their card. They pin us, so they refuse an
+    /// unsigned answer: it waits for their card.
+    awaiting_card: HashSet<PubKeyBytes>,
 }
 
 pub(crate) fn card_bytes(card: &IdentityCard) -> Result<Vec<u8>> {
@@ -283,6 +286,52 @@ impl<S: Store> Node<S> {
         }
     }
 
+    /// The card a peer sent that nothing has yet given us reason to pin.
+    pub(super) fn pending_identity_card(&self, peer: &PubKeyBytes) -> Option<&IdentityCard> {
+        self.private_reach
+            .identity
+            .pending
+            .get(peer)
+            .filter(|card| card.made_ms.saturating_add(card.ttl_ms) >= self.now_ms)
+    }
+
+    fn identity_signed_key(peer: &PubKeyBytes) -> String {
+        format!("identity-signed/{}", bs58::encode(peer).into_string())
+    }
+
+    /// Remember that this peer has signed to us with its ML-DSA key.
+    pub(super) fn note_signed_peer(&mut self, peer: &PubKeyBytes) {
+        let key = Self::identity_signed_key(peer);
+        if self.identity_pin(peer).ok().flatten().is_some() && self.store.get_kv(&key).is_none() {
+            let _ = self.store.apply_kv_batch(&[KvMutation::Put {
+                key,
+                value: vec![1],
+            }]);
+        }
+    }
+
+    /// Whether an unsigned session start from this pinned peer is a downgrade. A scanned code
+    /// binds at once. A card merely seen binds once its owner has signed to us: before that, a
+    /// handshake it sealed without our card may still be on its way.
+    pub(super) fn must_sign_sessions(&self, peer: &PubKeyBytes, pin: &IdentityPin) -> bool {
+        pin.source == IdentitySource::Code
+            || self
+                .store
+                .get_kv(&Self::identity_signed_key(peer))
+                .is_some()
+    }
+
+    pub(super) fn await_identity_card(&mut self, peer: PubKeyBytes) {
+        if self.private_reach.identity.awaiting_card.len() < MAX_PENDING_CARDS {
+            self.private_reach.identity.awaiting_card.insert(peer);
+        }
+        self.ask_private_prekey(peer);
+    }
+
+    pub(super) fn awaits_identity_card(&self, peer: &PubKeyBytes) -> bool {
+        self.private_reach.identity.awaiting_card.contains(peer)
+    }
+
     pub(super) fn identity_acceptance_mutation(peer: &PubKeyBytes) -> KvMutation {
         KvMutation::Put {
             key: Self::identity_accepted_key(peer),
@@ -429,6 +478,7 @@ impl<S: Store> Node<S> {
         self.store
             .apply_kv_batch(&mutations)
             .map_err(|e| Error::Other(format!("identity persistence failed: {e}")))?;
+        self.private_reach.identity.awaiting_card.remove(&peer);
         Ok(())
     }
 

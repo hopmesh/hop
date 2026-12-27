@@ -145,17 +145,36 @@ impl<S: Store> Node<S> {
         signer: PubKeyBytes,
         sig: HybridSignature,
         inner: Vec<u8>,
-    ) -> Result<(Payload, Option<Vec<u8>>)> {
-        let pin = self
-            .identity_pin(sender)?
-            .ok_or(Error::Crypto("peer identity card unavailable"))?;
-        let key: MldsaPublicKey = pin
-            .mldsa_pk
+    ) -> Result<(Payload, Option<Vec<u8>>, bool)> {
+        // The pinned key, or for a peer not yet pinned the key in the card it sent us.
+        let (key, commit) = match self.identity_pin(sender)? {
+            Some(pin) => (pin.mldsa_pk, pin.commit),
+            None => match self.pending_identity_card(sender) {
+                Some(card) => {
+                    let key: MldsaPublicKey = card
+                        .mldsa_pk
+                        .as_slice()
+                        .try_into()
+                        .map_err(|_| Error::InvalidKey)?;
+                    (Some(card.mldsa_pk.clone()), pq_identity::commitment(&key))
+                }
+                None => {
+                    // Nothing to check the signature against, and nothing is gained by refusing:
+                    // an unpinned peer may send unsigned. Read it as unsigned.
+                    let (payload, _) = postcard::take_from_bytes(&inner)?;
+                    if matches!(payload, Payload::Proven { .. } | Payload::Private { .. }) {
+                        return Err(Error::Crypto("invalid proven payload"));
+                    }
+                    return Ok((payload, None, false));
+                }
+            },
+        };
+        let key: MldsaPublicKey = key
             .as_deref()
             .ok_or(Error::InvalidKey)?
             .try_into()
             .map_err(|_| Error::InvalidKey)?;
-        if pq_identity::address(sender, &pin.commit)? != signer {
+        if pq_identity::address(sender, &commit)? != signer {
             return Err(Error::InvalidKey);
         }
         let signature = pq_identity::HybridSignature {
@@ -199,6 +218,6 @@ impl<S: Store> Node<S> {
         } else {
             return Err(Error::Crypto("invalid proven payload extension"));
         };
-        Ok((payload, service_key))
+        Ok((payload, service_key, true))
     }
 }

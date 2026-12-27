@@ -111,6 +111,103 @@ fn new_classical_service_call_is_refused() {
         matches!(item.event, identity::IdentityEvent::OutdatedPeer { routing_key } if routing_key == sender.address())));
 }
 
+/// Run the bearers dry and return what `node` can show, accepting all of it.
+fn exchange(a: &mut Node, b: &mut Node) {
+    crate::node::tests::pump_pair(a, 1, b, 1);
+}
+
+fn shown(node: &mut Node) -> Vec<Vec<u8>> {
+    let mut bodies = Vec::new();
+    for bundle in node.take_inbox() {
+        if let Ok(Some(message)) = node.read_message(&bundle) {
+            bodies.push(message.body);
+        }
+        node.accept_inbox(&bundle.id()).unwrap();
+    }
+    bodies
+}
+
+#[test]
+fn a_chat_started_before_the_cutoff_keeps_working_both_ways() {
+    let bob_seed = Identity::generate().to_secret_bytes();
+    let mut alice = Node::new(Identity::generate());
+    let mut bob = Node::from_identity_secret(&bob_seed);
+    // Both run a build from before ML-KEM.
+    for node in [&mut alice, &mut bob] {
+        node.predates_cutoff = true;
+        node.pq_sessions_enabled = false;
+        node.tick(1000);
+    }
+    alice.handle(BearerEvent::Connected(1, Role::Initiator));
+    bob.handle(BearerEvent::Connected(1, Role::Responder));
+    exchange(&mut alice, &mut bob);
+    alice.publish_prekey().unwrap();
+    bob.publish_prekey().unwrap();
+    exchange(&mut alice, &mut bob);
+    let (a, b) = (alice.address(), bob.address());
+    alice
+        .send_message_traced(b, "t".into(), b"hello".to_vec(), false)
+        .unwrap();
+    exchange(&mut alice, &mut bob);
+    assert_eq!(shown(&mut bob), vec![b"hello".to_vec()]);
+    bob.send_message(a, "t".into(), b"hi".to_vec(), false)
+        .unwrap();
+    exchange(&mut alice, &mut bob);
+    assert_eq!(shown(&mut alice), vec![b"hi".to_vec()]);
+
+    // Bob updates; Alice does not.
+    let store = bob.clone_store();
+    let mut bob = Node::with_store(Identity::from_secret_bytes(&bob_seed), store);
+    bob.tick(2000);
+    alice.handle(BearerEvent::Disconnected(1));
+    alice.handle(BearerEvent::Connected(1, Role::Initiator));
+    bob.handle(BearerEvent::Connected(1, Role::Responder));
+    exchange(&mut alice, &mut bob);
+    bob.publish_prekey().unwrap();
+    exchange(&mut alice, &mut bob);
+    for (round, private) in [false, true].into_iter().enumerate() {
+        let out = format!("from bob {round}").into_bytes();
+        let back = format!("from alice {round}").into_bytes();
+        let send = |node: &mut Node, to, body: Vec<u8>| {
+            if private {
+                node.send_message(to, "t".into(), body, false).unwrap();
+            } else {
+                node.send_message_traced(to, "t".into(), body, false)
+                    .unwrap();
+            }
+        };
+        send(&mut bob, a, out.clone());
+        exchange(&mut alice, &mut bob);
+        assert_eq!(shown(&mut alice), vec![out]);
+        send(&mut alice, b, back.clone());
+        exchange(&mut alice, &mut bob);
+        assert_eq!(shown(&mut bob), vec![back]);
+    }
+
+    // A stranger on the old build cannot start one with the updated app, which is told why.
+    let mut mallory = Node::new(Identity::generate());
+    mallory.predates_cutoff = true;
+    mallory.pq_sessions_enabled = false;
+    mallory.tick(2000);
+    mallory.handle(BearerEvent::Connected(2, Role::Initiator));
+    bob.handle(BearerEvent::Connected(2, Role::Responder));
+    crate::node::tests::pump_pair(&mut mallory, 2, &mut bob, 2);
+    mallory
+        .send_message_traced(b, "t".into(), b"new".to_vec(), false)
+        .unwrap();
+    crate::node::tests::pump_pair(&mut mallory, 2, &mut bob, 2);
+    assert!(shown(&mut bob).is_empty());
+    let stranger = mallory.address();
+    assert!(bob
+        .poll_identity_events()
+        .unwrap()
+        .iter()
+        .any(|item| matches!(
+            item.event,
+            identity::IdentityEvent::OutdatedPeer { routing_key } if routing_key == stranger
+        )));
+}
+
 #[test]
 fn legacy_pending_content_is_readable() {
     let old = vec![LegacyPendingContent {

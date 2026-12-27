@@ -187,6 +187,11 @@ impl Session {
         Ok(RatchetMessage { header, ciphertext })
     }
 
+    /// Whether this side has ever encrypted under this session, in this chain or an earlier one.
+    pub(crate) fn has_sent(&self) -> bool {
+        self.ns > 0 || self.pn > 0
+    }
+
     /// Decrypt an inbound message, performing a DH ratchet step and/or replaying
     /// skipped keys as needed. Tolerates out-of-order and dropped messages.
     pub fn decrypt(&mut self, msg: &RatchetMessage) -> Result<Vec<u8>> {

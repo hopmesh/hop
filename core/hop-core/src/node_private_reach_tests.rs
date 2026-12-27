@@ -72,14 +72,8 @@ fn unverified_proven_is_not_accepted_or_acknowledged() {
         },
         ..Default::default()
     };
-    let addressed = Bundle::create(
-        &sender,
-        Destination::Device(dst),
-        &dst,
-        &payload,
-        options.clone(),
-    )
-    .unwrap();
+    let addressed =
+        Bundle::create(&sender, Destination::Device(dst), &dst, &payload, options).unwrap();
     let private = Bundle::create_private(
         &dst,
         &crypto::address_to_x(&dst).unwrap(),
@@ -412,10 +406,12 @@ fn spool_after_first_beacon_is_requested_without_reconnect() {
     let destination = nodes[2].address();
     let bucket = route_key(&crypto::mailbox_tag(&destination, MAILBOX_EPOCH));
     assert!(nodes[1].take_wanted_mailboxes().contains(&bucket));
-    let inner = Bundle::create(
+    let kem = crate::pq::KemPreKey::derive(&nodes[2].identity, 0);
+    let inner = Bundle::create_hybrid(
         &nodes[0].identity,
         Destination::Device(destination),
         &destination,
+        kem.public_key(),
         &Payload::ServiceRequest {
             service: "test".into(),
             method: "read".into(),

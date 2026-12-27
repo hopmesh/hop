@@ -611,9 +611,10 @@ impl<S: Store> Node<S> {
     /// Such a peer is never sent a classical session or seal. Only our own traffic writes the
     /// durable mark, so gossiped adverts cannot fill the store.
     pub(super) fn peer_supports_pq(&self, peer: &PubKeyBytes) -> bool {
-        self.store.get_kv(&Self::identity_key(peer)).is_some()
-            || self.identity_kem(peer).is_some()
-            || self.store.get_kv(&Self::pq_peer_key(peer)).is_some()
+        !self.is_old_build()
+            && (self.store.get_kv(&Self::identity_key(peer)).is_some()
+                || self.identity_kem(peer).is_some()
+                || self.store.get_kv(&Self::pq_peer_key(peer)).is_some())
     }
 
     pub(super) fn pq_key_deadline_mutation(
@@ -704,6 +705,25 @@ impl<S: Store> Node<S> {
                 .map_err(|e| Error::Other(format!("recording a peer's KEM key failed: {e}")))?;
         }
         Ok(Some(key))
+    }
+
+    /// The advertised ML-KEM key, else the one last used while it is still in date. Writes nothing,
+    /// for a caller whose own batch records what it used.
+    pub(super) fn known_kem_key(&self, peer: &PubKeyBytes) -> Option<[u8; pq::PUBLIC_KEY_SIZE]> {
+        if let Some(key) = self.identity_kem(peer) {
+            return key.try_into().ok();
+        }
+        let deadline: u64 = self
+            .store
+            .get_kv(&format!(
+                "session-pq-deadline/{}",
+                bs58::encode(peer).into_string()
+            ))
+            .and_then(|bytes| postcard::from_bytes(&bytes).ok())?;
+        self.pq_state(peer)
+            .key
+            .filter(|key| self.now_ms < deadline && self.kem_matches_identity(peer, key))
+            .and_then(|key| key.try_into().ok())
     }
 
     /// The row left behind when `peer`'s session is deleted: the mark and its key, no secrets.

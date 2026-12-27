@@ -137,6 +137,7 @@ impl<S: Store> Node<S> {
             return Err(Error::Other("hybrid peer key unavailable".into()));
         }
         if super::session_proven::provenance_exempt(payload)
+            || self.is_old_build()
             || (matches!(payload, Payload::SessionMessage { .. })
                 && self.sessions.contains_key(&to))
         {

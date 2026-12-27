@@ -583,6 +583,9 @@ fn simultaneous_hybrid_first_contacts_converge() {
 fn classical_session_upgrades_and_accepts_old_inflight_message() {
     let mut alice = Node::new(Identity::generate());
     let mut bob = Node::new(Identity::generate());
+    // The chat starts while both run a build from before the cutoff.
+    alice.predates_cutoff = true;
+    bob.predates_cutoff = true;
     advertise_to(&bob, &mut alice, false);
     advertise_to(&alice, &mut bob, false);
     let (first, payload) = make_message(&mut alice, &bob, b"classical");
@@ -600,6 +603,8 @@ fn classical_session_upgrades_and_accepts_old_inflight_message() {
         super::Payload::SessionMessage { .. }
     ));
 
+    alice.predates_cutoff = false;
+    bob.predates_cutoff = false;
     alice.pq_sessions_enabled = true;
     advertise_to(&bob, &mut alice, true);
     let (upgrade, pq_payload) = make_message(&mut alice, &bob, b"upgraded");
@@ -627,6 +632,7 @@ fn classical_session_upgrades_and_accepts_old_inflight_message() {
 fn marked_peer_classical_initiation_is_delivered_without_adoption() {
     let mut alice = Node::new(Identity::generate());
     let mut bob = Node::new(Identity::generate());
+    alice.predates_cutoff = true;
     advertise_to(&bob, &mut alice, false);
     let (bundle, payload) = make_message(&mut alice, &bob, b"legacy first contact");
     advertise_to(&alice, &mut bob, true);
@@ -646,6 +652,7 @@ fn old_session_layout_loads_without_pq_metadata() {
 
     let mut alice = Node::new(Identity::generate());
     let bob = Node::new(Identity::generate());
+    alice.predates_cutoff = true;
     advertise_to(&bob, &mut alice, false);
     let _ = make_message(&mut alice, &bob, b"classic");
     let peer = bob.address();
@@ -680,6 +687,7 @@ fn marked_peer_without_retained_key_queues_and_legacy_peer_still_works() {
     assert!(!alice.sessions.contains_key(&dst));
 
     let mut legacy = Node::new(Identity::generate());
+    legacy.predates_cutoff = true;
     advertise_to(&bob, &mut legacy, false);
     let sealed = legacy
         .session_payload(&dst, "text/plain".into(), b"legacy".to_vec())
