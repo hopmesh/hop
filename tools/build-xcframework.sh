@@ -15,20 +15,15 @@ PKG=drivers/apple/HopDriver
 OUT=drivers/apple/HopDriver/.build-staging   # scratch for headers + generated swift
 T=target
 
-# REL-004: Pin deployment targets matching drivers/apple/HopDriver/Package.swift platforms (.iOS(.v16), .macOS(.v13)).
-# Exporting both variables ensures that rustc (linking libhop.dylib/staticlib) and cc-rs / openssl-src
-# (compiling C objects for SQLCipher and vendored OpenSSL) target the exact same OS baseline.
-# Without explicit deployment targets, cc-rs queries the Xcode SDK version (e.g. 18.2) while rustc
-# defaults to iOS 10.0, producing object version mismatch warnings and undefined symbols
-# (such as ___chkstk_darwin from compiler-rt).
-DEPLOYMENT_TARGET_IOS="16.0"
-DEPLOYMENT_TARGET_MACOS="13.0"
-export IPHONEOS_DEPLOYMENT_TARGET="$DEPLOYMENT_TARGET_IOS"
-export MACOSX_DEPLOYMENT_TARGET="$DEPLOYMENT_TARGET_MACOS"
-
-# REL-009: vendored OpenSSL stamps cversion.c with the build clock unless SOURCE_DATE_EPOCH is set
-# (util/mkbuildinf.pl); pin it so identical inputs give byte-identical libraries and archives.
-export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-0}"
+# Keep host proc-macro linking independent of cross-target deployment settings.
+# Xcode 27.3 cannot load some host dylibs linked with MACOSX_DEPLOYMENT_TARGET=13.0
+# and SOURCE_DATE_EPOCH=0. Scope the macOS minimum to target code instead.
+unset MACOSX_DEPLOYMENT_TARGET SOURCE_DATE_EPOCH
+export IPHONEOS_DEPLOYMENT_TARGET=16.0
+export RUSTC_WRAPPER="$PWD/tools/apple-rustc-wrapper.sh"
+export CFLAGS_aarch64_apple_darwin="-mmacosx-version-min=13.0"
+export CFLAGS_x86_64_apple_darwin="-mmacosx-version-min=13.0"
+rm -f "$PKG/Frameworks/HopFFI.xcframework/.source-stamp"
 
 if [ -d "$HOME/.cargo/bin" ]; then
   export PATH="$HOME/.cargo/bin:$PATH"
@@ -43,8 +38,7 @@ cargo build -p "$CRATE"
 rm -rf "$OUT"; mkdir -p "$OUT/Sources" "$OUT/Headers"
 cargo run -p "$CRATE" --features cli --bin uniffi-bindgen -- \
   generate --library "$T/debug/$LIB" --language swift --out-dir "$OUT/Sources"
-# UniFFI emits trailing blanks in generated Swift and headers. Normalize them before these tracked
-# artifacts are copied so regenerating the framework keeps `git diff --check` clean.
+# UniFFI emits trailing blanks in generated Swift and headers.
 perl -pi -e 's/[[:blank:]]+$//' "$OUT/Sources/hop.swift" "$OUT/Sources/hopFFI.h"
 cp "$OUT/Sources/hopFFI.h" "$OUT/Headers/"
 cp "$OUT/Sources/hopFFI.modulemap" "$OUT/Headers/module.modulemap"
@@ -96,6 +90,7 @@ xcodebuild -create-xcframework \
   -output "$DEST" >/dev/null
 cp THIRD-PARTY-NOTICES.md "$DEST/THIRD-PARTY-NOTICES.md"
 cp LICENSE.md "$DEST/LICENSE.md"
+tools/check-apple-ffi.sh --write
 
 echo "✓ $DEST"
 echo "✓ $PKG/Sources/HopFFIBindings/hop.swift"

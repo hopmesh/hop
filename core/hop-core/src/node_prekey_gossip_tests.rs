@@ -42,6 +42,22 @@ impl Fabric {
         self.pump(nodes);
     }
 
+    /// The same, with `a` dialing the way a phone dials a relay: over a private link.
+    pub(super) fn connect_privately(
+        &mut self,
+        nodes: &mut [Node],
+        a: usize,
+        la: LinkId,
+        b: usize,
+        lb: LinkId,
+    ) {
+        self.routes.insert((a, la), (b, lb));
+        self.routes.insert((b, lb), (a, la));
+        nodes[a].handle(BearerEvent::ConnectedPrivately(la, Some("relay".into())));
+        nodes[b].handle(BearerEvent::Connected(lb, Role::Responder));
+        self.pump(nodes);
+    }
+
     pub(super) fn pump(&mut self, nodes: &mut [Node]) {
         for _ in 0..1000 {
             let mut any = false;
