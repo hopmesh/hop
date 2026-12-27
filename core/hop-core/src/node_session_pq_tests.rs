@@ -1,4 +1,7 @@
-use super::{Advert, AdvertKind, Directory, Node, PREKEY_EPOCH_MS, PREKEY_EPOCH_WINDOW};
+use super::{
+    Advert, AdvertKind, Directory, Node, MAX_PRIV_BUNDLES_PER_WINDOW, PREKEY_EPOCH_MS,
+    PREKEY_EPOCH_WINDOW,
+};
 use crate::{crypto::Identity, pq};
 
 #[test]
@@ -117,9 +120,15 @@ fn kem_trial_budget_bounds_each_link_and_the_global_total() {
     for _ in 0..1_000 {
         assert!(node.find_kem_prekey(|_| Some(())).is_some());
     }
-    for link in 1..=8 {
+    // Every private bundle the ingest limit admits from one link still gets its trial.
+    node.pq_receive_link.set(Some(1));
+    for _ in 0..MAX_PRIV_BUNDLES_PER_WINDOW {
+        assert!(node.find_kem_prekey(|_| None::<()>).is_none());
+    }
+    assert!(node.find_kem_prekey(|_| Some(())).is_some());
+    for link in 1..=4 {
         node.pq_receive_link.set(Some(link));
-        for _ in 0..32 {
+        for _ in 0..2 * MAX_PRIV_BUNDLES_PER_WINDOW {
             assert!(node.find_kem_prekey(|_| None::<()>).is_none());
         }
         assert!(node.find_kem_prekey(|_| Some(())).is_none());
@@ -130,7 +139,7 @@ fn kem_trial_budget_bounds_each_link_and_the_global_total() {
     let node = Node::new(Identity::generate());
     node.pq_receive_peer.set(Some([7; 32]));
     node.pq_receive_link.set(Some(1));
-    for _ in 0..32 {
+    for _ in 0..2 * MAX_PRIV_BUNDLES_PER_WINDOW {
         assert!(node.find_kem_prekey(|_| None::<()>).is_none());
     }
     node.pq_receive_link.set(Some(2));
