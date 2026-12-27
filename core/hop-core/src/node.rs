@@ -59,6 +59,11 @@ pub(crate) use crate::wire_emit::{LinkAuth, LinkPacket, Wire};
 
 #[path = "node_link_pq.rs"]
 mod node_link_pq;
+#[path = "node_session_pq.rs"]
+mod node_session_pq;
+#[cfg(test)]
+#[path = "node_session_pq_tests.rs"]
+mod node_session_pq_tests;
 
 struct Handshaking {
     hs: LinkHandshake,
@@ -727,6 +732,7 @@ struct SealedContent {
     payload: Payload,
     session: PeerSession,
     second: SecondCopy<crate::session::RatchetMessage>,
+    pq_init: Option<node_session_pq::PqInit>,
 }
 
 /// What a send does to our unanswered first contact with the peer. `C` is the second copy: the
@@ -841,6 +847,8 @@ struct ReceiverSeen {
 struct PreparedInbound {
     message: Option<ReadMessage>,
     session: Option<PeerSession>,
+    pq_authenticated: Option<node_session_pq::PqInit>,
+    pq_fallback: Option<node_session_pq::PqFallback>,
     flush_pending: bool,
     /// The peer answered our own unanswered first contact, under this ratchet of the two.
     answered: Option<Answered>,
@@ -1345,6 +1353,9 @@ pub struct Node<S: Store = MemoryStore> {
     /// The epoch our current `prekey` was derived for (core-03). Rotated in `tick` when the clock
     /// crosses into a new [`PREKEY_EPOCH_MS`] window.
     prekey_epoch: u64,
+    /// Enables KEM prekey publication and PQ session initiation.
+    pq_sessions_enabled: bool,
+    pq_next_expiry: Option<u64>,
     /// Retained prekey secrets by public, so late session inits still resolve, including a bounded
     /// window of PAST epochs' secrets across a rotation (core-03).
     spk_secrets: HashMap<XPubKeyBytes, zeroize::Zeroizing<[u8; 32]>>,
@@ -1850,6 +1861,8 @@ impl<S: Store> Node<S> {
             relay_fwd: HashMap::new(),
             prekey,
             prekey_epoch: 0,
+            pq_sessions_enabled: false,
+            pq_next_expiry: None,
             spk_secrets,
             relay_pool: crate::relay_pool::RelayPool::new(),
             opk_batch,
@@ -1961,6 +1974,7 @@ impl<S: Store> Node<S> {
             emit_have: false,
         };
         node.rehydrate();
+        node.refresh_pq_expiry();
         node
     }
 
@@ -2925,7 +2939,8 @@ impl<S: Store> Node<S> {
             false,
             self.now_ms,
         );
-        let offer = self.store_session_delivery(dst, sealed.session, bundle, second)?;
+        let offer =
+            self.store_session_delivery(dst, sealed.session, bundle, second, sealed.pq_init)?;
         if display != real {
             self.tx_alias.insert(real, display);
         }
@@ -3019,7 +3034,8 @@ impl<S: Store> Node<S> {
         let display = display_id.unwrap_or(real);
         let (second, owed) =
             Self::second_copy_to_hold(sealed.second, real, display, request_ack, true, self.now_ms);
-        let offer = self.store_session_delivery(dst, sealed.session, bundle, second)?;
+        let offer =
+            self.store_session_delivery(dst, sealed.session, bundle, second, sealed.pq_init)?;
         if display != real {
             self.tx_alias.insert(real, display);
         }
@@ -3154,6 +3170,7 @@ impl<S: Store> Node<S> {
         // signed prekey both copies rest on is past what the peer keeps. Start over against its
         // current advert, or wait for one.
         if self.first_contact_is_live(dst)
+            && !(self.peer_supports_pq(dst) && !self.current_session_is_pq(dst))
             && self
                 .first_contacts
                 .get(dst)
@@ -3164,10 +3181,18 @@ impl<S: Store> Node<S> {
             }
             self.delete_session(dst)?;
         }
+        let marked = self.peer_supports_pq(dst);
+        let current_pq = self.current_session_is_pq(dst);
+        let upgrade = marked && !current_pq;
+        if upgrade
+            && (!self.pq_sessions_enabled || self.directory.kem_prekey(dst, self.now_ms).is_none())
+        {
+            return Ok(None);
+        }
         let inner = postcard::to_allocvec(&SessionInner { content_type, body })?;
         // Established session: ratchet-encrypt. Re-send as SessionInit until the peer
         // has replied (init_material present) so any copy can bootstrap them.
-        if let Some(mut candidate) = self.sessions.get(dst).cloned() {
+        if let Some(mut candidate) = self.sessions.get(dst).filter(|_| !upgrade).cloned() {
             let msg = candidate.session.encrypt(&inner)?;
             let sealed = match candidate.init_material {
                 Some((ek_pub, spk_pub, opk_id)) => {
@@ -3186,21 +3211,22 @@ impl<S: Store> Node<S> {
                         }
                         _ => SecondCopy::None,
                     };
+                    let pq_init = self.pq_init(dst, &ek_pub);
+                    if current_pq && pq_init.is_none() {
+                        return Err(Error::Crypto("missing hybrid initiation metadata"));
+                    }
                     SealedContent {
-                        payload: Payload::SessionInit {
-                            ek_pub,
-                            spk_pub,
-                            opk_id,
-                            msg,
-                        },
+                        payload: Self::pq_payload(pq_init.as_ref(), ek_pub, spk_pub, opk_id, msg),
                         session: candidate,
                         second,
+                        pq_init,
                     }
                 }
                 None => SealedContent {
                     payload: Payload::SessionMessage { msg },
                     session: candidate,
                     second: SecondCopy::None,
+                    pq_init: None,
                 },
             };
             return Ok(Some(sealed));
@@ -3218,8 +3244,9 @@ impl<S: Store> Node<S> {
             } else {
                 bundle.select_opk(&|id| spent.contains(&(*dst, id)))
             };
-            let (ek_pub, root, spare) =
+            let (ek_pub, mut root, mut spare) =
                 crypto::x3dh_initiate_with_spare(&self.identity, &bundle, opk.as_ref())?;
+            let pq_init = self.make_pq_init(dst, ek_pub, &mut root, &mut spare)?;
             if let Some(o) = &opk {
                 self.opk_spent.insert((*dst, o.id));
             }
@@ -3250,14 +3277,10 @@ impl<S: Store> Node<S> {
                 established_by: Some(ek_pub),
             };
             return Ok(Some(SealedContent {
-                payload: Payload::SessionInit {
-                    ek_pub,
-                    spk_pub: bundle.spk_pub,
-                    opk_id,
-                    msg,
-                },
+                payload: Self::pq_payload(pq_init.as_ref(), ek_pub, bundle.spk_pub, opk_id, msg),
                 session: candidate,
                 second,
+                pq_init,
             }));
         }
         // No prekey yet → defer (never static-seal content).
@@ -3398,12 +3421,17 @@ impl<S: Store> Node<S> {
                 value,
             });
         for copy in due {
-            let payload = Payload::SessionInit {
-                ek_pub: copy.ek_pub,
-                spk_pub: copy.spk_pub,
-                opk_id: None,
-                msg: copy.msg.clone(),
-            };
+            let pq_init = self.pq_init(&peer, &copy.ek_pub);
+            if self.peer_supports_pq(&peer) && pq_init.is_none() {
+                continue;
+            }
+            let payload = Self::pq_payload(
+                pq_init.as_ref(),
+                copy.ek_pub,
+                copy.spk_pub,
+                None,
+                copy.msg.clone(),
+            );
             // The envelope is made now, so its lifetime starts when it leaves, as for content
             // that waited on a prekey. A private one is recognized by the signed prekey the
             // handshake names, which is the one that can open it.
@@ -3831,6 +3859,9 @@ impl<S: Store> Node<S> {
         )?;
         let id = advert.id;
         self.publish(advert);
+        if self.pq_sessions_enabled {
+            self.publish_kem_prekey()?;
+        }
         Ok(id)
     }
 
@@ -4722,7 +4753,9 @@ impl<S: Store> Node<S> {
             Payload::PeerMessage { .. } => false,
             // Ratcheted content authenticates the claimed private sender. Decrypt and atomically
             // stage it now; persistence/authentication failure stops this copy before ACK or seen.
-            payload @ (Payload::SessionInit { .. } | Payload::SessionMessage { .. }) => self
+            payload @ (Payload::SessionInit { .. }
+            | Payload::SessionInitPq { .. }
+            | Payload::SessionMessage { .. }) => self
                 .stage_inbound_message(bundle, sender, payload, false, true)
                 .is_ok(),
             _ => true,
@@ -4938,12 +4971,15 @@ impl<S: Store> Node<S> {
             return Ok(());
         }
 
-        if let Payload::SessionInit { .. } = &payload {
-            if !self.sessions.contains_key(&from) && self.sessions.len() >= MAX_SESSIONS_COUNT {
-                self.gc_idle_sessions();
-                if self.sessions.len() >= MAX_SESSIONS_COUNT {
-                    return Err(Error::Other("session capacity reached".into()));
-                }
+        if matches!(
+            payload,
+            Payload::SessionInit { .. } | Payload::SessionInitPq { .. }
+        ) && !self.sessions.contains_key(&from)
+            && self.sessions.len() >= MAX_SESSIONS_COUNT
+        {
+            self.gc_idle_sessions();
+            if self.sessions.len() >= MAX_SESSIONS_COUNT {
+                return Err(Error::Other("session capacity reached".into()));
             }
         }
         if !self.receiver_seen_admits(&from, 1) {
@@ -5021,7 +5057,20 @@ impl<S: Store> Node<S> {
             None
         };
 
-        let mut mutations = Vec::with_capacity(5);
+        let replacing_classical = prepared.pq_authenticated.is_some()
+            && prepared.session.is_some()
+            && self.sessions.contains_key(&from)
+            && !self.current_session_is_pq(&from);
+        let mut mutations = Vec::with_capacity(6);
+        if let Some(init) = &prepared.pq_authenticated {
+            mutations.push(self.pq_inbound_mutation(
+                &from,
+                init.clone(),
+                prepared.session.is_some(),
+            )?);
+        } else if let Some(fallback) = &prepared.pq_fallback {
+            mutations.push(self.pq_fallback_mutation(&from, fallback.clone())?);
+        }
         if let Some(candidate) = &prepared.session {
             let persisted = PersistedSession {
                 session: candidate.clone(),
@@ -5063,6 +5112,9 @@ impl<S: Store> Node<S> {
             return Err(Error::Other(format!("inbox persistence failed: {error}")));
         }
 
+        if replacing_classical {
+            self.schedule_pq_expiry();
+        }
         self.note_opk_used(used_opk);
         if let Some(candidate) = prepared.session {
             self.sessions.insert(from, candidate);
@@ -5134,10 +5186,40 @@ impl<S: Store> Node<S> {
         authenticated: bool,
     ) -> Result<Option<ReadMessage>> {
         let prepared = self.prepare_inbound_message(from, payload, authenticated)?;
-        self.note_opk_used(prepared.used_opk);
-        if let Some(candidate) = prepared.session {
+        let replacing_classical = prepared.pq_authenticated.is_some()
+            && prepared.session.is_some()
+            && self.sessions.contains_key(&from)
+            && !self.current_session_is_pq(&from);
+        if prepared.pq_authenticated.is_some() || prepared.pq_fallback.is_some() {
+            let mutation = if let Some(init) = &prepared.pq_authenticated {
+                self.pq_inbound_mutation(&from, init.clone(), prepared.session.is_some())?
+            } else {
+                self.pq_fallback_mutation(&from, prepared.pq_fallback.clone().expect("fallback"))?
+            };
+            let mut mutations = vec![mutation];
+            if let Some(candidate) = &prepared.session {
+                mutations.push(KvMutation::Put {
+                    key: Self::session_kv_key(&from),
+                    value: postcard::to_allocvec(&PersistedSession {
+                        session: candidate.clone(),
+                        last_touched_ms: self.now_ms,
+                    })?,
+                });
+            }
+            self.store
+                .apply_kv_batch(&mutations)
+                .map_err(|e| Error::Other(format!("session persistence failed: {e}")))?;
+            if replacing_classical {
+                self.schedule_pq_expiry();
+            }
+            if let Some(candidate) = prepared.session.clone() {
+                self.sessions.insert(from, candidate);
+                self.touch_session(from);
+            }
+        } else if let Some(candidate) = prepared.session.clone() {
             self.commit_session(from, candidate)?;
         }
+        self.note_opk_used(prepared.used_opk);
         if let Some(answered) = prepared.answered {
             let removals = self.answered_first_contact_removals(&from, answered);
             if self.store.apply_kv_batch(&removals).is_ok() {
@@ -5169,6 +5251,29 @@ impl<S: Store> Node<S> {
         payload: Payload,
         authenticated: bool,
     ) -> Result<PreparedInbound> {
+        let (payload, pq) = match payload {
+            Payload::SessionInitPq {
+                ek_pub,
+                spk_pub,
+                opk_id,
+                kem_id,
+                kem_ct,
+                msg,
+            } => (
+                Payload::SessionInit {
+                    ek_pub,
+                    spk_pub,
+                    opk_id,
+                    msg,
+                },
+                Some(node_session_pq::PqInit {
+                    ephemeral: ek_pub,
+                    id: kem_id,
+                    ciphertext: kem_ct,
+                }),
+            ),
+            payload => (payload, None),
+        };
         match payload {
             Payload::PeerMessage { .. } => {
                 // PROTO-007: Device-to-device user content is always forward-secret (Double
@@ -5182,6 +5287,21 @@ impl<S: Store> Node<S> {
                 opk_id,
                 msg,
             } => {
+                if pq.is_none() {
+                    if let Some(fallback) = self.pq_fallback(&from) {
+                        if Self::fallback_session(&fallback).established_by == Some(ek_pub) {
+                            let mut old = Self::fallback_session(&fallback).clone();
+                            old.init_material = None;
+                            if let Ok(inner) = old.session.decrypt(&msg) {
+                                return Ok(PreparedInbound {
+                                    message: self.surface_session_inner(from, &inner)?,
+                                    pq_fallback: Some(Self::fallback_with_session(fallback, old)),
+                                    ..Default::default()
+                                });
+                            }
+                        }
+                    }
+                }
                 // Build (or rebuild) a candidate responder session off-map. A private envelope's
                 // `from` is only a claim until this AEAD succeeds, so a forged fresh ephemeral must
                 // neither replace an established ratchet nor trigger control traffic at the victim.
@@ -5201,13 +5321,8 @@ impl<S: Store> Node<S> {
                 // address tie-break). The winner's handshake becomes the single canonical session
                 // for both peers.
                 //
-                // We reject (b) (retaining the losing session as a long-lived decrypt-only fallback)
-                // because Hop's architecture maintains a single canonical PeerSession per peer.
-                // Maintaining a secondary fallback session map with eviction windows and timers would
-                // introduce mutable state, synchronization hazards, and potential desync.
-                // (The one other ratchet a node keeps is of a different kind: the second copies
-                // of its OWN unanswered first contact, see `FirstContact`. It is never a fallback
-                // for a handshake of the peer's.)
+                // A replaced classical session is retained separately for a bounded decrypt-only
+                // window. Competing sessions of the same kind still use the ordering rule.
                 // Instead, under (a), any in-flight message encrypted by the loser under the losing
                 // chain is contained within that SessionInit. The winner derives the losing root via
                 // x3dh_respond, decrypts the message, and delivers it to the inbox, but DOES NOT
@@ -5219,19 +5334,27 @@ impl<S: Store> Node<S> {
                 // it returns an explicit error and is never silently dropped.
                 // Furthermore, an old losing SessionInit replayed after arbitration cannot displace
                 // the established live session because its ephemeral key loses against the live session.
+                let current_pq = self.current_session_is_pq(&from);
+                let marked = self.peer_supports_pq(&from);
                 let (fresh, retain_existing) = match self.sessions.get(&from) {
-                    None => (true, false),
+                    None => (true, pq.is_none() && marked),
                     Some(ps) => {
                         if ps.established_by == Some(ek_pub) {
-                            (false, false)
+                            (false, pq.is_none() && marked)
                         } else {
-                            let we_win = match ps.established_by {
-                                Some(est_ek) => match est_ek.cmp(&ek_pub) {
-                                    std::cmp::Ordering::Greater => true,
-                                    std::cmp::Ordering::Less => false,
-                                    std::cmp::Ordering::Equal => self.identity.address() > from,
-                                },
-                                None => false,
+                            let we_win = if pq.is_none() && marked {
+                                true
+                            } else if pq.is_some() && !current_pq {
+                                false
+                            } else {
+                                match ps.established_by {
+                                    Some(est_ek) => match est_ek.cmp(&ek_pub) {
+                                        std::cmp::Ordering::Greater => true,
+                                        std::cmp::Ordering::Less => false,
+                                        std::cmp::Ordering::Equal => self.identity.address() > from,
+                                    },
+                                    None => false,
+                                }
                             };
                             (true, we_win)
                         }
@@ -5242,6 +5365,13 @@ impl<S: Store> Node<S> {
                 // contact we opened, or a copy a relay kept past its use, and a reset would
                 // tear down the session that works (DESIGN.md §25). Only a signed sender is ever
                 // asked: on the private path `from` is a claim until the AEAD succeeds.
+                if !fresh
+                    && pq
+                        .as_ref()
+                        .is_some_and(|init| !self.pq_incoming_matches(&from, init))
+                {
+                    return Err(Error::Crypto("KEM handshake changed"));
+                }
                 let may_ask_to_start_over = authenticated && !self.sessions.contains_key(&from);
                 // Which OPK this handshake consumed, if any. Recorded here, SPENT below only once
                 // the AEAD has authenticated the handshake (see the `Ok` arm).
@@ -5277,13 +5407,16 @@ impl<S: Store> Node<S> {
                         },
                         None => None,
                     };
-                    let root = crypto::x3dh_respond(
+                    let mut root = crypto::x3dh_respond(
                         &self.identity,
                         &secret,
                         opk_secret.as_deref(),
                         &from,
                         &ek_pub,
                     )?;
+                    if let Some(init) = &pq {
+                        root = self.respond_pq_root(&root, &from, &init.id, &init.ciphertext)?;
+                    }
                     // core-protocol-r19-01: do NOT mark first use here. A raw X25519 DH SUCCEEDS
                     // FOR ANY well-formed ephemeral, so `x3dh_respond` returning Ok authenticates
                     // nothing about the sender; the AEAD below is the only step that does. On the
@@ -5314,6 +5447,7 @@ impl<S: Store> Node<S> {
                         Ok(PreparedInbound {
                             message,
                             used_opk: consumed_opk,
+                            pq_authenticated: pq.clone(),
                             session: if retain_existing {
                                 None
                             } else {
@@ -5354,6 +5488,17 @@ impl<S: Store> Node<S> {
                     // We lost our session (uninstall / lost p2p data) but they kept theirs:
                     // ask them to reset so a fresh handshake re-syncs the ratchet.
                     None => {
+                        if let Some(fallback) = self.pq_fallback(&from) {
+                            let mut old = Self::fallback_session(&fallback).clone();
+                            old.init_material = None;
+                            if let Ok(inner) = old.session.decrypt(&msg) {
+                                return Ok(PreparedInbound {
+                                    message: self.surface_session_inner(from, &inner)?,
+                                    pq_fallback: Some(Self::fallback_with_session(fallback, old)),
+                                    ..Default::default()
+                                });
+                            }
+                        }
                         if authenticated {
                             self.request_session_reset(from);
                         }
@@ -5375,6 +5520,17 @@ impl<S: Store> Node<S> {
                         })
                     }
                     Err(e) => {
+                        if let Some(fallback) = self.pq_fallback(&from) {
+                            let mut old = Self::fallback_session(&fallback).clone();
+                            old.init_material = None;
+                            if let Ok(inner) = old.session.decrypt(&msg) {
+                                return Ok(PreparedInbound {
+                                    message: self.surface_session_inner(from, &inner)?,
+                                    pq_fallback: Some(Self::fallback_with_session(fallback, old)),
+                                    ..Default::default()
+                                });
+                            }
+                        }
                         // A peer that could only open second copies of our first contact answers
                         // under their ratchet, which then becomes the session (DESIGN.md §25).
                         if let Some(contact) = self.first_contacts.get(&from) {
@@ -7924,11 +8080,18 @@ impl<S: Store> Node<S> {
         session: PeerSession,
         bundle: Bundle,
         second: SecondCopy<HeldCopy>,
+        pq_init: Option<node_session_pq::PqInit>,
     ) -> Result<Vec<BundleId>> {
+        let replacing_classical = pq_init.is_some()
+            && self.sessions.contains_key(&peer)
+            && !self.current_session_is_pq(&peer);
         let mut mutations = vec![KvMutation::Put {
             key: Self::session_kv_key(&peer),
             value: postcard::to_allocvec(&session)?,
         }];
+        if let Some(init) = pq_init {
+            mutations.push(self.pq_state_mutation(&peer, Some(init), true)?);
+        }
         let mut evicted = Vec::new();
         let mut hold = None;
         match &second {
@@ -7957,6 +8120,9 @@ impl<S: Store> Node<S> {
             }
         }
         let offer = self.store_delivery(bundle, mutations)?;
+        if replacing_classical {
+            self.schedule_pq_expiry();
+        }
 
         self.sessions.insert(peer, session);
         self.touch_session(peer);
@@ -9006,6 +9172,9 @@ impl<S: Store> Node<S> {
             .retain(|_, t| now_ms.saturating_sub(*t) < 3_600_000);
         // D6: GC forward-secret sessions idle past SESSION_MAX_IDLE_MS (memory + persisted store).
         self.gc_idle_sessions();
+        if self.pq_next_expiry.is_some_and(|at| now_ms >= at) {
+            self.refresh_pq_expiry();
+        }
         // Forget forwarded-route memory for bundles that can no longer ACK back (§27).
         self.forwarded
             .retain(|_, (_, _, t)| now_ms.saturating_sub(*t) < 3_600_000);
@@ -9223,6 +9392,9 @@ impl<S: Store> Node<S> {
         // of [`Node::offer_adverts_to_link`]: a host publishes a handful, and some live for one
         // second (a presence retraction), which is less than a link that is working through a
         // backlog would make them wait.
+        if !self.remember_kem_advert(&advert) {
+            return;
+        }
         let own = (advert.body.publisher == self.address()).then(|| advert.clone());
         let accepted = self.directory.ingest(advert, self.now_ms).unwrap_or(false);
         self.forget_evicted_adverts();
@@ -9978,6 +10150,7 @@ impl<S: Store> Node<S> {
                     bundle.open(&self.identity),
                     Ok(Payload::PeerMessage { .. })
                         | Ok(Payload::SessionInit { .. })
+                        | Ok(Payload::SessionInitPq { .. })
                         | Ok(Payload::SessionMessage { .. })
                 );
                 if !is_user_content && !bundle.inner.flags.is_ack && bundle.inner.flags.request_ack
@@ -10093,6 +10266,7 @@ impl<S: Store> Node<S> {
                         return false;
                     }
                     Ok(payload @ Payload::SessionInit { .. })
+                    | Ok(payload @ Payload::SessionInitPq { .. })
                     | Ok(payload @ Payload::SessionMessage { .. }) => {
                         if !self.app_payload_policy.supports(AppQueueKind::PeerInbox) {
                             return false;
@@ -11031,9 +11205,13 @@ impl<S: Store> Node<S> {
         if !self.allow_advert_ingest(from_link) {
             return;
         }
+        if !self.remember_kem_advert(&advert) {
+            return;
+        }
         // Service adverts flood the directory (subscribed → full retention, else the
         // bounded relay cache). Re-gossip only when newly accepted.
         let is_prekey = matches!(advert.body.kind, AdvertKind::PreKey { .. });
+        let is_kem_prekey = matches!(advert.body.kind, AdvertKind::KemPreKey { .. });
         let prekey_publisher = advert.body.publisher;
         // (The §39 receiver-beacon used to be decoded out of the advert here. It is no longer an
         // advert at all: see `Node::on_recv_beacon`.)
@@ -11076,6 +11254,8 @@ impl<S: Store> Node<S> {
                 // vector). It sends the second copies kept back for that peer. This runs before
                 // the flush, so that what is flushed is sealed with what the advert just told us.
                 self.heal_session_against_fresh_prekey(prekey_publisher);
+                self.flush_pending_content();
+            } else if is_kem_prekey {
                 self.flush_pending_content();
             }
         } else if restarted {

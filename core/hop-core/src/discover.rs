@@ -765,6 +765,22 @@ impl Directory {
         self.prekeys.get(address).map(|entry| entry.bundle.clone())
     }
 
+    /// The newest retained, unexpired KEM prekey signed by this publisher.
+    pub(crate) fn kem_prekey(&self, address: &PubKeyBytes, now_ms: u64) -> Option<&[u8]> {
+        self.subscribed
+            .values()
+            .filter(|advert| {
+                advert.body.publisher == *address
+                    && !advert.is_expired(now_ms)
+                    && matches!(advert.body.kind, AdvertKind::KemPreKey { .. })
+            })
+            .max_by_key(|advert| prekey_order(advert))
+            .and_then(|advert| match &advert.body.kind {
+                AdvertKind::KemPreKey { ek } => Some(ek.as_slice()),
+                _ => None,
+            })
+    }
+
     /// Where the prekey advert held for `address` stands among its publisher's (the order of
     /// [`prekey_order`]), so a caller can tell a later advert from the one it acted on.
     pub(crate) fn prekey_standing(&self, address: &PubKeyBytes) -> Option<(u64, u64, AdvertId)> {
