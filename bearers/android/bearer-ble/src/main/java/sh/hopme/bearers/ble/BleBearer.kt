@@ -529,53 +529,53 @@ internal class Central(
     }
 
     private fun tryDial(dev: BluetoothDevice, pre: ByteArray?) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            main.post { tryDial(dev, pre) }
+            return
+        }
         if (stopped || (pre != null && haveLinkToPrefix(pre))) return
         val addr = dev.address
         val key = pre?.toHex() ?: addr
         val existing = synchronized(dial) {
             if (!dialState.tryClaim(addr, key, System.currentTimeMillis(), haveLinkTo)) return
-            gattByAddr[addr]
+            gattByAddr[addr]?.let { g -> Visit(g).also { visits[addr] = it } }
         }
         if (existing != null) {
-            synchronized(dial) { visits[addr] = Visit(existing) }
             restartTimeout(existing)
-            refreshGattCache(existing)
-            if (!existing.discoverServices()) finishVisit(existing, true)
+            refreshGattCache(existing.gatt)
+            if (!existing.gatt.discoverServices()) finishVisit(existing.gatt, true, existing)
             return
         }
         val g = try {
-            dev.connectGatt(ctx, false, gattCb, BluetoothDevice.TRANSPORT_LE)
+            dev.connectGatt(ctx, false, gattCb, BluetoothDevice.TRANSPORT_LE, BluetoothDevice.PHY_LE_1M_MASK, main)
         } catch (e: Exception) {
             synchronized(dial) { dialState.fail(addr, System.currentTimeMillis(), (0..1000L).random()) }
+            pumpServiceChanges()
             return
         }
-        val adopted = synchronized(dial) {
+        val visit = synchronized(dial) {
             if (stopped) {
                 dialState.release(addr)
-                false
+                null
             } else {
                 gattByAddr[addr] = g
-                visits[addr] = Visit(g)
-                true
+                Visit(g).also { visits[addr] = it }
             }
         }
-        if (!adopted) { g.close(); return }
-        restartTimeout(g)
+        if (visit == null) { g.close(); pumpServiceChanges(); return }
+        restartTimeout(visit)
     }
 
-    private fun restartTimeout(g: BluetoothGatt) {
+    private fun restartTimeout(visit: Visit) {
+        val g = visit.gatt
         val addr = g.device.address
         val timeout = object : Runnable {
             override fun run() {
-                val active = synchronized(dial) {
-                    if (gattByAddr[addr] !== g || dialTimeouts[addr] !== this) false
-                    else { dialTimeouts.remove(addr); true }
-                }
-                if (active) finishVisit(g, true)
+                finishVisit(g, true, visit, timeout = this)
             }
         }
         val old = synchronized(dial) {
-            if (visits[addr]?.gatt !== g) return
+            if (visits[addr] !== visit) return
             dialTimeouts.put(addr, timeout)
         }
         old?.let { main.removeCallbacks(it) }
@@ -596,9 +596,7 @@ internal class Central(
                 if (synchronized(dial) { dialState.hasVisited(addr) }) refreshGattCache(g)
                 if (!g.discoverServices()) finishVisit(g, true)
             } else {
-                finishVisit(g, true)
-                synchronized(dial) { if (gattByAddr[addr] === g) gattByAddr.remove(addr) }
-                g.close()
+                finishVisit(g, true, disconnected = true)
             }
         }
 
@@ -608,25 +606,23 @@ internal class Central(
                 g.services.filter { it.uuid == SERVICE_UUID.uuid }
                     .mapNotNull { it.getCharacteristic(ENDPOINT_CHAR) }.take(8)
             } else emptyList()
-            synchronized(dial) {
-                val visit = visits[addr]?.takeIf { it.gatt === g } ?: return
-                visit.characteristics = chars
+            val visit = synchronized(dial) {
+                val current = visits[addr]?.takeIf { it.gatt === g } ?: return
+                current.characteristics = chars
                 dialState.instances(addr, chars.size)
+                current
             }
-            restartTimeout(g)
-            readNext(g)
+            restartTimeout(visit)
+            readNext(visit)
         }
 
         override fun onServiceChanged(g: BluetoothGatt) {
             val addr = g.device.address
             synchronized(dial) {
-                if (gattByAddr[addr] !== g || visits.containsKey(addr)) return
-                if (!dialState.claimServiceChange(addr)) return
-                visits[addr] = Visit(g)
+                if (gattByAddr[addr] !== g) return
+                dialState.queueServiceChange(addr)
             }
-            restartTimeout(g)
-            refreshGattCache(g)
-            if (!g.discoverServices()) finishVisit(g, true)
+            pumpServiceChanges()
         }
 
         override fun onCharacteristicRead(
@@ -640,15 +636,16 @@ internal class Central(
         }
     }
 
-    private fun readNext(g: BluetoothGatt) {
+    private fun readNext(visit: Visit) {
+        val g = visit.gatt
         val addr = g.device.address
         val ch = synchronized(dial) {
-            val visit = visits[addr]?.takeIf { it.gatt === g } ?: return
+            if (visits[addr] !== visit) return
             val index = dialState.nextInstance(addr)
             if (index == null) null else visit.characteristics[index].also { visit.expected = it }
         }
-        if (ch == null) { finishVisit(g, false); return }
-        restartTimeout(g)
+        if (ch == null) { finishVisit(g, false, visit); return }
+        restartTimeout(visit)
         if (!g.readCharacteristic(ch)) handleRead(g, ch, ByteArray(0), BluetoothGatt.GATT_FAILURE)
     }
 
@@ -662,11 +659,11 @@ internal class Central(
             v.expected = null
             v
         }
-        restartTimeout(g)
+        restartTimeout(visit)
         val psm = if (value.size >= 2) ((value[0].toInt() and 255) shl 8) or (value[1].toInt() and 255) else 0
         if (status != BluetoothGatt.GATT_SUCCESS || value.size < 18 || psm == 0) {
             synchronized(dial) { visit.skipped += "read" }
-            readNext(g)
+            readNext(visit)
             return
         }
         val peer = value.copyOfRange(2, 18)
@@ -678,8 +675,8 @@ internal class Central(
                 if (it) visit.opening = peer else visit.skipped += label
             }
         }
-        if (!open) { readNext(g); return }
-        restartTimeout(g)
+        if (!open) { readNext(visit); return }
+        restartTimeout(visit)
         thread(name = "l2cap-dial") {
             var socket: BluetoothSocket? = null
             try {
@@ -693,7 +690,7 @@ internal class Central(
                 sock.connect()
                 val link = Link(
                     sock, mintLinkId(), isDialer = true, myId,
-                    onUp = { l -> dialerLinkUp(peer); onLink(l) },
+                    onUp = { l -> onLink(l); dialerLinkUp(peer) },
                     onData,
                     onClose = { l -> dialerLinkClosed(g, addr, peer, l); onClose(l) },
                 )
@@ -709,8 +706,8 @@ internal class Central(
                 }
                 if (!active) { sock.close(); return@thread }
                 if (!onAdopt(link)) link.close("bearer-stopped") else link.start()
-                restartTimeout(g)
-                readNext(g)
+                restartTimeout(visit)
+                readNext(visit)
             } catch (e: IOException) {
                 socket?.let { runCatching { it.close() } }
                 val active = synchronized(dial) {
@@ -724,30 +721,63 @@ internal class Central(
                         true
                     }
                 }
-                if (active) { restartTimeout(g); readNext(g) }
+                if (active) { restartTimeout(visit); readNext(visit) }
             }
         }
     }
 
-    private fun finishVisit(g: BluetoothGatt, aborted: Boolean) {
+    private fun pumpServiceChanges() {
+        main.post {
+            while (!stopped) {
+                val visit = synchronized(dial) {
+                    val addr = dialState.pendingServiceChanges().firstOrNull {
+                        gattByAddr.containsKey(it) && !visits.containsKey(it)
+                    } ?: return@post
+                    if (!dialState.claimServiceChange(addr)) return@post
+                    dialState.clearServiceChange(addr)
+                    Visit(gattByAddr.getValue(addr)).also { visits[addr] = it }
+                }
+                restartTimeout(visit)
+                refreshGattCache(visit.gatt)
+                if (!visit.gatt.discoverServices()) finishVisit(visit.gatt, true, visit)
+            }
+        }
+    }
+
+    private fun finishVisit(
+        g: BluetoothGatt,
+        aborted: Boolean,
+        expected: Visit? = null,
+        disconnected: Boolean = false,
+        timeout: Runnable? = null,
+    ) {
         val addr = g.device.address
         val result = synchronized(dial) {
-            val v = visits[addr]?.takeIf { it.gatt === g } ?: return
-            visits.remove(addr)
-            v.opening?.let {
-                if (!stopped && !bearerStopped()) dialState.peerFailed(it, System.currentTimeMillis(), (0..1000L).random())
-                else dialState.peerCancelled(it)
+            if (gattByAddr[addr] !== g || (timeout != null && dialTimeouts[addr] !== timeout)) return
+            val v = visits[addr]
+            if (expected != null && v !== expected) return
+            if (v == null && !disconnected) return
+            if (v != null) {
+                visits.remove(addr)
+                v.opening?.let {
+                    if (!stopped && !bearerStopped()) dialState.peerFailed(it, System.currentTimeMillis(), (0..1000L).random())
+                    else dialState.peerCancelled(it)
+                }
+                if (!stopped && !bearerStopped()) dialState.endVisit(addr, System.currentTimeMillis(), aborted, (0..1000L).random())
+                else dialState.release(addr)
             }
-            if (!stopped && !bearerStopped()) dialState.endVisit(addr, System.currentTimeMillis(), aborted, (0..1000L).random())
-            else dialState.release(addr)
-            val close = linksByGatt[g].isNullOrEmpty()
-            if (close && gattByAddr[addr] === g) gattByAddr.remove(addr)
+            if (disconnected) dialState.clearServiceChange(addr)
+            val close = disconnected || (linksByGatt[g].isNullOrEmpty() && !dialState.hasServiceChange(addr))
+            if (close) gattByAddr.remove(addr)
             Triple(v, close, dialTimeouts.remove(addr))
         }
         result.third?.let { main.removeCallbacks(it) }
-        result.first.socket?.let { runCatching { it.close() } }
-        Log.d(TAG, "VISIT dev=$addr instances=${result.first.characteristics.size} read=${result.first.read} opened=${result.first.opened} skipped=${result.first.skipped} aborted=$aborted")
+        result.first?.let { v ->
+            v.socket?.let { runCatching { it.close() } }
+            Log.d(TAG, "VISIT dev=$addr instances=${v.characteristics.size} read=${v.read} opened=${v.opened} skipped=${v.skipped} aborted=$aborted")
+        }
         if (result.second) g.close()
+        pumpServiceChanges()
     }
 
     private fun dialerLinkUp(peer: ByteArray) {
@@ -762,11 +792,12 @@ internal class Central(
             }
             if (!l.up && !stopped && !bearerStopped()) dialState.peerFailed(peer, System.currentTimeMillis(), (0..1000L).random())
             else if (!l.up) dialState.peerCancelled(peer)
-            val unused = visits[addr]?.gatt !== g && linksByGatt[g].isNullOrEmpty()
+            val unused = visits[addr]?.gatt !== g && linksByGatt[g].isNullOrEmpty() && !dialState.hasServiceChange(addr)
             if (unused && gattByAddr[addr] === g) gattByAddr.remove(addr)
             unused
         }
         if (close) g.close()
+        pumpServiceChanges()
     }
 }
 

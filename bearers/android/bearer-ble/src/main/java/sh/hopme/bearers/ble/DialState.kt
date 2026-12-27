@@ -23,6 +23,7 @@ internal class DialState(
     private val visits = mutableMapOf<String, Visit>()
     private val awaitingHello = mutableSetOf<String>()
     private val pendingWaits = mutableSetOf<String>()
+    private val pendingServiceChanges = linkedSetOf<String>()
 
     private fun peerKey(peer: ByteArray) = peer.copyOfRange(0, 6).toHex()
     private fun peerBackoffKey(key: String) = "peer:$key"
@@ -33,14 +34,19 @@ internal class DialState(
         if (bkey == addr && visit != null && visit.time != Long.MIN_VALUE &&
             now - visit.time < BACKOFF_QUARANTINE_MS && visit.peers.isNotEmpty() &&
             visit.peers.all { (key, peer) ->
-                haveLinkTo(peer) || key in awaitingHello || now < (backoff[peerBackoffKey(key)] ?: 0L)
+                haveLinkTo(peer) || key in awaitingHello || now < (backoff[peerBackoffKey(peerKey(peer))] ?: 0L)
             }) return false
-        if (bkey != addr && visit?.peers?.get(bkey)?.let(haveLinkTo) == true) return false
+        if (bkey != addr && visit?.peers?.values?.any { peerKey(it) == bkey && haveLinkTo(it) } == true) return false
         addrToBkey[addr] = bkey
         visits[addr]?.peers?.clear()
         inFlight += addr
         return true
     }
+
+    fun queueServiceChange(addr: String) { pendingServiceChanges += addr }
+    fun hasServiceChange(addr: String): Boolean = addr in pendingServiceChanges
+    fun pendingServiceChanges(): List<String> = pendingServiceChanges.toList()
+    fun clearServiceChange(addr: String) { pendingServiceChanges -= addr }
 
     fun claimServiceChange(addr: String): Boolean {
         if (inFlight.size >= maxDials || addr in inFlight) return false
@@ -65,16 +71,17 @@ internal class DialState(
     }
 
     fun promote(addr: String, peerId: ByteArray) {
-        visits.getOrPut(addr) { Visit() }.peers[peerKey(peerId)] = peerId.copyOf()
+        visits.getOrPut(addr) { Visit() }.peers[peerId.toHex()] = peerId.copyOf()
     }
 
     fun readPeer(addr: String, peerId: ByteArray, now: Long, linked: (ByteArray) -> Boolean): Boolean {
         val v = visits.getOrPut(addr) { Visit() }
-        val key = peerKey(peerId)
+        val key = peerId.toHex()
+        val backoffKey = peerBackoffKey(peerKey(peerId))
         val duplicate = key in v.peers
         promote(addr, peerId)
-        if (linked(peerId)) { clear(peerBackoffKey(key)); return false }
-        if (duplicate || key in awaitingHello || now < (backoff[peerBackoffKey(key)] ?: 0L)) return false
+        if (linked(peerId)) { clear(backoffKey); return false }
+        if (duplicate || key in awaitingHello || now < (backoff[backoffKey] ?: 0L)) return false
         awaitingHello += key
         return true
     }
@@ -84,18 +91,20 @@ internal class DialState(
         v.time = now
         if (aborted && v.count > 0) v.start = (v.start + 1) % v.count
         val key = bkeyOf(addr)
-        if ((key == addr && v.peers.isNotEmpty()) || (key != addr && key in v.peers)) clear(key)
+        if ((key == addr && v.peers.isNotEmpty()) || (key != addr && v.peers.values.any { peerKey(it) == key })) clear(key)
         else charge(key, now, jitter)
         inFlight -= addr
     }
 
-    fun peerUp(peerId: ByteArray) { val key = peerKey(peerId); awaitingHello -= key; clear(peerBackoffKey(key)) }
-    fun peerFailed(peerId: ByteArray, now: Long, jitter: Long) {
-        val key = peerKey(peerId)
-        awaitingHello -= key
-        charge(peerBackoffKey(key), now, jitter)
+    fun peerUp(peerId: ByteArray) {
+        awaitingHello -= peerId.toHex()
+        clear(peerBackoffKey(peerKey(peerId)))
     }
-    fun peerCancelled(peerId: ByteArray) { awaitingHello -= peerKey(peerId) }
+    fun peerFailed(peerId: ByteArray, now: Long, jitter: Long) {
+        awaitingHello -= peerId.toHex()
+        charge(peerBackoffKey(peerKey(peerId)), now, jitter)
+    }
+    fun peerCancelled(peerId: ByteArray) { awaitingHello -= peerId.toHex() }
     fun peerIdFor(addr: String): ByteArray? = visits[addr]?.peers?.values?.lastOrNull()
     fun hasVisited(addr: String): Boolean = visits[addr]?.time != null && visits[addr]?.time != Long.MIN_VALUE
     fun bkeyOf(addr: String): String = addrToBkey[addr] ?: addr
@@ -106,7 +115,7 @@ internal class DialState(
     fun clearBackoffForAddr(addr: String) { backoff.remove(bkeyOf(addr)) }
     fun addWait(addr: String): Boolean = pendingWaits.add(addr)
     fun removeWait(addr: String) { pendingWaits.remove(addr) }
-    fun clearInFlight() { inFlight.clear(); awaitingHello.clear() }
+    fun clearInFlight() { inFlight.clear(); awaitingHello.clear(); pendingServiceChanges.clear() }
 
     private fun clear(key: String) { failCount.remove(key); backoff.remove(key) }
     private fun charge(key: String, now: Long, jitter: Long) {

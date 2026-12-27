@@ -121,6 +121,41 @@ class DialStateTest {
         assertEquals(1, d.nextInstance("AA"))
     }
 
+    @Test fun serviceChangeRemainsPendingUntilSlotIsFree() {
+        val d = DialState(maxDials = 1)
+        assertTrue(d.tryClaim("AA", "AA", 0, never))
+        d.queueServiceChange("AA")
+        d.queueServiceChange("BB")
+        assertFalse(d.claimServiceChange("AA"))
+        assertFalse(d.claimServiceChange("BB"))
+        assertTrue(d.hasServiceChange("AA"))
+        assertTrue(d.hasServiceChange("BB"))
+        d.release("AA")
+        assertTrue(d.claimServiceChange("AA"))
+        d.clearServiceChange("AA")
+        d.release("AA")
+        assertTrue(d.claimServiceChange("BB"))
+        d.clearServiceChange("BB")
+        assertFalse(d.hasServiceChange("AA"))
+        assertFalse(d.hasServiceChange("BB"))
+    }
+
+    @Test fun peersSharingPrefixRemainDistinctDuringVisitAndHello() {
+        val d = DialState()
+        val first = peer(1)
+        val second = first.copyOf().also { it[15] = 2 }
+        assertTrue(d.tryClaim("AA", "AA", 0, never))
+        d.instances("AA", 2)
+        assertTrue(d.readPeer("AA", first, 0, never))
+        assertTrue(d.readPeer("AA", second, 0, never))
+        assertFalse(d.readPeer("AA", first, 0, never))
+        d.endVisit("AA", 0, false, 0)
+        d.peerUp(first)
+        assertFalse(d.tryClaim("AA", "AA", 1) { it.contentEquals(first) })
+        d.peerCancelled(second)
+        assertTrue(d.tryClaim("AA", "AA", 2) { it.contentEquals(first) })
+    }
+
     @Test fun successfulPrefixedVisitDoesNotClearPeerFailure() {
         val d = DialState()
         val p = peer(9)
