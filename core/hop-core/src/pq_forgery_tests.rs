@@ -138,7 +138,12 @@ fn a_forged_first_message_is_refused_by_a_peer_that_scanned_the_sender() {
         let mut forger = alice.impostor();
         inject(&mut forger, to);
         let id = forger
-            .send_message_traced(to.address(), "text/plain".into(), b"it's me".to_vec(), false)
+            .send_message_traced(
+                to.address(),
+                "text/plain".into(),
+                b"it's me".to_vec(),
+                false,
+            )
             .unwrap();
         forger.store.get(&id).expect("sent")
     };
@@ -165,7 +170,12 @@ fn a_forged_service_response_is_not_taken_for_the_answer() {
     pin(&mut alice, &mut real);
     alice.hear_kem_of(&real);
     let request = alice
-        .send_service_request(bob.identity().address(), "door".into(), "open".into(), vec![])
+        .send_service_request(
+            bob.identity().address(),
+            "door".into(),
+            "open".into(),
+            vec![],
+        )
         .unwrap();
 
     let mut forger = bob.impostor();
@@ -211,15 +221,19 @@ fn a_swapped_key_card_or_kem_key_changes_nothing() {
     card.mldsa_pk = public.to_vec();
     let signed = super::identity::card_bytes(&card).unwrap();
     card.ed_sig = alice.identity().sign(&signed).to_vec();
-    card.mldsa_sig = pq_identity::sign(&attacker, &signed).unwrap().mldsa.to_vec();
+    card.mldsa_sig = pq_identity::sign(&attacker, &signed)
+        .unwrap()
+        .mldsa
+        .to_vec();
     assert!(bob
         .check_identity_card(&routing, &card, theirs.public_key())
         .is_err());
     assert_eq!(bob.identity_pin(&routing).unwrap().unwrap(), pinned);
-    assert!(bob.poll_identity_events().unwrap().iter().any(|item| matches!(
-        item.event,
-        super::identity::IdentityEvent::Conflict { .. }
-    )));
+    assert!(bob
+        .poll_identity_events()
+        .unwrap()
+        .iter()
+        .any(|item| matches!(item.event, super::identity::IdentityEvent::Conflict { .. })));
 }
 
 /// Give `node` the prekeys `peer` publishes.
