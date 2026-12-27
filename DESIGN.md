@@ -141,13 +141,17 @@ ML-KEM-1024 (FIPS 203, `libcrux-ml-kem`), so reading it takes breaking both.
   ends hold the session's envelope key, bundles are sealed and recognized under it at the classical
   size.
 - **Addressed traffic.** Service, HTTP, stream and channel-key payloads are sealed hybrid when the
-  destination's KEM key is known. A channel host rotates its content key once when every retained
-  member's KEM key is known; that rotation is sent once and not retried.
-- **No downgrade.** A peer counts as hybrid while its KEM advert is held, and permanently once we
-  have sealed to its key or shared a hybrid session with it. Adverts alone write nothing durable,
-  so gossip cannot fill the store. Such a peer is never sent a classical session or envelope: a
-  message waits for the key. An addressed call or reply uses the last key we sealed to, and fails
-  if we never had one.
+  destination's KEM key is known. A channel host rotates its content key when every retained member's
+  KEM key is known. Failed local queueing retries the same persisted generation. Queueing does not
+  prove delivery to an offline member. Admitting a legacy member rotates again before granting keys.
+- **No downgrade after local use.** A peer counts as hybrid while its KEM advert is held, and is
+  pinned after a local send uses its key or session. Inbound-only peer state is bounded and expires.
+  Adverts alone write nothing durable, so gossip cannot fill the store. A message to a pinned peer
+  waits for a usable key. An addressed call fails rather than using a cached key past its deadline.
+- **Advert-only downgrade exception.** Learning a verified KEM advert alone does not pin the peer.
+  If that advert expires, is evicted, or is lost on restart before a hybrid send or session,
+  a later send can use classical encryption, including when only an older relay supplies a
+  classical prekey.
 
 **What stays exposed**
 
