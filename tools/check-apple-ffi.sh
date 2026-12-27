@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."
 stamp=drivers/apple/HopDriver/Frameworks/HopFFI.xcframework/.source-stamp
 bindings=drivers/apple/HopDriver/Sources/HopFFIBindings/hop.swift
 fingerprint() {
-  git ls-files -z -- Cargo.toml Cargo.lock .cargo core tools/build-xcframework.sh tools/apple-rustc-wrapper.sh |
+  git ls-files -z --cached --others --exclude-standard -- Cargo.toml Cargo.lock .cargo core tools/build-xcframework.sh tools/apple-rustc-wrapper.sh |
     xargs -0 shasum -a 256 | shasum -a 256 | cut -d ' ' -f 1
 }
 
