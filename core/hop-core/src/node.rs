@@ -42,6 +42,8 @@ use crate::stream::StreamReassembler;
 use crate::telemetry::TelemetryBatch;
 use crate::{short_app, AppId, ShortApp, FABRIC_APP};
 
+#[path = "node_classical_cutoff.rs"]
+mod classical_cutoff;
 #[path = "node_identity.rs"]
 pub mod identity;
 #[path = "node_private_reach.rs"]
@@ -829,12 +831,32 @@ enum Answered {
 /// user content, so if the peer's prekey isn't known yet the message waits here.
 #[derive(Clone, Serialize, Deserialize)]
 struct PendingContent {
-    display_id: BundleId, // the handle returned to the UI (stable across the deferral)
+    display_id: BundleId,
     dst: PubKeyBytes,
     content_type: String,
     body: Vec<u8>,
     request_ack: bool,
-    private: bool, // §39: send untraceably (no cleartext src/dst, floods, recognized by tag)
+    private: bool,
+    kind: PendingContentKind,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+enum PendingContentKind {
+    Message,
+    Request {
+        kind: RequestKind,
+        expires_at_ms: u64,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+struct LegacyPendingContent {
+    display_id: BundleId,
+    dst: PubKeyBytes,
+    content_type: String,
+    body: Vec<u8>,
+    request_ack: bool,
+    private: bool,
 }
 
 /// The response variant an outstanding directed request is allowed to consume.
@@ -2421,7 +2443,7 @@ impl<S: Store> Node<S> {
         }
         // Restore the deferred-content queue (sent messages awaiting a prekey, §25).
         if let Some(b) = self.store.get_kv("pending_content") {
-            match postcard::from_bytes::<Vec<PendingContent>>(&b) {
+            match Self::decode_pending_content(&b) {
                 Ok(v) => {
                     for pc in &v {
                         self.tx.entry(pc.display_id).or_default();
@@ -2433,6 +2455,8 @@ impl<S: Store> Node<S> {
                 Err(_) => self.rehydrate_report.note("pending_content"),
             }
         }
+
+        self.restore_durable_aliases();
 
         // Restore forward-secret sessions so a restart / beacon-mode relaunch resumes the
         // ratchet instead of desyncing the peer (DESIGN.md §25). A dropped session here is the
@@ -2986,6 +3010,7 @@ impl<S: Store> Node<S> {
             body,
             request_ack,
             private,
+            kind: PendingContentKind::Message,
         };
         let mut candidate = self.pending_content.clone();
         candidate.push(pending);
@@ -3053,7 +3078,47 @@ impl<S: Store> Node<S> {
             },
             ..Default::default()
         };
-        let bundle = self.create_addressed(dst, payload, opts)?;
+        let session_key = if self.session_is_proven(&dst) {
+            self.envelope_send_key(&dst)
+        } else {
+            None
+        };
+        let protected = if session_key.is_none() && self.identity_pin(&dst)?.is_some() {
+            Some(self.wrap_proven(&dst, payload.clone(), opts.created_at, opts.lifetime_ms)?)
+        } else {
+            None
+        };
+        let payload = protected.as_ref().unwrap_or(payload);
+        let bundle = if let Some(key) = session_key {
+            Bundle::create_addressed_enveloped(
+                &self.identity,
+                Destination::Device(dst),
+                &key,
+                payload,
+                opts,
+            )?
+        } else if let Some(key) = self.identity_kem(&dst) {
+            let key: &[u8; crate::pq::PUBLIC_KEY_SIZE] =
+                key.try_into().map_err(|_| Error::InvalidKey)?;
+            Bundle::create_hybrid(
+                &self.identity,
+                Destination::Device(dst),
+                &dst,
+                key,
+                payload,
+                opts,
+            )?
+        } else if self.peer_supports_pq(&dst) {
+            return Err(Error::Other("hybrid peer key unavailable".into()));
+        } else {
+            Bundle::create(
+                &self.identity,
+                Destination::Device(dst),
+                &dst,
+                payload,
+                opts,
+            )?
+        };
         self.ensure_delivery_within_limits(&bundle)?;
         Ok(bundle)
     }
@@ -3175,11 +3240,66 @@ impl<S: Store> Node<S> {
     /// prekey advert is accepted, and on tick). Anything still without a prekey stays queued.
     fn flush_pending_content(&mut self) {
         if self.pending_content.is_empty() {
+            self.cleanup_finished_request_aliases();
             return;
         }
         let original = std::mem::take(&mut self.pending_content);
         let mut still = Vec::new();
+        let mut expired = Vec::new();
         for pc in original.iter().cloned() {
+            if let PendingContentKind::Request {
+                kind,
+                expires_at_ms,
+            } = pc.kind
+            {
+                if self.tx_alias.values().any(|id| *id == pc.display_id) {
+                    continue;
+                }
+                if self.now_ms >= expires_at_ms {
+                    if self
+                        .push_identity_event(identity::IdentityEvent::RequestExpired {
+                            routing_key: pc.dst,
+                            id: pc.display_id,
+                        })
+                        .is_err()
+                    {
+                        still.push(pc);
+                    } else {
+                        expired.push(pc.display_id);
+                    }
+                    continue;
+                }
+                if !self.can_send_addressed(&pc.dst).unwrap_or(false) {
+                    still.push(pc);
+                    continue;
+                }
+                let payload: Payload = match postcard::from_bytes(&pc.body) {
+                    Ok(payload) => payload,
+                    Err(_) => {
+                        still.push(pc);
+                        continue;
+                    }
+                };
+                let opts = BundleOpts {
+                    created_at: self.now_ms,
+                    ..Default::default()
+                };
+                let sent = self
+                    .create_addressed(pc.dst, &payload, opts)
+                    .and_then(|bundle| {
+                        self.ensure_delivery_within_limits(&bundle)?;
+                        self.deliver_authorized_request_with_alias(
+                            bundle,
+                            pc.dst,
+                            kind,
+                            Some(pc.display_id),
+                        )
+                    });
+                if sent.is_err() {
+                    still.push(pc);
+                }
+                continue;
+            }
             // A §39 private send also needs the recipient's prekey for its recognition tag;
             // resolve it before encrypting so we never advance the ratchet only to re-defer.
             let spk_pub = if pc.private {
@@ -3220,6 +3340,10 @@ impl<S: Store> Node<S> {
         }
         if self.persist_pending_content(&still).is_ok() {
             self.pending_content = still;
+            for id in expired {
+                self.tx.remove(&id);
+            }
+            self.cleanup_finished_request_aliases();
         } else {
             // A failed queue-state write cannot make already-accepted deferred content disappear.
             self.pending_content = original;
@@ -3272,6 +3396,10 @@ impl<S: Store> Node<S> {
                 })
         {
             self.delete_session(dst)?;
+        }
+        if !self.sessions.contains_key(dst) && !self.peer_supports_pq(dst) {
+            self.ask_private_prekey(*dst);
+            return Ok(None);
         }
         let marked = self.peer_supports_pq(dst);
         let current_pq = self.current_session_is_pq(dst);
@@ -4654,6 +4782,16 @@ impl<S: Store> Node<S> {
         responder: PubKeyBytes,
         kind: RequestKind,
     ) -> Result<BundleId> {
+        self.deliver_authorized_request_with_alias(bundle, responder, kind, None)
+    }
+
+    fn deliver_authorized_request_with_alias(
+        &mut self,
+        bundle: Bundle,
+        responder: PubKeyBytes,
+        kind: RequestKind,
+        display_id: Option<BundleId>,
+    ) -> Result<BundleId> {
         if !self.clock_anchored {
             return Err(Error::Other(
                 "response-bearing request requires a real clock anchor".into(),
@@ -4676,8 +4814,14 @@ impl<S: Store> Node<S> {
                 custody_ids: custody_ids.clone(),
             },
         );
-        let mut mutations = Vec::with_capacity(custody.len() + 2);
+        let mut mutations = Vec::with_capacity(custody.len() + 3);
         mutations.push(Self::outstanding_requests_mutation(&candidate)?);
+        if let Some(display) = display_id.filter(|display| *display != id) {
+            mutations.push(KvMutation::Put {
+                key: Self::durable_alias_key(&id),
+                value: display.to_vec(),
+            });
+        }
         if let Some(carrier) = &carrier {
             mutations.push(KvMutation::Put {
                 key: Self::outgoing_carrier_key(&id),
@@ -4694,14 +4838,18 @@ impl<S: Store> Node<S> {
 
         self.outstanding_requests = candidate;
         self.unanchored_outstanding_requests.remove(&id);
-        self.tx.entry(id).or_default();
+        let display = display_id.unwrap_or(id);
+        if display != id {
+            self.tx_alias.insert(id, display);
+        }
+        self.tx.entry(display).or_default();
         self.forwarded
             .insert(id, (self.identity.address(), responder, self.now_ms));
         let stored = self.activate_delivery_custody(id, &custody, carrier);
         for custody_id in stored {
             self.offer_bundle_to_all_except(custody_id, LOCAL_LINK);
         }
-        Ok(id)
+        Ok(display)
     }
 
     /// §39 (sec-priv-07): flood a delivery vaccine revealing only `token`, so every node carrying a copy
@@ -5399,6 +5547,13 @@ impl<S: Store> Node<S> {
         authenticated: bool,
         proven: bool,
     ) -> Result<PreparedInbound> {
+        if matches!(payload, Payload::SessionInit { .. }) && !self.sessions.contains_key(&from) {
+            if authenticated {
+                self.tell_private_prekey(from);
+                self.report_outdated_peer(from);
+            }
+            return Err(Error::Crypto("new classical sessions are refused"));
+        }
         let (payload, pq) = match payload {
             Payload::SessionInitPq {
                 ek_pub,
@@ -5809,16 +5964,20 @@ impl<S: Store> Node<S> {
         body: Vec<u8>,
         max_resp: u32,
     ) -> Result<BundleId> {
+        let payload = Payload::HttpRequest {
+            host,
+            method,
+            url,
+            headers,
+            body,
+            max_resp_bytes: max_resp,
+        };
+        if !self.can_send_addressed(&endpoint)? {
+            return self.defer_addressed_request(endpoint, payload, RequestKind::Http);
+        }
         let bundle = self.create_addressed(
             endpoint,
-            &Payload::HttpRequest {
-                host,
-                method,
-                url,
-                headers,
-                body,
-                max_resp_bytes: max_resp,
-            },
+            &payload,
             BundleOpts {
                 created_at: self.now_ms,
                 ..Default::default()
@@ -7421,8 +7580,7 @@ impl<S: Store> Node<S> {
     /// Persist the deferred-content queue (messages the user sent that are waiting on a prekey)
     /// so a restart before the prekey arrives doesn't silently drop them (DESIGN.md §25).
     fn persist_pending_content(&mut self, pending: &[PendingContent]) -> Result<()> {
-        let bytes = postcard::to_allocvec(&pending)
-            .map_err(|e| Error::Other(format!("deferred content serialization failed: {e}")))?;
+        let bytes = Self::encode_pending_content(pending)?;
         self.store
             .put_kv_critical("pending_content", bytes)
             .map_err(|e| Error::Other(format!("deferred content persistence failed: {e}")))
@@ -7523,10 +7681,12 @@ impl<S: Store> Node<S> {
         self.relay_order.retain(|queued| *queued != request_id);
         self.forwarded.remove(&request_id);
         self.immune.insert(request_id, self.now_ms);
-        self.tx.remove(&request_id);
+        self.tx.remove(&self.display_id(&request_id));
+        self.cleanup_finished_request_aliases();
     }
 
-    fn commit_http_response(&mut self, bundle: &Bundle, item: HttpRespItem) -> Result<()> {
+    fn commit_http_response(&mut self, bundle: &Bundle, mut item: HttpRespItem) -> Result<()> {
+        let real_id = item.for_id;
         if !self.app_payload_policy.supports(AppQueueKind::HttpResponse)
             || self.http_responses.len() + self.service_responses.len() >= MAX_DURABLE_RESPONSES
         {
@@ -7546,13 +7706,14 @@ impl<S: Store> Node<S> {
             )
             .ok_or_else(|| Error::Other("http response admission limit reached".into()))?;
         let expires_at_ms = self.now_ms.saturating_add(DURABLE_HOST_DELIVERY_TTL_MS);
+        item.for_id = self.display_id(&real_id);
         let persisted = PersistedHttpResponse {
             item: item.clone(),
             received_at_ms: self.now_ms,
             expires_at_ms,
         };
         let mut candidate = self.outstanding_requests.clone();
-        candidate.remove(&item.for_id);
+        candidate.remove(&real_id);
         let mut mutations = vec![
             KvMutation::Put {
                 key: Self::http_response_key(&item.id),
@@ -7560,7 +7721,7 @@ impl<S: Store> Node<S> {
             },
             Self::outstanding_requests_mutation(&candidate)?,
             KvMutation::Remove {
-                key: Self::outgoing_carrier_key(&item.for_id),
+                key: Self::outgoing_carrier_key(&real_id),
             },
         ];
         mutations.extend(
@@ -7576,14 +7737,19 @@ impl<S: Store> Node<S> {
                 "http response persistence failed: {error}"
             )));
         }
-        self.finish_outstanding_response(item.for_id, &request);
+        self.finish_outstanding_response(real_id, &request);
         self.http_response_expires.insert(item.id, expires_at_ms);
         self.http_response_charges.insert(item.id, charge);
         self.http_responses.push(item);
         Ok(())
     }
 
-    fn commit_service_response(&mut self, bundle: &Bundle, item: ServiceRespItem) -> Result<()> {
+    fn commit_service_response(
+        &mut self,
+        bundle: &Bundle,
+        mut item: ServiceRespItem,
+    ) -> Result<()> {
+        let real_id = item.for_id;
         if !self
             .app_payload_policy
             .supports(AppQueueKind::ServiceResponse)
@@ -7605,13 +7771,14 @@ impl<S: Store> Node<S> {
             )
             .ok_or_else(|| Error::Other("service response admission limit reached".into()))?;
         let expires_at_ms = self.now_ms.saturating_add(DURABLE_HOST_DELIVERY_TTL_MS);
+        item.for_id = self.display_id(&real_id);
         let persisted = PersistedServiceResponse {
             item: item.clone(),
             received_at_ms: self.now_ms,
             expires_at_ms,
         };
         let mut candidate = self.outstanding_requests.clone();
-        candidate.remove(&item.for_id);
+        candidate.remove(&real_id);
         let mut mutations = vec![
             KvMutation::Put {
                 key: Self::service_response_key(&item.id),
@@ -7619,7 +7786,7 @@ impl<S: Store> Node<S> {
             },
             Self::outstanding_requests_mutation(&candidate)?,
             KvMutation::Remove {
-                key: Self::outgoing_carrier_key(&item.for_id),
+                key: Self::outgoing_carrier_key(&real_id),
             },
         ];
         mutations.extend(
@@ -7635,7 +7802,7 @@ impl<S: Store> Node<S> {
                 "service response persistence failed: {error}"
             )));
         }
-        self.finish_outstanding_response(item.for_id, &request);
+        self.finish_outstanding_response(real_id, &request);
         self.service_response_expires.insert(item.id, expires_at_ms);
         self.service_response_charges.insert(item.id, charge);
         self.service_responses.push(item);
@@ -8033,13 +8200,17 @@ impl<S: Store> Node<S> {
         method: String,
         args: Vec<u8>,
     ) -> Result<BundleId> {
+        let payload = Payload::ServiceRequest {
+            service,
+            method,
+            args,
+        };
+        if !self.can_send_addressed(&dst)? {
+            return self.defer_addressed_request(dst, payload, RequestKind::Service);
+        }
         let bundle = self.create_addressed(
             dst,
-            &Payload::ServiceRequest {
-                service,
-                method,
-                args,
-            },
+            &payload,
             BundleOpts {
                 created_at: self.now_ms,
                 ..Default::default()
@@ -9470,9 +9641,18 @@ impl<S: Store> Node<S> {
         self.carrier_owner.retain(|cid, _| self.store.contains(cid));
         // Forget deferred-content aliases once their real bundle is gone (delivered/expired). A
         // large one travels as carrier chunks and is still on its way for as long as they are.
-        let (store, pending, carriers) = (&self.store, &self.pending, &self.outgoing_carriers);
+        let (store, pending, carriers, requests) = (
+            &self.store,
+            &self.pending,
+            &self.outgoing_carriers,
+            &self.outstanding_requests,
+        );
         self.tx_alias.retain(|real, _| {
-            store.contains(real) || pending.contains_key(real) || carriers.contains_key(real)
+            store.contains(real)
+                || pending.contains_key(real)
+                || carriers.contains_key(real)
+                || requests.contains_key(real)
+                || store.get_kv(&Self::durable_alias_key(real)).is_some()
         });
         // Periodically RE-gossip adverts to every live link. Adverts (presence, and crucially
         // prekeys, §25) are otherwise offered only once per link, at link-up, so a node that
@@ -10591,7 +10771,19 @@ impl<S: Store> Node<S> {
                 };
                 if let Ok(payload) = &opened {
                     let old_ratchet = matches!(payload, Payload::SessionMessage { .. })
-                        && self.pq_fallback(&bundle.inner.src).is_some();
+                        && (self.pq_fallback(&bundle.inner.src).is_some()
+                            || (!pinned && self.sessions.contains_key(&bundle.inner.src)));
+                    if !enveloped
+                        && !proven
+                        && !old_ratchet
+                        && !matches!(payload, Payload::Carrier { .. })
+                        && !session_proven::provenance_exempt(payload)
+                        && bundle.open(&self.identity).is_ok()
+                    {
+                        self.tell_private_prekey(bundle.inner.src);
+                        self.report_outdated_peer(bundle.inner.src);
+                        return false;
+                    }
                     if pinned
                         && !proven
                         && !enveloped
@@ -13554,8 +13746,10 @@ mod tests {
 
         assert_eq!(alice.pending_content.len(), 1);
         assert_eq!(alice.pending_content[0].display_id, handle);
-        let durable: Vec<PendingContent> =
-            postcard::from_bytes(&alice.store.get_kv("pending_content").unwrap()).unwrap();
+        let durable = Node::<FaultStore>::decode_pending_content(
+            &alice.store.get_kv("pending_content").unwrap(),
+        )
+        .unwrap();
         assert_eq!(durable.len(), 1, "the durable deferred queue is unchanged");
         assert!(alice.store.have().ids.is_empty());
         assert!(alice.drain_outgoing().is_empty());

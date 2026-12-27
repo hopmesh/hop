@@ -46,6 +46,10 @@ pub enum IdentityEvent {
     OutdatedPeer {
         routing_key: PubKeyBytes,
     },
+    RequestExpired {
+        routing_key: PubKeyBytes,
+        id: BundleId,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

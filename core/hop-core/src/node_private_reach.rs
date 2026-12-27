@@ -328,6 +328,7 @@ impl<S: Store> Node<S> {
             .last_ask
             .get(&from)
             .is_some_and(|at| self.now_ms.saturating_sub(*at) < 600_000);
+        let peer_has_kem = kem.is_some();
         let adverts = std::iter::once(advert).chain(kem);
         let mut accepted_any = false;
         let mut accepted_kem = false;
@@ -408,6 +409,9 @@ impl<S: Store> Node<S> {
         }
         if method == "tell" {
             self.private_reach.last_ask.remove(&from);
+            if !peer_has_kem {
+                self.report_outdated_peer(from);
+            }
         }
         if method == "ask" {
             self.tell_private_prekey(from);

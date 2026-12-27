@@ -133,9 +133,17 @@ impl<S: Store> Node<S> {
             }
         }
         if self.peer_supports_pq(&to) {
+            self.ask_private_prekey(to);
             return Err(Error::Other("hybrid peer key unavailable".into()));
         }
-        Bundle::create(&self.identity, Destination::Device(to), &to, payload, opts)
+        if super::session_proven::provenance_exempt(payload)
+            || (matches!(payload, Payload::SessionMessage { .. })
+                && self.sessions.contains_key(&to))
+        {
+            return Bundle::create(&self.identity, Destination::Device(to), &to, payload, opts);
+        }
+        self.ask_private_prekey(to);
+        Err(Error::Other("hybrid peer key unavailable".into()))
     }
 
     /// An authenticated addressed session envelope, if this bundle is one.
