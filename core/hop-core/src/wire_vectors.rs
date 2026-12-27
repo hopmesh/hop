@@ -21,7 +21,7 @@ use crate::store::HaveSet;
 
 pub const CORPUS_SCHEMA: u32 = 1;
 pub const CORPUS_FILE: &str = "vectors/bundle-v16.json";
-pub const PQ_CORPUS_FILE: &str = "vectors/pq-v1.json";
+pub const PQ_CORPUS_FILE: &str = "vectors/pq-v2.json";
 
 #[derive(Serialize)]
 pub struct PqCorpus {
@@ -56,6 +56,31 @@ pub fn pq_corpus() -> PqCorpus {
         vectors: vec![
             encoded("advert-kind", "KemPreKey", &advert),
             encoded("payload", "SessionInitPq", &payload),
+            encoded(
+                "identity",
+                "IdentityCard",
+                &crate::wire_pq::IdentityCard {
+                    ed_pk: bytes32(0x11),
+                    mldsa_pk: vec![0x22; crate::pq_identity::MLDSA_PUBLIC_KEY_SIZE],
+                    ek_hash: bytes32(0x33),
+                    made_ms: 123456,
+                    ttl_ms: 604800000,
+                    ed_sig: vec![0x44; 64],
+                    mldsa_sig: vec![0x55; crate::pq_identity::MLDSA_SIGNATURE_SIZE],
+                },
+            ),
+            encoded(
+                "payload",
+                "Proven",
+                &Payload::Proven {
+                    signer: bytes32(0x66),
+                    sig: crate::wire_pq::HybridSignature {
+                        ed25519: vec![0x77; 64],
+                        mldsa: vec![0x88; crate::pq_identity::MLDSA_SIGNATURE_SIZE],
+                    },
+                    inner: vec![1, 2, 3],
+                },
+            ),
         ],
     }
 }
@@ -526,6 +551,7 @@ pub fn payload_name(payload: &Payload) -> &'static str {
         Payload::HpsPublish { .. } => "HpsPublish",
         Payload::SessionReset => "SessionReset",
         Payload::SessionInitPq { .. } => "SessionInitPq",
+        Payload::Proven { .. } => "Proven",
     }
 }
 

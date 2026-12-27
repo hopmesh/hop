@@ -7,7 +7,7 @@ use crate::session::{Header, RatchetMessage};
 fn committed_pq_corpus_matches_wire_types() {
     let actual =
         serde_json::to_string_pretty(&crate::bundle::wire_vectors::pq_corpus()).unwrap() + "\n";
-    assert_eq!(actual, include_str!("../vectors/pq-v1.json"));
+    assert_eq!(actual, include_str!("../vectors/pq-v2.json"));
 }
 
 #[test]

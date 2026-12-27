@@ -418,6 +418,12 @@ pub enum Payload {
         kem_ct: Vec<u8>,
         msg: crate::session::RatchetMessage,
     },
+    /// Authenticated inner payload for peers that have learned the signer's identity card.
+    Proven {
+        signer: PubKeyBytes,
+        sig: crate::wire_pq::HybridSignature,
+        inner: Vec<u8>,
+    },
 }
 
 /// §39 private-bundle header. Present iff this is an **untraceable** bundle (DESIGN.md

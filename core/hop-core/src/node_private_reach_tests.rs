@@ -1,5 +1,100 @@
 use super::*;
 
+#[test]
+fn phase1_prekey_receiver_accepts_appended_identity_card() {
+    let publisher = Node::new(Identity::generate());
+    let mut receiver = Node::new(Identity::generate());
+    let advert = Advert::publish(
+        &publisher.identity,
+        AdvertKind::PreKey {
+            spk_pub: publisher.prekey.public,
+            spk_sig: publisher.prekey.sig.to_vec(),
+            opks: publisher.opk_batch.publics.clone(),
+            opk_sig: publisher.opk_batch.sig.to_vec(),
+        },
+        0,
+        60_000,
+        1,
+    )
+    .unwrap();
+    let kem = Advert::publish(
+        &publisher.identity,
+        AdvertKind::KemPreKey {
+            ek: crate::pq::KemPreKey::derive(&publisher.identity, publisher.prekey_epoch)
+                .public_key()
+                .to_vec(),
+        },
+        0,
+        60_000,
+        2,
+    )
+    .unwrap();
+    let card = crate::wire_pq::IdentityCard {
+        ed_pk: publisher.address(),
+        mldsa_pk: vec![7; crate::pq_identity::MLDSA_PUBLIC_KEY_SIZE],
+        ek_hash: [8; 32],
+        made_ms: 0,
+        ttl_ms: 60_000,
+        ed_sig: vec![9; 64],
+        mldsa_sig: vec![10; crate::pq_identity::MLDSA_SIGNATURE_SIZE],
+    };
+    let args = postcard::to_allocvec(&(advert, Some(kem), card)).unwrap();
+    assert!(receiver.receive_private_prekey(publisher.address(), "ask", &args));
+    assert!(receiver.knows_prekey(&publisher.address()));
+    assert!(receiver
+        .directory
+        .kem_prekey(&publisher.address(), 0)
+        .is_some());
+}
+
+#[test]
+fn unverified_proven_is_not_accepted_or_acknowledged() {
+    let sender = Identity::generate();
+    let mut receiver = Node::new(Identity::generate());
+    let dst = receiver.address();
+    let payload = Payload::Proven {
+        signer: [7; 32],
+        sig: crate::wire_pq::HybridSignature {
+            ed25519: vec![8; 64],
+            mldsa: vec![9; crate::pq_identity::MLDSA_SIGNATURE_SIZE],
+        },
+        inner: vec![1, 2, 3],
+    };
+    let options = BundleOpts {
+        flags: BundleFlags {
+            request_ack: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let addressed = Bundle::create(
+        &sender,
+        Destination::Device(dst),
+        &dst,
+        &payload,
+        options.clone(),
+    )
+    .unwrap();
+    let private = Bundle::create_private(
+        &dst,
+        &crypto::address_to_x(&dst).unwrap(),
+        &Payload::Private {
+            sender: sender.address(),
+            inner: Box::new(payload),
+        },
+        None,
+        options,
+    )
+    .unwrap();
+    for bundle in [addressed, private] {
+        let id = bundle.id();
+        assert!(!receiver.process_bundle(LOCAL_LINK, bundle));
+        assert!(!receiver.store.seen(&id));
+        assert!(!receiver.receiver_seen.contains_key(&id));
+    }
+    assert!(receiver.store.have().ids.is_empty());
+}
+
 fn pump(nodes: &mut [Node; 3]) {
     for _ in 0..1000 {
         let mut packets = Vec::new();

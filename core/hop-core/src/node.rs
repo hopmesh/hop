@@ -4717,7 +4717,7 @@ impl<S: Store> Node<S> {
             // spoof (no ratchet proves `sender`). Drop it here so we neither inbox nor ACK it;
             // read_message would refuse to surface it anyway, but not inboxing avoids emitting a
             // private ACK to the impersonated address.
-            Payload::PeerMessage { .. } => false,
+            Payload::PeerMessage { .. } | Payload::Proven { .. } => false,
             Payload::Carrier {
                 seq: 0,
                 bytes,
@@ -10209,6 +10209,10 @@ impl<S: Store> Node<S> {
                 return true;
             }
             if self.store.seen(&id) {
+                // Relayed storage does not mean an unsupported Proven payload was accepted.
+                if matches!(self.open_addressed(&bundle), Ok(Payload::Proven { .. })) {
+                    return false;
+                }
                 // A duplicate of something we already delivered. If it wanted an ACK, our
                 // ACK may have been lost; re-emit it (throttled) so the sender can stop
                 // retransmitting. Never re-deliver to the inbox.
@@ -10232,6 +10236,9 @@ impl<S: Store> Node<S> {
                 return true;
             }
             if bundle.inner.flags.is_ack {
+                if matches!(self.open_addressed(&bundle), Ok(Payload::Proven { .. })) {
+                    return false;
+                }
                 // An ACK for one of our sent bundles: stop tracking & carrying it,
                 // and mark it Delivered for the UI.
                 if let Ok(Payload::Ack {
@@ -10325,6 +10332,8 @@ impl<S: Store> Node<S> {
                 // Route by payload. User content decrypts and commits its durable inbox state here;
                 // every other addressed protocol payload keeps its existing immediate processing.
                 match self.open_addressed(&bundle) {
+                    // The identity verification path is not implemented yet.
+                    Ok(Payload::Proven { .. }) => return false,
                     Ok(Payload::PeerMessage { .. }) => {
                         // PROTO-007: Device-to-device user content is always forward-secret (Double
                         // Ratchet). A bare PeerMessage send without a session ratchet is a protocol
