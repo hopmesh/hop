@@ -13,21 +13,28 @@ use std::collections::HashMap;
 
 /// The same in-memory fabric the main test module uses: route each node's outgoing bytes to the
 /// peer on the matching link id until nothing moves.
-struct Fabric {
+pub(super) struct Fabric {
     routes: HashMap<(usize, LinkId), (usize, LinkId)>,
     /// Records (not handshake packets) each node has put on each of its links.
     records: HashMap<(usize, LinkId), usize>,
 }
 
 impl Fabric {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             routes: HashMap::new(),
             records: HashMap::new(),
         }
     }
 
-    fn connect(&mut self, nodes: &mut [Node], a: usize, la: LinkId, b: usize, lb: LinkId) {
+    pub(super) fn connect(
+        &mut self,
+        nodes: &mut [Node],
+        a: usize,
+        la: LinkId,
+        b: usize,
+        lb: LinkId,
+    ) {
         self.routes.insert((a, la), (b, lb));
         self.routes.insert((b, lb), (a, la));
         nodes[a].handle(BearerEvent::Connected(la, Role::Initiator));
@@ -35,7 +42,7 @@ impl Fabric {
         self.pump(nodes);
     }
 
-    fn pump(&mut self, nodes: &mut [Node]) {
+    pub(super) fn pump(&mut self, nodes: &mut [Node]) {
         for _ in 0..1000 {
             let mut any = false;
             for i in 0..nodes.len() {
@@ -69,9 +76,9 @@ fn read_all(node: &mut Node) -> Vec<Vec<u8>> {
     bodies
 }
 
-const ALICE: usize = 0;
-const RELAY: usize = 1;
-const BOB: usize = 2;
+pub(super) const ALICE: usize = 0;
+pub(super) const RELAY: usize = 1;
+pub(super) const BOB: usize = 2;
 
 /// The first one-time prekey id of a node's first run, and of its run after a restart. A real
 /// node draws its offset at random and a neighbour recognises a restart by the jump, which a
@@ -81,7 +88,7 @@ const FIRST_RUN: u32 = 0x1000_0000;
 const NEXT_RUN: u32 = 0x9000_0000;
 
 /// Start this node's one-time prekeys at `first`, as a process that drew that offset would.
-fn begin_run(node: &mut Node, first: u32) {
+pub(super) fn begin_run(node: &mut Node, first: u32) {
     node.opk_next_id = first;
     node.mint_opk_batch();
 }
