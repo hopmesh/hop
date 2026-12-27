@@ -807,11 +807,14 @@ relay endpoints with automatic failover. Two consecutive failures back an endpoi
 always comes back, because operators fix things and a permanently-evicted endpoint
 would make an outage irreversible without a restart.
 
-Endpoints come from three places, ranked so gossip can never demote an operator's own
-relay: `Configured` (explicit), `Bundled` (shipped defaults), `Discovered` (learned
-from a signed §-reach record, `learn_from_reach`). The pool is bounded at 512 and a
-newcomer only evicts an entry it actually outranks, so a gossip flood of junk URLs
-cannot churn out a pool of proven relays.
+Endpoints come from three places, ranked in order: `Configured` (explicit), `Bundled`
+(shipped defaults), and `Discovered` (learned from a signed §-reach record,
+`learn_from_reach`). Among available endpoints, source ranks before health and
+successful dials. A configured relay remains preferred after one failure, yields while
+backed off, and becomes preferred again when its backoff expires. Within a source,
+healthy endpoints rank ahead of failing ones, then successful dials break ties. The
+pool is bounded at 512, and a newcomer only evicts an entry it actually outranks, so
+gossip cannot evict a configured relay even when it is failing.
 
 **Why pointing at a stranger's relay is safe here, and why that matters.** A §39
 private bundle exposes no sender, no recipient, no path, and carries a self-verifying
@@ -831,7 +834,8 @@ drifting.
 string is opaque, a `.onion` endpoint is an ordinary pool candidate: scored, backed
 off, and failed over by the same code as a `wss://` one, so an always-on relay can
 serve both front doors from one mailbox and a client that loses the clearnet path
-moves to Tor on health alone. A host supplies the SOCKS proxy (hop embeds no Tor).
+can move to Tor when that endpoint is preferred and available. A host supplies the
+SOCKS proxy (hop embeds no Tor).
 What that hides is the node's IP, from the relay and from the path. What it does NOT
 hide is the node's hop address: links are mutually authenticated Noise XX, so the
 relay learns who connected regardless of transport. See `docs/tor.md`.
