@@ -53,7 +53,7 @@ use base64::Engine;
 use hop_core::bundle::{Bundle, BundleId};
 use hop_core::store::{
     DurabilityHandle, DurabilityReadiness, HaveSet, KvMutation, KvPage, KvPageRow, MemoryStore,
-    Store,
+    Shortfall, Store,
 };
 use rand_core::{OsRng, RngCore};
 
@@ -1244,8 +1244,6 @@ impl Store for FirestoreStore {
         // relay-A audit: re-hold an evicted-but-durable bundle whose `seen` row survived, and re-mirror
         // it durably. Same shape as put but the in-memory inner re-holds past its dedup gate.
         let id = bundle.id();
-        let lifetime = (bundle.inner.lifetime_ms as u64).min(hop_core::store::MAX_SEEN_LIFETIME_MS);
-        let expires_at = now_ms.saturating_add(lifetime);
         let data = match bundle.to_bytes() {
             Ok(d) => d,
             Err(_) => return false,
@@ -1256,24 +1254,147 @@ impl Store for FirestoreStore {
             return false;
         }
         let mut candidate = self.inner.clone();
-        let held = candidate.rehydrate(bundle, now_ms) && candidate.contains(&id);
-        let data_len = data.len();
-        if held
-            && self
-                .commit_op(|ack| Op::Write {
-                    id,
-                    data,
-                    expires_at,
-                    ack,
-                })
-                .is_ok()
-        {
-            self.inner = candidate;
-            self.held_bytes = self.held_bytes.saturating_add(data_len);
-            true
-        } else {
-            false
+        if !candidate.rehydrate(bundle, now_ms) || !candidate.contains(&id) {
+            return false;
         }
+        // The mirror's row ends when the memory store lets the bundle go: for a bundle seen
+        // before, the deadline it already had (stores-r2-01). A fresh lifetime from now would
+        // outlive the copy in memory, and a cold open could bring the bundle back after its end.
+        let Some(expires_at) = candidate.seen_expiry(&id) else {
+            return false;
+        };
+        let data_len = data.len();
+        if self
+            .commit_op(|ack| Op::Write {
+                id,
+                data,
+                expires_at,
+                ack,
+            })
+            .is_err()
+        {
+            return false;
+        }
+        self.inner = candidate;
+        self.held_bytes = self.held_bytes.saturating_add(data_len);
+        true
+    }
+
+    fn shortfall(&self, bundle: &Bundle) -> Shortfall {
+        // The same two limits `put` and `rehydrate` refuse on.
+        let bundles = self
+            .inner
+            .held_count()
+            .saturating_add(1)
+            .saturating_sub(self.startup_limits.max_bundles);
+        // The encoded size is needed only near the byte limit, so far from it the bundle is not
+        // encoded a second time.
+        let far_from_limit = self
+            .held_bytes
+            .saturating_add(2 * hop_core::bundle::MAX_BUNDLE_WIRE_BYTES)
+            <= self.startup_limits.max_bytes;
+        let bytes = if far_from_limit {
+            0
+        } else {
+            bundle.to_bytes().map_or(0, |data| {
+                self.held_bytes
+                    .saturating_add(data.len())
+                    .saturating_sub(self.startup_limits.max_bytes)
+            })
+        };
+        Shortfall { bundles, bytes }
+    }
+
+    fn held_len(&self, id: &BundleId) -> Option<usize> {
+        self.inner.get(id)?.to_bytes().ok().map(|data| data.len())
+    }
+
+    fn displace(
+        &mut self,
+        victims: &[BundleId],
+        bundle: Bundle,
+        now_ms: u64,
+        rehold: bool,
+    ) -> bool {
+        if !self.durability.is_ready() {
+            return false;
+        }
+        let id = bundle.id();
+        let Ok(data) = bundle.to_bytes() else {
+            return false;
+        };
+        // The victims that are really held, each once, and what each frees. One named twice or
+        // already gone frees nothing.
+        let mut going: Vec<(BundleId, usize)> = Vec::with_capacity(victims.len());
+        for victim in victims {
+            if going.iter().any(|(named, _)| named == victim) {
+                continue;
+            }
+            if let Some(len) = self.held_len(victim) {
+                going.push((*victim, len));
+            }
+        }
+        let freed: usize = going.iter().map(|(_, len)| *len).sum();
+        // The two limits `put` refuses on, as they will stand once the victims are gone, with
+        // the bundle's real size. Nothing has been touched yet, so a newcomer that would still
+        // not fit costs nothing.
+        if self.inner.held_count().saturating_sub(going.len()) >= self.startup_limits.max_bundles
+            || self
+                .held_bytes
+                .saturating_sub(freed)
+                .saturating_add(data.len())
+                > self.startup_limits.max_bytes
+        {
+            return false;
+        }
+        // The newcomer first, written as `put` and `rehydrate` write one. Until the victims are
+        // gone the store carries one bundle more than its limit, and if a removal fails it goes
+        // on doing so until a later newcomer frees that much more. The other order would lose
+        // the victims to a failed write. An atomic batch is not used either: `Op::KvBatch`
+        // journals every batch for a day, the bundle's bytes with it, and cold open refuses a
+        // journal past its scan bounds, so it is not for one batch per arrival.
+        let mut candidate = self.inner.clone();
+        let held = if rehold {
+            candidate.rehydrate(bundle, now_ms)
+        } else {
+            candidate.put(bundle, now_ms)
+        };
+        // Exactly one bundle more than before, and it is the newcomer. Anything else is not
+        // this trade: the newcomer was already held, or the memory store dropped a held bundle
+        // to keep its dedup rows under their cap, whose row would stay in the mirror with
+        // nothing here to carry it.
+        if !held
+            || !candidate.contains(&id)
+            || candidate.held_count() != self.inner.held_count().saturating_add(1)
+        {
+            return false;
+        }
+        // The mirror's row ends when the memory store lets the bundle go. For a bundle seen
+        // before, that is the deadline it already had, and not a fresh lifetime from now.
+        let Some(expires_at) = candidate.seen_expiry(&id) else {
+            return false;
+        };
+        let data_len = data.len();
+        if self
+            .commit_op(|ack| Op::Write {
+                id,
+                data,
+                expires_at,
+                ack,
+            })
+            .is_err()
+        {
+            return false;
+        }
+        self.inner = candidate;
+        self.held_bytes = self.held_bytes.saturating_add(data_len);
+        // Then the victims. One the mirror will not delete stays held, there and here.
+        for (victim, _) in going {
+            if self.remove(&victim).is_none() {
+                break;
+            }
+        }
+        true
     }
 
     fn get(&self, id: &BundleId) -> Option<Bundle> {
@@ -1341,6 +1462,30 @@ impl Store for FirestoreStore {
             ack,
         })
         .map_err(|error| error.to_string())?;
+        // Keep the byte count with the held set: a batch can take a bundle in or let one go, and
+        // `shortfall` is read before the next prune recounts.
+        let encoded = |store: &MemoryStore, id: &BundleId| {
+            store
+                .get(id)
+                .and_then(|bundle| bundle.to_bytes().ok())
+                .map_or(0, |data| data.len())
+        };
+        let mut touched: Vec<BundleId> = mutations
+            .iter()
+            .filter_map(|mutation| match mutation {
+                KvMutation::PutBundle { bundle, .. } => Some(bundle.id()),
+                KvMutation::RemoveBundle { id } => Some(*id),
+                _ => None,
+            })
+            .collect();
+        touched.sort_unstable();
+        touched.dedup();
+        for id in &touched {
+            self.held_bytes = self
+                .held_bytes
+                .saturating_sub(encoded(&self.inner, id))
+                .saturating_add(encoded(&candidate, id));
+        }
         self.inner = candidate;
         for mutation in mutations {
             match mutation {
@@ -4825,6 +4970,10 @@ mod tests {
         bundles: MirroredBundles,
         /// Reject the batch before this zero-based mutation is applied to the candidate state.
         fail_batch_at: Option<usize>,
+        /// Refuse every bundle write, or every bundle delete, from now on. Shared with the copy
+        /// the store keeps, so a test can switch them once it has filled the store.
+        refuse_puts: Arc<std::sync::atomic::AtomicBool>,
+        refuse_deletes: Arc<std::sync::atomic::AtomicBool>,
     }
 
     #[derive(Clone, Debug, PartialEq)]
@@ -5045,6 +5194,9 @@ mod tests {
             _data: &[u8],
             expires_at: u64,
         ) -> std::result::Result<(), String> {
+            if self.refuse_puts.load(Ordering::Relaxed) {
+                return Err("injected bundle write failure".into());
+            }
             self.ops.lock().unwrap().push(MirrorOp::Put {
                 id: *id,
                 expires_at,
@@ -5056,6 +5208,9 @@ mod tests {
             Ok(())
         }
         fn delete_bundle(&self, id: &BundleId) -> std::result::Result<(), String> {
+            if self.refuse_deletes.load(Ordering::Relaxed) {
+                return Err("injected bundle delete failure".into());
+            }
             self.ops.lock().unwrap().push(MirrorOp::Delete { id: *id });
             self.bundles.lock().unwrap().remove(id);
             Ok(())
@@ -7030,6 +7185,8 @@ mod tests {
             kv,
             bundles: Arc::default(),
             fail_batch_at: None,
+            refuse_puts: Arc::default(),
+            refuse_deletes: Arc::default(),
         };
         let store = FirestoreStore::open_with_mirror(mirror).unwrap();
         assert!(store.contains(&live_id), "held bundle rehydrated on open");
@@ -9030,6 +9187,411 @@ mod tests {
             BundleOpts::default(),
         )
         .unwrap()
+    }
+
+    // --- room for a newcomer when the store is full by its own limits ------------------------
+
+    fn room_limits(max_bundles: usize, max_bytes: usize) -> StartupLimits {
+        StartupLimits {
+            max_bytes,
+            page_size: 10,
+            max_bundles,
+            max_eager_kv_rows: 10,
+            max_scanned_rows: 10,
+            max_scanned_bytes: 100_000,
+            max_pages: 10,
+            max_cleanup_operations: 10,
+        }
+    }
+
+    #[test]
+    fn shortfall_names_the_count_that_put_refuses_on() {
+        let mut store =
+            FirestoreStore::open_with_mirror_limits(FakeMirror::default(), room_limits(2, 100_000))
+                .unwrap();
+        let (a, b, c) = (sample_body(100), sample_body(100), sample_body(100));
+        assert!(store.shortfall(&a).is_none());
+        assert!(store.put(a.clone(), 1));
+        assert!(store.put(b, 1));
+        assert_eq!(
+            store.shortfall(&c),
+            Shortfall {
+                bundles: 1,
+                bytes: 0
+            }
+        );
+        assert!(!store.put(c.clone(), 1), "the store is full by count");
+        assert!(store.remove(&a.id()).is_some());
+        assert!(store.shortfall(&c).is_none());
+        assert!(store.put(c, 1));
+    }
+
+    #[test]
+    fn shortfall_names_the_bytes_that_put_refuses_on() {
+        let (a, b, c) = (sample_body(100), sample_body(100), sample_body(300));
+        let len = |bundle: &Bundle| bundle.to_bytes().unwrap().len();
+        let mut store = FirestoreStore::open_with_mirror_limits(
+            FakeMirror::default(),
+            room_limits(10, len(&a) + len(&b)),
+        )
+        .unwrap();
+        assert!(store.put(a.clone(), 1));
+        assert!(store.put(b.clone(), 1));
+        assert_eq!(store.held_len(&a.id()), Some(len(&a)));
+        assert_eq!(store.held_len(&c.id()), None);
+        assert_eq!(
+            store.shortfall(&c),
+            Shortfall {
+                bundles: 0,
+                bytes: len(&c)
+            }
+        );
+        assert!(!store.put(c.clone(), 1), "the store is full by bytes");
+        assert!(store.remove(&a.id()).is_some());
+        assert_eq!(store.shortfall(&c).bytes, len(&c) - len(&a));
+        assert!(store.remove(&b.id()).is_some());
+        assert!(store.shortfall(&c).is_none());
+        assert!(store.put(c, 1));
+    }
+
+    /// The path a relay runs: its node over this store, behind a box as `hop-relayd` holds it.
+    /// Before the node could ask the store for its room, the fourth bundle here was refused.
+    #[test]
+    fn a_node_over_a_store_full_by_count_takes_a_newcomer_and_gives_up_the_oldest() {
+        let mirror = FakeMirror::default();
+        let store: Box<dyn Store> = Box::new(
+            FirestoreStore::open_with_mirror_limits(mirror.clone(), room_limits(3, 100_000))
+                .unwrap(),
+        );
+        let mut node = Node::with_store(Identity::generate(), store);
+        node.set_max_relayed(8192);
+        let bundles: Vec<Bundle> = (0..4).map(|_| sample_body(100)).collect();
+        for bundle in &bundles {
+            assert_eq!(
+                node.ingest(bundle.clone()),
+                hop_core::node::IngestOutcome::Held
+            );
+        }
+        let deleted: Vec<BundleId> = mirror
+            .ops
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|op| match op {
+                MirrorOp::Delete { id } => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(deleted, vec![bundles[0].id()]);
+        let written = mirror
+            .ops
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|op| matches!(op, MirrorOp::Put { .. }))
+            .count();
+        assert_eq!(written, 4);
+    }
+
+    fn mirrored(mirror: &FakeMirror, bundle: &Bundle) -> bool {
+        mirror.bundles.lock().unwrap().contains_key(&bundle.id())
+    }
+
+    /// The trade a node asks for once it has chosen what gives way: the newcomer is written
+    /// first, and only then is the other deleted.
+    #[test]
+    fn displace_takes_the_newcomer_first_and_then_lets_the_victims_go() {
+        let mirror = FakeMirror::default();
+        let mut store =
+            FirestoreStore::open_with_mirror_limits(mirror.clone(), room_limits(2, 100_000))
+                .unwrap();
+        let (a, b, c) = (sample_body(100), sample_body(100), sample_body(100));
+        assert!(store.put(a.clone(), 1));
+        assert!(store.put(b.clone(), 1));
+        assert!(
+            !store.displace(&[], c.clone(), 2, false),
+            "with nothing given up the store is as full as it was"
+        );
+        assert!(store.displace(&[a.id()], c.clone(), 2, false));
+        assert!(!store.contains(&a.id()) && store.contains(&b.id()) && store.contains(&c.id()));
+        assert!(!mirrored(&mirror, &a) && mirrored(&mirror, &b) && mirrored(&mirror, &c));
+        let ops = mirror.ops.lock().unwrap().clone();
+        assert!(
+            matches!(ops[ops.len() - 2], MirrorOp::Put { id, .. } if id == c.id()),
+            "the write comes first: {ops:?}"
+        );
+        assert_eq!(ops[ops.len() - 1], MirrorOp::Delete { id: a.id() });
+        assert_eq!(
+            store.shortfall(&sample_body(100)),
+            Shortfall {
+                bundles: 1,
+                bytes: 0
+            }
+        );
+    }
+
+    /// The mirror can refuse a removal after it has taken the newcomer. Then the store carries
+    /// both: nothing is lost, and the bundle that should have gone is still counted, so the
+    /// next newcomer has that much more to make room for.
+    #[test]
+    fn a_trade_whose_removal_the_mirror_refuses_keeps_both() {
+        let mirror = FakeMirror::default();
+        let mut store =
+            FirestoreStore::open_with_mirror_limits(mirror.clone(), room_limits(2, 100_000))
+                .unwrap();
+        let (a, b, c) = (sample_body(100), sample_body(100), sample_body(100));
+        assert!(store.put(a.clone(), 1));
+        assert!(store.put(b.clone(), 1));
+        mirror.refuse_deletes.store(true, Ordering::Relaxed);
+        assert!(store.displace(&[a.id()], c.clone(), 2, false));
+        assert!(store.contains(&a.id()) && store.contains(&b.id()) && store.contains(&c.id()));
+        assert!(mirrored(&mirror, &a) && mirrored(&mirror, &b) && mirrored(&mirror, &c));
+        assert_eq!(store.shortfall(&sample_body(100)).bundles, 2);
+    }
+
+    /// The mirror can refuse the write. Then nothing has changed anywhere, and nothing was
+    /// deleted for a newcomer that is not held. Removed first, the other would be gone here.
+    #[test]
+    fn a_trade_whose_write_the_mirror_refuses_changes_nothing() {
+        let mirror = FakeMirror::default();
+        let (a, b, c) = (sample_body(100), sample_body(100), sample_body(100));
+        let len = |bundle: &Bundle| bundle.to_bytes().unwrap().len();
+        assert_eq!(len(&c), len(&a));
+        let mut store = FirestoreStore::open_with_mirror_limits(
+            mirror.clone(),
+            room_limits(10, len(&a) + len(&b)),
+        )
+        .unwrap();
+        assert!(store.put(a.clone(), 1));
+        assert!(store.put(b.clone(), 1));
+        assert_eq!(store.shortfall(&c).bytes, len(&c));
+        mirror.refuse_puts.store(true, Ordering::Relaxed);
+        assert!(!store.displace(&[a.id()], c.clone(), 2, false));
+        assert!(store.contains(&a.id()) && store.contains(&b.id()) && !store.contains(&c.id()));
+        assert!(mirrored(&mirror, &a) && mirrored(&mirror, &b) && !mirrored(&mirror, &c));
+        let ops = mirror.ops.lock().unwrap().clone();
+        assert_eq!(ops.len(), 2, "the two puts and nothing since: {ops:?}");
+        assert!(ops.iter().all(|op| matches!(op, MirrorOp::Put { .. })));
+        assert_eq!(
+            store.shortfall(&c).bytes,
+            len(&c),
+            "the byte count is what it was"
+        );
+    }
+
+    /// A store that is not ready takes nothing durable, so it trades nothing, and does not ask
+    /// its mirror.
+    #[test]
+    fn a_store_that_is_not_ready_trades_nothing() {
+        let mirror = FakeMirror::default();
+        let mut store =
+            FirestoreStore::open_with_mirror_limits(mirror.clone(), room_limits(2, 100_000))
+                .unwrap();
+        let (a, b, c) = (sample_body(100), sample_body(100), sample_body(100));
+        assert!(store.put(a.clone(), 1));
+        assert!(store.put(b.clone(), 1));
+        store.durability.mark_not_ready();
+        let ops = mirror.ops.lock().unwrap().len();
+        assert!(!store.displace(&[a.id()], c.clone(), 2, false));
+        assert!(store.contains(&a.id()) && !store.contains(&c.id()));
+        assert_eq!(mirror.ops.lock().unwrap().len(), ops);
+        assert!(mirrored(&mirror, &a) && !mirrored(&mirror, &c));
+    }
+
+    /// What the node was told about room was an estimate. The trade counts again, with the
+    /// victims gone and the newcomer's real size, before it touches anything.
+    #[test]
+    fn displace_counts_its_room_again_before_it_touches_anything() {
+        let mirror = FakeMirror::default();
+        let (a, b, c) = (sample_body(100), sample_body(100), sample_body(300));
+        let len = |bundle: &Bundle| bundle.to_bytes().unwrap().len();
+        assert!(len(&c) > len(&a) && len(&c) <= len(&a) + len(&b));
+        let mut store = FirestoreStore::open_with_mirror_limits(
+            mirror.clone(),
+            room_limits(10, len(&a) + len(&b)),
+        )
+        .unwrap();
+        assert!(store.put(a.clone(), 1));
+        assert!(store.put(b.clone(), 1));
+        let ops = mirror.ops.lock().unwrap().len();
+        // One victim does not free the bytes. Nor does naming it twice, or naming a bundle
+        // that is not held.
+        assert!(!store.displace(&[a.id()], c.clone(), 2, false));
+        assert!(!store.displace(&[a.id(), a.id()], c.clone(), 2, false));
+        assert!(!store.displace(&[a.id(), sample_body(100).id()], c.clone(), 2, false));
+        assert!(store.contains(&a.id()) && store.contains(&b.id()));
+        assert_eq!(
+            mirror.ops.lock().unwrap().len(),
+            ops,
+            "nothing reached the mirror"
+        );
+        // Two victims do.
+        assert!(store.displace(&[a.id(), b.id()], c.clone(), 2, false));
+        assert!(store.contains(&c.id()) && !store.contains(&a.id()) && !store.contains(&b.id()));
+        // And the byte count is the newcomer's alone now.
+        let d = sample_body(100);
+        assert_eq!(
+            store.shortfall(&d).bytes,
+            len(&c) + len(&d) - len(&a) - len(&b)
+        );
+    }
+
+    /// A bundle pulled back from durable storage is one the store has already seen. The trade
+    /// re-holds it as `rehydrate` does, and turns it away as a duplicate otherwise.
+    #[test]
+    fn displace_re_holds_a_bundle_the_store_has_already_seen() {
+        let mirror = FakeMirror::default();
+        let mut store =
+            FirestoreStore::open_with_mirror_limits(mirror.clone(), room_limits(2, 100_000))
+                .unwrap();
+        let (a, b, d) = (sample_body(100), sample_body(100), sample_body(100));
+        assert!(store.put(a.clone(), 1));
+        assert!(store.put(b.clone(), 1));
+        assert!(store.remove(&a.id()).is_some());
+        assert!(store.put(d.clone(), 1));
+        assert!(store.seen(&a.id()) && !store.contains(&a.id()));
+        let first_deadline = store.seen_expiry(&a.id()).unwrap();
+        assert!(
+            !store.displace(&[b.id()], a.clone(), 60_000, false),
+            "put as new, it is a duplicate"
+        );
+        assert!(store.contains(&b.id()) && mirrored(&mirror, &b));
+        assert!(store.displace(&[b.id()], a.clone(), 60_000, true));
+        assert!(store.contains(&a.id()) && store.contains(&d.id()) && !store.contains(&b.id()));
+        assert!(mirrored(&mirror, &a) && mirrored(&mirror, &d) && !mirrored(&mirror, &b));
+        // Its row in the mirror ends when the store lets it go: the deadline it already had.
+        assert_eq!(store.seen_expiry(&a.id()), Some(first_deadline));
+        assert_eq!(mirror.bundles.lock().unwrap()[&a.id()].1, first_deadline);
+    }
+
+    /// A trade is for one bundle more. Asked to take back a bundle it already holds, the store
+    /// would gain nothing for what it lets go, so it changes nothing. The same check turns the
+    /// trade away when taking the newcomer would cost the memory store a bundle nobody named.
+    #[test]
+    fn displace_gives_nothing_up_for_a_bundle_it_already_holds() {
+        let mirror = FakeMirror::default();
+        let mut store =
+            FirestoreStore::open_with_mirror_limits(mirror.clone(), room_limits(3, 100_000))
+                .unwrap();
+        let (a, b) = (sample_body(100), sample_body(100));
+        assert!(store.put(a.clone(), 1));
+        assert!(store.put(b.clone(), 1));
+        let before = mirror.ops.lock().unwrap().len();
+        assert!(!store.displace(&[b.id()], a.clone(), 2, true));
+        assert!(store.contains(&a.id()) && store.contains(&b.id()));
+        assert!(mirrored(&mirror, &a) && mirrored(&mirror, &b));
+        assert_eq!(
+            mirror.ops.lock().unwrap().len(),
+            before,
+            "nothing was written or deleted"
+        );
+    }
+
+    /// A bundle taken back keeps the deadline the store already had for it, and its row in the
+    /// mirror ends at that deadline too.
+    #[test]
+    fn a_bundle_taken_back_keeps_its_deadline_in_the_mirror() {
+        let mirror = FakeMirror::default();
+        let mut store = FirestoreStore::open_with_mirror(mirror.clone()).unwrap();
+        let a = sample_body(100);
+        assert!(store.put(a.clone(), 1));
+        let first_deadline = store.seen_expiry(&a.id()).unwrap();
+        assert!(store.remove(&a.id()).is_some());
+        assert!(store.rehydrate(a.clone(), 60_000));
+        assert_eq!(store.seen_expiry(&a.id()), Some(first_deadline));
+        assert_eq!(mirror.bundles.lock().unwrap()[&a.id()].1, first_deadline);
+    }
+
+    /// An atomic batch can take a bundle in or let one go. The byte count follows at once and
+    /// does not wait for the next prune to recount, because `shortfall` is read in between.
+    #[test]
+    fn a_batch_keeps_the_byte_count_with_the_held_set() {
+        let (a, b, c) = (sample_body(100), sample_body(100), sample_body(300));
+        let len = |bundle: &Bundle| bundle.to_bytes().unwrap().len();
+        let mut store = FirestoreStore::open_with_mirror_limits(
+            FakeMirror::default(),
+            room_limits(10, len(&a) + len(&b)),
+        )
+        .unwrap();
+        assert!(store.put(a.clone(), 1));
+        assert!(store.put(b.clone(), 1));
+        assert_eq!(store.shortfall(&c).bytes, len(&c));
+        store
+            .apply_kv_batch(&[KvMutation::RemoveBundle { id: a.id() }])
+            .unwrap();
+        assert_eq!(store.shortfall(&c).bytes, len(&c) - len(&a));
+        let again = sample_body(100);
+        store
+            .apply_kv_batch(&[KvMutation::PutBundle {
+                bundle: Box::new(again.clone()),
+                now_ms: 1,
+            }])
+            .unwrap();
+        assert_eq!(store.shortfall(&c).bytes, len(&c) - len(&a) + len(&again));
+    }
+
+    /// The relay of the test above when the mirror refuses the write: the newcomer is turned
+    /// away, and the relay still carries everything it carried, in the mirror too.
+    #[test]
+    fn a_node_whose_store_cannot_write_the_newcomer_keeps_what_it_carries() {
+        let mirror = FakeMirror::default();
+        let store: Box<dyn Store> = Box::new(
+            FirestoreStore::open_with_mirror_limits(mirror.clone(), room_limits(3, 100_000))
+                .unwrap(),
+        );
+        let mut node = Node::with_store(Identity::generate(), store);
+        node.set_max_relayed(8192);
+        let bundles: Vec<Bundle> = (0..4).map(|_| sample_body(100)).collect();
+        for bundle in &bundles[..3] {
+            assert_eq!(
+                node.ingest(bundle.clone()),
+                hop_core::node::IngestOutcome::Held
+            );
+        }
+        mirror.refuse_puts.store(true, Ordering::Relaxed);
+        assert_eq!(
+            node.ingest(bundles[3].clone()),
+            hop_core::node::IngestOutcome::Rejected
+        );
+        assert!(bundles[..3].iter().all(|bundle| mirrored(&mirror, bundle)));
+        assert!(!mirrored(&mirror, &bundles[3]));
+        assert!(!mirror
+            .ops
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|op| matches!(op, MirrorOp::Delete { .. })));
+    }
+
+    /// And when the mirror takes the newcomer and refuses the removal: the relay carries the
+    /// newcomer and still carries the bundle that should have gone.
+    #[test]
+    fn a_node_whose_store_cannot_remove_what_gives_way_carries_both() {
+        let mirror = FakeMirror::default();
+        let store: Box<dyn Store> = Box::new(
+            FirestoreStore::open_with_mirror_limits(mirror.clone(), room_limits(3, 100_000))
+                .unwrap(),
+        );
+        let mut node = Node::with_store(Identity::generate(), store);
+        node.set_max_relayed(8192);
+        let bundles: Vec<Bundle> = (0..4).map(|_| sample_body(100)).collect();
+        for bundle in &bundles[..3] {
+            assert_eq!(
+                node.ingest(bundle.clone()),
+                hop_core::node::IngestOutcome::Held
+            );
+        }
+        mirror.refuse_deletes.store(true, Ordering::Relaxed);
+        assert_eq!(
+            node.ingest(bundles[3].clone()),
+            hop_core::node::IngestOutcome::Held
+        );
+        assert!(bundles.iter().all(|bundle| mirrored(&mirror, bundle)));
+        let held = node.held_bundle_ids();
+        assert!(
+            bundles.iter().all(|bundle| held.contains(&bundle.id())),
+            "the node still holds all four"
+        );
     }
 
     #[test]
