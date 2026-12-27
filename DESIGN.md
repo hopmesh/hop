@@ -2172,7 +2172,25 @@ Independent of the shared content key, **every `hps://` message is signed by its
 service's key for a broadcast, the member's own identity for a channel post. The content key is
 *confidentiality only*; the signature is *authenticity*. A leaked content key lets someone
 **read**, but they still can't forge a service broadcast (no service signing key) nor
-impersonate another member (signatures are per-identity).
+ impersonate another member (signatures are per-identity). Those member signatures remain
+ Ed25519-only: an attacker who breaks Ed25519 can impersonate a member. A system that acts on
+ who asked must use an authenticated service call, not a channel post.
+
+A service's ML-DSA-65 key is separate from its host's identity key. Derive a service identity
+seed with BLAKE3 `derive_key("hop service identity v1", service_signing_seed)`, then derive the
+ML-DSA seed with `derive_key("hop identity ml-dsa-65 v1", service_identity_seed)`. In a proven
+key grant or rekey, an optional postcard `Option<Vec<u8>>` carrying the 1,952-byte ML-DSA public
+key follows the serialized `HpsKeys` or `HpsRekey` inside the signed `Proven` payload. The
+subscriber commits that key with its subscription and associates it with the service's
+Ed25519 verify key. A new key for the same Ed25519 service identity is refused; an authenticated
+service rekey can change both keys. The key is never learned from a broadcast.
+
+An official service broadcast may append a postcard `Option<Vec<u8>>` containing an ML-DSA-65
+signature after the serialized `HpsPublish`, before its padding. Ed25519 verification remains
+mandatory. If the subscriber has the service's ML-DSA key and the extra signature is present,
+both signatures cover the existing `hop.hps.publish.v2` signing bytes and both must verify.
+A missing extra signature remains acceptable in this release. This release accepts the extra
+signature but does not send it; channel member posts do not use the extension.
 
 ### Subscribe / join, and access modes
 

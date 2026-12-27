@@ -175,6 +175,27 @@ impl<S: Store> Node<S> {
         }
     }
 
+    pub(super) fn tell_private_prekey(&mut self, peer: PubKeyBytes) {
+        self.private_reach
+            .last_answer
+            .retain(|_, at| self.now_ms.saturating_sub(*at) < 30_000);
+        while self
+            .private_reach
+            .answer_window
+            .front()
+            .is_some_and(|at| self.now_ms.saturating_sub(*at) >= 60_000)
+        {
+            self.private_reach.answer_window.pop_front();
+        }
+        if !self.private_reach.last_answer.contains_key(&peer)
+            && self.private_reach.answer_window.len() < 64
+            && self.send_private_prekey(peer, "tell").is_ok()
+        {
+            self.private_reach.last_answer.insert(peer, self.now_ms);
+            self.private_reach.answer_window.push_back(self.now_ms);
+        }
+    }
+
     fn send_private_prekey(&mut self, peer: PubKeyBytes, method: &str) -> Result<()> {
         self.advert_seq = self.advert_seq.saturating_add(1);
         let advert = Advert::publish(
@@ -389,24 +410,7 @@ impl<S: Store> Node<S> {
             self.private_reach.last_ask.remove(&from);
         }
         if method == "ask" {
-            self.private_reach
-                .last_answer
-                .retain(|_, at| self.now_ms.saturating_sub(*at) < 30_000);
-            while self
-                .private_reach
-                .answer_window
-                .front()
-                .is_some_and(|at| self.now_ms.saturating_sub(*at) >= 60_000)
-            {
-                self.private_reach.answer_window.pop_front();
-            }
-            if !self.private_reach.last_answer.contains_key(&from)
-                && self.private_reach.answer_window.len() < 64
-                && self.send_private_prekey(from, "tell").is_ok()
-            {
-                self.private_reach.last_answer.insert(from, self.now_ms);
-                self.private_reach.answer_window.push_back(self.now_ms);
-            }
+            self.tell_private_prekey(from);
         }
         true
     }

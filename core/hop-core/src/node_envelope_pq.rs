@@ -13,7 +13,7 @@ use crate::pq;
 #[derive(Clone)]
 pub(super) struct EnvelopeMatch {
     /// The session's peer and envelope key; `None` for a hybrid first contact.
-    session: Option<(PubKeyBytes, [u8; 32])>,
+    pub(super) session: Option<(PubKeyBytes, [u8; 32])>,
     /// The revealable token: what a delivery vaccine or ACK proof carries.
     pub(super) shared: [u8; 32],
 }

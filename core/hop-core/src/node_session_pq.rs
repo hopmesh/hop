@@ -234,6 +234,16 @@ impl<S: Store> Node<S> {
 
     /// The key to seal a private bundle to `peer` under, once we know the peer holds it: the
     /// responder has it from the start, the initiator once the peer has answered.
+    pub(super) fn envelope_current_key(&self, peer: &PubKeyBytes) -> Option<[u8; 32]> {
+        let ephemeral = self.sessions.get(peer)?.established_by?;
+        let state = self.pq_state(peer);
+        [state.init, state.incoming]
+            .into_iter()
+            .flatten()
+            .find(|init| init.ephemeral == ephemeral)?
+            .envelope
+    }
+
     pub(super) fn envelope_send_key(&self, peer: &PubKeyBytes) -> Option<[u8; 32]> {
         if !self.pq_sessions_enabled {
             return None;

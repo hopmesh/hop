@@ -22,6 +22,26 @@ pub struct IdentityCard {
     pub mldsa_sig: Vec<u8>,
 }
 
+/// Canonical authenticated data for a session-enveloped addressed bundle.
+pub fn addressed_aad(
+    app: &crate::AppId,
+    dst: &crate::bundle::Destination,
+    created_at: u64,
+    lifetime_ms: u32,
+    flags: &crate::bundle::BundleFlags,
+    priority: u8,
+) -> crate::error::Result<Vec<u8>> {
+    Ok(postcard::to_allocvec(&(
+        b"hop addressed envelope v1".as_slice(),
+        app,
+        dst,
+        created_at,
+        lifetime_ms,
+        flags,
+        priority,
+    ))?)
+}
+
 #[cfg(test)]
 #[path = "wire_pq_tests.rs"]
 mod tests;

@@ -500,6 +500,7 @@ check_live_manifest_coverage() {
     "core/hop-core/src/hps.rs"
     "core/hop-core/src/link.rs"
     "core/hop-core/src/node_identity.rs"
+    "core/hop-core/src/node_service_pq.rs"
     "core/hop-core/src/node_session_proven.rs"
     "core/hop-core/src/session.rs"
     "core/hop-core/src/telemetry.rs"

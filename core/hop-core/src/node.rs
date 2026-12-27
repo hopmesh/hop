@@ -46,6 +46,8 @@ use crate::{short_app, AppId, ShortApp, FABRIC_APP};
 pub mod identity;
 #[path = "node_private_reach.rs"]
 mod private_reach;
+#[path = "node_service_pq.rs"]
+mod service_pq;
 #[path = "node_session_proven.rs"]
 pub(crate) mod session_proven;
 use private_reach::addressed_to;
@@ -3038,7 +3040,7 @@ impl<S: Store> Node<S> {
 
     /// A traced, identity-signed bundle around an already ratcheted `payload`.
     fn traced_content_bundle(
-        &self,
+        &mut self,
         dst: PubKeyBytes,
         payload: &Payload,
         request_ack: bool,
@@ -3051,20 +3053,7 @@ impl<S: Store> Node<S> {
             },
             ..Default::default()
         };
-        let payload = if matches!(payload, Payload::SessionInitPq { .. })
-            && self.identity_pin(&dst)?.is_some()
-        {
-            self.wrap_proven(&dst, payload.clone(), opts.created_at, opts.lifetime_ms)?
-        } else {
-            payload.clone()
-        };
-        let bundle = Bundle::create(
-            &self.identity,
-            Destination::Device(dst),
-            &dst,
-            &payload,
-            opts,
-        )?;
+        let bundle = self.create_addressed(dst, payload, opts)?;
         self.ensure_delivery_within_limits(&bundle)?;
         Ok(bundle)
     }
@@ -4754,7 +4743,7 @@ impl<S: Store> Node<S> {
         let (inner, proven) = match *inner {
             Payload::Proven { signer, sig, inner } => {
                 match self.open_proven(&sender, bundle, signer, sig, inner) {
-                    Ok(payload @ Payload::SessionInitPq { .. }) => (payload, true),
+                    Ok((payload @ Payload::SessionInitPq { .. }, None)) => (payload, true),
                     _ => {
                         self.ask_private_prekey(sender);
                         return false;
@@ -4763,6 +4752,29 @@ impl<S: Store> Node<S> {
             }
             payload => (payload, false),
         };
+        let pinned = match self.identity_pin(&sender) {
+            Ok(pin) => pin.is_some(),
+            Err(_) => return false,
+        };
+        let session_envelope = self.session_is_proven(&sender)
+            && self
+                .envelope_match(bundle)
+                .and_then(|found| found.session)
+                .is_some_and(|(peer, key)| {
+                    peer == sender && self.envelope_current_key(&sender) == Some(key)
+                });
+        let old_ratchet =
+            matches!(inner, Payload::SessionMessage { .. }) && self.pq_fallback(&sender).is_some();
+        if pinned
+            && !proven
+            && !session_envelope
+            && !old_ratchet
+            && !matches!(inner, Payload::Carrier { .. })
+            && !session_proven::provenance_exempt(&inner)
+        {
+            self.tell_private_prekey(sender);
+            return false;
+        }
         match inner {
             // A private delivery ACK for one of OUR sends: stop carrying/tracking it and mark
             // it Delivered. (No relay vaccine, the acked id can't ride in cleartext without
@@ -6290,6 +6302,9 @@ impl<S: Store> Node<S> {
         mutations.push(KvMutation::Remove {
             key: Self::hps_sub_key(path),
         });
+        mutations.push(KvMutation::Remove {
+            key: Self::hps_service_pq_key(path),
+        });
         mutations.extend(
             replay_topics
                 .iter()
@@ -6683,15 +6698,29 @@ impl<S: Store> Node<S> {
         if bundle.inner.app != self.app.id {
             return true;
         }
-        let Ok(Payload::HpsPublish {
-            topic_tag,
-            epoch,
-            nonce,
-            ciphertext,
-            sig,
-        }) = bundle.open(&hps::broadcast_identity())
+        let Ok(plaintext) = hps::broadcast_identity().open(&bundle.inner.payload) else {
+            return true;
+        };
+        let Ok((
+            Payload::HpsPublish {
+                topic_tag,
+                epoch,
+                nonce,
+                ciphertext,
+                sig,
+            },
+            remainder,
+        )) = postcard::take_from_bytes::<Payload>(&plaintext)
         else {
             return true;
+        };
+        let pq_signature = match remainder.first() {
+            None | Some(0) => None,
+            Some(1) => match postcard::take_from_bytes::<Option<Vec<u8>>>(remainder) {
+                Ok((signature, tail)) if tail.iter().all(|byte| *byte == 0) => signature,
+                _ => return true,
+            },
+            _ => return true,
         };
         let (Ok(nonce12), Ok(sig64)) = (
             <[u8; 12]>::try_from(nonce.as_slice()),
@@ -6741,6 +6770,36 @@ impl<S: Store> Node<S> {
             &sig64,
         ) {
             return true;
+        }
+        if let (Some(service_key), Some(pq_signature)) = (service_pubkey, pq_signature) {
+            let public = match self.hps_service_pq_public(&path, &service_key) {
+                Ok(Some(public)) => public,
+                Ok(None) => Vec::new(),
+                Err(_) => return true,
+            };
+            if !public.is_empty() {
+                let Ok(public) = public.as_slice().try_into() else {
+                    return true;
+                };
+                let Ok(mldsa) = pq_signature.as_slice().try_into() else {
+                    return true;
+                };
+                let signature = crate::pq_identity::HybridSignature {
+                    ed25519: sig64,
+                    mldsa,
+                };
+                let message = hps::publish_msg(
+                    &bundle.inner.app,
+                    &bundle.inner.src,
+                    &topic_tag,
+                    epoch,
+                    &nonce12,
+                    &ciphertext,
+                );
+                if !crate::pq_identity::verify_hybrid(&service_key, &public, &message, &signature) {
+                    return true;
+                }
+            }
         }
         let Some(body) = hps::open_content(&content_key, &nonce12, &ciphertext) else {
             return true;
@@ -10509,18 +10568,40 @@ impl<S: Store> Node<S> {
                 let mut ack_after_processing = true;
                 // Route by payload. User content decrypts and commits its durable inbox state here;
                 // every other addressed protocol payload keeps its existing immediate processing.
-                let (opened, proven) = match self.open_addressed(&bundle) {
+                let session_opened = self.open_addressed_session(&bundle);
+                let enveloped = session_opened.is_some();
+                let (opened, proven, service_pq_key) = match session_opened
+                    .map(Ok)
+                    .unwrap_or_else(|| self.open_addressed(&bundle))
+                {
                     Ok(Payload::Proven { signer, sig, inner }) => {
                         match self.open_proven(&bundle.inner.src, &bundle, signer, sig, inner) {
-                            Ok(payload @ Payload::SessionInitPq { .. }) => (Ok(payload), true),
+                            Ok((payload, service_key)) => (Ok(payload), true, service_key),
                             _ => {
                                 self.ask_private_prekey(bundle.inner.src);
                                 return false;
                             }
                         }
                     }
-                    other => (other, false),
+                    other => (other, false, None),
                 };
+                let pinned = match self.identity_pin(&bundle.inner.src) {
+                    Ok(pin) => pin.is_some(),
+                    Err(_) => return false,
+                };
+                if let Ok(payload) = &opened {
+                    let old_ratchet = matches!(payload, Payload::SessionMessage { .. })
+                        && self.pq_fallback(&bundle.inner.src).is_some();
+                    if pinned
+                        && !proven
+                        && !enveloped
+                        && !old_ratchet
+                        && !session_proven::provenance_exempt(payload)
+                    {
+                        self.tell_private_prekey(bundle.inner.src);
+                        return false;
+                    }
+                }
                 match opened {
                     Ok(Payload::PeerMessage { .. }) => {
                         // PROTO-007: Device-to-device user content is always forward-secret (Double
@@ -10909,6 +10990,16 @@ impl<S: Store> Node<S> {
                                         key: Self::hps_sub_key(&old_path),
                                     });
                                 }
+                                let service_mutations = match self.hps_service_pq_mutations(
+                                    &old_path,
+                                    &new_path,
+                                    service_pubkey,
+                                    service_pq_key.clone(),
+                                ) {
+                                    Ok(mutations) => mutations,
+                                    Err(_) => return false,
+                                };
+                                mutations.extend(service_mutations);
                                 if self.store.apply_kv_batch(&mutations).is_ok() {
                                     if old_path != new_path {
                                         self.subscriptions.remove(&old_path);
@@ -10953,7 +11044,7 @@ impl<S: Store> Node<S> {
                             let Ok(value) = postcard::to_allocvec(&subscription) else {
                                 return false;
                             };
-                            let mutations = [
+                            let mut mutations = vec![
                                 KvMutation::Put {
                                     key: Self::hps_sub_key(&path),
                                     value,
@@ -10962,6 +11053,16 @@ impl<S: Store> Node<S> {
                                     key: Self::hps_subscribe_pending_key(&path),
                                 },
                             ];
+                            let service_mutations = match self.hps_service_pq_mutations(
+                                &path,
+                                &path,
+                                service_pubkey,
+                                service_pq_key.clone(),
+                            ) {
+                                Ok(mutations) => mutations,
+                                Err(_) => return false,
+                            };
+                            mutations.extend(service_mutations);
                             if self.store.apply_kv_batch(&mutations).is_ok() {
                                 self.directory.subscribe(path.clone());
                                 self.subscriptions.insert(path.clone(), subscription);

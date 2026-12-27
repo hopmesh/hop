@@ -97,6 +97,29 @@ impl<S: Store> Node<S> {
         payload: &Payload,
         opts: BundleOpts,
     ) -> Result<Bundle> {
+        let session_key = if self.session_is_proven(&to) {
+            self.envelope_send_key(&to)
+        } else {
+            None
+        };
+        let needs_proof = self.identity_pin(&to)?.is_some()
+            && !super::session_proven::provenance_exempt(payload)
+            && (session_key.is_none() || super::session_proven::is_service_grant(payload));
+        let protected = if needs_proof {
+            Some(self.wrap_proven(&to, payload.clone(), opts.created_at, opts.lifetime_ms)?)
+        } else {
+            None
+        };
+        let payload = protected.as_ref().unwrap_or(payload);
+        if let Some(key) = session_key {
+            return Bundle::create_addressed_enveloped(
+                &self.identity,
+                Destination::Device(to),
+                &key,
+                payload,
+                opts,
+            );
+        }
         if self.pq_sessions_enabled {
             if let Some(key) = self.kem_key_for(&to)? {
                 return Bundle::create_hybrid(
@@ -115,7 +138,33 @@ impl<S: Store> Node<S> {
         Bundle::create(&self.identity, Destination::Device(to), &to, payload, opts)
     }
 
+    /// An authenticated addressed session envelope, if this bundle is one.
+    pub(super) fn open_addressed_session(&self, bundle: &Bundle) -> Option<Payload> {
+        if bundle.is_private()
+            || !is_for(bundle, &self.address())
+            || !self.session_is_proven(&bundle.inner.src)
+        {
+            return None;
+        }
+        let key = self.envelope_current_key(&bundle.inner.src)?;
+        let aad = crate::wire_pq::addressed_aad(
+            &bundle.inner.app,
+            &bundle.inner.dst,
+            bundle.inner.created_at,
+            bundle.inner.lifetime_ms,
+            &bundle.inner.flags,
+            bundle.inner.priority,
+        )
+        .ok()?;
+        let plaintext =
+            pq::open_addressed(&key, &bundle.inner.src, &aad, &bundle.inner.payload).ok()?;
+        postcard::from_bytes(&plaintext).ok()
+    }
+
     pub(super) fn open_addressed(&self, bundle: &Bundle) -> Result<Payload> {
+        if let Some(payload) = self.open_addressed_session(bundle) {
+            return Ok(payload);
+        }
         if let Some(found) = self.envelope_match(bundle) {
             return self.open_enveloped(bundle, &found);
         }

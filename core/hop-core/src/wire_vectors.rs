@@ -66,6 +66,30 @@ pub fn pq_corpus() -> PqCorpus {
             encoded("advert-kind", "KemPreKey", &advert),
             encoded("payload", "SessionInitPq", &payload),
             encoded("identity", "IdentityCard", &card),
+            encoded(
+                "identity",
+                "ServiceKeyExtension",
+                &Some(vec![0x33; crate::pq_identity::MLDSA_PUBLIC_KEY_SIZE]),
+            ),
+            encoded(
+                "identity",
+                "ServiceSignatureExtension",
+                &Some(vec![0x44; crate::pq_identity::MLDSA_SIGNATURE_SIZE]),
+            ),
+            EncodingVector {
+                name: "addressed-envelope-aad".into(),
+                family: "identity".into(),
+                variant: "AddressedEnvelopeAad".into(),
+                bytes_hex: hex(&crate::wire_pq::addressed_aad(
+                    &[0x55; 16],
+                    &Destination::Device(bytes32(0x66)),
+                    123456,
+                    604800000,
+                    &BundleFlags::default(),
+                    4,
+                )
+                .expect("addressed AAD encodes")),
+            },
             EncodingVector {
                 name: "proven-signing-input".into(),
                 family: "identity".into(),

@@ -4,6 +4,24 @@ use crate::wire_pq::HybridSignature;
 
 const PROVEN_DOMAIN: &[u8] = b"hop proven v1";
 
+pub(super) fn is_service_grant(payload: &Payload) -> bool {
+    matches!(
+        payload,
+        Payload::HpsKeys {
+            service_pubkey: Some(_),
+            ..
+        } | Payload::HpsRekey {
+            service_pubkey: Some(_),
+            ..
+        }
+    )
+}
+
+pub(super) fn provenance_exempt(payload: &Payload) -> bool {
+    matches!(payload, Payload::Ack { .. } | Payload::SessionReset)
+        || matches!(payload, Payload::ServiceRequest { service, .. } if service == crate::wire_emit::SERVICE_PREKEY)
+}
+
 impl<S: Store> Node<S> {
     /// Bootstrap must remain reachable before a scanned peer's KEM card is known.
     pub(super) fn wrap_identity_bootstrap(
@@ -79,7 +97,35 @@ impl<S: Store> Node<S> {
         }
         let recipient = pq_identity::address(peer, &pin.commit)?;
         let signer = self.own_v2_address()?;
-        let inner = postcard::to_allocvec(&payload)?;
+        let mut inner = postcard::to_allocvec(&payload)?;
+        let service_key = match &payload {
+            Payload::HpsKeys {
+                service_pubkey: Some(key),
+                ..
+            }
+            | Payload::HpsRekey {
+                service_pubkey: Some(key),
+                ..
+            } => Some(key),
+            _ => None,
+        };
+        if let Some(service_key) = service_key {
+            if let Some(seed) = self
+                .services
+                .values()
+                .find(|config| config.service_pubkey().as_ref() == Some(service_key))
+                .and_then(|config| config.signing_seed)
+            {
+                let seed = zeroize::Zeroizing::new(seed);
+                let service_seed = zeroize::Zeroizing::new(blake3::derive_key(
+                    "hop service identity v1",
+                    seed.as_ref(),
+                ));
+                let identity = Identity::from_secret_bytes(&service_seed);
+                let public = pq_identity::public_key(&identity)?;
+                inner.extend_from_slice(&postcard::to_allocvec(&Some(public.as_slice()))?);
+            }
+        }
         let bytes = Self::proven_bytes(&signer, &recipient, created_at, lifetime_ms, &inner);
         let sig = pq_identity::sign(&self.identity, &bytes)?;
         Ok(Payload::Proven {
@@ -99,7 +145,7 @@ impl<S: Store> Node<S> {
         signer: PubKeyBytes,
         sig: HybridSignature,
         inner: Vec<u8>,
-    ) -> Result<Payload> {
+    ) -> Result<(Payload, Option<Vec<u8>>)> {
         let pin = self
             .identity_pin(sender)?
             .ok_or(Error::Crypto("peer identity card unavailable"))?;
@@ -135,11 +181,24 @@ impl<S: Store> Node<S> {
             return Err(Error::BadSignature);
         }
         let (payload, remainder) = postcard::take_from_bytes(&inner)?;
-        if !remainder.is_empty()
-            || matches!(payload, Payload::Proven { .. } | Payload::Private { .. })
-        {
+        if matches!(payload, Payload::Proven { .. } | Payload::Private { .. }) {
             return Err(Error::Crypto("invalid proven payload"));
         }
-        Ok(payload)
+        let service_key = if remainder.is_empty() {
+            None
+        } else if is_service_grant(&payload) {
+            let (key, rest): (Option<Vec<u8>>, &[u8]) = postcard::take_from_bytes(remainder)?;
+            if !rest.is_empty()
+                || key
+                    .as_ref()
+                    .is_some_and(|key| key.len() != pq_identity::MLDSA_PUBLIC_KEY_SIZE)
+            {
+                return Err(Error::InvalidKey);
+            }
+            key
+        } else {
+            return Err(Error::Crypto("invalid proven payload extension"));
+        };
+        Ok((payload, service_key))
     }
 }

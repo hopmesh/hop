@@ -1,5 +1,62 @@
 use super::*;
 
+fn service_post(host: &Node, path: &str, body: &[u8], pq_signature: Option<bool>) -> Bundle {
+    let config = host.services.get(path).unwrap();
+    let seed = config.signing_seed.unwrap();
+    let tag = host.app.topic_tag(path);
+    let (nonce, ciphertext) = crate::hps::seal_content(&config.content_key, body);
+    let ed_sig = crate::hps::sign_publish(
+        &seed,
+        &host.app.id,
+        &host.address(),
+        &tag,
+        config.epoch,
+        &nonce,
+        &ciphertext,
+    );
+    let payload = Payload::HpsPublish {
+        topic_tag: tag,
+        epoch: config.epoch,
+        nonce: nonce.to_vec(),
+        ciphertext: ciphertext.clone(),
+        sig: ed_sig.to_vec(),
+    };
+    let mut plaintext = postcard::to_allocvec(&payload).unwrap();
+    if let Some(valid) = pq_signature {
+        let derived = blake3::derive_key("hop service identity v1", &seed);
+        let signing_identity = Identity::from_secret_bytes(&derived);
+        let message = crate::hps::publish_msg(
+            &host.app.id,
+            &host.address(),
+            &tag,
+            config.epoch,
+            &nonce,
+            &ciphertext,
+        );
+        let mut signature = pq_identity::sign(&signing_identity, &message)
+            .unwrap()
+            .mldsa
+            .to_vec();
+        if !valid {
+            signature[0] ^= 1;
+        }
+        plaintext.extend_from_slice(&postcard::to_allocvec(&Some(signature)).unwrap());
+    }
+    let broadcast = crate::hps::broadcast_identity();
+    let sealed = crypto::seal(&broadcast.address(), &plaintext).unwrap();
+    Bundle::create_sealed(
+        &host.identity,
+        Destination::Broadcast,
+        sealed,
+        BundleOpts {
+            app: host.app.id,
+            created_at: host.now_ms,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+}
+
 fn take_events(node: &mut Node) -> Vec<IdentityEvent> {
     let items = node.poll_identity_events().unwrap();
     for item in &items {
@@ -122,6 +179,108 @@ fn scanned_peers_upgrade_sessions_through_relay() {
     assert_eq!(nodes[2].inbox_items().len(), 1);
     assert!(nodes[0].session_is_proven(&bob));
     assert!(nodes[2].session_is_proven(&alice));
+    let (source, destination, peer) = if nodes[0].envelope_send_key(&bob).is_some() {
+        (0, 2, bob)
+    } else {
+        assert!(nodes[2].envelope_send_key(&alice).is_some());
+        (2, 0, alice)
+    };
+    let request = Payload::ServiceRequest {
+        service: "example".into(),
+        method: "query".into(),
+        args: vec![9; 64],
+    };
+    let opts = BundleOpts {
+        created_at: nodes[source].now_ms,
+        ..Default::default()
+    };
+    let bundle = nodes[source]
+        .create_addressed(peer, &request, opts)
+        .unwrap();
+    assert!(nodes[destination].open_addressed_session(&bundle).is_some());
+    let mut changed = bundle.clone();
+    changed.inner.created_at += 1;
+    assert!(nodes[destination]
+        .open_addressed_session(&changed)
+        .is_none());
+    changed = bundle.clone();
+    changed.inner.priority ^= 1;
+    assert!(nodes[destination]
+        .open_addressed_session(&changed)
+        .is_none());
+    changed = bundle.clone();
+    changed.inner.app[0] ^= 1;
+    assert!(nodes[destination]
+        .open_addressed_session(&changed)
+        .is_none());
+    changed = bundle.clone();
+    changed.inner.lifetime_ms += 1;
+    assert!(nodes[destination]
+        .open_addressed_session(&changed)
+        .is_none());
+    changed = bundle;
+    changed.inner.flags.request_ack = !changed.inner.flags.request_ack;
+    assert!(nodes[destination]
+        .open_addressed_session(&changed)
+        .is_none());
+    let service_key = nodes[0]
+        .register_service(
+            "news",
+            crate::hps::ServiceKind::Service,
+            crate::hps::AccessMode::Open,
+            crate::hps::Visibility::Private,
+        )
+        .unwrap()
+        .unwrap();
+    nodes[2].hps_subscribe(alice, "news").unwrap();
+    for tick in 21..=50 {
+        for node in &mut nodes {
+            node.tick(1000 + tick * 1000);
+        }
+        pump(&mut nodes);
+        if nodes[2].subscriptions.contains_key("news") {
+            break;
+        }
+    }
+    assert!(nodes[2].subscriptions.contains_key("news"));
+    let pinned_service_key = nodes[2]
+        .hps_service_pq_public("news", &service_key)
+        .unwrap()
+        .unwrap();
+    assert!(nodes[2]
+        .hps_service_pq_mutations(
+            "news",
+            "news",
+            Some(service_key),
+            Some(vec![0; crate::pq_identity::MLDSA_PUBLIC_KEY_SIZE])
+        )
+        .is_err());
+    let restored = Node::with_store(
+        Identity::from_secret_bytes(&nodes[2].identity.to_secret_bytes()),
+        nodes[2].clone_store(),
+    );
+    assert_eq!(
+        restored
+            .hps_service_pq_public("news", &service_key)
+            .unwrap(),
+        Some(pinned_service_key.clone())
+    );
+    let service_seed = nodes[0].services["news"].signing_seed.unwrap();
+    let derived = blake3::derive_key("hop service identity v1", &service_seed);
+    assert_eq!(
+        pinned_service_key,
+        pq_identity::public_key(&Identity::from_secret_bytes(&derived)).unwrap()
+    );
+    let normal = service_post(&nodes[0], "news", b"legacy", None);
+    assert!(nodes[2].process_bundle(LOCAL_LINK, normal));
+    let pq_valid = service_post(&nodes[0], "news", b"valid", Some(true));
+    assert!(nodes[2].process_bundle(LOCAL_LINK, pq_valid));
+    let bad = service_post(&nodes[0], "news", b"bad", Some(false));
+    assert!(nodes[2].process_bundle(LOCAL_LINK, bad));
+    let messages = nodes[2].take_hps_messages();
+    assert_eq!(messages.len(), 2);
+    assert!(messages.iter().any(|message| message.body == b"legacy"));
+    assert!(messages.iter().any(|message| message.body == b"valid"));
 }
 
 #[test]
@@ -286,7 +445,8 @@ fn proven_signatures_bind_both_peers_and_bundle_timing() {
                 sig.clone(),
                 inner.clone()
             )
-            .unwrap(),
+            .unwrap()
+            .0,
         Payload::SessionReset
     );
     let mut bad = sig.clone();
@@ -326,6 +486,113 @@ fn proven_signatures_bind_both_peers_and_bundle_timing() {
             10_000
         )
         .is_err());
+}
+
+#[test]
+fn pinned_service_calls_require_provenance() {
+    let mut sender = Node::new(Identity::generate());
+    let mut receiver = Node::new(Identity::generate());
+    sender.tick(1000);
+    receiver.tick(1000);
+    sender
+        .learn_contact_code(&receiver.contact_code().unwrap())
+        .unwrap();
+    receiver
+        .learn_contact_code(&sender.contact_code().unwrap())
+        .unwrap();
+    let sender_kem = crate::pq::KemPreKey::derive(&sender.identity, sender.prekey_epoch);
+    let receiver_kem = crate::pq::KemPreKey::derive(&receiver.identity, receiver.prekey_epoch);
+    let sender_card = sender.make_identity_card(sender_kem.public_key()).unwrap();
+    let receiver_card = receiver
+        .make_identity_card(receiver_kem.public_key())
+        .unwrap();
+    sender.persist_identity_card(&receiver_card, false).unwrap();
+    receiver.persist_identity_card(&sender_card, false).unwrap();
+    let advert = Advert::publish(
+        &receiver.identity,
+        AdvertKind::KemPreKey {
+            ek: receiver_kem.public_key().to_vec(),
+        },
+        1000,
+        60_000,
+        1,
+    )
+    .unwrap();
+    sender.directory.ingest(advert, 1000).unwrap();
+    let sender_advert = Advert::publish(
+        &sender.identity,
+        AdvertKind::KemPreKey {
+            ek: sender_kem.public_key().to_vec(),
+        },
+        1000,
+        60_000,
+        1,
+    )
+    .unwrap();
+    receiver.directory.ingest(sender_advert, 1000).unwrap();
+    let request = Payload::ServiceRequest {
+        service: "example".into(),
+        method: "call".into(),
+        args: vec![7; 64],
+    };
+    let opts = BundleOpts {
+        created_at: 1000,
+        ..Default::default()
+    };
+    let forged = Bundle::create_hybrid(
+        &sender.identity,
+        Destination::Device(receiver.address()),
+        &receiver.address(),
+        receiver_kem.public_key(),
+        &request,
+        opts,
+    )
+    .unwrap();
+    assert!(!receiver.process_bundle(LOCAL_LINK, forged));
+    assert!(receiver.take_service_requests().is_empty());
+    let id = sender
+        .send_service_request(
+            receiver.address(),
+            "example".into(),
+            "call".into(),
+            vec![7; 64],
+        )
+        .unwrap();
+    let legitimate = sender.store.get(&id).unwrap();
+    assert!(matches!(
+        receiver.open_addressed(&legitimate).unwrap(),
+        Payload::Proven { .. }
+    ));
+    receiver.process_bundle(LOCAL_LINK, legitimate);
+    assert_eq!(receiver.take_service_requests().len(), 1);
+    let reply_id = receiver
+        .send_service_response(sender.address(), id, 200, b"reply".to_vec())
+        .unwrap();
+    let reply = receiver.store.get(&reply_id).unwrap();
+    sender.process_bundle(LOCAL_LINK, reply);
+    assert_eq!(sender.take_service_responses().len(), 1);
+
+    let large = vec![0x5a; MAX_CARRIER_CONTENT_BYTES];
+    let large_id = sender
+        .send_service_request(
+            receiver.address(),
+            "example".into(),
+            "large".into(),
+            large.clone(),
+        )
+        .unwrap();
+    let chunks = sender
+        .outgoing_carriers
+        .get(&large_id)
+        .unwrap()
+        .chunks
+        .clone();
+    for id in chunks {
+        let chunk = sender.store.get(&id).unwrap();
+        receiver.process_bundle(LOCAL_LINK, chunk);
+    }
+    let requests = receiver.take_service_requests();
+    assert!(requests.iter().any(|item| item.args == large));
 }
 
 #[test]

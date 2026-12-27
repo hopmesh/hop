@@ -196,7 +196,7 @@ pub fn publish_signing_bytes(
     publish_msg(app, sender, topic_tag, epoch, nonce, ciphertext)
 }
 
-fn publish_msg(
+pub(crate) fn publish_msg(
     app: &AppId,
     sender: &PubKeyBytes,
     topic_tag: &[u8; 16],
