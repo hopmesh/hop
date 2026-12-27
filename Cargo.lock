@@ -962,6 +962,7 @@ dependencies = [
  "blake3",
  "bs58",
  "hop-core",
+ "postcard",
  "rand_core 0.6.4",
  "reqwest",
  "serde_json",

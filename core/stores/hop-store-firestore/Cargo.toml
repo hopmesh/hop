@@ -14,3 +14,6 @@ bs58 = "0.5"
 blake3.workspace = true
 rand_core.workspace = true
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+
+[dev-dependencies]
+postcard.workspace = true
