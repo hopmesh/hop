@@ -72,8 +72,9 @@ cloud relay backbone (`FirestoreStore`) rests on six core durability claims.
   - `relays/{node}/kv`: opaque values with cleartext keys for ratchet sessions,
     carrier streams, and dedup markers. TTL policy on `expireAt`. Billing ledger
     and telemetry markers are exempt from cleanup.
-  - `presence/{index}`: coarse region and heartbeat keyed by fleet `PresenceIndex`.
-  - `mailboxes/{mailbox-tag}/bundles`: blind mailbox spool keyed by rotating pseudonyms.
+  - `presence/{index}`: legacy coarse region and heartbeat records. Relays no longer write or
+    consult these records; the existing TTL expires old rows.
+  - `mailboxes/{mailbox-tag}/bundles`: blind mailbox spool keyed by fixed address buckets.
   - `relays/{node}/operations` and `relays/{node}/control/critical-operation-fence`:
     batch idempotency journal.
   - `relays/{node}/control/serving`: process id and fence time for relay handover.

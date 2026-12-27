@@ -319,7 +319,7 @@ static LAST_TICK_MS: AtomicU64 = AtomicU64::new(0);
 const HEALTHZ_STALE_MS: u64 = 30_000;
 
 /// F-21: set by the SIGTERM handler. The single-owner driver loop checks it each iteration and, on
-/// shutdown, drains the durable store before exiting so a spool/handoff write accepted moments before
+/// shutdown, drains the durable store before exiting so a spool write accepted moments before
 /// Cloud Run reaps the instance isn't lost.
 static SHUTDOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -354,10 +354,8 @@ enum Ev {
     Up(u64, Role, SyncSender<Vec<u8>>),
     Data(u64, Vec<u8>),
     Down(u64),
-    /// A sealed bundle pulled from durable storage (a cross-partition handoff that
-    /// landed in our Firestore partition while warm) to store + relay (DESIGN.md §28).
-    /// Only produced by the cloud handoff worker (the `firestore` feature).
-    #[cfg_attr(not(feature = "firestore"), allow(dead_code))]
+    /// Exercise durable ingestion without custody acknowledgment in unit tests.
+    #[cfg(test)]
     Ingest(Vec<u8>),
     /// A mailbox pull whose source copy may be deleted only after the node has accepted and durably
     /// flushed it. The driver acknowledges custody through the one-shot channel.
@@ -404,6 +402,7 @@ impl EventTx {
                 let (source, bytes, down) = match &event {
                     Ev::Up(link, _, _) => (EventSource::Link(*link), 1, None),
                     Ev::Down(link) => (EventSource::Link(*link), 1, Some(*link)),
+                    #[cfg(test)]
                     Ev::Ingest(bytes) => (EventSource::Durable, bytes.len(), None),
                     Ev::IngestCustody(bytes, _) => (EventSource::Durable, bytes.len(), None),
                     Ev::Data(..) => unreachable!(),
@@ -546,7 +545,9 @@ impl EventTx {
             return Err(QueueAdmissionError::NotReady);
         }
         let bytes = match &event {
-            Ev::Ingest(bytes) | Ev::IngestCustody(bytes, _) => bytes.len(),
+            #[cfg(test)]
+            Ev::Ingest(bytes) => bytes.len(),
+            Ev::IngestCustody(bytes, _) => bytes.len(),
             _ => return Err(QueueAdmissionError::SourceFull),
         };
         if bytes > reservation.bytes() {
@@ -1659,7 +1660,7 @@ struct Config {
     firestore: Option<String>,
     region: Option<String>,
     advertise: Option<String>,
-    /// 0 = handoff-only (no relay-to-relay dialing); >0 enables online-only epidemic fan-out.
+    /// 0 disables relay-to-relay dialing; >0 enables online-only epidemic fan-out.
     mesh_fanout: usize,
     /// §35: require a valid carriage stamp before taking custody of any foreign bundle. Off by
     /// default (an open relay); the hosted fleet turns it on with at least one --billing-root.
@@ -1897,6 +1898,7 @@ fn apply_event<S: Store>(
                 node.handle(BearerEvent::Disconnected(link))
             });
         }
+        #[cfg(test)]
         Ev::Ingest(bytes) => {
             ingest_durable(node, bytes, false);
         }
@@ -2174,7 +2176,7 @@ fn maybe_emit_stats<S: Store>(node: &Node<S>, last_stats_ms: u64, now: u64) -> u
 /// store and signal exit (F-21), then process one event (or, on the recv timeout, tick), pump
 /// outgoing packets, and log peer/stat changes. Returns `false` when the loop should exit (SIGTERM
 /// drain done, or the event channel closed). Extracted from `main` so the per-iteration control flow
-/// is unit-testable; the firestore-only worker dispatch (handoff snapshots) stays in
+/// is unit-testable; the firestore-only mailbox worker dispatch stays in
 /// `main` and runs after each step.
 struct DriverSchedule {
     last_stats_ms: u64,
@@ -2195,7 +2197,7 @@ fn driver_step<S: Store>(
     // if node.handle/tick ever deadlocks, this stops advancing and /healthz goes 503.
     LAST_TICK_MS.store(now_ms(), Ordering::Relaxed);
     // F-21: on SIGTERM, drain the durable store's pending mirror queue before exiting, so a
-    // spool/handoff write accepted just before Cloud Run reaps us survives. Cloud Run grants a grace
+    // spool write accepted just before Cloud Run reaps us survives. Cloud Run grants a grace
     // window on shutdown; bound the flush well inside it.
     if SHUTDOWN.load(Ordering::SeqCst) {
         // Drain the §35 meter into the ledger BEFORE the store flush, so the counted usage
@@ -2376,8 +2378,7 @@ fn main() {
     } = parse_args(std::env::args().skip(1));
 
     let base_identity = load_identity(&identity_file, &format!("{db}.key"));
-    // The shared base seed, every region derives its node identity from this same seed, so any
-    // node can compute any other region's address (cross-partition handoff, §28).
+    // Each region derives its relay identity from the shared base seed.
     let base_seed = base_identity.to_secret_bytes();
     let identity = regional_identity(base_identity, &base_seed, region.as_deref());
     let addr = identity.address();
@@ -2477,8 +2478,7 @@ fn main() {
         });
     }
 
-    // The set of relay node ids (base58) we've seen in the liveness registry, used to
-    // tell a device peer from a peer relay when recording device presence (§28).
+    // Relay node ids observed in the liveness registry.
     #[cfg(feature = "firestore")]
     let known_relays: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>> =
         std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
@@ -2506,20 +2506,12 @@ fn main() {
     #[cfg(not(feature = "firestore"))]
     let _ = (&region, &advertise, &mesh_fanout);
 
-    // Cross-partition handoff (DESIGN.md §28): record device presence, hand undeliverable
-    // device bundles into the destination region's mailbox, and reload our own partition
-    // so a warm node ingests handoffs others wrote. Cloud-only.
+    // Spool private bundles and pull wanted mailboxes off the driver thread.
     #[cfg(feature = "firestore")]
     let handoff_tx = match (firestore.clone(), region.clone()) {
-        (Some(project), Some(region)) => Some(handoff::spawn(
-            project,
-            region,
-            base_seed,
-            addr.to_vec(),
-            known_relays.clone(),
-            tx.clone(),
-            durability.clone(),
-        )),
+        (Some(project), Some(_region)) => {
+            Some(handoff::spawn(project, tx.clone(), durability.clone()))
+        }
         _ => None,
     };
 
@@ -2562,9 +2554,7 @@ fn main() {
         ) {
             break;
         }
-        // Feed the handoff worker a fresh snapshot of who's connected and what we can't
-        // deliver locally, on a slow timer (the worker does the blocking Firestore I/O
-        // off this thread, §28).
+        // Feed the mailbox worker on a slow timer; Firestore I/O stays off this thread.
         #[cfg(feature = "firestore")]
         if durability.is_ready() {
             if let Some(htx) = &handoff_tx {
@@ -2576,8 +2566,6 @@ fn main() {
                     }
                     let snapshot = handoff::Snapshot {
                         now_ms: now,
-                        devices: node.peers(),
-                        undeliverable: node.undeliverable_device_bundles(),
                         spool: node.spoolable_private_bundles(),
                         wanted: pending_wanted.clone(),
                     };
@@ -2592,21 +2580,13 @@ fn main() {
 }
 
 /// Derive a region's backbone identity seed from the shared base seed + region name.
-/// Every node computes this the same way, so a node can address any region's partition
-/// (and the dest node it belongs to) without a per-region secret (DESIGN.md §27/§28).
+/// Every node computes this the same way without a per-region secret (DESIGN.md §27/§28).
 fn region_seed(base: &[u8; 32], region: &str) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     h.update(b"hop.relay.region.v1");
     h.update(base);
     h.update(region.as_bytes());
     *h.finalize().as_bytes()
-}
-
-/// The node address (base58) of `region`'s backbone relay, derived from the shared seed.
-#[cfg(feature = "firestore")]
-fn region_node_b58(base: &[u8; 32], region: &str) -> String {
-    let addr = Identity::from_secret_bytes(&region_seed(base, region)).address();
-    bs58::encode(addr).into_string()
 }
 
 /// How often the driver hands the worker a fresh handoff snapshot.
@@ -3381,15 +3361,8 @@ fn host_of(url: &str) -> String {
     s.split('/').next().unwrap_or(s).to_string()
 }
 
-/// The backbone (DESIGN.md §28): liveness heartbeat + a passive registry read. It does
-/// **not** dial peers. Dialing a peer's endpoint goes through the LB and cold-starts
-/// (wakes) that region, which violates "nodes never wake nodes" and keeps the whole mesh
-/// lit (one client anywhere → the entire fleet stays warm, saturating each single
-/// instance → 429s). Cross-region delivery is the non-waking Firestore cross-partition
-/// handoff (below): a node writes a bundle into the destination region's partition, which
-/// that region drains when its *own* clients next wake it. So the only wake source is a
-/// node's own clients. We keep the heartbeat (so tooling/handoff can see which regions are
-/// warm) and a pure registry read (so the handoff can tell a peer relay from a device).
+/// Backbone registry heartbeat and optional dialing of online relay peers.
+/// Private offline delivery uses the shared mailbox spool.
 #[cfg(feature = "firestore")]
 mod backbone {
     use std::collections::HashSet;
@@ -3469,7 +3442,7 @@ mod backbone {
         eprintln!(
             "backbone: region={region} advertise={advertise} mesh-fanout={fanout}{}",
             if fanout == 0 {
-                " (handoff-only, no dialing)"
+                " (no dialing)"
             } else {
                 " (online-only epidemic)"
             }
@@ -3511,7 +3484,7 @@ mod backbone {
             eprintln!("takeover: no write fence, handover off");
         }
 
-        // Announce our liveness so tooling/handoff can see which regions are warm.
+        // Announce our liveness so tooling can see which regions are warm.
         {
             let reg = reg.clone();
             std::thread::spawn(move || loop {
@@ -3522,9 +3495,8 @@ mod backbone {
             });
         }
 
-        // Observe the registry (a pure read, wakes no one): learn peer-relay ids (so the
-        // handoff records device presence only for actual devices, §28) and, when fanout is
-        // enabled, dial up to `fanout` *currently-online* peers we're not already linked to.
+        // Observe the registry and, when fanout is enabled, dial up to `fanout`
+        // currently-online peers we're not already linked to.
         // We never dial a peer absent from the registry, a sleeping region is never woken.
         let dialed: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
         std::thread::spawn(move || loop {
@@ -3972,84 +3944,44 @@ mod mailbox {
     }
 }
 
-/// Cross-partition handoff (DESIGN.md §28): the offline-destination mailbox.
-///
-/// Each region's relay owns a Firestore partition. When a relay holds a device-addressed
-/// bundle it can't deliver locally, it looks up where that device last checked in
-/// (presence) and writes the bundle into *that region's* partition, the destination
-/// region then delivers it on its next device check-in (cold start rehydrates; a warm
-/// node ingests via the reload loop below). Presence is recorded for connected device
-/// peers (a peer relay, identified via the registry, is skipped). All blocking Firestore
-/// I/O runs here, off the single-owner driver thread.
+/// Private mailbox spool and pull worker. Firestore I/O stays off the driver thread.
 #[cfg(feature = "firestore")]
 mod handoff {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashMap;
     use std::sync::mpsc::{self, SyncSender};
-    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     use hop_core::bundle::BundleId;
-    use hop_core::crypto::{PubKeyBytes, Tag};
-    use hop_store_firestore::{Presence, PresenceIndex, PresenceKey};
+    use hop_core::crypto::Tag;
+    use hop_store_firestore::Presence;
 
     use super::mailbox::{evict_expired, process_mailbox, MailboxStore};
-    use super::{now_ms, region_node_b58, DurabilityHandle, Ev, EventTx};
+    use super::{DurabilityHandle, Ev, EventTx};
 
-    /// A device-presence record is trusted this long after check-in (matches the
-    /// registry TTL; beyond it we don't know where the device is, so we don't hand off).
-    const PRESENCE_TTL_MS: u64 = 90_000;
-    /// How often a warm node re-reads its own partition for handoffs others wrote.
-    const RELOAD_SECS: u64 = 30;
-
-    /// What the driver tells the worker each cycle: who's connected, and what we hold
-    /// that we can't deliver locally.
+    /// Private bundles and wanted mailbox tags from the driver.
     pub struct Snapshot {
         pub now_ms: u64,
-        pub devices: Vec<PubKeyBytes>,
-        pub undeliverable: Vec<(BundleId, PubKeyBytes, Vec<u8>, u64)>,
         /// §39 P5: private bundles with no live recv-gradient. Durably spool each by its
-        /// mailbox-tag (a rotatable pseudonym) so an offline recipient can pull it on return.
+        /// mailbox-tag so an offline recipient can pull it on return.
         pub spool: Vec<(BundleId, Tag, Vec<u8>, u64)>,
         /// §39 P5: mailbox-tags whose recv-gradient we just (re)laid, the want-beacon. That
         /// recipient is reachable again, so pull anything spooled under each tag and re-ingest.
         pub wanted: Vec<Tag>,
     }
 
-    /// Start the presence/handoff worker and the warm-reload thread. Returns the channel
-    /// the driver pushes [`Snapshot`]s into.
+    /// Start the mailbox worker and return the channel for driver snapshots.
     pub fn spawn(
         project: String,
-        region: String,
-        base_seed: [u8; 32],
-        addr: Vec<u8>,
-        known_relays: Arc<Mutex<HashSet<String>>>,
         ev_tx: EventTx,
         durability: DurabilityHandle,
     ) -> SyncSender<Snapshot> {
-        let me = bs58::encode(&addr).into_string();
-
-        // Worker: consume driver snapshots, record device presence, and hand undeliverable
-        // bundles into their destination region's partition.
+        // Consume driver snapshots and spool or pull private bundles.
         let (snap_tx, snap_rx) = mpsc::sync_channel::<Snapshot>(1);
         {
             let presence = Presence::new(&project);
-            // sec-relay-p1-01: the fleet-shared seed already keys every region's node identity, so it
-            // is the natural (and only) secret every relay agrees on for the presence index.
-            let presence_key = PresenceKey::from_fleet_seed(&base_seed);
-            let region = region.clone();
-            let known_relays = known_relays.clone();
             let ev_tx = ev_tx.clone();
             let durability = durability.clone();
             std::thread::spawn(move || {
-                // Bundles already handed off (id → dest region), so we don't re-write them every
-                // cycle. services-r2-04: each dedup entry carries the bundle's own `expires_at`, so
-                // we evict by AGE (drop entries whose bundle has expired / been TTL-swept and thus
-                // can never be re-handed/re-spooled) instead of a wholesale clear(). A wholesale
-                // clear at the cap let an already-handed bundle be re-put/re-spooled on the next
-                // cycle (a periodic redundant-Firestore-write storm). Age eviction keeps memory
-                // bounded without the rewrite burst; a hard cap (evict nearest-to-expiry) remains a
-                // fallback so a pathological all-far-future set is still bounded.
-                let mut handed: HashMap<(BundleId, String), u64> = HashMap::new();
                 // §39 P5: private bundles already spooled to a mailbox (id → tag), and bundles
                 // already pulled back from a mailbox (id), so neither is redone every cycle.
                 let mut spooled: HashMap<(BundleId, Tag), u64> = HashMap::new();
@@ -4058,67 +3990,8 @@ mod handoff {
                     if !durability.is_ready() {
                         continue;
                     }
-                    evict_expired(&mut handed, snap.now_ms);
                     evict_expired(&mut spooled, snap.now_ms);
                     evict_expired(&mut pulled, snap.now_ms);
-                    // Record presence for connected device peers (skip peer relays). sec-relay-p1-01:
-                    // filed under the fleet-keyed PresenceIndex, so the durable record maps an opaque
-                    // id to a region instead of publishing this relay's connected-device roster as a
-                    // plaintext address→location log. The relay process still KNOWS the address (Noise
-                    // XX authenticates it, DESIGN.md §39 "What a relay still learns"); this only stops
-                    // it being written down where a reader of the database, a backup, or a leaked
-                    // read-only credential would find it.
-                    for dev in &snap.devices {
-                        let b58 = bs58::encode(dev).into_string();
-                        if known_relays.lock().unwrap().contains(&b58) {
-                            continue;
-                        }
-                        let index = PresenceIndex::of(&presence_key, dev);
-                        if let Err(e) = presence.set_presence(&index, &region, snap.now_ms) {
-                            durability.mark_not_ready();
-                            eprintln!("handoff: set_presence failed: {e}");
-                        }
-                    }
-                    // Hand off what we can't deliver locally to the dest device's region. The lookup
-                    // derives the same index from the destination address the bundle already names in
-                    // cleartext, so keying the collection costs cross-region routing nothing.
-                    for (id, dst, bytes, expires) in &snap.undeliverable {
-                        let dst_index = PresenceIndex::of(&presence_key, dst);
-                        let dst_region =
-                            match presence.region_of(&dst_index, snap.now_ms, PRESENCE_TTL_MS) {
-                                Ok(Some(r)) => r,
-                                Ok(None) => continue, // unknown/stale, nowhere to hand off yet
-                                Err(e) => {
-                                    durability.mark_not_ready();
-                                    eprintln!("handoff: region_of failed: {e}");
-                                    continue;
-                                }
-                            };
-                        if dst_region == region {
-                            continue; // already in our partition; we'll deliver on reconnect
-                        }
-                        if handed.insert((*id, dst_region.clone()), *expires).is_some() {
-                            continue; // already written this cycle-set
-                        }
-                        let dest_node = region_node_b58(&base_seed, &dst_region);
-                        if let Err(e) = presence.put_bundle_to(&dest_node, id, bytes, *expires) {
-                            durability.mark_not_ready();
-                            // services-03: bundle id + destination region is per-message metadata.
-                            super::netlog_private(format!(
-                                "handoff FAILED: msg {} → {} (region {dst_region}): {e}",
-                                super::short_b58(id),
-                                super::short_b58(dst)
-                            ));
-                            handed.remove(&(*id, dst_region)); // let a later cycle retry
-                        } else {
-                            super::netlog_private(format!(
-                                "handoff: msg {} → dst {} (region {dst_region})",
-                                super::short_b58(id),
-                                super::short_b58(dst)
-                            ));
-                        }
-                    }
-
                     // §39 P5 spool + want-beacon, extracted into a store-agnostic function so the
                     // cross-region round trip is unit-testable with a fake shared mailbox (F-18).
                     let mailbox_result = process_mailbox(
@@ -4156,55 +4029,6 @@ mod handoff {
                     if let Err(error) = mailbox_result {
                         durability.mark_not_ready();
                         eprintln!("handoff: mailbox custody failed: {error}");
-                    }
-                }
-            });
-        }
-
-        // Warm reload: re-read our own partition so handoffs written by other regions
-        // while we're already up get ingested (a cold start gets them via rehydrate).
-        {
-            let presence = Presence::new(&project);
-            let durability = durability.clone();
-            std::thread::spawn(move || {
-                // services-r2-04: the reload dedup set was an unbounded HashSet<BundleId> that grew
-                // for the whole process lifetime (every handoff ever re-read stayed remembered). Give
-                // it the same age-based eviction as its handed/spooled/pulled siblings: key each id by
-                // the bundle's own expiry so an expired / TTL-swept bundle (which can never reappear
-                // in the partition) is forgotten, with a hard cap fallback. Bounded, not a leak.
-                let mut ingested: HashMap<BundleId, u64> = HashMap::new();
-                loop {
-                    std::thread::sleep(Duration::from_secs(RELOAD_SECS));
-                    if !durability.is_ready() {
-                        continue;
-                    }
-                    evict_expired(&mut ingested, now_ms());
-                    let result = presence.visit_bundles_of(
-                        &me,
-                        || {
-                            ev_tx
-                                .reserve_durable()
-                                .map_err(|error| format!("durable reservation failed: {error:?}"))
-                        },
-                        |reservation, bytes, expires| {
-                            let Ok(bundle) = hop_core::canonical::decode_bundle(&bytes) else {
-                                return Ok(());
-                            };
-                            if ingested.contains_key(&bundle.id()) {
-                                return Ok(());
-                            }
-                            ev_tx
-                                .send_reserved_durable(reservation, Ev::Ingest(bytes))
-                                .map_err(|error| {
-                                    format!("durable ingest admission failed: {error:?}")
-                                })?;
-                            ingested.insert(bundle.id(), expires);
-                            Ok(())
-                        },
-                    );
-                    if let Err(e) = result {
-                        durability.mark_not_ready();
-                        eprintln!("handoff: partition reload failed: {e}");
                     }
                 }
             });
@@ -5177,29 +5001,6 @@ mod pure_helper_tests {
         );
         // It is not a trivial passthrough of the base.
         assert_ne!(a, base, "the seed is a hash, not the base itself");
-    }
-
-    #[cfg(feature = "firestore")]
-    #[test]
-    fn region_node_b58_matches_the_identity_derived_from_the_region_seed() {
-        // The handoff addresses a region's partition by the base58 of the node derived from that
-        // region's seed. It must equal the address you'd get by deriving the Identity directly, or a
-        // handoff would be written to the wrong partition and silently lost.
-        let base = [5u8; 32];
-        let region = "asia-east1";
-        let got = region_node_b58(&base, region);
-        let expected =
-            bs58::encode(Identity::from_secret_bytes(&region_seed(&base, region)).address())
-                .into_string();
-        assert_eq!(
-            got, expected,
-            "region_node_b58 == b58(address(region_seed))"
-        );
-        // Different regions map to different partition nodes (no cross-region aliasing).
-        assert_ne!(
-            region_node_b58(&base, "asia-east1"),
-            region_node_b58(&base, "asia-south1")
-        );
     }
 
     #[test]

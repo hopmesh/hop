@@ -100,6 +100,10 @@ holds bundles for offline peers and survives a scale-to-zero instance). Without 
 plain, bundled SQLite cache: the relay never needs at-rest encryption, because everything it holds is
 already sealed end-to-end.
 
+Private mailbox tags use a shared spool across regions. Relays no longer record device presence or
+hand traced device-addressed bundles to another region based on presence. Delivery of those bundles
+across regions depends on a relay-to-relay link.
+
 ## Configure
 
 | Env / flag              | Purpose                                                             |
