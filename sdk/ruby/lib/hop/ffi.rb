@@ -14,7 +14,7 @@ module Hop
     CH = Fiddle::TYPE_CHAR
     V  = Fiddle::TYPE_VOID
 
-    ABI_EXPECTED = 7
+    ABI_EXPECTED = 8
 
     def self.lib_path
       ext = case RbConfig::CONFIG["host_os"]
@@ -45,6 +45,12 @@ module Hop
     NODE_IS_PERSISTENT     = fn("hop_node_is_persistent", [P], CH)
     NODE_FREE              = fn("hop_node_free", [P], V)
     NODE_ADDRESS           = fn("hop_node_address", [P, P], CH)
+    NODE_LEGACY_ADDRESS    = fn("hop_node_legacy_address", [P, P], CH)
+    NODE_RESOLVE_ADDRESS   = fn("hop_node_resolve_address", [P, P, P], CH)
+    NODE_CONTACT_CODE      = fn("hop_node_contact_code", [P, P, SZ], SZ)
+    LEARN_CONTACT_CODE     = fn("hop_learn_contact_code", [P, P, P], CH)
+    POLL_IDENTITY_EVENTS   = fn("hop_poll_identity_events", [P, P, P], CH)
+    ACCEPT_IDENTITY_EVENT  = fn("hop_accept_identity_event", [P, P], CH)
     NODE_TICK              = fn("hop_node_tick", [P, LL], V)
     LINK_UP                = fn("hop_link_up", [P, LL, I], V)
     BYTES_RECEIVED         = fn("hop_bytes_received", [P, LL, P, SZ], V)
@@ -202,6 +208,50 @@ module Hop
       out[0, 32].b
     end
 
+    class UnknownIdentity < ArgumentError; end
+
+    def self.legacy_address(node)
+      out = Fiddle::Pointer.malloc(32, Fiddle::RUBY_FREE)
+      raise "legacy address unavailable" if NODE_LEGACY_ADDRESS.call(node, out).zero?
+      out[0, 32].b
+    end
+
+    def self.resolve_address(node, address)
+      out = Fiddle::Pointer.malloc(32, Fiddle::RUBY_FREE)
+      raise UnknownIdentity, "unknown v2 identity" if NODE_RESOLVE_ADDRESS.call(node, require_32(address, "address"), out).zero?
+      out[0, 32].b
+    end
+
+    def self.contact_code(node)
+      size = NODE_CONTACT_CODE.call(node, nil, 0)
+      raise "contact code unavailable" if size.zero?
+      out = Fiddle::Pointer.malloc(size, Fiddle::RUBY_FREE)
+      raise "contact code unavailable" unless NODE_CONTACT_CODE.call(node, out, size) == size
+      out[0, size - 1].force_encoding(Encoding::UTF_8)
+    end
+
+    def self.learn_contact_code(node, code)
+      out = Fiddle::Pointer.malloc(32, Fiddle::RUBY_FREE)
+      raise ArgumentError, "invalid contact code" if LEARN_CONTACT_CODE.call(node, code, out).zero?
+      out[0, 32].b
+    end
+
+    def self.poll_identity_events(node)
+      events = []
+      optional = ->(ptr) { ptr.null? ? nil : read_bytes(ptr, 32) }
+      sink = Closure.new(V, [P, P, P, P, P, P, P, P, P]) do |_ctx, id, kind, routing, old, new_address, expected, received, request_id|
+        events << { id: read_bytes(id, 32), kind: read_cstr(kind), routing_key: read_bytes(routing, 32),
+                    old_address: optional.call(old), new_address: optional.call(new_address),
+                    expected: optional.call(expected), received: optional.call(received), request_id: optional.call(request_id) }
+      end
+      raise "identity event polling failed" if POLL_IDENTITY_EVENTS.call(node, sink, nil).zero?
+      events
+    end
+
+    def self.accept_identity_event(node, id)
+      ACCEPT_IDENTITY_EVENT.call(node, require_32(id, "event id")) != 0
+    end
+
     def self.drain_outgoing(node)
       out = []
       sink = Closure.new(V, [P, LL, P, SZ]) { |_ctx, link, ptr, len| out << [link, read_bytes(ptr, len)] }
@@ -210,6 +260,7 @@ module Hop
     end
 
     def self.send_service_request(node, dst, service, method, args)
+      resolve_address(node, dst)
       out = Fiddle::Pointer.malloc(32, Fiddle::RUBY_FREE)
       ok = SEND_SERVICE_REQUEST.call(node, require_32(dst, "destination"), service, method, args, args.bytesize, out) != 0
       raise "hop_send_service_request failed" unless ok

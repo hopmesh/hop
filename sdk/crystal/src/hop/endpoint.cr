@@ -77,6 +77,30 @@ module Hop
       with_node { |n| Hop::FFI.address(n) } || raise "endpoint is closed"
     end
 
+    def legacy_address_bytes : Bytes
+      with_node { |n| Hop::FFI.legacy_address(n) } || raise "endpoint is closed"
+    end
+
+    def contact_code : String
+      with_node { |n| Hop::FFI.contact_code(n) } || raise "endpoint is closed"
+    end
+
+    def learn_contact_code(code : String) : Bytes
+      with_node { |n| Hop::FFI.learn_contact_code(n, code) } || raise "endpoint is closed"
+    end
+
+    def resolve_address(address : Bytes) : Bytes
+      with_node { |n| Hop::FFI.resolve_address(n, address) } || raise "endpoint is closed"
+    end
+
+    def poll_identity_events : Array(Hop::FFI::IdentityEvent)
+      with_node { |n| Hop::FFI.poll_identity_events(n) } || raise "endpoint is closed"
+    end
+
+    def accept_identity_event(id : Bytes) : Bool
+      with_node { |n| Hop::FFI.accept_identity_event(n, id) } || false
+    end
+
     def persistent? : Bool
       with_node { |n| Hop::FFI.node_is_persistent(n) } || false
     end

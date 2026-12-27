@@ -9,6 +9,22 @@ require "hop/wss_bearer"
 require "stringio"
 
 class TestHop < Minitest::Test
+  def test_contact_code_and_identity_event
+    alice = Hop::FFI.node_new
+    bob = Hop::FFI.node_new
+    address = Hop::FFI.learn_contact_code(bob, Hop::FFI.contact_code(alice))
+    assert_equal Hop::FFI.address(alice), address
+    assert_equal Hop::FFI.legacy_address(alice), Hop::FFI.resolve_address(bob, address)
+    event = Hop::FFI.poll_identity_events(bob).first
+    assert_equal "moved", event[:kind]
+    assert_equal address, event[:new_address]
+    assert Hop::FFI.accept_identity_event(bob, event[:id])
+    assert_empty Hop::FFI.poll_identity_events(bob)
+  ensure
+    Hop::FFI.node_free(alice) if alice
+    Hop::FFI.node_free(bob) if bob
+  end
+
   def test_every_fixed_width_argument_requires_exactly_32_bytes
     node = Hop::FFI.node_new
     Hop::FFI.tick(node, 1)

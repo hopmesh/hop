@@ -58,6 +58,12 @@ module Hop
 
     def address = Hop::FFI.to_b58(address_bytes)
     def address_bytes = with_node { |n| Hop::FFI.address(n) }
+    def legacy_address_bytes = with_node { |n| Hop::FFI.legacy_address(n) }
+    def contact_code = with_node { |n| Hop::FFI.contact_code(n) }
+    def learn_contact_code(code) = with_node { |n| Hop::FFI.learn_contact_code(n, code) }
+    def resolve_address(address) = with_node { |n| Hop::FFI.resolve_address(n, address) }
+    def poll_identity_events = with_node { |n| Hop::FFI.poll_identity_events(n) }
+    def accept_identity_event(id) = with_node { |n| Hop::FFI.accept_identity_event(n, id) }
 
     # Join the endpoint cluster so sibling replicas (same identity, no shared datastore) each handle a
     # given request once. Pass a String passphrase (interops with the service's HOP_CLUSTER_SECRET) or

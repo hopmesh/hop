@@ -96,6 +96,21 @@ private final class HpsPair {
 }
 
 final class HopRuntimeTests: XCTestCase {
+    func testContactCodeAndIdentityEvent() throws {
+        let alice = try XCTUnwrap(HopNode.ephemeral())
+        let bob = try XCTUnwrap(HopNode.ephemeral())
+        let code = try XCTUnwrap(alice.contactCode)
+        let address = try XCTUnwrap(bob.learnContactCode(code))
+        XCTAssertEqual(address, alice.address)
+        XCTAssertEqual(bob.resolveAddress(address), alice.legacyAddress)
+        var events: [HopIdentityEvent] = []
+        XCTAssertTrue(bob.pollIdentityEvents { events.append($0) })
+        XCTAssertEqual(events.count, 1)
+        XCTAssertEqual(events.first?.kind, "moved")
+        XCTAssertEqual(events.first?.newAddress, address)
+        XCTAssertTrue(bob.acceptIdentityEvent(try XCTUnwrap(events.first?.id)))
+    }
+
     func testIdentifiedBearersAuthenticatePermanentAddress() throws {
         for transport in ["BLE", "LAN"] {
             guard let phone = HopNode.ephemeral(), let peer = HopNode.ephemeral() else {
@@ -207,7 +222,8 @@ final class HopRuntimeTests: XCTestCase {
         guard let nodeA = HopNode.ephemeral(), let nodeB = HopNode.ephemeral() else {
             return XCTFail("ephemeral() returned nil")
         }
-        let aId = randomNodeId(), bId = randomNodeId()
+        let aId = randomNodeId()
+        let bId = randomNodeId()
         let bearerA = LoopbackBearer(isDialer: nodeIdGreater(aId, bId), peerId: aId)
         let bearerB = LoopbackBearer(isDialer: nodeIdGreater(bId, aId), peerId: bId)
         bearerA.partner = bearerB; bearerB.partner = bearerA

@@ -113,6 +113,55 @@ export class HopEndpoint extends EventEmitter {
     return o
   }
 
+  get legacyAddressBytes() {
+    const out = Buffer.alloc(32)
+    if (!this.#native((node) => hop.node_legacy_address(node, out))) throw new Error('legacy address unavailable')
+    return out
+  }
+
+  get contactCode() {
+    return this.#native((node) => {
+      const size = Number(hop.node_contact_code(node, null, 0))
+      if (!size) throw new Error('contact code unavailable')
+      const out = Buffer.alloc(size)
+      if (Number(hop.node_contact_code(node, out, size)) !== size) throw new Error('contact code unavailable')
+      return out.subarray(0, size - 1).toString('utf8')
+    })
+  }
+
+  learnContactCode(code) {
+    const out = Buffer.alloc(32)
+    if (!this.#native((node) => hop.learn_contact_code(node, code, out))) throw new Error('invalid contact code')
+    return out
+  }
+
+  resolveAddress(address) {
+    const out = Buffer.alloc(32)
+    if (!this.#native((node) => hop.node_resolve_address(node, require32(address, 'address'), out))) {
+      const error = new Error('unknown v2 identity')
+      error.name = 'UnknownIdentity'
+      throw error
+    }
+    return out
+  }
+
+  pollIdentityEvents() {
+    return this.#native((node) => {
+      const events = []
+      const ok = hop.poll_identity_events(node, (_ctx, id, kind, routing, oldAddress, newAddress, expected, received, requestId) => {
+        const optional = (pointer) => pointer == null ? null : addr(pointer)
+        events.push({ id: addr(id), kind, routingKey: addr(routing), oldAddress: optional(oldAddress),
+          newAddress: optional(newAddress), expected: optional(expected), received: optional(received), requestId: optional(requestId) })
+      }, null)
+      if (!ok) throw new Error('identity event polling failed')
+      return events
+    })
+  }
+
+  acceptIdentityEvent(id) {
+    return this.#native((node) => hop.accept_identity_event(node, require32(id, 'event id')))
+  }
+
   get isPersistent() {
     return this.#native((node) => hop.node_is_persistent(node)) ?? false
   }

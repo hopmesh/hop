@@ -715,9 +715,11 @@ impl HopNode {
 
     fn public_peer_address(&self, routing: &[u8; 32]) -> Vec<u8> {
         let node = self.node();
-        node.identity_pin(routing).ok().flatten()
-            .and_then(|pin| hop_core::pq_identity::address(routing, &pin.commit).ok())
-            .unwrap_or(*routing).to_vec()
+        match node.identity_pin(routing).expect("identity pin could not be read") {
+            Some(pin) => hop_core::pq_identity::address(routing, &pin.commit)
+                .expect("peer address derivation failed").to_vec(),
+            None => routing.to_vec(),
+        }
     }
 
     // Endpoint cluster coordination (DESIGN.md §40). Kept OUT of the `uniffi::export` block (fixed
@@ -997,12 +999,11 @@ impl HopNode {
 
     /// This node's v2 address.
     pub fn address(&self) -> Vec<u8> {
-        self.contact_code()
-            .ok()
-            .and_then(|code| hop_core::pq_identity::ContactCode::decode(&code).ok())
-            .and_then(|code| code.address().ok())
-            .map(|address| address.to_vec())
-            .unwrap_or_default()
+        let code = self.contact_code().expect("node contact code derivation failed");
+        hop_core::pq_identity::ContactCode::decode(&code)
+            .and_then(|code| code.address())
+            .expect("node address derivation failed")
+            .to_vec()
     }
 
     /// This node's legacy routing address.
@@ -2238,6 +2239,8 @@ mod tests {
     fn two_nodes_handshake_and_message_over_ffi() {
         let a = HopNode::new();
         let b = HopNode::new();
+        a.learn_contact_code(b.contact_code().unwrap()).unwrap();
+        b.learn_contact_code(a.contact_code().unwrap()).unwrap();
 
         // Publish prekeys (as a real device does at startup) so a forward-secret session can
         // form; content is never static-sealed, and it defers until a prekey is known (DESIGN.md §25).

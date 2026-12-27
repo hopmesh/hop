@@ -138,6 +138,12 @@ internal interface CHop : Library {
     fun hop_node_with_secret(secret: ByteArray?, secretLen: NativeLong): Pointer?
     fun hop_node_free(node: Pointer?)
     fun hop_node_address(node: Pointer?, out: ByteArray): Byte
+    fun hop_node_legacy_address(node: Pointer?, out: ByteArray): Byte
+    fun hop_node_resolve_address(node: Pointer?, address: ByteArray, out: ByteArray): Byte
+    fun hop_node_contact_code(node: Pointer?, out: ByteArray?, capacity: NativeLong): NativeLong
+    fun hop_learn_contact_code(node: Pointer?, code: String, out: ByteArray): Byte
+    fun hop_poll_identity_events(node: Pointer?, sink: IdentitySink, ctx: Pointer?): Byte
+    fun hop_accept_identity_event(node: Pointer?, id: ByteArray): Byte
     fun hop_node_tick(node: Pointer?, nowMs: Long)
     fun hop_publish_prekey(node: Pointer?): Byte
     fun hop_link_up(node: Pointer?, link: Long, role: Int)
@@ -230,7 +236,18 @@ private fun require32(bytes: ByteArray, name: String): ByteArray {
 
 /// Expected libhop ABI version (mirrors HOP_ABI_VERSION in hop.h). Asserted at load so a wrapper
 /// built against a newer header fails loudly instead of drifting (F-28).
-const val HOP_ABI_VERSION = 7
+const val HOP_ABI_VERSION = 8
+
+data class HopIdentityEvent(
+    val id: ByteArray, val kind: String, val routingKey: ByteArray,
+    val oldAddress: ByteArray?, val newAddress: ByteArray?,
+    val expected: ByteArray?, val received: ByteArray?, val requestId: ByteArray?
+)
+
+internal fun interface IdentitySink : Callback {
+    fun invoke(ctx: Pointer?, id: Pointer?, kind: String?, routing: Pointer?, old: Pointer?, new: Pointer?,
+               expected: Pointer?, received: Pointer?, requestId: Pointer?)
+}
 
 /** hops:// request callback (D-wrappers), one per queued inbound request during pollServiceRequests. */
 internal fun interface ServiceReqSink : Callback {
@@ -554,6 +571,45 @@ class HopNode private constructor(rawPtr: Pointer) : AutoCloseable {
     }
 
     fun address(): ByteArray = native { handle -> ByteArray(32).also { C.hop_node_address(handle, it) } }
+    fun legacyAddress(): ByteArray = native { handle ->
+        ByteArray(32).also { check(C.hop_node_legacy_address(handle, it).toBool()) }
+    }
+
+    fun resolveAddress(address: ByteArray): ByteArray? = native { handle ->
+        val out = ByteArray(32)
+        if (C.hop_node_resolve_address(handle, require32(address, "address"), out).toBool()) out else null
+    }
+
+    fun contactCode(): String = native { handle ->
+        val size = C.hop_node_contact_code(handle, null, NativeLong(0)).toInt()
+        check(size > 0)
+        val out = ByteArray(size)
+        check(C.hop_node_contact_code(handle, out, NativeLong(size.toLong())).toInt() == size)
+        out.copyOf(size - 1).toString(Charsets.UTF_8)
+    }
+
+    fun learnContactCode(code: String): ByteArray? = native { handle ->
+        val out = ByteArray(32)
+        if (C.hop_learn_contact_code(handle, code, out).toBool()) out else null
+    }
+
+    fun pollIdentityEvents(): List<HopIdentityEvent> = native { handle ->
+        val events = mutableListOf<HopIdentityEvent>()
+        val sink = IdentitySink { _, id, kind, routing, old, new, expected, received, requestId ->
+            events.add(HopIdentityEvent(
+                requireNotNull(id).getByteArray(0, 32), requireNotNull(kind),
+                requireNotNull(routing).getByteArray(0, 32), old?.getByteArray(0, 32),
+                new?.getByteArray(0, 32), expected?.getByteArray(0, 32),
+                received?.getByteArray(0, 32), requestId?.getByteArray(0, 32)
+            ))
+        }
+        check(C.hop_poll_identity_events(handle, sink, null).toBool())
+        events
+    }
+
+    fun acceptIdentityEvent(id: ByteArray): Boolean = native { handle ->
+        C.hop_accept_identity_event(handle, require32(id, "event id")).toBool()
+    }
     fun tick(nowMs: Long) = native { handle -> C.hop_node_tick(handle, nowMs) }
     fun publishPrekey(): Boolean = native { handle -> C.hop_publish_prekey(handle).toBool() }
 

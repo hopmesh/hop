@@ -244,6 +244,57 @@ func (e *Endpoint) Address() string {
 	return s
 }
 
+func (e *Endpoint) ContactCode() (string, error) {
+	var code string
+	var err error
+	if !e.withNode(func(n *node) { code, err = n.contactCode() }) {
+		return "", fmt.Errorf("endpoint closed")
+	}
+	return code, err
+}
+
+func (e *Endpoint) LearnContactCode(code string) ([]byte, error) {
+	var address []byte
+	var err error
+	if !e.withNode(func(n *node) { address, err = n.learnContactCode(code) }) {
+		return nil, fmt.Errorf("endpoint closed")
+	}
+	return address, err
+}
+
+func (e *Endpoint) ResolveAddress(address []byte) ([]byte, error) {
+	var routing []byte
+	var err error
+	if !e.withNode(func(n *node) { routing, err = n.resolveAddress(address) }) {
+		return nil, fmt.Errorf("endpoint closed")
+	}
+	return routing, err
+}
+
+func (e *Endpoint) LegacyAddress() []byte {
+	var address []byte
+	e.withNode(func(n *node) { address = n.legacyAddress() })
+	return address
+}
+
+func (e *Endpoint) PollIdentityEvents() ([]IdentityEvent, error) {
+	var events []IdentityEvent
+	var err error
+	if !e.withNode(func(n *node) { events, err = n.identityEvents() }) {
+		return nil, fmt.Errorf("endpoint closed")
+	}
+	return events, err
+}
+
+func (e *Endpoint) AcceptIdentityEvent(id []byte) (bool, error) {
+	var accepted bool
+	var err error
+	if !e.withNode(func(n *node) { accepted, err = n.acceptIdentityEvent(id) }) {
+		return false, fmt.Errorf("endpoint closed")
+	}
+	return accepted, err
+}
+
 // DefaultRequestTimeout bounds Request when no explicit timeout is given (aligns with the other SDKs,
 // which default the timeout too).
 const DefaultRequestTimeout = 15 * time.Second

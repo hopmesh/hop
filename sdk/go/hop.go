@@ -13,6 +13,16 @@ package hop
 // core's drain/poll take C function pointers. cgo can't pass a Go func as one directly, so we use
 // tiny C trampolines that call back into exported Go functions, carrying the collector as a
 // uintptr-encoded cgo.Handle in ctx.
+extern void goIdentitySink(uintptr_t, uint8_t *, char *, uint8_t *, uint8_t *, uint8_t *, uint8_t *, uint8_t *, uint8_t *);
+static void identity_tramp(void *ctx, const uint8_t *id, const char *kind, const uint8_t *routing,
+                           const uint8_t *old, const uint8_t *new_addr, const uint8_t *expected,
+                           const uint8_t *received, const uint8_t *request_id) {
+    goIdentitySink((uintptr_t)ctx, (uint8_t *)id, (char *)kind, (uint8_t *)routing, (uint8_t *)old,
+                   (uint8_t *)new_addr, (uint8_t *)expected, (uint8_t *)received, (uint8_t *)request_id);
+}
+static bool call_identity_events(const HopNode *node, uintptr_t ctx) {
+    return hop_poll_identity_events(node, identity_tramp, (void *)ctx);
+}
 extern void goDrainSink(uintptr_t ctx, uint64_t link, uint8_t *bytes, size_t len);
 extern void goSvcReqSink(uintptr_t ctx, uint8_t *from, uint8_t *rid, char *service, char *method, uint8_t *args, size_t arglen);
 extern bool goSvcRespSink(uintptr_t ctx, uint8_t *from, uint8_t *forid, uint16_t status, uint8_t *body, size_t bodylen);
@@ -95,7 +105,16 @@ import (
 	"unsafe"
 )
 
-const abiExpected = 7
+const abiExpected = 8
+
+type IdentityEvent struct {
+	ID, RoutingKey, OldAddress, NewAddress, Expected, Received, RequestID []byte
+	Kind                                                                  string
+}
+
+type UnknownIdentity struct{}
+
+func (UnknownIdentity) Error() string { return "unknown v2 identity" }
 
 // OutPacket is one drained outbound frame for a link.
 type OutPacket struct {
@@ -229,6 +248,64 @@ func (n *node) address() []byte {
 	return out
 }
 
+func (n *node) legacyAddress() []byte {
+	out := make([]byte, 32)
+	if !bool(C.hop_node_legacy_address(n.p, (*C.uint8_t)(unsafe.Pointer(&out[0])))) {
+		return nil
+	}
+	return out
+}
+
+func (n *node) resolveAddress(address []byte) ([]byte, error) {
+	if err := require32(address, "address"); err != nil {
+		return nil, err
+	}
+	out := make([]byte, 32)
+	if !bool(C.hop_node_resolve_address(n.p, (*C.uint8_t)(unsafe.Pointer(&address[0])), (*C.uint8_t)(unsafe.Pointer(&out[0])))) {
+		return nil, UnknownIdentity{}
+	}
+	return out, nil
+}
+
+func (n *node) contactCode() (string, error) {
+	size := C.hop_node_contact_code(n.p, nil, 0)
+	if size == 0 {
+		return "", fmt.Errorf("contact code unavailable")
+	}
+	out := make([]byte, int(size))
+	if C.hop_node_contact_code(n.p, (*C.char)(unsafe.Pointer(&out[0])), size) != size {
+		return "", fmt.Errorf("contact code unavailable")
+	}
+	return string(out[:len(out)-1]), nil
+}
+
+func (n *node) learnContactCode(code string) ([]byte, error) {
+	input := C.CString(code)
+	defer C.free(unsafe.Pointer(input))
+	out := make([]byte, 32)
+	if !bool(C.hop_learn_contact_code(n.p, input, (*C.uint8_t)(unsafe.Pointer(&out[0])))) {
+		return nil, fmt.Errorf("invalid contact code")
+	}
+	return out, nil
+}
+
+func (n *node) identityEvents() ([]IdentityEvent, error) {
+	out := []IdentityEvent{}
+	h := cgo.NewHandle(&out)
+	defer h.Delete()
+	if !bool(C.call_identity_events(n.p, C.uintptr_t(h))) {
+		return nil, fmt.Errorf("identity event polling failed")
+	}
+	return out, nil
+}
+
+func (n *node) acceptIdentityEvent(id []byte) (bool, error) {
+	if err := require32(id, "event id"); err != nil {
+		return false, err
+	}
+	return bool(C.hop_accept_identity_event(n.p, (*C.uint8_t)(unsafe.Pointer(&id[0])))), nil
+}
+
 func (n *node) connected(link uint64, initiator bool) {
 	role := C.uint32_t(1)
 	if initiator {
@@ -355,7 +432,7 @@ func (n *node) drainOutgoing() []OutPacket {
 }
 
 func (n *node) sendServiceRequest(dst []byte, service, method string, args []byte) ([]byte, error) {
-	if err := require32(dst, "destination"); err != nil {
+	if _, err := n.resolveAddress(dst); err != nil {
 		return nil, err
 	}
 	cdst, cargs := C.CBytes(dst), C.CBytes(args)
@@ -811,6 +888,22 @@ func verifyReach(record []byte, nowSecs uint64) (ReachInfo, bool) {
 	ok := bool(C.call_verify_reach(ptr, C.size_t(len(record)), C.uint64_t(nowSecs), C.uintptr_t(h)))
 	runtime.KeepAlive(record)
 	return info, ok
+}
+
+//export goIdentitySink
+func goIdentitySink(ctx C.uintptr_t, id *C.uint8_t, kind *C.char, routing, oldAddress, newAddress, expected, received, requestID *C.uint8_t) {
+	out := cgo.Handle(ctx).Value().(*[]IdentityEvent)
+	copy32 := func(p *C.uint8_t) []byte {
+		if p == nil {
+			return nil
+		}
+		return C.GoBytes(unsafe.Pointer(p), 32)
+	}
+	*out = append(*out, IdentityEvent{
+		ID: copy32(id), Kind: C.GoString(kind), RoutingKey: copy32(routing),
+		OldAddress: copy32(oldAddress), NewAddress: copy32(newAddress), Expected: copy32(expected),
+		Received: copy32(received), RequestID: copy32(requestID),
+	})
 }
 
 //export goReachSignSink

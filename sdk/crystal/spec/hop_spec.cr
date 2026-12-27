@@ -30,6 +30,24 @@ private def insecure_tls_socket(port : Int32) : OpenSSL::SSL::Socket::Client
 end
 
 describe Hop do
+  it "round trips contact codes and identity events" do
+    alice = Hop::FFI.node_new
+    bob = Hop::FFI.node_new
+    begin
+      address = Hop::FFI.learn_contact_code(bob, Hop::FFI.contact_code(alice))
+      address.should eq(Hop::FFI.address(alice))
+      Hop::FFI.resolve_address(bob, address).should eq(Hop::FFI.legacy_address(alice))
+      event = Hop::FFI.poll_identity_events(bob).first
+      event.kind.should eq("moved")
+      event.new_address.should eq(address)
+      Hop::FFI.accept_identity_event(bob, event.id).should be_true
+      Hop::FFI.poll_identity_events(bob).should be_empty
+    ensure
+      Hop::FFI.node_free(alice)
+      Hop::FFI.node_free(bob)
+    end
+  end
+
   it "requires exact fixed-width buffers before every native call" do
     node = Hop::FFI.node_new
     begin

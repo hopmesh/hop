@@ -20,6 +20,23 @@ import kotlin.test.assertTrue
 class HopNodeIntegrationTest {
 
     @Test
+    fun contactCodeAndIdentityEvent() {
+        assumeLibhop()
+        HopNode.ephemeral().use { alice ->
+            HopNode.ephemeral().use { bob ->
+                val address = assertNotNull(bob.learnContactCode(alice.contactCode()))
+                assertTrue(address.contentEquals(alice.address()))
+                assertTrue(assertNotNull(bob.resolveAddress(address)).contentEquals(alice.legacyAddress()))
+                val event = bob.pollIdentityEvents().single()
+                assertEquals("moved", event.kind)
+                assertTrue(assertNotNull(event.newAddress).contentEquals(address))
+                assertTrue(bob.acceptIdentityEvent(event.id))
+                assertTrue(bob.pollIdentityEvents().isEmpty())
+            }
+        }
+    }
+
+    @Test
     fun ephemeralExposesA32ByteAddress() {
         assumeLibhop()
         HopNode.ephemeral().use { n ->

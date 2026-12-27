@@ -133,11 +133,23 @@ public struct HopHpsTopicInfo {
     public let access: HpsAccess
 }
 
+/// A durable identity event awaiting host acceptance.
+public struct HopIdentityEvent {
+    public let id: Data
+    public let kind: String
+    public let routingKey: Data
+    public let oldAddress: Data?
+    public let newAddress: Data?
+    public let expected: Data?
+    public let received: Data?
+    public let requestId: Data?
+}
+
 /// A running Hop node. Owns the underlying `libhop` handle; thread-safe inside (interior mutex).
 public final class HopNode {
     /// Expected libhop ABI version (mirrors HOP_ABI_VERSION in hop.h). Asserted once on first use so a
     /// wrapper built against a newer header fails loudly instead of drifting (F-28).
-    public static let expectedABIVersion: UInt32 = 7
+    public static let expectedABIVersion: UInt32 = 8
     private static let abiChecked: Bool = {
         precondition(hop_abi_version() == HopNode.expectedABIVersion,
                      "libhop ABI mismatch: wrapper expects \(HopNode.expectedABIVersion), library is \(hop_abi_version())")
@@ -211,6 +223,75 @@ public final class HopNode {
         var out = Data(count: 32)
         out.withUnsafeMutableBytes { _ = hop_node_address(raw, $0.bindMemory(to: UInt8.self).baseAddress) }
         return out
+    }
+
+    public var legacyAddress: Data {
+        var out = Data(count: 32)
+        out.withUnsafeMutableBytes {
+            _ = hop_node_legacy_address(raw, $0.bindMemory(to: UInt8.self).baseAddress)
+        }
+        return out
+    }
+
+    public var contactCode: String? {
+        let length = hop_node_contact_code(raw, nil, 0)
+        guard length > 0 else { return nil }
+        var bytes = [CChar](repeating: 0, count: Int(length))
+        guard hop_node_contact_code(raw, &bytes, length) == length else { return nil }
+        return String(cString: bytes)
+    }
+
+    public func resolveAddress(_ address: Data) -> Data? {
+        guard address.count == 32 else { return nil }
+        var out = Data(count: 32)
+        let ok = address.withUnsafeBytes { a in
+            out.withUnsafeMutableBytes { o in
+                hop_node_resolve_address(
+                    raw, a.bindMemory(to: UInt8.self).baseAddress,
+                    o.bindMemory(to: UInt8.self).baseAddress)
+            }
+        }
+        return ok ? out : nil
+    }
+
+    public func learnContactCode(_ code: String) -> Data? {
+        var out = Data(count: 32)
+        let ok = code.withCString { c in
+            out.withUnsafeMutableBytes { o in
+                hop_learn_contact_code(raw, c, o.bindMemory(to: UInt8.self).baseAddress)
+            }
+        }
+        return ok ? out : nil
+    }
+
+    public func pollIdentityEvents(_ sink: (HopIdentityEvent) -> Void) -> Bool {
+        withoutActuallyEscaping(sink) { escaping in
+            var local = escaping
+            return withUnsafeMutablePointer(to: &local) { ctx in
+                hop_poll_identity_events(
+                    raw,
+                    { rawCtx, id, kind, routing, old, new, expected, received, requestId in
+                        let cb = rawCtx!.assumingMemoryBound(to: ((HopIdentityEvent) -> Void).self)
+                            .pointee
+                        func bytes(_ ptr: UnsafePointer<UInt8>?) -> Data? {
+                            ptr.map { Data(bytes: $0, count: 32) }
+                        }
+                        cb(
+                            HopIdentityEvent(
+                                id: bytes(id)!, kind: String(cString: kind!),
+                                routingKey: bytes(routing)!, oldAddress: bytes(old),
+                                newAddress: bytes(new), expected: bytes(expected),
+                                received: bytes(received), requestId: bytes(requestId)))
+                    }, UnsafeMutableRawPointer(ctx))
+            }
+        }
+    }
+
+    public func acceptIdentityEvent(_ id: Data) -> Bool {
+        guard id.count == 32 else { return false }
+        return id.withUnsafeBytes {
+            hop_accept_identity_event(raw, $0.bindMemory(to: UInt8.self).baseAddress)
+        }
     }
 
     /// This node's 32-byte identity secret; persist it to restore the node later.

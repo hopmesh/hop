@@ -217,6 +217,26 @@ class HopEndpoint:
     def address_bytes(self) -> bytes:
         return self._with_node(ffi.address)
 
+    @property
+    def contact_code(self) -> str:
+        return self._with_node(ffi.contact_code)
+
+    @property
+    def legacy_address_bytes(self) -> bytes:
+        return self._with_node(ffi.legacy_address)
+
+    def learn_contact_code(self, code: str) -> bytes:
+        return self._with_node(lambda node: ffi.learn_contact_code(node, code))
+
+    def resolve_address(self, address: bytes) -> bytes:
+        return self._with_node(lambda node: ffi.resolve_address(node, address))
+
+    def poll_identity_events(self) -> list[dict]:
+        return self._with_node(ffi.poll_identity_events)
+
+    def accept_identity_event(self, event_id: bytes) -> bool:
+        return self._with_node(lambda node: ffi.accept_identity_event(node, event_id))
+
     def on(self, service: str, handler: Optional[Callable] = None):
         """Register a receiver for a hops:// service. Usable as a decorator: @hop.on("svc")."""
         if handler is None:
