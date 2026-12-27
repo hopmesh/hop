@@ -3072,7 +3072,7 @@ impl<S: Store> Node<S> {
     /// The §39 private envelope around an already ratcheted `inner`: our identity rides inside
     /// the seal, and the bundle is recognized only by the holder of `spk_pub`'s secret.
     fn private_content_bundle(
-        &self,
+        &mut self,
         dst: PubKeyBytes,
         spk_pub: XPubKeyBytes,
         inner: Payload,
@@ -3199,6 +3199,10 @@ impl<S: Store> Node<S> {
             if self.directory.prekey(dst).is_none() {
                 return Ok(None);
             }
+            self.delete_session(dst)?;
+        }
+        // The same for a hybrid handshake that no one-time prekey tracks.
+        if self.pq_init_outlived(dst) && self.directory.prekey(dst).is_some() {
             self.delete_session(dst)?;
         }
         let marked = self.peer_supports_pq(dst);
@@ -3442,9 +3446,6 @@ impl<S: Store> Node<S> {
             });
         for copy in due {
             let pq_init = self.pq_init(&peer, &copy.ek_pub);
-            if self.peer_supports_pq(&peer) && pq_init.is_none() {
-                continue;
-            }
             let payload = Self::pq_payload(
                 pq_init.as_ref(),
                 copy.ek_pub,
@@ -3841,6 +3842,7 @@ impl<S: Store> Node<S> {
                 key: Self::first_contact_kv_key(peer),
             });
         }
+        removals.extend(self.pq_forget_mutation(peer)?);
         removals.extend(
             self.held_copies
                 .iter()
@@ -3857,6 +3859,7 @@ impl<S: Store> Node<S> {
         self.unanchored_sessions.remove(peer);
         self.first_contacts.remove(peer);
         self.held_copies.retain(|copy| copy.peer != *peer);
+        self.envelope_keys.remove(peer);
         Ok(())
     }
 
@@ -6365,12 +6368,6 @@ impl<S: Store> Node<S> {
                 value: postcard::to_allocvec(&members)?,
             },
         ];
-        if pq_rotation {
-            mutations.push(KvMutation::Put {
-                key: Self::hps_pq_rotation_key(path),
-                value: vec![1],
-            });
-        }
         if path != new_path {
             if let Some(value) = self.store.get_kv(&Self::hps_pq_rotation_key(path)) {
                 mutations.push(KvMutation::Put {
@@ -6420,6 +6417,7 @@ impl<S: Store> Node<S> {
         // Re-key each retained member.
         let mut ids = Vec::new();
         let me = self.identity.address();
+        let mut all_queued = true;
         for m in retained {
             let proof = self.hps_proof(path, &me);
             let payload = Payload::HpsRekey {
@@ -6430,9 +6428,17 @@ impl<S: Store> Node<S> {
                 service_pubkey: svc_pk,
                 proof,
             };
-            if let Ok(id) = self.send_to_host(m, payload) {
-                ids.push(id);
+            match self.send_to_host(m, payload) {
+                Ok(id) => ids.push(id),
+                Err(_) => all_queued = false,
             }
+        }
+        // Recorded only once every member's key is queued: a crash or a failure before this
+        // rotates again, and the newer key replaces the one a member missed.
+        if pq_rotation && all_queued {
+            self.store
+                .put_kv_critical(&Self::hps_pq_rotation_key(path), vec![1])
+                .map_err(|e| Error::Other(format!("recording a channel rotation failed: {e}")))?;
         }
         Ok(ids)
     }
@@ -9429,9 +9435,6 @@ impl<S: Store> Node<S> {
         // of [`Node::offer_adverts_to_link`]: a host publishes a handful, and some live for one
         // second (a presence retraction), which is less than a link that is working through a
         // backlog would make them wait.
-        if !self.remember_kem_advert(&advert) {
-            return;
-        }
         let own = (advert.body.publisher == self.address()).then(|| advert.clone());
         let accepted = self.directory.ingest(advert, self.now_ms).unwrap_or(false);
         self.forget_evicted_adverts();
@@ -11252,9 +11255,6 @@ impl<S: Store> Node<S> {
 
     fn on_advert(&mut self, from_link: LinkId, peer: PubKeyBytes, advert: Advert) {
         if !self.allow_advert_ingest(from_link) {
-            return;
-        }
-        if !self.remember_kem_advert(&advert) {
             return;
         }
         // Service adverts flood the directory (subscribed → full retention, else the

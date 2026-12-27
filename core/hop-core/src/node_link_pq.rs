@@ -79,11 +79,11 @@ impl Exchange {
         match (self, role) {
             // Message one is shorter than any identity, so it cannot be mistaken for three.
             (Exchange::Off, Role::Responder) if payload == [OFFER] => Some(Exchange::Asked),
-            (Exchange::Off, Role::Initiator) if payload.get(MATERIAL_AT - 1) == Some(&OFFER) => {
-                // An identity with no key behind it is a peer that chose not to.
-                let Some((ek, responder_salt)) = material::<PUBLIC_KEY_SIZE>(payload) else {
-                    return Some(Exchange::Off);
-                };
+            // An identity with no key behind it is a peer that chose not to.
+            (Exchange::Off, Role::Initiator)
+                if payload.len() > MATERIAL_AT && payload.get(MATERIAL_AT - 1) == Some(&OFFER) =>
+            {
+                let (ek, responder_salt) = material::<PUBLIC_KEY_SIZE>(payload)?;
                 let (ct, secret) = pq::encapsulate(&ek).ok()?;
                 Some(Exchange::Answer {
                     ct: Box::new(ct),
@@ -101,6 +101,9 @@ impl Exchange {
                 },
                 _,
             ) => {
+                if payload.get(MATERIAL_AT - 1) != Some(&OFFER) {
+                    return None;
+                }
                 let (ct, initiator_salt) = material::<CIPHERTEXT_SIZE>(payload)?;
                 let secret = Zeroizing::new(portable::decapsulate(
                     keypair.private_key(),

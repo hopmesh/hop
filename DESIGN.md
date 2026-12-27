@@ -143,14 +143,19 @@ ML-KEM-1024 (FIPS 203, `libcrux-ml-kem`), so reading it takes breaking both.
 - **Addressed traffic.** Service, HTTP, stream and channel-key payloads are sealed hybrid when the
   destination's KEM key is known. A channel host rotates its content key once when every retained
   member's KEM key is known; that rotation is sent once and not retried.
-- **No downgrade.** Storing a peer's KEM advert marks the peer. A marked peer is never sent a
-  classical session or seal: a message waits for the key, an addressed call returns an error.
+- **No downgrade.** A peer counts as hybrid while its KEM advert is held, and permanently once we
+  have sealed to its key or shared a hybrid session with it. Adverts alone write nothing durable,
+  so gossip cannot fill the store. Such a peer is never sent a classical session or envelope: a
+  message waits for the key. An addressed call or reply uses the last key we sealed to, and fails
+  if we never had one.
 
 **What stays exposed**
 
 - Traffic with peers that have not updated.
-- The first service call to a destination whose KEM key is not yet known.
-- A first contact made when only the peer's signed prekey has arrived.
+- Every service call, and any first contact, made before the destination's KEM key has arrived.
+  This includes both copies of a first contact made from the signed prekey alone.
+- The outer seal of a traced message. Its content is inside the hybrid ratchet.
+- A peer we have only heard an advert from, once that advert has left the directory.
 - Traced ACKs and `SessionReset`, which are static seals and carry no message content.
 - Recorded first contacts, to someone who later takes the identity seed and also breaks X25519.
 - Identity. Addresses and signatures are still Ed25519, so a later break allows forgery from that

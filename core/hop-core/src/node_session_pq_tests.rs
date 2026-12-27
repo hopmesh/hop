@@ -76,7 +76,8 @@ fn publication_is_enabled_by_default_and_tracks_rotation() {
 }
 
 #[test]
-fn verified_advert_marks_peer_across_restart_and_expiry() {
+fn a_held_advert_marks_a_peer_and_only_using_its_key_is_durable() {
+    use crate::store::Store;
     let mut node = Node::new(Identity::generate());
     let peer = Identity::generate();
     let peer_address = peer.address();
@@ -99,15 +100,54 @@ fn verified_advert_marks_peer_across_restart_and_expiry() {
     assert!(!node.peer_supports_pq(&other.address()));
     node.publish(advert);
     assert!(node.peer_supports_pq(&peer_address));
-    assert_eq!(
-        node.directory.kem_prekey(&peer_address, 0),
-        Some(key.public_key().as_slice())
-    );
-
-    let store = node.store.clone();
-    let restored = Node::with_store(Identity::from_secret_bytes(&seed), store);
-    assert!(restored.peer_supports_pq(&peer_address));
+    // Gossip alone writes nothing, however many publishers it introduces.
+    assert!(node.store.list_kv("session-pq/").is_empty());
+    let restored = Node::with_store(Identity::from_secret_bytes(&seed), node.store.clone());
     assert!(restored.directory.kem_prekey(&peer_address, 1001).is_none());
+    assert!(!restored.peer_supports_pq(&peer_address));
+
+    let used = node.kem_key_for(&peer_address).unwrap().unwrap();
+    assert_eq!(&used[..], key.public_key().as_slice());
+    let mut restored = Node::with_store(Identity::from_secret_bytes(&seed), node.store.clone());
+    restored.set_time(1001);
+    assert!(restored.directory.kem_prekey(&peer_address, 1001).is_none());
+    assert!(restored.peer_supports_pq(&peer_address));
+    assert_eq!(restored.kem_key_for(&peer_address).unwrap(), Some(used));
+}
+
+#[test]
+fn deleting_a_session_drops_its_keys_and_keeps_the_mark() {
+    let (mut alice, bob) = hybrid_pair();
+    let dst = bob.address();
+    let sealed = alice
+        .session_payload(&dst, "text/plain".into(), b"first".to_vec())
+        .unwrap()
+        .unwrap();
+    alice.dispatch_content(dst, sealed, false, None).unwrap();
+    assert!(alice.pq_init(&dst, &alice.held_copies[0].ek_pub).is_some());
+    let ek_pub = alice.held_copies[0].ek_pub;
+
+    alice.delete_session(&dst).unwrap();
+    alice.directory = super::Directory::new();
+
+    assert!(alice.pq_init(&dst, &ek_pub).is_none());
+    assert!(!alice.envelope_keys.contains_key(&dst));
+    assert!(alice.peer_supports_pq(&dst));
+    assert!(alice.kem_key_for(&dst).unwrap().is_some());
+}
+
+#[test]
+fn an_unanswered_hybrid_handshake_restarts_once_the_peer_has_dropped_its_key() {
+    let (mut alice, bob) = hybrid_pair();
+    let dst = bob.address();
+    let sealed = alice
+        .session_payload(&dst, "text/plain".into(), b"first".to_vec())
+        .unwrap()
+        .unwrap();
+    alice.dispatch_content(dst, sealed, false, None).unwrap();
+    assert!(!alice.pq_init_outlived(&dst));
+    alice.now_ms = PREKEY_EPOCH_MS * (PREKEY_EPOCH_WINDOW + 1);
+    assert!(alice.pq_init_outlived(&dst));
 }
 
 fn pump_nodes(alice: &mut Node, bob: &mut Node) {
@@ -537,6 +577,7 @@ fn old_session_layout_loads_without_pq_metadata() {
 fn marked_peer_without_retained_key_queues_and_legacy_peer_still_works() {
     let (mut alice, bob) = hybrid_pair();
     let dst = bob.address();
+    alice.kem_key_for(&dst).unwrap();
     alice.directory = super::Directory::new();
     advertise_to(&bob, &mut alice, false);
     let id = alice

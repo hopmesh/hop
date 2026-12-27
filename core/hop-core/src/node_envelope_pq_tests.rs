@@ -75,7 +75,7 @@ fn answered_pair() -> (Node, Node) {
     (alice, bob)
 }
 
-fn private_bundle(from: &Node, to: &Node) -> super::Bundle {
+fn private_bundle(from: &mut Node, to: &Node) -> super::Bundle {
     let inner = Payload::SessionReset;
     from.private_content_bundle(to.address(), to.prekey.public, inner, false)
         .unwrap()
@@ -83,8 +83,8 @@ fn private_bundle(from: &Node, to: &Node) -> super::Bundle {
 
 #[test]
 fn answered_session_uses_an_envelope_a_relay_token_cannot_open() {
-    let (alice, bob) = answered_pair();
-    let bundle = private_bundle(&alice, &bob);
+    let (mut alice, bob) = answered_pair();
+    let bundle = private_bundle(&mut alice, &bob);
 
     assert!(!bob
         .spk_secrets
@@ -171,7 +171,7 @@ fn an_unanswered_initiator_keeps_the_classical_envelope() {
 #[test]
 fn envelope_recognition_survives_restart_and_expires_with_replaced_keys() {
     let (mut alice, bob) = answered_pair();
-    let bundle = private_bundle(&alice, &bob);
+    let bundle = private_bundle(&mut alice, &bob);
     let seed = bob.identity.to_secret_bytes();
     let mut restarted = Node::with_store(Identity::from_secret_bytes(&seed), bob.store.clone());
     assert!(restarted.recognizes(&bundle));
@@ -197,8 +197,8 @@ fn envelope_recognition_survives_restart_and_expires_with_replaced_keys() {
 #[test]
 #[ignore = "measurement, run by hand"]
 fn measure_recognition_at_the_session_cap() {
-    let (alice, mut bob) = answered_pair();
-    let bundle = private_bundle(&alice, &bob);
+    let (mut alice, mut bob) = answered_pair();
+    let bundle = private_bundle(&mut alice, &bob);
     bob.envelope_keys.clear();
     for n in 0..4096u32 {
         let mut peer = [0u8; 32];

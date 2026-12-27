@@ -25,6 +25,20 @@ struct PqPeerState {
     /// Envelope keys of replaced handshakes, kept to open what was already in flight:
     /// `(key, expires_at_ms)`.
     prior: Vec<([u8; 32], u64)>,
+    /// The peer's ML-KEM key we last sealed to, so a reply can still be sealed once its advert
+    /// has left the directory.
+    key: Option<Vec<u8>>,
+    /// When `init` was made.
+    made_ms: u64,
+}
+
+impl PqInit {
+    /// Whether two copies are the same handshake on the wire, whatever each side could derive.
+    fn same_handshake(&self, other: &Self) -> bool {
+        self.ephemeral == other.ephemeral
+            && self.id == other.id
+            && self.ciphertext == other.ciphertext
+    }
 }
 
 /// Replaced envelope keys kept per peer.
@@ -261,7 +275,10 @@ impl<S: Store> Node<S> {
     }
 
     pub(super) fn pq_incoming_matches(&self, peer: &PubKeyBytes, init: &PqInit) -> bool {
-        self.pq_state(peer).incoming.as_ref() == Some(init)
+        self.pq_state(peer)
+            .incoming
+            .as_ref()
+            .is_some_and(|held| held.same_handshake(init))
     }
 
     pub(super) fn pq_inbound_mutation(
@@ -273,9 +290,20 @@ impl<S: Store> Node<S> {
         let mut state = self.pq_state(peer);
         if active {
             self.preserve_classical_session(peer, &mut state);
-            let old = state.incoming.take();
-            state.retire(old, &init, self.now_ms);
-            state.incoming = Some(init);
+            // A repeat of the handshake we hold keeps its envelope key: we may no longer have
+            // the KEM prekey to derive it again.
+            if !state
+                .incoming
+                .as_ref()
+                .is_some_and(|held| held.same_handshake(&init))
+            {
+                let old = state.incoming.take();
+                state.retire(old, &init, self.now_ms);
+                state.incoming = Some(init);
+            }
+            if let Some(key) = self.directory.kem_prekey(peer, self.now_ms) {
+                state.key = Some(key.to_vec());
+            }
             state.active = true;
         }
         Ok(KvMutation::Put {
@@ -298,6 +326,10 @@ impl<S: Store> Node<S> {
             let old = state.init.take();
             state.retire(old, &init, self.now_ms);
             state.init = Some(init);
+            state.made_ms = self.now_ms;
+            if let Some(key) = self.directory.kem_prekey(peer, self.now_ms) {
+                state.key = Some(key.to_vec());
+            }
         }
         state.active |= active;
         Ok(KvMutation::Put {
@@ -408,9 +440,9 @@ impl<S: Store> Node<S> {
         cache.retain(|&epoch, _| {
             epoch == 0 || (epoch <= newest && newest - epoch <= PREKEY_EPOCH_WINDOW)
         });
-        (0..=PREKEY_EPOCH_WINDOW)
-            .map(|back| newest.saturating_sub(back))
-            .chain([0])
+        (newest.saturating_sub(PREKEY_EPOCH_WINDOW)..=newest)
+            .rev()
+            .chain((newest > PREKEY_EPOCH_WINDOW).then_some(0))
             .find_map(|epoch| {
                 use_key(
                     cache
@@ -424,34 +456,62 @@ impl<S: Store> Node<S> {
         format!("session-pq/{}", bs58::encode(peer).into_string())
     }
 
-    #[allow(dead_code)]
+    /// Whether `peer` can read hybrid seals: it advertises a KEM key now, or we have used one.
+    /// Such a peer is never sent a classical session or seal. Only our own traffic writes the
+    /// durable mark, so gossiped adverts cannot fill the store.
     pub(super) fn peer_supports_pq(&self, peer: &PubKeyBytes) -> bool {
-        self.store.get_kv(&Self::pq_peer_key(peer)).is_some()
+        self.directory.kem_prekey(peer, self.now_ms).is_some()
+            || self.store.get_kv(&Self::pq_peer_key(peer)).is_some()
     }
 
-    /// Record capability before accepting its advert, so a failed durable write cannot leave a
-    /// usable KEM key without its downgrade guard. No key material is copied into the store.
-    pub(super) fn remember_kem_advert(&mut self, advert: &Advert) -> bool {
-        if !matches!(advert.body.kind, AdvertKind::KemPreKey { .. })
-            || advert.body.publisher == self.address()
-        {
-            return true;
+    /// The ML-KEM key to seal to `peer`: its current advert, else the one we last used. Using an
+    /// advertised key records it, which also marks the peer.
+    pub(super) fn kem_key_for(
+        &mut self,
+        peer: &PubKeyBytes,
+    ) -> Result<Option<[u8; pq::PUBLIC_KEY_SIZE]>> {
+        let mut state = self.pq_state(peer);
+        let Some(advertised) = self.directory.kem_prekey(peer, self.now_ms) else {
+            return Ok(state.key.and_then(|key| key.try_into().ok()));
+        };
+        let key: [u8; pq::PUBLIC_KEY_SIZE] =
+            advertised.try_into().map_err(|_| Error::InvalidKey)?;
+        if state.key.as_deref() != Some(&key[..]) {
+            state.key = Some(key.to_vec());
+            let value = postcard::to_allocvec(&state)?;
+            self.store
+                .put_kv_critical(&Self::pq_peer_key(peer), value)
+                .map_err(|e| Error::Other(format!("recording a peer's KEM key failed: {e}")))?;
         }
-        if advert.body.ttl_ms > crate::discover::MAX_ADVERT_TTL_MS
-            || advert.body.created_at
-                > self
-                    .now_ms
-                    .saturating_add(crate::discover::MAX_ADVERT_FUTURE_SKEW_MS)
-            || self.now_ms
-                > advert
-                    .body
-                    .created_at
-                    .saturating_add(advert.body.ttl_ms as u64)
-            || advert.verify().is_err()
-        {
-            return false;
+        Ok(Some(key))
+    }
+
+    /// The row left behind when `peer`'s session is deleted: the mark and its key, no secrets.
+    pub(super) fn pq_forget_mutation(&self, peer: &PubKeyBytes) -> Result<Option<KvMutation>> {
+        let key = Self::pq_peer_key(peer);
+        if self.store.get_kv(&key).is_none() {
+            return Ok(None);
         }
-        let key = Self::pq_peer_key(&advert.body.publisher);
-        self.store.get_kv(&key).is_some() || self.store.put_kv_critical(&key, vec![1]).is_ok()
+        let state = PqPeerState {
+            key: self.pq_state(peer).key,
+            ..Default::default()
+        };
+        Ok(Some(KvMutation::Put {
+            key,
+            value: postcard::to_allocvec(&state)?,
+        }))
+    }
+
+    /// An unanswered hybrid handshake so old that the peer no longer holds its KEM prekey.
+    pub(super) fn pq_init_outlived(&self, peer: &PubKeyBytes) -> bool {
+        let unanswered = self
+            .sessions
+            .get(peer)
+            .is_some_and(|session| session.init_material.is_some());
+        let state = self.pq_state(peer);
+        unanswered
+            && state.init.is_some()
+            && prekey_epoch(self.now_ms)
+                > prekey_epoch(state.made_ms).saturating_add(PREKEY_EPOCH_WINDOW)
     }
 }

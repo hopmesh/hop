@@ -227,3 +227,14 @@ fn key_derivation_binds_each_input_and_direction() {
         assert_ne!(*second, *changed.1);
     }
 }
+
+#[test]
+fn a_half_sent_offer_is_refused_and_a_bare_identity_stays_classical() {
+    let mut short = vec![0; MATERIAL_AT + 100];
+    short[MATERIAL_AT - 1] = OFFER;
+    assert!(Exchange::Off.read(Role::Initiator, &short).is_none());
+    assert!(matches!(
+        Exchange::Off.read(Role::Initiator, &short[..MATERIAL_AT]),
+        Some(Exchange::Off)
+    ));
+}

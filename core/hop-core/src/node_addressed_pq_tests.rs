@@ -12,7 +12,6 @@ fn connect_kem(sender: &mut Node, recipient: &Node) {
         1,
     )
     .unwrap();
-    assert!(sender.remember_kem_advert(&advert));
     assert!(sender.directory.ingest(advert, 0).unwrap());
 }
 
@@ -95,16 +94,45 @@ fn channel_rotates_once_when_all_members_have_kem_keys() {
 }
 
 #[test]
-fn marked_peer_without_retained_key_returns_error() {
+fn a_used_key_still_seals_a_call_after_its_advert_expires() {
     let mut sender = Node::new(Identity::generate());
     let peer = Node::new(Identity::generate());
     connect_kem(&mut sender, &peer);
     sender.pq_sessions_enabled = true;
+    let call = Payload::ServiceRequest {
+        service: "x".into(),
+        method: "y".into(),
+        args: vec![],
+    };
+    sender
+        .create_addressed(peer.address(), &call, BundleOpts::default())
+        .unwrap();
     sender.set_time(60_001);
     assert!(sender
         .directory
         .kem_prekey(&peer.address(), sender.now_ms)
         .is_none());
+    let later = sender
+        .create_addressed(peer.address(), &call, BundleOpts::default())
+        .unwrap();
+    assert!(later.inner.payload.ciphertext.len() > crate::pq::CIPHERTEXT_SIZE);
+    assert_eq!(peer.open_addressed(&later).unwrap(), call);
+}
+
+#[test]
+fn a_marked_peer_we_hold_no_key_for_is_not_sent_a_classical_call() {
+    use crate::store::{MemoryStore, Store};
+    let mut sender = Node::new(Identity::generate());
+    let peer = Node::new(Identity::generate());
+    sender.pq_sessions_enabled = true;
+    // A mark with no key: their hybrid handshake reached us and their advert never did.
+    sender
+        .store
+        .put_kv_critical(
+            &Node::<MemoryStore>::pq_peer_key(&peer.address()),
+            vec![0; 7],
+        )
+        .unwrap();
     assert!(sender
         .send_service_request(peer.address(), "x".into(), "y".into(), vec![])
         .is_err());

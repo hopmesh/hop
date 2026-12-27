@@ -47,20 +47,18 @@ impl<S: Store> Node<S> {
     }
 
     pub(super) fn create_addressed(
-        &self,
+        &mut self,
         to: PubKeyBytes,
         payload: &Payload,
         opts: BundleOpts,
     ) -> Result<Bundle> {
         if self.pq_sessions_enabled {
-            if let Some(key) = self.directory.kem_prekey(&to, self.now_ms) {
-                let key: &[u8; pq::PUBLIC_KEY_SIZE] =
-                    key.try_into().map_err(|_| Error::InvalidKey)?;
+            if let Some(key) = self.kem_key_for(&to)? {
                 return Bundle::create_hybrid(
                     &self.identity,
                     Destination::Device(to),
                     &to,
-                    key,
+                    &key,
                     payload,
                     opts,
                 );
@@ -76,13 +74,16 @@ impl<S: Store> Node<S> {
         if let Some(found) = self.envelope_match(bundle) {
             return self.open_enveloped(bundle, &found);
         }
-        if bundle.inner.payload.ciphertext.len() >= pq::CIPHERTEXT_SIZE + 16 {
+        // Classical first: it costs one Diffie-Hellman, and a traditional seal would otherwise pay
+        // for a decapsulation per retained KEM prekey.
+        let classical = bundle.open(&self.identity);
+        if classical.is_err() && bundle.inner.payload.ciphertext.len() >= pq::CIPHERTEXT_SIZE + 16 {
             let hybrid = self
                 .find_kem_prekey(|key| pq::open(&self.identity, key, &bundle.inner.payload).ok());
             if let Some(plaintext) = hybrid {
                 return Ok(postcard::from_bytes(&plaintext)?);
             }
         }
-        bundle.open(&self.identity)
+        classical
     }
 }
