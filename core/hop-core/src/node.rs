@@ -3094,7 +3094,7 @@ impl<S: Store> Node<S> {
             None
         };
         let ratchet_message = matches!(payload, Payload::SessionMessage { .. });
-        let protected = if session_key.is_none() && self.identity_pin(&dst)?.is_some() {
+        let protected = if session_key.is_none() && self.holds_identity_card(&dst)? {
             Some(self.wrap_proven(&dst, payload.clone(), opts.created_at, opts.lifetime_ms)?)
         } else {
             None
@@ -3219,13 +3219,12 @@ impl<S: Store> Node<S> {
             },
             ..Default::default()
         };
-        let inner = if matches!(inner, Payload::SessionInitPq { .. })
-            && self.identity_pin(&dst)?.is_some()
-        {
-            self.wrap_proven(&dst, inner, opts.created_at, opts.lifetime_ms)?
-        } else {
-            inner
-        };
+        let inner =
+            if matches!(inner, Payload::SessionInitPq { .. }) && self.holds_identity_card(&dst)? {
+                self.wrap_proven(&dst, inner, opts.created_at, opts.lifetime_ms)?
+            } else {
+                inner
+            };
         let wrapped = Payload::Private {
             sender: self.identity.address(),
             inner: Box::new(inner),
