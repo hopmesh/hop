@@ -26,6 +26,10 @@ targets:
   HopDemo:
     type: application
     platform: iOS
+    preBuildScripts:
+      - name: Check generated HopFFI freshness
+        script: '"${SRCROOT}/../../../tools/check-apple-ffi.sh"'
+        basedOnDependencyAnalysis: false
     sources:
       - HopDemoApp.swift
       - ContentView.swift
