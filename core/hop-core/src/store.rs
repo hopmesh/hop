@@ -247,6 +247,22 @@ pub trait Store {
     fn held_len(&self, _id: &BundleId) -> Option<usize> {
         None
     }
+    /// Take `bundle` and let go of `victims` in one step: either every victim is gone and the
+    /// bundle is held, or nothing has changed, in memory and in whatever lies behind. `rehold` is
+    /// [`Store::rehydrate`]'s case. The node calls this in place of `put` once it has chosen what
+    /// gives way for a [`Store::shortfall`]. The store checks its room again here, with the
+    /// victims gone and the bundle's real size, because what it said before was an estimate and
+    /// this is the step that changes something. Default: refuses, so a store that reports a
+    /// shortfall and does not say how it trades custody loses nothing.
+    fn displace(
+        &mut self,
+        _victims: &[BundleId],
+        _bundle: Bundle,
+        _now_ms: u64,
+        _rehold: bool,
+    ) -> bool {
+        false
+    }
     /// Fetch a stored bundle by id.
     fn get(&self, id: &BundleId) -> Option<Bundle>;
     /// Remove a held bundle (e.g. on custody handoff or delivery). Its dedup entry
@@ -432,6 +448,15 @@ impl Store for Box<dyn Store> {
     fn held_len(&self, id: &BundleId) -> Option<usize> {
         (**self).held_len(id)
     }
+    fn displace(
+        &mut self,
+        victims: &[BundleId],
+        bundle: Bundle,
+        now_ms: u64,
+        rehold: bool,
+    ) -> bool {
+        (**self).displace(victims, bundle, now_ms, rehold)
+    }
     fn get(&self, id: &BundleId) -> Option<Bundle> {
         (**self).get(id)
     }
@@ -564,6 +589,11 @@ impl MemoryStore {
         self.held.insert(id, bundle);
         self.enforce_seen_cap();
         true
+    }
+
+    /// How many bundles are held, without listing them.
+    pub fn held_count(&self) -> usize {
+        self.held.len()
     }
 
     /// The receiver-anchored dedup expiry (epoch-ms) recorded for `id` at `put`/`put_with_expiry`
@@ -1029,6 +1059,17 @@ mod tests {
             fn held_len(&self, _id: &BundleId) -> Option<usize> {
                 Some(5)
             }
+            fn displace(
+                &mut self,
+                victims: &[BundleId],
+                bundle: Bundle,
+                now_ms: u64,
+                rehold: bool,
+            ) -> bool {
+                // Says yes only to the one call the test makes, so a box that dropped or
+                // reordered an argument fails.
+                victims == [[9u8; 32]] && now_ms == 77 && rehold && self.0.put(bundle, now_ms)
+            }
             fn get(&self, id: &BundleId) -> Option<Bundle> {
                 self.0.get(id)
             }
@@ -1062,7 +1103,7 @@ mod tests {
             }
         }
         let b = bundle(1_000);
-        let boxed: Box<dyn Store> = Box::new(FullStore(MemoryStore::new()));
+        let mut boxed: Box<dyn Store> = Box::new(FullStore(MemoryStore::new()));
         assert_eq!(
             boxed.shortfall(&b),
             Shortfall {
@@ -1071,9 +1112,18 @@ mod tests {
             }
         );
         assert_eq!(boxed.held_len(&b.id()), Some(5));
-        let plain: Box<dyn Store> = Box::new(MemoryStore::new());
+        assert!(!boxed.displace(&[[9u8; 32]], b.clone(), 77, false));
+        assert!(!boxed.contains(&b.id()));
+        assert!(boxed.displace(&[[9u8; 32]], b.clone(), 77, true));
+        assert!(boxed.contains(&b.id()));
+        let mut plain: Box<dyn Store> = Box::new(MemoryStore::new());
         assert!(plain.shortfall(&b).is_none());
         assert_eq!(plain.held_len(&b.id()), None);
+        // A store that says nothing about trading custody refuses the trade and keeps what it has.
+        assert!(plain.put(b.clone(), 0));
+        let other = bundle(2_000);
+        assert!(!plain.displace(&[b.id()], other.clone(), 0, false));
+        assert!(plain.contains(&b.id()) && !plain.contains(&other.id()));
     }
 
     #[test]
