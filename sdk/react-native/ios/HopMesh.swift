@@ -13,6 +13,7 @@
 import CoreBluetooth
 import Foundation
 import React
+import UIKit
 
 private let HOP_BEARERS = ["ble", "lan", "relay", "lora"]
 private let BEARER_TAGS = ["ble": "BT", "lan": "LAN", "lora": "LoRa"]
@@ -63,6 +64,7 @@ final class HopMesh: RCTEventEmitter {
         ($0, $0 == "ble" || $0 == "lan" ? "enabled" : "disabled")
       })
     private var forwardingSink: ForwardingSink?
+    private var backgroundObservers: [NSObjectProtocol] = []
 
     init(handle: Int, node: HopNode, onBearerTransition: @escaping () -> Void) {
       self.handle = handle
@@ -77,7 +79,20 @@ final class HopMesh: RCTEventEmitter {
       runtime.register(lora)
       let info = Bundle.main.infoDictionary ?? [:]
       if BleBearer.missingHostKey(info) == nil {
-        runtime.register(BleBearer(myId: transportId))
+        let bearer = BleBearer(myId: transportId)
+        runtime.register(bearer)
+        let center = NotificationCenter.default
+        backgroundObservers.append(
+          center.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main
+          ) { [weak bearer] _ in bearer?.setBackground(true) })
+        backgroundObservers.append(
+          center.addObserver(
+            forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main
+          ) { [weak bearer] _ in bearer?.setBackground(false) })
+        DispatchQueue.main.async { [weak bearer] in
+          bearer?.setBackground(UIApplication.shared.applicationState == .background)
+        }
       }
       if LanBearer.missingHostKey(info) == nil {
         runtime.register(LanBearer(myId: transportId))
@@ -87,6 +102,10 @@ final class HopMesh: RCTEventEmitter {
       self.forwardingSink = sink
       runtime.bearers.sink = sink
     }
+    deinit {
+      backgroundObservers.forEach { NotificationCenter.default.removeObserver($0) }
+    }
+
     func snapshot() -> (body: [String: Any], changed: Bool) {
       let enabled = runtime.bearers.bearerStates()
       let active = runtime.bearers.securedTransports()

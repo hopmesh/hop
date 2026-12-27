@@ -138,6 +138,9 @@ prefix (`haveLinkToPrefix(P)`); if so it does nothing (R4). This halves channel 
 Android-peripheral case and is the primary defense against the concurrent-L2CAP exhaustion that
 degrades a busy Android radio **[field]**.
 
+The prefix names one **node**, not one phone. Two Hop apps on a phone are two nodes, each with its own
+advert where the platform allows it, so a link to one app's prefix never suppresses the other.
+
 ### 2.2 Wait-timeout safety net (breaks visibility-asymmetry deadlocks)
 
 The "waiter" from §2.1 starts a timer `T_wait = 4 s + rand(0…1 s)` when it first sees the peer.
@@ -250,9 +253,9 @@ failure (and then invalidate the GATT cache, §7.4).
 5. `peripheral(_:didDiscoverServices:)` → find `SERVICE_UUID` → `p.discoverCharacteristics([ENDPOINT_CHAR], for: svc)`.
 6. `peripheral(_:didDiscoverCharacteristicsFor:error:)` → `p.readValue(for: ch)`.
 7. `peripheral(_:didUpdateValueFor:error:)` → parse `[2B PSM][16B peerNodeId]`; store `peerNodeId`.
-   **If `haveLinkTo(peerNodeId)` (R4), meaning we already hold a live link to this exact node, cancel the
-   connection and do NOT open a redundant CoC.** Otherwise promote the backoff key to the stable
-   6-byte nodeId prefix and `p.openL2CAPChannel(psm)`.
+   **If `haveLinkTo(peerNodeId)` (R4), meaning we already hold a live link to this exact node, do NOT
+   open a redundant CoC, and go on to the next service instance.** Otherwise
+   `p.openL2CAPChannel(psm)`. See §3.2a: one device can hold several instances.
 8. `peripheral(_:didOpen channel:error:)`:
    - **error** ⇒ peer likely re-listened (stale PSM): drop cached PSM, `p.discoverServices(nil)` to
      re-read, or back off (§6).
@@ -268,8 +271,8 @@ failure (and then invalidate the GATT cache, §7.4).
    frequent 133 cause **[field]**). Start a 12 s dial-timeout.
 3. `onConnectionStateChange(STATE_CONNECTED)` → `gatt.requestConnectionPriority(CONNECTION_PRIORITY_HIGH)`
    then `gatt.discoverServices()`.
-4. `onServicesDiscovered` → `gatt.getService(SERVICE_UUID).getCharacteristic(ENDPOINT_CHAR)` →
-   `gatt.readCharacteristic(ch)`.
+4. `onServicesDiscovered` → **every** service with `SERVICE_UUID` that has `ENDPOINT_CHAR` (never
+   `gatt.getService`, which returns only the first) → read them one at a time (§3.2a).
 5. `onCharacteristicRead`, **override BOTH signatures (R1):** the 4-arg
    `onCharacteristicRead(gatt, char, value, status)` (added in **API 33**) **and** the deprecated
    3-arg `onCharacteristicRead(gatt, char, status)` (the **only** one invoked on API 29 to 32, which is
@@ -281,6 +284,28 @@ failure (and then invalidate the GATT cache, §7.4).
    `gatt.requestConnectionPriority(CONNECTION_PRIORITY_BALANCED)` after `HELLO`; role = dialer.
 7. **Any disconnect / failure / status-133** → `gatt.close()` **(mandatory, leaked GATT clients
    exhaust Android's cap and kill all future connects [field])**, free the dial slot, apply backoff.
+
+### 3.2a One visit reads every instance
+
+A phone with two Hop apps publishes two instances of the service in one GATT database, and both
+platforms behave the same way. A **visit** is one pass over a device's instances:
+
+- At most 8 instances, because the remote controls the count.
+- Strictly one read or channel open outstanding per device.
+- Open a channel only for a peer not seen in this visit, not linked, not awaiting `HELLO`, and not in
+  peer backoff. An already-linked peer does not end the visit.
+- A failed or short read, or PSM 0, skips that instance only.
+- The 12 s dial timeout restarts at each step. A timeout or disconnect mid-visit aborts it and starts
+  the next visit one instance later, so a hung app cannot starve the other.
+- The GATT connection stays open while a visit is running or any link dialed over it is alive.
+- A device whose advert has no prefix is visited again after `BACKOFF_QUARANTINE`, so an app started
+  later is found.
+
+Known limit on Apple: CoreBluetooth cannot cancel one channel open and reports a failed one without
+its PSM. After a timed-out open, the device is not visited again until that callback arrives or the
+connection drops.
+
+---
 
 ### 3.3 The `HELLO` exchange (the moment a channel becomes a real link)
 
@@ -379,8 +404,8 @@ concurrent-channel cap.
   prefix is available at dial time (from the advert) **and** post-connect (the first 6 bytes of the
   nodeId read), so the two join cleanly. For peers that advertise **no** prefix (iOS peripherals seen
   by an Android/iOS central before the GATT read), backoff falls back to the per-session
-  MAC/identifier as a best-effort guard, and is promoted to the nodeId prefix the instant the GATT
-  read yields the full nodeId. A separate **MAC/identifier-keyed in-flight set** (short-lived,
+  MAC/identifier as a best-effort guard. It stays the device's key; a nodeId read from the device
+  keys that peer's own backoff (below). A separate **MAC/identifier-keyed in-flight set** (short-lived,
   cleared on success/fail/timeout) prevents double-dialing the *same advertisement*. **All maps are
   TTL-bounded** (entries untouched for `LOST_MS = 30 s` are evicted) so rotation can never grow them
   unbounded. **Live-link identity remains keyed by the full 16-byte nodeId.**
@@ -388,6 +413,9 @@ concurrent-channel cap.
   jitter**; reset to ~1 s after a link stayed `UP ≥ 30 s` (`stableUp`). Cheap fast recovery for
   transient drops; gentle on a genuinely absent/failing peer (so the central never storms
   `connectGatt`s that starve our own peripheral **[field]**).
+- **Device and peer backoff are separate.** The device key is the advert prefix, or the MAC or
+  identifier without one; the peer key is the node id's prefix. A visit that reaches one app clears
+  the device's failures and leaves the other app's peer failures in place. `HELLO` clears a peer's.
 - **Concurrency caps:** `MAX_DIALS_IN_FLIGHT = 2`; 12 s dial-timeout so one hung dial can't block
   progress; stagger dials. The §2 tiebreaker keeps steady state at exactly one channel per peer.
 - **Adapter bounce / power state (R11):** **both platforms** proactively close all local links when
@@ -710,7 +738,7 @@ final class Central: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         if haveLinkTo(peerId) {                                                    // R4: already linked → no redundant CoC
             clearDialTimer(p); cm.cancelPeripheralConnection(p); retained[p.identifier] = nil; return
         }
-        advPrefixById[p.identifier] = peerId.prefix(6)                             // R2: promote to stable nodeId prefix
+        advPrefixById[p.identifier] = peerId.prefix(6)                             // R2: (superseded by §3.2a: the peer is keyed on its own)
         let psm = CBL2CAPPSM(UInt16(v[0]) << 8 | UInt16(v[1]))
         p.openL2CAPChannel(psm)
     }
@@ -1065,7 +1093,7 @@ class Central(private val ctx: Context, private val myId: ByteArray,
         val addr = g.device.address
         if (status != BluetoothGatt.GATT_SUCCESS || value.size < 18) { g.close(); gattByAddr.remove(addr); fail(addr); return }
         val peerId = value.copyOfRange(2, 18)
-        addrToBkey[addr] = peerId.copyOfRange(0,6).toHex()                                     // R2: promote to stable prefix
+        addrToBkey[addr] = peerId.copyOfRange(0,6).toHex()                                     // R2: (superseded by §3.2a: the peer is keyed on its own)
         if (haveLinkTo(peerId)) { g.close(); gattByAddr.remove(addr); inFlight -= addr; return } // R4: pre-dial dedup
         val psm = ((value[0].toInt() and 0xff) shl 8) or (value[1].toInt() and 0xff)
         val dev = g.device
