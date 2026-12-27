@@ -3211,8 +3211,13 @@ impl<S: Store> Node<S> {
         }
         // The same for a hybrid handshake that no one-time prekey tracks.
         if self.pq_init_outlived(dst)
-            && self.directory.prekey(dst).is_some()
-            && self.directory.kem_prekey(dst, self.now_ms).is_some()
+            && self
+                .directory
+                .kem_prekey_with_time(dst, self.now_ms)
+                .zip(self.directory.prekey_standing(dst))
+                .is_some_and(|((_, kem_created), (spk_created, _, _))| {
+                    prekey_epoch(spk_created) >= prekey_epoch(kem_created)
+                })
         {
             self.delete_session(dst)?;
         }
