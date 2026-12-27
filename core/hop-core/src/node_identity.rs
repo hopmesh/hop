@@ -296,9 +296,6 @@ impl<S: Store> Node<S> {
                 self.rotate_ready_pq_channels();
             }
         }
-        if self.pq_sessions_enabled && matches!(self.identity_pin(peer), Ok(None)) {
-            self.ask_private_prekey(*peer);
-        }
     }
 
     pub(super) fn make_identity_card(&self, ek: &[u8]) -> Result<IdentityCard> {
