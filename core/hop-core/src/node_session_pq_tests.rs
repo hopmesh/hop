@@ -76,6 +76,67 @@ fn publication_is_enabled_by_default_and_tracks_rotation() {
 }
 
 #[test]
+fn inbound_peer_rows_are_capped_and_local_peers_survive_expiry() {
+    use crate::store::Store;
+    let mut node = Node::new(Identity::generate());
+    for n in 0..1024u32 {
+        let mut peer = [0; 32];
+        peer[..4].copy_from_slice(&n.to_le_bytes());
+        let mutations = node.pq_inbound_budget_mutations(&peer).unwrap();
+        node.store.apply_kv_batch(&mutations).unwrap();
+    }
+    let newcomer = [255; 32];
+    assert!(node.pq_inbound_budget_mutations(&newcomer).is_err());
+    let local = [0; 32];
+    node.store
+        .apply_kv_batch(&Node::<crate::store::MemoryStore>::pq_local_mutations(
+            &local,
+        ))
+        .unwrap();
+    node.store
+        .put_kv_critical(
+            &Node::<crate::store::MemoryStore>::pq_peer_key(&local),
+            vec![7],
+        )
+        .unwrap();
+    node.now_ms = super::SESSION_MAX_IDLE_MS + 1;
+    node.expire_inbound_pq_rows();
+    assert_eq!(
+        node.store
+            .get_kv(&Node::<crate::store::MemoryStore>::pq_peer_key(&local)),
+        Some(vec![7])
+    );
+    assert!(node.pq_inbound_budget_mutations(&newcomer).is_ok());
+}
+
+#[test]
+fn kem_trial_budget_bounds_each_link_and_the_global_total() {
+    let node = Node::new(Identity::generate());
+    for link in 1..=8 {
+        node.pq_receive_link.set(Some(link));
+        for _ in 0..32 {
+            assert!(node.find_kem_prekey(|_| Some(())).is_some());
+        }
+        assert!(node.find_kem_prekey(|_| Some(())).is_none());
+    }
+    node.pq_receive_link.set(Some(9));
+    assert!(node.find_kem_prekey(|_| Some(())).is_none());
+}
+
+#[test]
+fn advancing_the_prekey_epoch_prunes_the_kem_cache_without_a_lookup() {
+    let mut node = Node::new(Identity::generate());
+    node.tick(PREKEY_EPOCH_MS);
+    assert!(has_kem_prekey(
+        &node,
+        &pq::KemPreKey::derive(&node.identity, 1).id()
+    ));
+    assert!(node.kem_cache.borrow().contains_key(&1));
+    node.tick(PREKEY_EPOCH_MS * (PREKEY_EPOCH_WINDOW + 2));
+    assert!(!node.kem_cache.borrow().contains_key(&1));
+}
+
+#[test]
 fn a_held_advert_marks_a_peer_and_only_using_its_key_is_durable() {
     use crate::store::Store;
     let mut node = Node::new(Identity::generate());
@@ -146,6 +207,12 @@ fn an_unanswered_hybrid_handshake_restarts_once_the_peer_has_dropped_its_key() {
         .unwrap();
     alice.dispatch_content(dst, sealed, false, None).unwrap();
     assert!(!alice.pq_init_outlived(&dst));
+    alice.now_ms = PREKEY_EPOCH_MS / 2;
+    let repeated = alice
+        .session_payload(&dst, "text/plain".into(), b"retry".to_vec())
+        .unwrap()
+        .unwrap();
+    alice.dispatch_content(dst, repeated, false, None).unwrap();
     alice.now_ms = PREKEY_EPOCH_MS * (PREKEY_EPOCH_WINDOW + 1);
     assert!(alice.pq_init_outlived(&dst));
 }

@@ -82,6 +82,20 @@ fn private_bundle(from: &mut Node, to: &Node) -> super::Bundle {
 }
 
 #[test]
+fn repeated_recognition_in_one_receive_pass_reuses_the_match() {
+    let mut alice = Node::new(Identity::generate());
+    let bob = Node::new(Identity::generate());
+    advertise(&bob, &mut alice);
+    let bundle = private_bundle(&mut alice, &bob);
+    bob.pq_receive_link.set(Some(1));
+    assert!(bob.envelope_match(&bundle).is_some());
+    let first = bob.pq_trials.borrow().1;
+    assert!(first > 0);
+    assert!(bob.envelope_match(&bundle).is_some());
+    assert_eq!(bob.pq_trials.borrow().1, first);
+}
+
+#[test]
 fn answered_session_uses_an_envelope_a_relay_token_cannot_open() {
     let (mut alice, bob) = answered_pair();
     let bundle = private_bundle(&mut alice, &bob);

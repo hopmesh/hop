@@ -94,6 +94,83 @@ fn channel_rotates_once_when_all_members_have_kem_keys() {
 }
 
 #[test]
+fn admitting_legacy_member_rotates_away_from_protected_key() {
+    let mut host = Node::new(Identity::generate());
+    let member = Node::new(Identity::generate());
+    let legacy = Node::new(Identity::generate());
+    let path = "/channel";
+    host.services.insert(
+        path.into(),
+        hps::ServiceConfig::new(hps::ServiceKind::Channel),
+    );
+    host.hps_members
+        .entry(path.into())
+        .or_default()
+        .insert(member.address());
+    connect_kem(&mut host, &member);
+    host.maybe_rotate_pq_channel(path).unwrap();
+    let protected = host.services[path].content_key;
+    let id = host.admit_channel_member(path, legacy.address()).unwrap();
+    let Payload::HpsKeys { content_key, .. } = legacy.open(&host.store.get(&id).unwrap()).unwrap()
+    else {
+        panic!("expected channel keys");
+    };
+    assert_ne!(content_key, protected);
+    assert_eq!(content_key, host.services[path].content_key);
+}
+
+#[test]
+fn failed_rotation_retries_the_persisted_generation() {
+    let mut host = Node::new(Identity::generate());
+    let member = Node::new(Identity::generate());
+    let path = "/channel";
+    let cfg = hps::ServiceConfig::new(hps::ServiceKind::Channel);
+    host.store
+        .put_kv_critical(
+            &Node::<crate::store::MemoryStore>::hps_svc_key(path),
+            postcard::to_allocvec(&cfg).unwrap(),
+        )
+        .unwrap();
+    host.services.insert(path.into(), cfg);
+    host.store
+        .put_kv_critical(
+            &Node::<crate::store::MemoryStore>::pq_peer_key(&member.address()),
+            vec![0; 7],
+        )
+        .unwrap();
+    host.store
+        .put_kv_critical(
+            &Node::<crate::store::MemoryStore>::hps_pq_rotation_key(path),
+            postcard::to_allocvec(&vec![member.address()]).unwrap(),
+        )
+        .unwrap();
+    let epoch = host.services[path].epoch;
+    let key = host.services[path].content_key;
+    host.maybe_rotate_pq_channel(path).unwrap();
+    let mut restarted = Node::with_store(
+        Identity::from_secret_bytes(&host.identity.to_secret_bytes()),
+        host.store.clone(),
+    );
+    restarted.maybe_rotate_pq_channel(path).unwrap();
+    assert_eq!(restarted.services[path].epoch, epoch);
+    assert_eq!(restarted.services[path].content_key, key);
+}
+
+#[test]
+fn cached_addressed_key_expires_without_losing_the_pin() {
+    let mut sender = Node::new(Identity::generate());
+    let peer = Node::new(Identity::generate());
+    connect_kem(&mut sender, &peer);
+    assert!(sender.kem_key_for(&peer.address()).unwrap().is_some());
+    sender.set_time(PREKEY_EPOCH_MS * (PREKEY_EPOCH_WINDOW + 1));
+    assert!(sender.peer_supports_pq(&peer.address()));
+    assert!(sender.kem_key_for(&peer.address()).unwrap().is_none());
+    assert!(sender
+        .send_service_request(peer.address(), "x".into(), "y".into(), vec![])
+        .is_err());
+}
+
+#[test]
 fn a_used_key_still_seals_a_call_after_its_advert_expires() {
     let mut sender = Node::new(Identity::generate());
     let peer = Node::new(Identity::generate());

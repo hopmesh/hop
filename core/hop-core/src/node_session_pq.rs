@@ -28,7 +28,7 @@ struct PqPeerState {
     /// The peer's ML-KEM key we last sealed to, so a reply can still be sealed once its advert
     /// has left the directory.
     key: Option<Vec<u8>>,
-    /// When `init` was made.
+    /// Signed creation time of the recipient KEM advert used by `init`.
     made_ms: u64,
 }
 
@@ -74,6 +74,8 @@ impl PqPeerState {
             .collect()
     }
 }
+
+const MAX_INBOUND_PQ_ROWS: usize = 1024;
 
 impl<S: Store> Node<S> {
     fn pq_state(&self, peer: &PubKeyBytes) -> PqPeerState {
@@ -281,6 +283,76 @@ impl<S: Store> Node<S> {
             .is_some_and(|held| held.same_handshake(init))
     }
 
+    fn pq_inbound_key(peer: &PubKeyBytes) -> String {
+        format!("session-pq-inbound/{}", bs58::encode(peer).into_string())
+    }
+
+    pub(super) fn pq_local_key(peer: &PubKeyBytes) -> String {
+        format!("session-pq-local/{}", bs58::encode(peer).into_string())
+    }
+
+    pub(super) fn pq_local_mutations(peer: &PubKeyBytes) -> Vec<KvMutation> {
+        vec![
+            KvMutation::Put {
+                key: Self::pq_local_key(peer),
+                value: vec![1],
+            },
+            KvMutation::Remove {
+                key: Self::pq_inbound_key(peer),
+            },
+        ]
+    }
+
+    pub(super) fn pq_inbound_budget_mutations(
+        &self,
+        peer: &PubKeyBytes,
+    ) -> Result<Vec<KvMutation>> {
+        if self.store.get_kv(&Self::pq_local_key(peer)).is_some() {
+            return Ok(Vec::new());
+        }
+        let key = Self::pq_inbound_key(peer);
+        let rows = self.store.list_kv("session-pq-inbound/");
+        if self.store.get_kv(&key).is_none() && rows.len() >= MAX_INBOUND_PQ_ROWS {
+            return Err(Error::Other("inbound hybrid peer limit reached".into()));
+        }
+        Ok(vec![KvMutation::Put {
+            key,
+            value: postcard::to_allocvec(&self.now_ms)?,
+        }])
+    }
+
+    pub(super) fn expire_inbound_pq_rows(&mut self) {
+        if self.now_ms == 0 {
+            return;
+        }
+        let mut removals = Vec::new();
+        for (key, value) in self.store.list_kv("session-pq-inbound/") {
+            let Ok(last_seen) = postcard::from_bytes::<u64>(&value) else {
+                continue;
+            };
+            if self.now_ms.saturating_sub(last_seen) <= SESSION_MAX_IDLE_MS {
+                continue;
+            }
+            let suffix = &key["session-pq-inbound/".len()..];
+            if self
+                .store
+                .get_kv(&format!("session-pq-local/{suffix}"))
+                .is_none()
+            {
+                removals.push(KvMutation::Remove {
+                    key: format!("session-pq/{suffix}"),
+                });
+                removals.push(KvMutation::Remove {
+                    key: format!("session-pq-deadline/{suffix}"),
+                });
+            }
+            removals.push(KvMutation::Remove { key });
+        }
+        if !removals.is_empty() && self.store.apply_kv_batch(&removals).is_ok() {
+            self.refresh_pq_expiry();
+        }
+    }
+
     pub(super) fn pq_inbound_mutation(
         &self,
         peer: &PubKeyBytes,
@@ -323,10 +395,19 @@ impl<S: Store> Node<S> {
             self.preserve_classical_session(peer, &mut state);
         }
         if let Some(init) = init {
+            let same = state
+                .init
+                .as_ref()
+                .is_some_and(|held| held.same_handshake(&init));
             let old = state.init.take();
             state.retire(old, &init, self.now_ms);
             state.init = Some(init);
-            state.made_ms = self.now_ms;
+            if !same {
+                state.made_ms = self
+                    .directory
+                    .kem_prekey_with_time(peer, self.now_ms)
+                    .map_or(self.now_ms, |(_, created_at)| created_at);
+            }
             if let Some(key) = self.directory.kem_prekey(peer, self.now_ms) {
                 state.key = Some(key.to_vec());
             }
@@ -429,6 +510,25 @@ impl<S: Store> Node<S> {
         Ok(())
     }
 
+    fn allow_kem_trial(&self) -> bool {
+        let Some(link) = self.pq_receive_link.get() else {
+            return true;
+        };
+        if link == LOCAL_LINK {
+            return true;
+        }
+        let mut budget = self.pq_trials.borrow_mut();
+        if self.now_ms.saturating_sub(budget.0) >= 60_000 {
+            *budget = (self.now_ms, 0, HashMap::new());
+        }
+        if budget.1 >= 256 || budget.2.get(&link).copied().unwrap_or(0) >= 32 {
+            return false;
+        }
+        budget.1 += 1;
+        *budget.2.entry(link).or_default() += 1;
+        true
+    }
+
     /// Try `use_key` on each KEM prekey of the epochs retained for signed prekeys, including epoch
     /// zero, until one yields. Each pair is derived once and kept while its epoch is retained.
     pub(super) fn find_kem_prekey<T>(
@@ -444,6 +544,9 @@ impl<S: Store> Node<S> {
             .rev()
             .chain((newest > PREKEY_EPOCH_WINDOW).then_some(0))
             .find_map(|epoch| {
+                if !self.allow_kem_trial() {
+                    return None;
+                }
                 use_key(
                     cache
                         .entry(epoch)
@@ -464,6 +567,23 @@ impl<S: Store> Node<S> {
             || self.store.get_kv(&Self::pq_peer_key(peer)).is_some()
     }
 
+    pub(super) fn pq_key_deadline_mutation(
+        &self,
+        peer: &PubKeyBytes,
+    ) -> Result<Option<KvMutation>> {
+        let Some((_, created_at)) = self.directory.kem_prekey_with_time(peer, self.now_ms) else {
+            return Ok(None);
+        };
+        let deadline = prekey_epoch(created_at)
+            .saturating_add(PREKEY_EPOCH_WINDOW + 1)
+            .saturating_mul(PREKEY_EPOCH_MS)
+            .saturating_sub(crate::discover::MAX_ADVERT_FUTURE_SKEW_MS);
+        Ok(Some(KvMutation::Put {
+            key: format!("session-pq-deadline/{}", bs58::encode(peer).into_string()),
+            value: postcard::to_allocvec(&deadline)?,
+        }))
+    }
+
     /// The ML-KEM key to seal to `peer`: its current advert, else the one we last used. Using an
     /// advertised key records it, which also marks the peer.
     pub(super) fn kem_key_for(
@@ -471,16 +591,65 @@ impl<S: Store> Node<S> {
         peer: &PubKeyBytes,
     ) -> Result<Option<[u8; pq::PUBLIC_KEY_SIZE]>> {
         let mut state = self.pq_state(peer);
-        let Some(advertised) = self.directory.kem_prekey(peer, self.now_ms) else {
-            return Ok(state.key.and_then(|key| key.try_into().ok()));
+        let deadline_key = format!("session-pq-deadline/{}", bs58::encode(peer).into_string());
+        let Some((advertised, created_at)) = self.directory.kem_prekey_with_time(peer, self.now_ms)
+        else {
+            let deadline = self
+                .store
+                .get_kv(&deadline_key)
+                .and_then(|bytes| postcard::from_bytes::<u64>(&bytes).ok());
+            let cached = state
+                .key
+                .filter(|_| deadline.is_some_and(|end| self.now_ms < end))
+                .and_then(|key| key.try_into().ok());
+            if cached.is_some()
+                && self.pq_receive_link.get().is_none()
+                && self.store.get_kv(&Self::pq_local_key(peer)).is_none()
+            {
+                self.store
+                    .apply_kv_batch(&Self::pq_local_mutations(peer))
+                    .map_err(|e| {
+                        Error::Other(format!("recording a local hybrid peer failed: {e}"))
+                    })?;
+            }
+            return Ok(cached);
         };
         let key: [u8; pq::PUBLIC_KEY_SIZE] =
             advertised.try_into().map_err(|_| Error::InvalidKey)?;
-        if state.key.as_deref() != Some(&key[..]) {
+        let deadline = prekey_epoch(created_at)
+            .saturating_add(PREKEY_EPOCH_WINDOW + 1)
+            .saturating_mul(PREKEY_EPOCH_MS)
+            .saturating_sub(crate::discover::MAX_ADVERT_FUTURE_SKEW_MS);
+        if self.now_ms >= deadline {
+            return Ok(None);
+        }
+        if state.key.as_deref() != Some(&key[..])
+            || self
+                .store
+                .get_kv(&deadline_key)
+                .and_then(|bytes| postcard::from_bytes::<u64>(&bytes).ok())
+                != Some(deadline)
+            || (self.pq_receive_link.get().is_none()
+                && self.store.get_kv(&Self::pq_local_key(peer)).is_none())
+        {
             state.key = Some(key.to_vec());
-            let value = postcard::to_allocvec(&state)?;
+            let mut mutations = if self.pq_receive_link.get().is_some() {
+                self.pq_inbound_budget_mutations(peer)?
+            } else {
+                Self::pq_local_mutations(peer)
+            };
+            mutations.extend([
+                KvMutation::Put {
+                    key: Self::pq_peer_key(peer),
+                    value: postcard::to_allocvec(&state)?,
+                },
+                KvMutation::Put {
+                    key: deadline_key,
+                    value: postcard::to_allocvec(&deadline)?,
+                },
+            ]);
             self.store
-                .put_kv_critical(&Self::pq_peer_key(peer), value)
+                .apply_kv_batch(&mutations)
                 .map_err(|e| Error::Other(format!("recording a peer's KEM key failed: {e}")))?;
         }
         Ok(Some(key))

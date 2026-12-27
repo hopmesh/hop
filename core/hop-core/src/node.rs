@@ -1370,10 +1370,14 @@ pub struct Node<S: Store = MemoryStore> {
     /// Enables KEM prekey publication and PQ session initiation.
     pq_sessions_enabled: bool,
     pq_next_expiry: Option<u64>,
+    pq_next_inbound_expiry: u64,
     /// Private-envelope keys by peer, mirrored from the `session-pq/` rows.
     envelope_keys: HashMap<PubKeyBytes, Vec<[u8; 32]>>,
     /// ML-KEM prekey pairs derived so far, by epoch.
     kem_cache: std::cell::RefCell<HashMap<u64, crate::pq::KemPreKey>>,
+    pq_receive_link: std::cell::Cell<Option<LinkId>>,
+    pq_recognition: std::cell::RefCell<Option<(BundleId, Option<node_envelope_pq::EnvelopeMatch>)>>,
+    pq_trials: std::cell::RefCell<(u64, usize, HashMap<LinkId, usize>)>,
     /// Retained prekey secrets by public, so late session inits still resolve, including a bounded
     /// window of PAST epochs' secrets across a rotation (core-03).
     spk_secrets: HashMap<XPubKeyBytes, zeroize::Zeroizing<[u8; 32]>>,
@@ -1881,8 +1885,12 @@ impl<S: Store> Node<S> {
             prekey_epoch: 0,
             pq_sessions_enabled: true,
             pq_next_expiry: None,
+            pq_next_inbound_expiry: 0,
             envelope_keys: HashMap::new(),
             kem_cache: Default::default(),
+            pq_receive_link: Default::default(),
+            pq_recognition: Default::default(),
+            pq_trials: Default::default(),
             spk_secrets,
             relay_pool: crate::relay_pool::RelayPool::new(),
             opk_batch,
@@ -3202,7 +3210,10 @@ impl<S: Store> Node<S> {
             self.delete_session(dst)?;
         }
         // The same for a hybrid handshake that no one-time prekey tracks.
-        if self.pq_init_outlived(dst) && self.directory.prekey(dst).is_some() {
+        if self.pq_init_outlived(dst)
+            && self.directory.prekey(dst).is_some()
+            && self.directory.kem_prekey(dst, self.now_ms).is_some()
+        {
             self.delete_session(dst)?;
         }
         let marked = self.peer_supports_pq(dst);
@@ -3906,6 +3917,9 @@ impl<S: Store> Node<S> {
             .insert(fresh.public, zeroize::Zeroizing::new(fresh.secret_bytes()));
         self.prekey = fresh;
         self.prekey_epoch = cur;
+        self.kem_cache
+            .borrow_mut()
+            .retain(|&epoch, _| epoch == 0 || (epoch <= cur && cur - epoch <= PREKEY_EPOCH_WINDOW));
         // The OPK batch signature binds the SPK it was minted against, so a rotation
         // invalidates it. Mint a fresh batch rather than republishing a batch that no
         // longer verifies (which peers would strip, silently dropping us to 3-DH).
@@ -5088,11 +5102,13 @@ impl<S: Store> Node<S> {
             && !self.current_session_is_pq(&from);
         let mut mutations = Vec::with_capacity(6);
         if let Some(init) = &prepared.pq_authenticated {
+            mutations.extend(self.pq_inbound_budget_mutations(&from)?);
             mutations.push(self.pq_inbound_mutation(
                 &from,
                 init.clone(),
                 prepared.session.is_some(),
             )?);
+            mutations.extend(self.pq_key_deadline_mutation(&from)?);
         } else if let Some(fallback) = &prepared.pq_fallback {
             mutations.push(self.pq_fallback_mutation(&from, fallback.clone())?);
         }
@@ -5225,6 +5241,10 @@ impl<S: Store> Node<S> {
                 self.pq_fallback_mutation(&from, prepared.pq_fallback.clone().expect("fallback"))?
             };
             let mut mutations = vec![mutation];
+            if prepared.pq_authenticated.is_some() {
+                mutations.extend(self.pq_inbound_budget_mutations(&from)?);
+            }
+            mutations.extend(self.pq_key_deadline_mutation(&from)?);
             if let Some(candidate) = &prepared.session {
                 mutations.push(KvMutation::Put {
                     key: Self::session_kv_key(&from),
@@ -6245,8 +6265,7 @@ impl<S: Store> Node<S> {
             q.retain(|a| *a != requester);
         }
         self.persist_pending(path)?;
-        self.record_member(path, requester)?;
-        self.send_keys(path, requester)
+        self.admit_channel_member(path, requester)
     }
 
     /// Host: deny/drop a pending requester (no keys).
@@ -6368,6 +6387,12 @@ impl<S: Store> Node<S> {
                 value: postcard::to_allocvec(&members)?,
             },
         ];
+        if pq_rotation {
+            mutations.push(KvMutation::Put {
+                key: Self::hps_pq_rotation_key(&new_path),
+                value: postcard::to_allocvec(&members)?,
+            });
+        }
         if path != new_path {
             if let Some(value) = self.store.get_kv(&Self::hps_pq_rotation_key(path)) {
                 mutations.push(KvMutation::Put {
@@ -6414,10 +6439,13 @@ impl<S: Store> Node<S> {
             self.publish_topic_advert(&new_path, &cfg);
         }
 
+        if pq_rotation {
+            return self.retry_pq_channel_rotation(&new_path);
+        }
+
         // Re-key each retained member.
         let mut ids = Vec::new();
         let me = self.identity.address();
-        let mut all_queued = true;
         for m in retained {
             let proof = self.hps_proof(path, &me);
             let payload = Payload::HpsRekey {
@@ -6428,17 +6456,9 @@ impl<S: Store> Node<S> {
                 service_pubkey: svc_pk,
                 proof,
             };
-            match self.send_to_host(m, payload) {
-                Ok(id) => ids.push(id),
-                Err(_) => all_queued = false,
+            if let Ok(id) = self.send_to_host(m, payload) {
+                ids.push(id);
             }
-        }
-        // Recorded only once every member's key is queued: a crash or a failure before this
-        // rotates again, and the newer key replaces the one a member missed.
-        if pq_rotation && all_queued {
-            self.store
-                .put_kv_critical(&Self::hps_pq_rotation_key(path), vec![1])
-                .map_err(|e| Error::Other(format!("recording a channel rotation failed: {e}")))?;
         }
         Ok(ids)
     }
@@ -6727,6 +6747,25 @@ impl<S: Store> Node<S> {
             .insert(id, (self.identity.address(), to, self.now_ms));
         self.deliver(bundle)?;
         Ok(id)
+    }
+
+    fn admit_channel_member(&mut self, path: &str, to: PubKeyBytes) -> Result<BundleId> {
+        let already_member = self
+            .hps_members
+            .get(path)
+            .is_some_and(|members| members.contains(&to));
+        let rotation_key = Self::hps_pq_rotation_key(path);
+        if !already_member
+            && !self.peer_supports_pq(&to)
+            && self.store.get_kv(&rotation_key).is_some()
+        {
+            self.hps_rekey_inner(path, None, &[], false)?;
+            self.store
+                .remove_kv_critical(&rotation_key)
+                .map_err(|e| Error::Other(format!("clearing channel rotation failed: {e}")))?;
+        }
+        self.record_member(path, to)?;
+        self.send_keys(path, to)
     }
 
     /// Host: seal the current keys for `path` to a member.
@@ -8129,8 +8168,14 @@ impl<S: Store> Node<S> {
             value: postcard::to_allocvec(&session)?,
         }];
         let hybrid = pq_init.is_some();
+        if self.pq_receive_link.get().is_none()
+            && self.store.get_kv(&Self::pq_local_key(&peer)).is_none()
+        {
+            mutations.extend(Self::pq_local_mutations(&peer));
+        }
         if let Some(init) = pq_init {
             mutations.push(self.pq_state_mutation(&peer, Some(init), true)?);
+            mutations.extend(self.pq_key_deadline_mutation(&peer)?);
         }
         let mut evicted = Vec::new();
         let mut hold = None;
@@ -9125,6 +9170,10 @@ impl<S: Store> Node<S> {
         // sessions unanchored, so their first real tick establishes an idle-GC baseline instead of
         // comparing an epoch-scale timestamp against zero and deleting them immediately.
         if now_ms != 0 {
+            if now_ms >= self.pq_next_inbound_expiry {
+                self.expire_inbound_pq_rows();
+                self.pq_next_inbound_expiry = now_ms.saturating_add(60 * 60 * 1000);
+            }
             for peer in self.unanchored_sessions.iter().copied().collect::<Vec<_>>() {
                 if self.sessions.contains_key(&peer) {
                     self.touch_session(peer);
@@ -10123,7 +10172,16 @@ impl<S: Store> Node<S> {
         let _ = self.process_bundle(from_link, bundle);
     }
 
-    fn process_bundle(&mut self, from_link: LinkId, mut bundle: Bundle) -> bool {
+    fn process_bundle(&mut self, from_link: LinkId, bundle: Bundle) -> bool {
+        let previous_link = self.pq_receive_link.replace(Some(from_link));
+        let previous_recognition = self.pq_recognition.replace(None);
+        let result = self.process_bundle_inner(from_link, bundle);
+        self.pq_receive_link.set(previous_link);
+        self.pq_recognition.replace(previous_recognition);
+        result
+    }
+
+    fn process_bundle_inner(&mut self, from_link: LinkId, mut bundle: Bundle) -> bool {
         if let Err(err) = bundle.verify() {
             // A bundle rejected SOLELY by the wire-version gate is an incompatible peer, not a
             // tamperer, and from that peer's own point of view nothing is wrong: its sends were
@@ -10544,8 +10602,7 @@ impl<S: Store> Node<S> {
                             let who = bundle.inner.src;
                             match self.services.get(&path).map(|c| c.access) {
                                 Some(hps::AccessMode::Open) => {
-                                    let _ = self.record_member(&path, who);
-                                    let _ = self.send_keys(&path, who);
+                                    let _ = self.admit_channel_member(&path, who);
                                 }
                                 Some(hps::AccessMode::RequestToJoin) => {
                                     let q = self.hps_pending.entry(path.clone()).or_default();
@@ -10591,8 +10648,7 @@ impl<S: Store> Node<S> {
                             && self.hps_invites_out.remove(&(path.clone(), who)).is_some()
                         {
                             let _ = self.persist_invites();
-                            let _ = self.record_member(&path, who);
-                            let _ = self.send_keys(&path, who);
+                            let _ = self.admit_channel_member(&path, who);
                         }
                     }
                     // Member → host: leaving; drop them from retained set + reach tally.

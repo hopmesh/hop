@@ -10,6 +10,7 @@ use super::*;
 use crate::pq;
 
 /// A private bundle recognized by a hybrid form of the envelope.
+#[derive(Clone)]
 pub(super) struct EnvelopeMatch {
     /// The session's peer and envelope key; `None` for a hybrid first contact.
     session: Option<(PubKeyBytes, [u8; 32])>,
@@ -45,6 +46,19 @@ impl<S: Store> Node<S> {
 
     /// Whether a session or a KEM prekey of ours recognizes this private bundle.
     pub(super) fn envelope_match(&self, bundle: &Bundle) -> Option<EnvelopeMatch> {
+        if let Some((id, cached)) = self.pq_recognition.borrow().as_ref() {
+            if *id == bundle.id() {
+                return cached.clone();
+            }
+        }
+        let found = self.find_envelope_match(bundle);
+        if self.pq_receive_link.get().is_some() {
+            *self.pq_recognition.borrow_mut() = Some((bundle.id(), found.clone()));
+        }
+        found
+    }
+
+    fn find_envelope_match(&self, bundle: &Bundle) -> Option<EnvelopeMatch> {
         let header = bundle.inner.private.as_ref()?;
         let content_id = bundle.private_content_id()?;
         let matches = |shared: &[u8; 32]| {

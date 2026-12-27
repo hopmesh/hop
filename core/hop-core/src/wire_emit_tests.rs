@@ -175,6 +175,20 @@ fn frame_record_emits_one_data_packet_below_the_threshold() {
 }
 
 #[test]
+fn emitted_packets_fit_meshtastic_with_noise_tags() {
+    let record = Wire::Have(crate::store::HaveSet {
+        ids: vec![[0x5au8; 32]; 1_650],
+    });
+    let framed = frame_record(&record, |piece| {
+        let mut ciphertext = piece.to_vec();
+        ciphertext.extend_from_slice(&[0; 16]);
+        Some(ciphertext)
+    });
+    assert!(framed.len() > 1);
+    assert!(framed.iter().all(|packet| packet.len() <= 51_000));
+}
+
+#[test]
 fn frame_record_fragments_in_order_above_the_threshold() {
     // A HaveSet large enough to exceed one Noise message: each id is 32 bytes.
     let ids = vec![[0x5au8; 32]; 3_000];

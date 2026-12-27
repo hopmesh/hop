@@ -8,11 +8,15 @@ impl<S: Store> Node<S> {
     }
 
     pub(super) fn maybe_rotate_pq_channel(&mut self, path: &str) -> Result<()> {
+        if self
+            .store
+            .get_kv(&Self::hps_pq_rotation_key(path))
+            .is_some()
+        {
+            self.retry_pq_channel_rotation(path)?;
+            return Ok(());
+        }
         if !self.pq_sessions_enabled
-            || self
-                .store
-                .get_kv(&Self::hps_pq_rotation_key(path))
-                .is_some()
             || !self
                 .services
                 .get(path)
@@ -34,6 +38,47 @@ impl<S: Store> Node<S> {
         }
         self.hps_rekey_inner(path, None, &[], true)?;
         Ok(())
+    }
+
+    pub(super) fn retry_pq_channel_rotation(&mut self, path: &str) -> Result<Vec<BundleId>> {
+        let key = Self::hps_pq_rotation_key(path);
+        let Some(bytes) = self.store.get_kv(&key) else {
+            return Ok(Vec::new());
+        };
+        if bytes == [1] {
+            return Ok(Vec::new());
+        }
+        let members: Vec<PubKeyBytes> = postcard::from_bytes(&bytes)?;
+        let cfg = self
+            .services
+            .get(path)
+            .cloned()
+            .ok_or_else(|| Error::Other("pending channel rotation has no service".into()))?;
+        let mut pending = Vec::new();
+        let mut ids = Vec::new();
+        for member in members {
+            let payload = Payload::HpsRekey {
+                old_path: path.to_string(),
+                new_path: path.to_string(),
+                epoch: cfg.epoch,
+                content_key: cfg.content_key,
+                service_pubkey: cfg.service_pubkey(),
+                proof: self.hps_proof(path, &self.address()),
+            };
+            match self.send_to_host(member, payload) {
+                Ok(id) => ids.push(id),
+                Err(_) => pending.push(member),
+            }
+        }
+        let value = if pending.is_empty() {
+            vec![1]
+        } else {
+            postcard::to_allocvec(&pending)?
+        };
+        self.store
+            .put_kv_critical(&key, value)
+            .map_err(|e| Error::Other(format!("recording a channel rotation failed: {e}")))?;
+        Ok(ids)
     }
 
     pub(super) fn rotate_ready_pq_channels(&mut self) {

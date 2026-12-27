@@ -788,6 +788,15 @@ impl Directory {
 
     /// The newest retained, unexpired KEM prekey signed by this publisher.
     pub(crate) fn kem_prekey(&self, address: &PubKeyBytes, now_ms: u64) -> Option<&[u8]> {
+        self.kem_prekey_with_time(address, now_ms)
+            .map(|(key, _)| key)
+    }
+
+    pub(crate) fn kem_prekey_with_time(
+        &self,
+        address: &PubKeyBytes,
+        now_ms: u64,
+    ) -> Option<(&[u8], u64)> {
         self.subscribed
             .values()
             .filter(|advert| {
@@ -797,7 +806,7 @@ impl Directory {
             })
             .max_by_key(|advert| prekey_order(advert))
             .and_then(|advert| match &advert.body.kind {
-                AdvertKind::KemPreKey { ek } => Some(ek.as_slice()),
+                AdvertKind::KemPreKey { ek } => Some((ek.as_slice(), advert.body.created_at)),
                 _ => None,
             })
     }

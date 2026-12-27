@@ -48,6 +48,9 @@ pub(crate) enum LinkPacket {
 /// Max plaintext bytes per Noise transport message. Noise caps a message at 65535 bytes
 /// including the 16-byte AEAD tag; we leave headroom for the postcard `LinkPacket` framing.
 pub(crate) const MAX_RECORD_PLAINTEXT: usize = 60_000;
+/// Keep emitted packets below the 51,000-byte Meshtastic frame cap, including the Noise tag
+/// and postcard fragment headers. The receive limit remains compatible with older peers.
+const MAX_SEND_RECORD_PLAINTEXT: usize = 50_970;
 /// Hard aggregate cap for one link record. User payloads larger than this are not rejected: the
 /// carrier-stream layer splits them into 48 KiB bundles before they reach link framing.
 pub(crate) const MAX_REASSEMBLED_RECORD: usize = 1 << 20;
@@ -143,7 +146,7 @@ where
         return Vec::new();
     };
     // Fits one Noise message: send as a single Data record (the common case).
-    if plaintext.len() <= MAX_RECORD_PLAINTEXT {
+    if plaintext.len() <= MAX_SEND_RECORD_PLAINTEXT {
         let Some(ct) = encrypt(&plaintext) else {
             return Vec::new();
         };
@@ -153,7 +156,7 @@ where
     }
     // Too large for one Noise message, so fragment across several rather than silently
     // dropped. Each piece is independently encrypted; the peer reassembles (§20).
-    let pieces: Vec<&[u8]> = plaintext.chunks(MAX_RECORD_PLAINTEXT).collect();
+    let pieces: Vec<&[u8]> = plaintext.chunks(MAX_SEND_RECORD_PLAINTEXT).collect();
     if pieces.len() > MAX_RECORD_FRAGMENTS {
         return Vec::new();
     }
