@@ -1880,6 +1880,7 @@ mod tests {
         let alice = HopNode::new();
         let bob = HopNode::new();
         let code = alice.contact_code().unwrap();
+        assert!(matches!(bob.resolve_address(alice.address()), Err(FfiError::UnknownIdentity)));
         let learned = bob.learn_contact_code(code).unwrap();
         assert_eq!(learned, alice.address());
         assert_eq!(bob.resolve_address(learned).unwrap(), alice.legacy_address());
