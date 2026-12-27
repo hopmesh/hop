@@ -36,7 +36,7 @@ const faqs = [
   },
   {
     q: "How private is it?",
-    a: "Payloads are confidential by default, end-to-end encrypted, and identities are public keys, not phone numbers or accounts. Delivery is untraceable-by-default: a private bundle carries no cleartext recipient. It's addressed with a per-message recognition tag only the intended recipient can match, and offline mail is parked under a rotating mailbox tag, so an on-path relay stores and forwards ciphertext it can't attribute to a pair of identities. An observer can still see envelope size and timing, and a relay learns which node pulled a given mailbox, so this narrows the metadata surface, it doesn't erase it. Billing meters counts and bytes on the envelope, never content.",
+    a: "Messages are end-to-end encrypted. Phone relay connections use a throwaway identity, but a relay can still identify a user from other signals. It sees IP address and timing, a fixed mailbox bucket shared by roughly N/256 candidate addresses, and an undelivered bundle offered again after reconnect. A phone's channel post names its sender to that relay. The bucket stays the same across days and can identify someone in a small population. Apps at version 0.0.7 and earlier and newer apps can miss relay-spooled messages to each other until the older app updates.",
   },
   {
     q: "What transports does it use?",

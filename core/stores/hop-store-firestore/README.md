@@ -68,8 +68,8 @@ Auth is a Bearer token from the GCE/Cloud Run metadata server (workload identity
 - **Durable cleanup is a TTL policy.** A Firestore TTL on the `expireAt` field sweeps expired bundles, so
   `prune` stays a fast in-memory op.
 
-Beyond the `Store`, the crate carries the relay's `Registry` (per-region presence + online peers) and
-`Presence` (device-to-region hints and mailbox spool) for cross-region routing.
+Beyond the `Store`, the crate provides a relay `Registry` and a shared blind mailbox
+spool. Legacy device-to-region presence APIs remain, but relayd no longer uses them.
 
 ## Status
 

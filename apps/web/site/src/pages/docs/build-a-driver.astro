@@ -106,6 +106,14 @@ ${k('interface')} ${t('Bearer')} {
      The method signatures and lifecycle expectations mirror the Swift protocol:</p>
   <pre class="code-block sm" set:html={kotlinBearerCode}></pre>
 
+  <h2>Relay identity and compatibility</h2>
+  <p>Phone relay links use a throwaway identity, hold the phone's own presence and adverts,
+     and fetch prekeys privately. Use the SDK's relay bearer or its private relay link API
+     rather than reporting a relay as an ordinary identified link. BLE and LAN keep their
+     normal identities. A relay can still observe timing, IP address, a fixed mailbox
+     bucket and channel posts. Apps at version 0.0.7 and earlier and newer apps can miss
+     relay-spooled messages to each other until the old app updates.</p>
+
   <h2>The universal C ABI floor</h2>
   <p>The shared foundation beneath all platform SDKs is the C ABI (<code>sdk/hop.h</code>). Native and embedded
      drivers (<a href="/docs/drivers/linux/">Linux/server</a>, <a href="/docs/drivers/esp32/">ESP32</a>) bind
