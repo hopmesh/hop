@@ -26,9 +26,9 @@ const START_MS: u64 = 1_800_000_000_000;
 ///
 /// A phone's app can be closed and opened again, which makes it a new process on the phone's
 /// store, as on a handset. A closed app does nothing: no clock, no link.
-struct World {
+pub(super) struct World {
     net: Fabric,
-    nodes: [Node; 3],
+    pub(super) nodes: [Node; 3],
     secrets: [[u8; 32]; 3],
     /// Whether each node's process is alive.
     running: [bool; 3],
@@ -36,13 +36,13 @@ struct World {
     links: [Option<(LinkId, LinkId)>; 3],
     next_link: LinkId,
     next_run: u32,
-    now: u64,
+    pub(super) now: u64,
 }
 
 impl World {
     /// Both apps are open, each has published a prekey through the relay, and neither has sent
     /// the other anything yet.
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let secrets = [
             Identity::generate().to_secret_bytes(),
             Identity::generate().to_secret_bytes(),
@@ -77,7 +77,7 @@ impl World {
 
     /// Start a phone's app: a new process on the phone's store, which dials the relay and
     /// publishes its prekey, as an app does at launch. It starts later than anything before it.
-    fn open(&mut self, who: usize) {
+    pub(super) fn open(&mut self, who: usize) {
         assert!(!self.running[who], "the app is already open");
         self.pass(1);
         let store = self.nodes[who].clone_store();
@@ -93,7 +93,7 @@ impl World {
 
     /// Start a phone's app with no link to the relay yet. It publishes its prekey all the same,
     /// for whoever it meets first.
-    fn open_offline(&mut self, who: usize) {
+    pub(super) fn open_offline(&mut self, who: usize) {
         assert!(!self.running[who], "the app is already open");
         self.pass(1);
         let store = self.nodes[who].clone_store();
@@ -106,7 +106,7 @@ impl World {
     }
 
     /// Close a phone's app. Its process ends, and what it kept in memory ends with it.
-    fn close(&mut self, who: usize) {
+    pub(super) fn close(&mut self, who: usize) {
         assert!(self.running[who], "the app is not open");
         if self.links[who].is_some() {
             self.drop_link(who);
@@ -115,13 +115,13 @@ impl World {
     }
 
     /// Close a phone's app and open it again: a new process on the same store.
-    fn restart(&mut self, who: usize) {
+    pub(super) fn restart(&mut self, who: usize) {
         self.close(who);
         self.open(who);
     }
 
     /// The app loses its link to the relay and keeps running.
-    fn drop_link(&mut self, who: usize) {
+    pub(super) fn drop_link(&mut self, who: usize) {
         let (own, relays) = self.links[who]
             .take()
             .expect("the app is linked to the relay");
@@ -131,7 +131,7 @@ impl World {
     }
 
     /// A running app dials the relay, on link ids nothing has used before.
-    fn dial(&mut self, who: usize) {
+    pub(super) fn dial(&mut self, who: usize) {
         assert!(self.running[who] && self.links[who].is_none());
         let (own, relays) = (self.next_link, self.next_link + 1);
         self.next_link += 2;
@@ -140,7 +140,7 @@ impl World {
     }
 
     /// Let time pass for every process that is alive.
-    fn pass(&mut self, seconds: u64) {
+    pub(super) fn pass(&mut self, seconds: u64) {
         for _ in 0..seconds {
             self.now += 1_000;
             for who in [ALICE, RELAY, BOB] {
@@ -153,7 +153,7 @@ impl World {
     }
 
     /// A private send with a receipt asked for, the way an app sends a chat message.
-    fn send(&mut self, from: usize, to: usize, body: &[u8]) -> BundleId {
+    pub(super) fn send(&mut self, from: usize, to: usize, body: &[u8]) -> BundleId {
         let to = self.address(to);
         let id = self.nodes[from]
             .send_message(to, "text/plain".into(), body.to_vec(), true)
@@ -163,7 +163,7 @@ impl World {
     }
 
     /// The same send with no receipt asked for, which is what an app gets unless it asks.
-    fn send_quietly(&mut self, from: usize, to: usize, body: &[u8]) -> BundleId {
+    pub(super) fn send_quietly(&mut self, from: usize, to: usize, body: &[u8]) -> BundleId {
         let to = self.address(to);
         let id = self.nodes[from]
             .send_message(to, "text/plain".into(), body.to_vec(), false)
@@ -173,7 +173,7 @@ impl World {
     }
 
     /// The opt-in traced send, with a receipt asked for.
-    fn send_traced(&mut self, from: usize, to: usize, body: &[u8]) -> BundleId {
+    pub(super) fn send_traced(&mut self, from: usize, to: usize, body: &[u8]) -> BundleId {
         let to = self.address(to);
         let id = self.nodes[from]
             .send_message_traced(to, "text/plain".into(), body.to_vec(), true)
@@ -184,7 +184,7 @@ impl World {
 
     /// Read everything in an app's inbox, the way an app does, and return what it could show its
     /// user. What it cannot open, it can only put aside.
-    fn read(&mut self, who: usize) -> Vec<Vec<u8>> {
+    pub(super) fn read(&mut self, who: usize) -> Vec<Vec<u8>> {
         let mut bodies = Vec::new();
         for bundle in self.nodes[who].take_inbox() {
             let id = bundle.id();
@@ -198,7 +198,7 @@ impl World {
     }
 
     /// Whether the sender has the recipient's receipt for a message.
-    fn delivered(&self, who: usize, id: &BundleId) -> bool {
+    pub(super) fn delivered(&self, who: usize, id: &BundleId) -> bool {
         self.nodes[who]
             .message_status(id)
             .is_some_and(|(_, delivered, _, _)| delivered)
@@ -584,6 +584,7 @@ fn an_answer_under_the_first_ratchet_ends_what_is_still_kept_back() {
         1,
         "no receipt was asked for, so nothing has told Alice that Bob read it"
     );
+    let first_copy = w.nodes[ALICE].held_copies[0].first;
 
     // Bob answers under the session of the first copy, so he has no use for the second.
     w.send_quietly(BOB, ALICE, b"reply");
@@ -596,10 +597,20 @@ fn an_answer_under_the_first_ratchet_ends_what_is_still_kept_back() {
     );
 
     // His app is restarted, and nothing more leaves Alice for a message he has read.
-    let carried = w.nodes[ALICE].store.have().ids.len();
+    let content_count = |node: &Node| {
+        node.store
+            .have()
+            .ids
+            .into_iter()
+            .filter(|id| *id == first_copy)
+            .count()
+    };
+    let carried = content_count(&w.nodes[ALICE]);
     w.restart(BOB);
     w.pass(30);
-    assert_eq!(w.nodes[ALICE].store.have().ids.len(), carried);
+    assert_eq!(content_count(&w.nodes[ALICE]), carried);
+    assert!(w.nodes[ALICE].held_copies.is_empty());
+    assert!(w.nodes[ALICE].store.list_kv("first-contact").is_empty());
     assert_eq!(w.read(BOB), bodies(&[]));
 }
 
@@ -1007,7 +1018,16 @@ fn hand_over_what_is_new(w: &mut World, known: &mut HashSet<BundleId>) -> usize 
         .filter(|id| known.insert(*id))
         .filter_map(|id| w.nodes[ALICE].store.get(&id))
         .collect();
-    let handed = new.len();
+    let handed = new
+        .iter()
+        .filter(|bundle| {
+            !matches!(
+                bundle.open(&w.nodes[BOB].identity),
+                Ok(Payload::ServiceRequest { service, .. })
+                    if service == crate::wire_emit::SERVICE_PREKEY
+            )
+        })
+        .count();
     for bundle in new {
         w.nodes[BOB].ingest(bundle);
     }
@@ -1170,7 +1190,7 @@ fn read_all<S: Store>(node: &mut Node<S>) -> Vec<Vec<u8>> {
 }
 
 /// Alice, on a store that can be made to refuse, linked to Bob, whose prekey she has.
-fn pair_on_a_faulty_store() -> (Node<FaultStore>, LinkId, Node, LinkId) {
+pub(super) fn pair_on_a_faulty_store() -> (Node<FaultStore>, LinkId, Node, LinkId) {
     let mut alice = Node::with_store(Identity::generate(), FaultStore::default());
     let mut bob = Node::new(Identity::generate());
     let (alice_link, bob_link) = (91, 92);
@@ -1493,6 +1513,12 @@ fn an_old_answer_under_the_second_ratchet_does_not_replace_a_newer_session() {
     loop {
         let mut w = World::new();
         let bob = w.address(BOB);
+        // Alice would ask Bob for a fresh prekey on her own first contact. Bob's tell would then
+        // replace the session this test measures, so keep that control exchange out of it.
+        w.nodes[ALICE]
+            .private_reach
+            .last_ask
+            .insert(bob, u64::MAX / 2);
         w.close(BOB);
         w.send_traced(ALICE, BOB, b"first");
         w.pass(5);
@@ -1571,6 +1597,8 @@ fn a_signed_reset_alone_brings_the_second_copy() {
         .unwrap();
     assert_eq!(alice.held_copies.len(), 1);
     let standing = alice.directory.prekey_standing(&peer);
+    // Keep the private prekey control exchange out of this reset-only scenario.
+    alice.private_reach.last_ask.insert(peer, 1_000);
 
     // Bob's app is restarted, and the two meet again before it has published anything.
     let store = bob.clone_store();

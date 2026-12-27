@@ -16,6 +16,7 @@ fuzzing = []
 serde.workspace = true
 postcard.workspace = true
 blake3.workspace = true
+libcrux-ml-kem.workspace = true
 sha2 = { workspace = true, features = ["oid"] }
 ed25519-dalek.workspace = true
 x25519-dalek.workspace = true

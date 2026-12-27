@@ -4,7 +4,16 @@ mod common;
 
 use hop_core::bundle::{Bundle, BundleFlags, BundleOpts, Payload, MAX_BUNDLE_WIRE_BYTES};
 use hop_core::crypto::Identity;
+use hop_core::pq::{self, KemPreKey};
 use libfuzzer_sys::fuzz_target;
+use std::sync::LazyLock;
+
+/// A fixed recipient, derived once: key generation would otherwise dominate each run.
+static RECIPIENT: LazyLock<(Identity, KemPreKey)> = LazyLock::new(|| {
+    let identity = Identity::from_secret_bytes(&[11u8; 32]);
+    let prekey = KemPreKey::derive(&identity, 0);
+    (identity, prekey)
+});
 
 fn materialize(input: &[u8]) -> Vec<u8> {
     match input.trim_ascii() {
@@ -46,6 +55,9 @@ fuzz_target!(|input: &[u8]| {
     let bytes = materialize(input);
     if let Ok(bundle) = Bundle::from_bytes(&bytes) {
         let _ = bundle.verify();
+        // Anyone can address arbitrary bytes to the hybrid opener.
+        let (identity, prekey) = &*RECIPIENT;
+        let _ = pq::open(identity, prekey, &bundle.inner.payload);
         let canonical = bundle.to_bytes().expect("decoded bundle re-encodes");
         let decoded = Bundle::from_bytes(&canonical).expect("canonical bundle decodes");
         assert_eq!(

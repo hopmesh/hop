@@ -1023,6 +1023,7 @@ WRAPPER_EXCLUSIONS = {
     },
     "embedded": {
         "hop_link_is_up",
+        "hop_link_up_private",
         "hop_accept_inbox",
         "hop_cluster_join",
         "hop_cluster_join_passphrase",
@@ -1042,6 +1043,7 @@ WRAPPER_EXCLUSIONS = {
     },
     "go": {
         "hop_link_is_up",
+        "hop_link_up_private",
         "hop_drain_outgoing",
         "hop_hps_browse",
         "hop_hps_members",
@@ -1066,6 +1068,7 @@ WRAPPER_EXCLUSIONS = {
     },
     "node": {
         "hop_link_is_up",
+        "hop_link_up_private",
         "hop_is_secured",
         "hop_message_status",
         "hop_node_rehydrate_dropped",
@@ -1074,6 +1077,7 @@ WRAPPER_EXCLUSIONS = {
     },
     "python": {
         "hop_link_is_up",
+        "hop_link_up_private",
         "hop_is_secured",
         "hop_message_status",
         "hop_node_rehydrate_dropped",
@@ -1086,6 +1090,7 @@ WRAPPER_EXCLUSIONS = {
     },
     "ruby": {
         "hop_link_is_up",
+        "hop_link_up_private",
         "hop_is_secured",
         "hop_message_status",
         "hop_node_rehydrate_dropped",
@@ -1098,6 +1103,7 @@ WRAPPER_EXCLUSIONS = {
     },
     "crystal": {
         "hop_link_is_up",
+        "hop_link_up_private",
         "hop_is_secured",
         "hop_message_status",
         "hop_node_rehydrate_dropped",

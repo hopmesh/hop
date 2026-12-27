@@ -21,6 +21,7 @@ interface LinkSink {
 interface Bearer {
     var sink: LinkSink?
     val transportName: String      // short UI tag ("BT"/"LAN"/"P2P"/"Relay")
+    val relayScope: String? get() = null
     val preauthDeadlineMs: Long get() = 10_000L
     fun start()
     fun stop()
@@ -192,6 +193,7 @@ class BearerManager(baseLinkId: Long = 1, private val clockMs: () -> Long = Syst
     private fun snapshot(): List<Bearer> = synchronized(lock) { ArrayList(bearers) }
 
     fun transportNameOf(link: LinkId): String? = synchronized(lock) { fromGlobal[link] }?.first?.transportName
+    fun relayScopeOf(link: LinkId): String? = synchronized(lock) { fromGlobal[link] }?.first?.relayScope
 
     /** Live link count per transport name (the twin of Swift's `activeTransports()`). Counts the
      *  MANAGER's links, so it includes a transport-level link the node has not yet handshaked. */
@@ -327,7 +329,10 @@ class HopRuntime(val node: HopNode, baseLinkId: Long = 1_000_000, clockMs: () ->
 
     init {
         bearers.sink = object : LinkSink {
-            override fun linkUp(link: Long, role: HopRole, peerId: ByteArray) = node.linkUp(link, role) // node learns identity via Noise
+            override fun linkUp(link: Long, role: HopRole, peerId: ByteArray) {
+                val relay = bearers.relayScopeOf(link)
+                if (relay != null) node.linkUpPrivate(link, relay) else node.linkUp(link, role)
+            }
             override fun linkBytes(link: Long, bytes: ByteArray) = node.bytesReceived(link, bytes)
             override fun linkDown(link: Long) = node.linkDown(link)
         }

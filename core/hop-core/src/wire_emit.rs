@@ -48,6 +48,9 @@ pub(crate) enum LinkPacket {
 /// Max plaintext bytes per Noise transport message. Noise caps a message at 65535 bytes
 /// including the 16-byte AEAD tag; we leave headroom for the postcard `LinkPacket` framing.
 pub(crate) const MAX_RECORD_PLAINTEXT: usize = 60_000;
+/// Keep emitted packets below the 51,000-byte Meshtastic frame cap, including the Noise tag
+/// and postcard fragment headers. The receive limit remains compatible with older peers.
+const MAX_SEND_RECORD_PLAINTEXT: usize = 50_970;
 /// Hard aggregate cap for one link record. User payloads larger than this are not rejected: the
 /// carrier-stream layer splits them into 48 KiB bundles before they reach link framing.
 pub(crate) const MAX_REASSEMBLED_RECORD: usize = 1 << 20;
@@ -55,7 +58,9 @@ pub(crate) const MAX_RECORD_FRAGMENTS: usize =
     MAX_REASSEMBLED_RECORD.div_ceil(MAX_RECORD_PLAINTEXT);
 /// Aggregate cap applied before decoding an attacker-controlled postcard link packet.
 pub const MAX_LINK_PACKET_BYTES: usize = 64 * 1024;
-pub(crate) const MAX_HANDSHAKE_MESSAGE_BYTES: usize = 1024;
+/// Room for an ML-KEM-1024 key or ciphertext beside the Noise overhead. Released peers allow
+/// 1024, and are never sent more: see `node_link_pq`.
+pub(crate) const MAX_HANDSHAKE_MESSAGE_BYTES: usize = 2048;
 pub(crate) const MAX_ADVERT_LINK_BYTES: usize = crate::discover::MAX_ADVERT_WIRE_BYTES + 8;
 
 /// Claims the peer's hop address during the Noise handshake. No signature needed:
@@ -141,7 +146,7 @@ where
         return Vec::new();
     };
     // Fits one Noise message: send as a single Data record (the common case).
-    if plaintext.len() <= MAX_RECORD_PLAINTEXT {
+    if plaintext.len() <= MAX_SEND_RECORD_PLAINTEXT {
         let Some(ct) = encrypt(&plaintext) else {
             return Vec::new();
         };
@@ -151,7 +156,7 @@ where
     }
     // Too large for one Noise message, so fragment across several rather than silently
     // dropped. Each piece is independently encrypted; the peer reassembles (§20).
-    let pieces: Vec<&[u8]> = plaintext.chunks(MAX_RECORD_PLAINTEXT).collect();
+    let pieces: Vec<&[u8]> = plaintext.chunks(MAX_SEND_RECORD_PLAINTEXT).collect();
     if pieces.len() > MAX_RECORD_FRAGMENTS {
         return Vec::new();
     }
@@ -225,6 +230,7 @@ pub(crate) const SESSION_ESTABLISH_CT: &str = "hop.session.establish";
 /// The built-in identity service (DESIGN.md §29): call it on any address to learn that
 /// node's display name + kind. Answered by the node itself, not the app.
 pub const SERVICE_IDENTIFY: &str = "hop.identify";
+pub const SERVICE_PREKEY: &str = "hop.prekey";
 
 /// The built-in telemetry sink (OTel-over-Hop, DESIGN.md §40): a device exports a
 /// [`TelemetryBatch`](crate::telemetry::TelemetryBatch) to a collector's address. One-way and

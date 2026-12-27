@@ -209,6 +209,12 @@ void hop_node_tick(const struct HopNode *node, uint64_t now_ms);
 // bad int can never be UB.
 void hop_link_up(const struct HopNode *node, uint64_t link, uint32_t role);
 
+// A relay link came up, and we dialed it. The link authenticates with a throwaway identity, so the
+// relay never learns the permanent address of this node (DESIGN.md §39). `relay` is the relay's
+// identity string, used to reuse the throwaway identity across short reconnects; NULL means a
+// one-off identity. Always the initiator. Use `hop_link_up` for every identified link.
+void hop_link_up_private(const struct HopNode *node, uint64_t link, const char *relay);
+
 // Whether this exact link has completed its handshake and remains up.
 bool hop_link_is_up(const struct HopNode *node, uint64_t link);
 

@@ -164,6 +164,34 @@ snapshot_sources "$HEAD_COMMIT" "$WORK/head-source"
 snapshot_corpus "$BASE_COMMIT" "$WORK/base-corpus"
 snapshot_corpus "$HEAD_COMMIT" "$WORK/head-corpus"
 
+# PQ has a separate version and corpus. Existing versions remain frozen even when a new
+# version is introduced; adding the initial corpus does not alter the bundle corpus.
+PQ_SOURCE="core/hop-core/src/wire_pq.rs"
+pq_version() {
+  local revision="$1" value
+  value="$(git show "$revision:$PQ_SOURCE" 2>/dev/null | sed -nE 's/^pub const PQ_WIRE_VERSION: u8 = ([0-9]+);$/\1/p')" ||
+    fail "cannot read PQ wire version at $revision"
+  [[ "$value" =~ ^[0-9]+$ ]] || fail "invalid PQ wire version at $revision"
+  printf '%s\n' "$value"
+}
+if git cat-file -e "$HEAD_COMMIT:$PQ_SOURCE" 2>/dev/null; then
+  HEAD_PQ_VERSION="$(pq_version "$HEAD_COMMIT")"
+  git cat-file -e "$HEAD_COMMIT:$CORPUS_DIR/pq-v$HEAD_PQ_VERSION.json" 2>/dev/null ||
+    fail "head commit lacks PQ wire corpus v$HEAD_PQ_VERSION"
+  if git cat-file -e "$BASE_COMMIT:$PQ_SOURCE" 2>/dev/null; then
+    BASE_PQ_VERSION="$(pq_version "$BASE_COMMIT")"
+    ((10#$HEAD_PQ_VERSION >= 10#$BASE_PQ_VERSION)) || fail "PQ_WIRE_VERSION decreased"
+    while IFS= read -r path; do
+      [[ "${path##*/}" =~ ^pq-v[0-9]+\.json$ ]] || continue
+      git cat-file -e "$HEAD_COMMIT:$path" 2>/dev/null || fail "frozen PQ corpus removed: $path"
+      git diff --quiet "$BASE_COMMIT" "$HEAD_COMMIT" -- "$path" ||
+        fail "frozen PQ corpus changed: $path"
+    done < <(git ls-tree -r --name-only "$BASE_COMMIT" -- "$CORPUS_DIR")
+  fi
+elif git cat-file -e "$BASE_COMMIT:$PQ_SOURCE" 2>/dev/null; then
+  fail "PQ wire version source removed"
+fi
+
 BASE_VERSION="$(read_version "$BASE_COMMIT")"
 HEAD_VERSION="$(read_version "$HEAD_COMMIT")"
 BASE_STAMP="$(read_stamp "$BASE_COMMIT")"

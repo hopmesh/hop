@@ -13,6 +13,7 @@
 import CoreBluetooth
 import Foundation
 import React
+import UIKit
 
 private let HOP_BEARERS = ["ble", "lan", "relay", "lora"]
 private let BEARER_TAGS = ["ble": "BT", "lan": "LAN", "lora": "LoRa"]
@@ -63,6 +64,7 @@ final class HopMesh: RCTEventEmitter {
         ($0, $0 == "ble" || $0 == "lan" ? "enabled" : "disabled")
       })
     private var forwardingSink: ForwardingSink?
+    private var backgroundObservers: [NSObjectProtocol] = []
 
     init(handle: Int, node: HopNode, onBearerTransition: @escaping () -> Void) {
       self.handle = handle
@@ -77,7 +79,20 @@ final class HopMesh: RCTEventEmitter {
       runtime.register(lora)
       let info = Bundle.main.infoDictionary ?? [:]
       if BleBearer.missingHostKey(info) == nil {
-        runtime.register(BleBearer(myId: transportId))
+        let bearer = BleBearer(myId: transportId)
+        runtime.register(bearer)
+        let center = NotificationCenter.default
+        backgroundObservers.append(
+          center.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main
+          ) { [weak bearer] _ in bearer?.setBackground(true) })
+        backgroundObservers.append(
+          center.addObserver(
+            forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main
+          ) { [weak bearer] _ in bearer?.setBackground(false) })
+        DispatchQueue.main.async { [weak bearer] in
+          bearer?.setBackground(UIApplication.shared.applicationState == .background)
+        }
       }
       if LanBearer.missingHostKey(info) == nil {
         runtime.register(LanBearer(myId: transportId))
@@ -87,6 +102,10 @@ final class HopMesh: RCTEventEmitter {
       self.forwardingSink = sink
       runtime.bearers.sink = sink
     }
+    deinit {
+      backgroundObservers.forEach { NotificationCenter.default.removeObserver($0) }
+    }
+
     func snapshot() -> (body: [String: Any], changed: Bool) {
       let enabled = runtime.bearers.bearerStates()
       let active = runtime.bearers.securedTransports()
@@ -477,13 +496,21 @@ final class HopMesh: RCTEventEmitter {
 
   // MARK: bearer seam
 
-  @objc(linkUp:link:role:resolver:rejecter:)
-  func linkUp(_ handle: Int, link: Double, role: String, resolver resolve: RCTPromiseResolveBlock, rejecter reject: RCTPromiseRejectBlock) {
+  @objc(linkUp:link:role:relayScope:resolver:rejecter:)
+  func linkUp(
+    _ handle: Int, link: Double, role: String, relayScope: String?,
+    resolver resolve: RCTPromiseResolveBlock, rejecter reject: RCTPromiseRejectBlock
+  ) {
     guard let node = node(handle) else { return reject("hop_error", "unknown node handle", nil) }
     guard !link.isNaN, !link.isInfinite, link >= 0, link.rounded() == link, link <= 9007199254740991.0 else {
       return reject("hop_error", "link must be a safe non-negative integer", nil)
     }
-    node.linkUp(UInt64(link), role: role == "dialer" ? .dialer : .acceptor); resolve(nil)
+    if let relayScope {
+      node.linkUpPrivate(UInt64(link), relay: relayScope)
+    } else {
+      node.linkUp(UInt64(link), role: role == "dialer" ? .dialer : .acceptor)
+    }
+    resolve(nil)
   }
 
   @objc(linkDown:link:resolver:rejecter:)

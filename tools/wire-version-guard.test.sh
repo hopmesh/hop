@@ -216,6 +216,15 @@ printf '9\n' > "$repo/sim/pkg/.wire-version"
 commit_fixture "$repo" v9
 expect_fail "wire version downgrade" "$repo" "$base"
 
+repo="$(base_v8_fixture pq-corpus-drift)"
+printf 'pub const PQ_WIRE_VERSION: u8 = 1;\n' > "$repo/core/hop-core/src/wire_pq.rs"
+printf '{"pq_wire_version":1}\n' > "$repo/core/hop-core/vectors/pq-v1.json"
+commit_fixture "$repo" pq-baseline
+base="$(git -C "$repo" rev-parse HEAD)"
+printf 'x' >> "$repo/core/hop-core/vectors/pq-v1.json"
+commit_fixture "$repo" pq-drift
+expect_fail "frozen PQ corpus rejects one changed byte" "$repo" "$base"
+
 fixture="$(canonical_v10_with_v9_fork divergent-history)" || {
   echo "FAIL: could not create divergent-history fixture" >&2
   exit 1
@@ -456,10 +465,19 @@ check_live_manifest_coverage() {
   declare -A EXCLUDED_WITH_REASON=(
     ["core/hop-core/src/access.rs"]="retired byte-layout split into wire_stamp.rs (CarriageStamp and stamp producers moved; access.rs is admission and metering policy)"
     ["core/hop-core/src/bundle_padding_tests.rs"]="unit tests for sealed plaintext size buckets"
+    ["core/hop-core/src/node_addressed_pq_tests.rs"]="unit tests for hybrid addressed traffic"
     ["core/hop-core/src/node.rs"]="retired byte-layout split into wire_emit.rs (link framing, identify body, and carrier chunking moved; node.rs is state machine and node storage)"
+    ["core/hop-core/src/node_addressed_pq.rs"]="chooses a seal for addressed payloads; every layout it encodes or decodes is defined in bundle.rs"
+    ["core/hop-core/src/node_envelope_pq.rs"]="chooses and recognizes private envelopes; every layout it decodes is defined in bundle.rs"
+    ["core/hop-core/src/node_session_pq.rs"]="local store rows for hybrid sessions; the wire payload it builds is defined in bundle.rs"
+    ["core/hop-core/src/node_link_pq_tests.rs"]="unit tests for the handshake key exchange"
+    ["core/hop-core/src/node_session_pq_tests.rs"]="unit tests for hybrid sessions"
+    ["core/hop-core/src/node_private_reach.rs"]="private-reach state machine; the Advert and Payload layouts it encodes are hashed in discover.rs and bundle.rs"
+    ["core/hop-core/src/node_private_reach_tests.rs"]="unit tests for private reach"
     ["core/hop-core/src/reach.rs"]="retired byte-layout split into wire_reach.rs (ReachClaim and ReachRecord postcard layouts moved; reach.rs is verification and bounds checks)"
     ["core/hop-core/src/wire_emit_tests.rs"]="unit test module for wire_emit.rs"
     ["core/hop-core/src/wire_overlap_tests.rs"]="unit tests decoding the previous stable wire corpus"
+    ["core/hop-core/src/wire_pq_tests.rs"]="unit tests for the separately versioned PQ wire records"
     ["core/hop-core/src/wire_stamp_tests.rs"]="unit test module for wire_stamp.rs"
   )
 
@@ -475,6 +493,7 @@ check_live_manifest_coverage() {
     "core/hop-core/src/util.rs"
     "core/hop-core/src/wire_emit.rs"
     "core/hop-core/src/wire_have.rs"
+    "core/hop-core/src/wire_pq.rs"
     "core/hop-core/src/wire_reach.rs"
     "core/hop-core/src/wire_stamp.rs"
     "core/hop-core/src/wire_vectors.rs"
@@ -514,5 +533,5 @@ else
   exit 1
 fi
 
-[ "$PASSED" -eq 29 ] || { echo "FAIL: expected 29 fixtures, ran $PASSED" >&2; exit 1; }
+[ "$PASSED" -eq 30 ] || { echo "FAIL: expected 30 fixtures, ran $PASSED" >&2; exit 1; }
 echo "wire version guard self-test passed: $PASSED fixtures"

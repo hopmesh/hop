@@ -275,6 +275,29 @@ private func spinWait(_ timeout: TimeInterval = 6, until cond: () -> Bool) -> Bo
 }
 
 final class RelayIntegrationTests: XCTestCase {
+    func testRuntimeAuthenticatesToRelayWithPrivateIdentity() throws {
+        let server = WSTestServer(); server.start()
+        defer { server.stop() }
+        guard let phone = HopNode.ephemeral(), let relay = HopNode.ephemeral() else {
+            return XCTFail("could not create nodes")
+        }
+        let runtime = HopRuntime(node: phone)
+        runtime.register(RelayBearer(relayURL: server.url))
+        server.onUpgraded = { relay.linkUp(1, role: .acceptor) }
+        server.onClientFrame = { opcode, payload in
+            guard opcode == 2 else { return }
+            relay.bytesReceived(1, Data(payload))
+            relay.drainOutgoing { _, bytes in server.pushBinary(Array(bytes)) }
+        }
+        runtime.start()
+        defer { runtime.stop() }
+        XCTAssertTrue(spinWait {
+            runtime.pump()
+            return relay.isLinkUp(1)
+        }, "relay must complete the Noise handshake")
+        XCTAssertNil(relay.sendTo(peer: phone.address, body: Data([1])),
+                     "relay must not authenticate the permanent address")
+    }
 
     // MARK: the full happy path: dial -> real didOpen -> receive (binary + text) -> send -> WS close.
 

@@ -2,12 +2,16 @@
 
 Notable changes, generated from [conventional commits](https://www.conventionalcommits.org) by
 git-cliff. Do not edit by hand.
-## Unreleased
+## 0.0.7 (2026-12-27)
 
 ### CI
 - test every wrapper against the release library (8cabd33)
 
+### Chore
+- 0.0.7 (068426b)
+
 ### Documentation
+- regenerate from conventional commits (c13f54d)
 - regenerate from conventional commits (fab215f)
 - regenerate from conventional commits (b5d1bf0)
 ## 0.0.6 (2026-12-24)

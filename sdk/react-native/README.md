@@ -99,10 +99,14 @@ app: subscribe to `onOutgoing` to get packets the core wants sent, and feed inbo
 
 ```ts
 node.onOutgoing(({ link, bytes }) => myTransport.send(link, bytes));
-await node.linkUp(linkId, "dialer");         // a peer connected (we dialed)
+await node.linkUp(linkId, "dialer", relayUrl); // use the actual URL for a relay link
 myTransport.onData((link, bytes) => node.bytesReceived(link, bytes));
 await node.linkDown(linkId);                  // the peer went away
 ```
+
+Pass the relay URL for relay links so the SDK uses a throwaway identity. Omitting it selects an
+identified link and exposes the node's permanent address to that peer. For ordinary peer links,
+omit the relay URL.
 
 The native bridge registers BLE and LAN when the host meets their requirements. LoRa starts disabled.
 Use `await node.loraRadios(8000)` to discover Meshtastic radios, then

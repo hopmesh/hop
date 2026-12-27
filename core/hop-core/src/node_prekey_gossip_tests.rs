@@ -494,8 +494,8 @@ fn a_peer_showing_two_runs_in_turn_is_refilled_once() {
 }
 
 #[test]
-fn a_link_carries_our_prekey_first_then_linked_publishers_at_the_pace() {
-    // The relay's own prekey and the linked publisher's are older than everything it relays, so
+fn a_link_carries_key_adverts_for_live_publishers_first_at_the_pace() {
+    // The relay's own keys and the linked publisher's are older than everything it relays, so
     // recency alone would put them last.
     let mut nodes = [
         Node::new(Identity::generate()), // the relay
@@ -516,8 +516,14 @@ fn a_link_carries_our_prekey_first_then_linked_publishers_at_the_pace() {
     let pace = MAX_ADVERT_OFFERS_PER_WINDOW as usize;
     assert!(nodes[2].knows_prekey(&relay), "our own prekey leads");
     assert!(nodes[2].knows_prekey(&linked), "then a live publisher's");
+    assert!(nodes[2].directory.kem_prekey(&relay, 5_000).is_some());
+    assert!(nodes[2].directory.kem_prekey(&linked, 5_000).is_some());
     let first_window = prekeys_held(&nodes[2]);
-    assert_eq!(first_window.len(), pace, "one window's worth");
+    assert_eq!(
+        first_window.len(),
+        pace - 2,
+        "the two KEM adverts share the window"
+    );
     let oldest_relayed = first_window
         .iter()
         .filter(|advert| advert.body.publisher != relay && advert.body.publisher != linked)
@@ -525,15 +531,15 @@ fn a_link_carries_our_prekey_first_then_linked_publishers_at_the_pace() {
         .min();
     assert_eq!(
         oldest_relayed,
-        Some(1_100 - (pace as u64 - 2)),
+        Some(1_100 - (pace as u64 - 4)),
         "and of the rest, the newest"
     );
 
     // The window is a little under a second: nothing more leaves before it has passed.
     tick_all(&mut net, &mut nodes, 5_000 + ADVERT_OFFER_WINDOW_MS - 1);
-    assert_eq!(prekeys_held(&nodes[2]).len(), pace);
+    assert_eq!(prekeys_held(&nodes[2]).len(), pace - 2);
     tick_all(&mut net, &mut nodes, 5_000 + ADVERT_OFFER_WINDOW_MS);
-    assert_eq!(prekeys_held(&nodes[2]).len(), 2 * pace);
+    assert_eq!(prekeys_held(&nodes[2]).len(), 2 * pace - 2);
 }
 
 #[test]
@@ -655,8 +661,8 @@ fn an_app_left_running_gossips_one_prekey_not_every_one_it_ever_published() {
         tick_all(&mut net, &mut nodes, i * 120_000);
     }
     let me = nodes[0].address();
-    assert_eq!(nodes[0].directory.advert_ids_by_publisher(&me).len(), 1);
-    assert_eq!(nodes[1].directory.advert_ids_by_publisher(&me).len(), 1);
+    assert_eq!(nodes[0].directory.advert_ids_by_publisher(&me).len(), 2);
+    assert_eq!(nodes[1].directory.advert_ids_by_publisher(&me).len(), 2);
 }
 
 #[test]

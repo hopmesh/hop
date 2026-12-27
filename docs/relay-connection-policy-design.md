@@ -189,12 +189,8 @@ the foreground-service `onResume`/`onPause`.
   (`hopmesh/platform/infra/cloud_run.tf:1-3`). Drain-and-drop just makes that drop happen minutes sooner.
 - **Mailbox durability:** unchanged, reliability rides on Firestore, not the socket.
 - **Local bearers:** BLE/LAN/Multipeer deliver in real time regardless of relay policy.
-- **Presence + handoff:** presence TTL is 90 s (`services/hop-relayd/src/main.rs`). Between
-  check-ins a backgrounded device correctly reads as offline, so senders route via the
-  Firestore cross-partition handoff that already exists (§28). The policy composes with the
-  backbone model rather than fighting it.
-- **`mesh_fanout = 0`** (handoff-only) stays, the relay-to-relay epidemic is the expensive
-  egress + N² warm-link path (DESIGN.md §1434/§2008).
+- **Private mailbox:** relayd no longer writes device presence or performs regional
+  device handoff. Receiver beacons pull private mail from the shared blind spool.
 - **Relay custody and priority:** priority is an unauthenticated QoS hint on the wire; cross-tenant custody is partitioned by fair share (`core/hop-core/src/node.rs:pick_evict_victim`), so high-priority traffic cannot starve co-tenants' undelivered messages. Under Open policy, effective priority of unstamped or untenanted bundles is clamped to normal (4) so priority=255 from a free identity buys no eviction immunity. Note that an Open relay cannot be fair against pure Sybil volume because fresh sender identities cost nothing; only stamped tenants under Keyed policy receive a guaranteed custody share.
 
 ## 5. Tradeoffs

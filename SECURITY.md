@@ -64,12 +64,13 @@ metadata-privacy sections, "§39", on untraceable-by-default delivery) and in
 
 - End-to-end content is always forward-secret (Double-Ratchet). A send without a
   ratchet is an error, never a static-seal fallback.
-- The default delivery path is metadata-private ("§39"): the network does not learn
-  who is talking to whom from routing alone. Mailbox tags rotate per epoch. The private
-  header carries only a short routing prefix (1 byte as of wire v12, `MAILBOX_ROUTE_PREFIX_BYTES`,
-  not the full mailbox-tag), so a
-  bundle-capturing address-knower gets at most anonymity-set membership, never a unique
-  re-linking of a recipient (core-protocol-r2-02).
+- Private delivery hides addresses in the outer header, but does not guarantee
+  anonymity. Its one-byte mailbox bucket is fixed across days. An observer with N
+  candidate addresses can narrow the recipient to roughly N/256, potentially one.
+  Relays also see IP address and timing, can correlate an undelivered bundle offered
+  again after reconnect, and see the sender named in a phone's channel post.
+  Apps at version 0.0.7 and earlier and new apps can miss relay-spooled messages to
+  each other until the older app updates.
 - A private delivery ACK carries a recipient-only CDH proof, so an attacker who learns a
   sender's address cannot forge a Delivered receipt (core-protocol-r2-04).
 - Bearers (BLE, LAN, relay, and others) are transports only. Compromise of a bearer
@@ -77,6 +78,10 @@ metadata-privacy sections, "§39", on untraceable-by-default delivery) and in
   construction, observe coarse traffic timing and the metadata a given bearer exposes.
 - The relay fleet is honest-but-curious infrastructure. It stores sealed bundles and
   routes toward recipients; it cannot read content.
+- Between updated peers, key agreement is hybrid X25519 and ML-KEM-1024 on links, sessions,
+  private envelopes and addressed traffic, against someone who records now and breaks X25519
+  later. It does not cover un-updated peers, any call or contact made before the peer's KEM key
+  has arrived, or identity, which is still Ed25519. `DESIGN.md` §4 lists what stays exposed.
 
 ### Known accepted risks (pre-production)
 

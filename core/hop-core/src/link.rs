@@ -98,6 +98,13 @@ impl LinkHandshake {
             .and_then(|s| s.try_into().ok())
     }
 
+    pub(crate) fn handshake_hash(&self) -> [u8; 32] {
+        self.inner
+            .get_handshake_hash()
+            .try_into()
+            .expect("Noise BLAKE2s hash")
+    }
+
     /// Promote a finished handshake into an encrypted transport [`LinkSession`].
     pub fn into_session(self) -> Result<LinkSession> {
         let transport = self.inner.into_transport_mode().map_err(noise_err)?;
@@ -135,6 +142,14 @@ impl LinkSession {
         Ok(buf)
     }
 
+    pub(crate) fn set_directional_keys(
+        &mut self,
+        initiator: Option<&[u8; 32]>,
+        responder: Option<&[u8; 32]>,
+    ) {
+        self.inner.rekey_manually(initiator, responder);
+    }
+
     /// The peer's authenticated X25519 static key.
     pub fn remote_static(&self) -> Option<XPubKeyBytes> {
         self.inner
@@ -160,6 +175,10 @@ pub enum Role {
 pub enum BearerEvent {
     /// A connection came up; we play `Role` on it.
     Connected(LinkId, Role),
+    /// A connection to a relay came up and we dialed it. The link authenticates with a throwaway
+    /// identity, so the relay learns no permanent address. `Some(relay)` names the relay; its
+    /// throwaway identity is reused across short reconnects. `None` is a one-off identity.
+    ConnectedPrivately(LinkId, Option<String>),
     Disconnected(LinkId),
     /// Opaque bytes arrived on a connection (one link packet).
     Data(LinkId, Vec<u8>),

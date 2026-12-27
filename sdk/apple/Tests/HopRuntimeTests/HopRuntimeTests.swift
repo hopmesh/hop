@@ -11,7 +11,7 @@ import HopContract
 /// straight to the partner as inbound. Exercises the Bearer/LinkSink/Manager/Runtime path minus radio.
 private final class LoopbackBearer: Bearer {
     weak var sink: LinkSink?
-    let transportName = "LOOP"
+    let transportName: String
     weak var partner: LoopbackBearer?
     private let isDialer: Bool
     private let myPeerId: Data
@@ -19,8 +19,9 @@ private final class LoopbackBearer: Bearer {
     private let linkId: LinkId = 1
     private(set) var closed = 0
     private(set) var authenticatedCount = 0
-    init(isDialer: Bool, peerId: Data, preauthDeadlineMs: UInt64 = 10_000) {
+    init(isDialer: Bool, peerId: Data, preauthDeadlineMs: UInt64 = 10_000, transport: String = "LOOP") {
         self.isDialer = isDialer; self.myPeerId = peerId; self.preauthDeadlineMs = preauthDeadlineMs
+        self.transportName = transport
     }
     func start() { sink?.linkUp(linkId, role: isDialer ? .dialer : .acceptor, peerId: partner?.myPeerId ?? Data()) }
     func stop() { sink?.linkDown(linkId) }
@@ -95,6 +96,25 @@ private final class HpsPair {
 }
 
 final class HopRuntimeTests: XCTestCase {
+    func testIdentifiedBearersAuthenticatePermanentAddress() throws {
+        for transport in ["BLE", "LAN"] {
+            guard let phone = HopNode.ephemeral(), let peer = HopNode.ephemeral() else {
+                return XCTFail("could not create nodes")
+            }
+            let a = LoopbackBearer(isDialer: true, peerId: phone.address, transport: transport)
+            let b = LoopbackBearer(isDialer: false, peerId: peer.address, transport: transport)
+            a.partner = b; b.partner = a
+            let phoneRuntime = HopRuntime(node: phone)
+            let peerRuntime = HopRuntime(node: peer)
+            phoneRuntime.register(a); peerRuntime.register(b)
+            phoneRuntime.start(); peerRuntime.start()
+            defer { phoneRuntime.stop(); peerRuntime.stop() }
+            for _ in 0..<20 { phoneRuntime.pump(); peerRuntime.pump() }
+            XCTAssertTrue(peer.isLinkUp(1_000_000), "\(transport) must complete the handshake")
+            XCTAssertNotNil(peer.sendTo(peer: phone.address, body: Data([1])),
+                            "\(transport) must authenticate the permanent address")
+        }
+    }
 
     /// F-26: a healthy ephemeral() never returns nil, and the wrapper honors the optional contract.
     func testEphemeralConstructorIsNonNilOnAHealthyBuild() {
