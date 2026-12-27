@@ -42,6 +42,9 @@ use crate::stream::StreamReassembler;
 use crate::telemetry::TelemetryBatch;
 use crate::{short_app, AppId, ShortApp, FABRIC_APP};
 
+#[cfg(test)]
+#[path = "pq_forgery_tests.rs"]
+mod pq_forgery_tests;
 #[path = "node_classical_cutoff.rs"]
 mod classical_cutoff;
 #[path = "node_identity.rs"]

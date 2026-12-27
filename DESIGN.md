@@ -140,32 +140,52 @@ ML-KEM-1024 (FIPS 203, `libcrux-ml-kem`), so reading it takes breaking both.
   (`Sealed.ciphertext = kem_ct || AEAD`) and its recognition token mixes the KEM secret. Once both
   ends hold the session's envelope key, bundles are sealed and recognized under it at the classical
   size.
-- **Addressed traffic.** Service, HTTP, stream and channel-key payloads are sealed hybrid when the
-  destination's KEM key is known. A channel host rotates its content key when every retained member's
-  KEM key is known. Failed local queueing retries the same persisted generation. Queueing does not
-  prove delivery to an offline member. Admitting a legacy member rotates again before granting keys.
-- **No downgrade after local use.** A peer counts as hybrid while its KEM advert is held, and is
-  pinned after a local send uses its key or session. Inbound-only peer state is bounded and expires.
-  Adverts alone write nothing durable, so gossip cannot fill the store. A message to a pinned peer
-  waits for a usable key. An addressed call fails rather than using a cached key past its deadline.
-- **Advert-only downgrade exception.** Learning a verified KEM advert alone does not pin the peer.
-  If that advert expires, is evicted, or is lost on restart before a hybrid send or session,
-  a later send can use classical encryption, including when only an older relay supplies a
-  classical prekey.
+- **Addressed traffic.** Service, HTTP, stream and channel-key payloads are sealed hybrid. A channel
+  host rotates its content key when every retained member's KEM key is known. Failed local queueing
+  retries the same persisted generation. Queueing does not prove delivery to an offline member.
+- **No new classical sessions or calls.** A node starts no session and makes no addressed call
+  without the peer's ML-KEM key, and refuses both from a peer it does not know to have one. The
+  message, call, response or channel-control payload waits in the deferred queue while the key is
+  asked for, survives a restart, is bounded, and expires with an identity event. A chat that already
+  has a session continues with a classical peer, and its ratchet messages go out even before the
+  key is heard again. Refusing raises an `outdated peer` event.
+
+### Post-quantum identity (ML-DSA-65)
+
+Someone who breaks Ed25519 still cannot act as a peer who pinned you.
+
+- **Keys and address.** The ML-DSA-65 key is derived from the identity seed. The v2 address is a
+  hash over the Ed25519 key and a commitment to the ML-DSA key, chosen so it is not a curve point.
+  The wire keeps the 32-byte Ed25519 *routing key*, so released relays need no change.
+- **Contact code.** `hop2:` carries the routing key and the commitment. Scanning one pins the peer.
+- **Cards and pins.** A card (both public keys' signatures over the ML-DSA key and the KEM key
+  hash) travels only inside `hop.prekey`. A scanned code, a user's own send, or an accepted
+  conversation pins it. A commitment never changes without a new code, and a different one raises a
+  `conflict` event. A pinned peer's KEM key is used only if it matches the card.
+- **Signing.** Any session start or addressed payload to a peer whose card we hold, pinned or not,
+  is wrapped in `Payload::Proven` (Ed25519 and ML-DSA over sender, recipient, times and body), or
+  sealed under a session envelope once a signed handshake has established one. A chat started
+  before the pin moves to a signed handshake after it has carried messages both ways.
+- **Refusal.** From a pinned peer, an unsigned addressed payload is refused, except `hop.prekey`,
+  `SessionReset`, ACKs and ratchet messages on a session already held. An unsigned session start is
+  refused at once if the pin came from a scanned code. A pin from a card merely seen refuses it only
+  after that peer has signed to us, so handshakes already on their way are not lost.
+- **Unverifiable signatures.** A signed payload from a peer we have neither pinned nor hold a card
+  for is read as unsigned; the card is asked for, and answers to that peer wait for it.
+- **Reach records** may carry the commitment after the signed bytes. It is trusted only when fetched
+  over TLS from the address it names.
 
 **What stays exposed**
 
-- Traffic with peers that have not updated.
-- Every service call, and any first contact, made before the destination's KEM key has arrived.
-  This includes both copies of a first contact made from the signed prekey alone.
+- Chats that began with a peer that has not updated.
 - The outer seal of a traced message. Its content is inside the hybrid ratchet.
-- A peer we have only heard an advert from, once that advert has left the directory.
 - Traced ACKs and `SessionReset`, which are static seals and carry no message content.
 - Recorded first contacts, to someone who later takes the identity seed and also breaks X25519.
-- Identity. Addresses and signatures are still Ed25519, so a later break allows forgery from that
-  point on. It does not open recorded traffic.
+- Forgery by someone who breaks Ed25519, in these places: presence names, listing withdrawals, one
+  channel member posing as another, link identity, contacts never pinned, peers with no ML-DSA key
+  (accepted until v0.3.0), and a first-seen pin whose owner has not yet signed to us.
 - Timing and the mailbox bucket, which this does not change.
-- The fact of a first contact: at about 3.5 KB it is recognizable by size.
+- The fact of a first contact: its size is recognizable.
 
 **Egress addressing nuance (A):** an internet bundle is sealed to a *gateway
 capability*, not a specific gateway. v1 approach: payload is sealed per-gateway at

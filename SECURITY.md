@@ -80,8 +80,11 @@ metadata-privacy sections, "§39", on untraceable-by-default delivery) and in
   routes toward recipients; it cannot read content.
 - Between updated peers, key agreement is hybrid X25519 and ML-KEM-1024 on links, sessions,
   private envelopes and addressed traffic, against someone who records now and breaks X25519
-  later. It does not cover un-updated peers, any call or contact made before the peer's KEM key
-  has arrived, or identity, which is still Ed25519. `DESIGN.md` §4 lists what stays exposed.
+  later. No new session or call is made or accepted without ML-KEM; chats that already existed with
+  an older peer continue classically.
+- A peer that pinned your contact refuses sessions and calls claiming to be you without your
+  ML-DSA-65 signature. Presence names, listing withdrawals, channel member posts, link identity and
+  contacts never pinned remain Ed25519 only. `DESIGN.md` §4 lists what stays exposed.
 
 ### Known accepted risks (pre-production)
 
