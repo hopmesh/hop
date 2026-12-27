@@ -167,9 +167,9 @@ Someone who breaks Ed25519 still cannot act as a peer who pinned you.
   sealed under a session envelope once a signed handshake has established one. A chat started
   before the pin moves to a signed handshake after it has carried messages both ways.
 - **Refusal.** From a pinned peer, an unsigned addressed payload is refused, except `hop.prekey`,
-  `SessionReset`, ACKs and ratchet messages on a session already held. An unsigned session start is
-  refused at once if the pin came from a scanned code. A pin from a card merely seen refuses it only
-  after that peer has signed to us, so handshakes already on their way are not lost.
+  `SessionReset`, ACKs and ratchet messages on a session already held. A pin from a scanned code
+  refuses at once. A pin from a card merely seen refuses only after that peer has signed to us, so
+  handshakes and channel keys it sent before it held our card are not lost.
 - **Unverifiable signatures.** A signed payload from a peer we have neither pinned nor hold a card
   for is read as unsigned; the card is asked for, and answers to that peer wait for it.
 - **Reach records** may carry the commitment after the signed bytes. It is trusted only when fetched

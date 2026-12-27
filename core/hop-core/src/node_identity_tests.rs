@@ -442,7 +442,7 @@ fn proven_request_pins_pending_card_before_reply() {
         .unwrap()
         .expect("verified sender is pinned");
     assert_eq!(pin.source, identity::IdentitySource::FirstSeen);
-    assert!(server.must_sign_sessions(&client_address, &pin));
+    assert!(server.must_sign(&client_address, &pin));
     let request = server.take_service_requests().pop().unwrap();
     let reply = server
         .send_service_response(client_address, request.id, 200, b"ok".to_vec())
@@ -452,6 +452,29 @@ fn proven_request_pins_pending_card_before_reply() {
         .take_service_responses()
         .iter()
         .any(|response| response.for_id == id && response.body == b"ok"));
+}
+
+/// A channel host that does not yet hold our card sends the keys unsigned. A card we have only
+/// seen must not throw them away, or the channel never opens.
+#[test]
+fn a_first_seen_pin_takes_unsigned_channel_keys_until_the_peer_signs() {
+    let mut member = Node::new(Identity::generate());
+    let mut host = Node::new(Identity::generate());
+    member.tick(1_000);
+    host.tick(1_000);
+    let kem = crate::pq::KemPreKey::derive(&host.identity, host.prekey_epoch);
+    let card = host.make_identity_card(kem.public_key()).unwrap();
+    member.persist_identity_card(&card, false).unwrap();
+    let keys = Payload::HpsKeys {
+        path: "news".into(),
+        content_key: [1u8; 32],
+        service_pubkey: None,
+        epoch: 1,
+    };
+    let from = host.address();
+    assert!(!member.refuses_unsigned(&from, &keys).unwrap());
+    member.note_signed_peer(&from);
+    assert!(member.refuses_unsigned(&from, &keys).unwrap());
 }
 
 #[test]

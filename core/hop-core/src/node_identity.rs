@@ -317,10 +317,10 @@ impl<S: Store> Node<S> {
         }
     }
 
-    /// Whether an unsigned session start from this pinned peer is a downgrade. A scanned code
-    /// binds at once. A card merely seen binds once its owner has signed to us: before that, a
-    /// handshake it sealed without our card may still be on its way.
-    pub(super) fn must_sign_sessions(&self, peer: &PubKeyBytes, pin: &IdentityPin) -> bool {
+    /// Whether something unsigned from this pinned peer is a downgrade. A scanned code binds at
+    /// once. A card merely seen binds once its owner has signed to us: before that, a handshake or
+    /// channel key it sealed without our card may still be on its way.
+    pub(super) fn must_sign(&self, peer: &PubKeyBytes, pin: &IdentityPin) -> bool {
         pin.source == IdentitySource::Code
             || self
                 .store

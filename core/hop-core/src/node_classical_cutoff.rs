@@ -260,19 +260,16 @@ impl<S: Store> Node<S> {
         matches!(payload, Payload::SessionInit { .. }) || bundle.open(&self.identity).is_ok()
     }
 
-    /// Whether an unsigned payload from a pinned peer must be refused. A session start is held to
-    /// the looser rule above; everything else from a pinned peer is signed or enveloped.
+    /// Whether an unsigned payload from a pinned peer must be refused. What the peer sealed before
+    /// it held our card arrives unsigned, so a card merely seen binds only once its owner has
+    /// signed to us. A scanned code binds at once.
     pub(super) fn refuses_unsigned(&self, src: &PubKeyBytes, payload: &Payload) -> Result<bool> {
         let Some(pin) = self.identity_pin(src)? else {
             return Ok(false);
         };
-        Ok(match payload {
-            Payload::SessionInit { .. } | Payload::SessionInitPq { .. } => {
-                self.must_sign_sessions(src, &pin)
-            }
-            Payload::Carrier { .. } => false,
-            other => !super::session_proven::provenance_exempt(other),
-        })
+        Ok(!matches!(payload, Payload::Carrier { .. })
+            && !super::session_proven::provenance_exempt(payload)
+            && self.must_sign(src, &pin))
     }
 
     pub(super) fn report_outdated_peer(&mut self, peer: PubKeyBytes) {
