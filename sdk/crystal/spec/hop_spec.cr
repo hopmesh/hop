@@ -30,6 +30,18 @@ private def insecure_tls_socket(port : Int32) : OpenSSL::SSL::Socket::Client
 end
 
 describe Hop do
+  it "extracts a contact code from a TLS reach record" do
+    endpoint = Hop::Endpoint.new
+    begin
+      body = JSON.parse(Hop::Discovery.well_known_body(endpoint, "wss://example.test/_hop"))
+      record = Base64.decode(body["reach"].as_s)
+      Hop::FFI.tls_reach_contact_code(record, endpoint.legacy_address_bytes, Time.utc.to_unix.to_u64).should eq(endpoint.contact_code)
+      expect_raises(Exception) { Hop::Discovery.resolve("http://example.test") }
+    ensure
+      endpoint.close
+    end
+  end
+
   it "round trips contact codes and identity events" do
     alice = Hop::FFI.node_new
     bob = Hop::FFI.node_new
@@ -88,7 +100,7 @@ describe Hop do
       info = Hop::FFI.verify_reach(rec, Time.utc.to_unix.to_u64)
       info.should_not be_nil
       info.not_nil!.endpoint.should eq "wss://myaddress.com/_hop"
-      Hop::FFI.to_b58(info.not_nil!.address).should eq e.address
+      Hop::FFI.to_b58(info.not_nil!.address).should eq Hop::FFI.to_b58(e.legacy_address_bytes)
 
       bad = rec.dup
       bad[bad.size - 1] = bad[bad.size - 1] ^ 0xFF_u8
@@ -249,7 +261,7 @@ describe Hop do
     client = Hop::Endpoint.new
     begin
       address = client.dial_by_name("https://localhost:#{port}", insecure_tls: true)
-      address.should eq server.address
+      address.should eq Hop::FFI.to_b58(server.legacy_address_bytes)
       status, body = client.request(address, "acme/orders", "create", "widget")
       status.should eq 201
       String.new(body).should eq "widget"

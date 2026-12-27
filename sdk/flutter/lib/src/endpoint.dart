@@ -341,6 +341,17 @@ class HopEndpoint {
 
   /// Sign a self-certifying reachability record for this endpoint's address
   /// bound to [endpoint] (e.g. `wss://myaddress.com/_hop`) for [ttlSecs].
+  String addressBase58(Uint8List bytes) => _ffi.toBase58(bytes);
+
+  Uint8List signTlsReach(String endpoint, {int ttlSecs = 3600}) {
+    _ensureOpen();
+    return _ffi.signReach(_node, endpoint, ttlSecs, tls: true);
+  }
+
+  String? tlsReachContactCode(
+          Uint8List record, Uint8List address, int nowSecs) =>
+      _ffi.tlsReachContactCode(record, address, nowSecs);
+
   Uint8List signReach(String endpoint, {int ttlSecs = 3600}) {
     _ensureOpen();
     return _ffi.signReach(_node, endpoint, ttlSecs);

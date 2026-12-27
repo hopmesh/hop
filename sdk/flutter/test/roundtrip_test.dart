@@ -27,6 +27,20 @@ void main() {
       expect(hopAbiVersion, 8);
     });
 
+    test('TLS reach record carries the matching contact code', () {
+      final node = ffi.nodeNew();
+      try {
+        ffi.tick(node, DateTime.now().millisecondsSinceEpoch);
+        final record = ffi.signReach(node, 'wss://example.test/_hop', 3600, tls: true);
+        final address = ffi.legacyAddress(node);
+        final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+        expect(ffi.tlsReachContactCode(record, address, now), ffi.contactCode(node));
+        expect(ffi.tlsReachContactCode(record, Uint8List(32), now), isNull);
+      } finally {
+        ffi.nodeFree(node);
+      }
+    });
+
     test('contact code and identity event', () {
       final alice = ffi.nodeNew();
       final bob = ffi.nodeNew();
@@ -112,7 +126,7 @@ void main() {
         );
         expect(info, isNotNull);
         expect(info!.endpoint, 'wss://example.test/_hop');
-        expect(info.address, ffi.address(node));
+        expect(info.address, ffi.legacyAddress(node));
       } finally {
         ffi.nodeFree(node);
       }
@@ -375,7 +389,7 @@ void main() {
           'https://localhost:$port',
           insecureTls: true,
         );
-        expect(resolved.address, server.address);
+        expect(resolved.address, server.addressBase58(server.legacyAddressBytes));
         await dialWss(client, 'wss://localhost:$port/_hop', insecureTls: true);
         final resp = await client.request(
             resolved.address, 'acme/orders', 'create',

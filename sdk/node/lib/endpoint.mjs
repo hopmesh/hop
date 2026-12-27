@@ -7,7 +7,7 @@
 // delivery is delay-tolerant and offline-safe. core is poll-model, so the endpoint runs a pump loop.
 import { EventEmitter } from 'node:events'
 import https from 'node:https'
-import { hop, addr, bytes, b58, fromB58, signReach, assertAbi, require32 } from './ffi.mjs'
+import { hop, addr, bytes, b58, fromB58, signReach, signTlsReach, assertAbi, require32 } from './ffi.mjs'
 import { serveWss, dialWss } from './wss-bearer.mjs'
 import { wellKnownBody, resolve as resolveWellKnown, WELL_KNOWN_PATH } from './discovery.mjs'
 
@@ -289,6 +289,10 @@ export class HopEndpoint extends EventEmitter {
     return this.#native((node) => signReach(node, endpoint, ttlSecs))
   }
 
+  signTlsReach(endpoint, ttlSecs = 3600) {
+    return this.#native((node) => signTlsReach(node, endpoint, ttlSecs))
+  }
+
   // Wire this endpoint into an existing http/https server IN ONE CALL: the WSS bearer at `path` and
   // the /.well-known/hop discovery responder. Pass `publicUrl` (e.g. "wss://myaddress.com/_hop"), the
   // address senders will reach. On a Hop-dedicated server this also answers the well-known request;
@@ -323,10 +327,11 @@ export class HopEndpoint extends EventEmitter {
   // Resolve a base HTTPS URL to a verified endpoint, dial its WSS, and return the reachable address.
   // The caller then request(address, ...). Pass insecureTLS:true only for a dev/self-signed cert.
   async dialByName(baseUrl, { insecureTLS = false } = {}) {
-    const fetchImpl = insecureTLS ? insecureFetch : fetch
-    const { address, wssUrl } = await resolveWellKnown(baseUrl, { fetch: fetchImpl })
+    const fetchImpl = insecureTLS ? insecureFetch : undefined
+    const { address, wssUrl, contactCode } = await resolveWellKnown(baseUrl, { fetch: fetchImpl })
+    const destination = contactCode ? b58(this.learnContactCode(contactCode)) : address
     dialWss(this, wssUrl, { rejectUnauthorized: !insecureTLS })
-    return address
+    return destination
   }
 
   // ---- bearer seam: a bearer registers a link + a send function, and feeds inbound frames ----

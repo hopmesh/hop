@@ -134,6 +134,12 @@ const rawHop = {
   verify_reach_record: lib.func(
     'bool hop_verify_reach_record(uint8_t *bytes, size_t len, uint64_t now_secs, ReachVerifySink *sink, void *ctx)',
   ),
+  sign_tls_reach_record: lib.func(
+    'void hop_sign_tls_reach_record(void *node, const char *endpoint, uint32_t ttl_secs, ReachSignSink *sink, void *ctx)',
+  ),
+  tls_reach_contact_code: lib.func(
+    'size_t hop_tls_reach_contact_code(uint8_t *bytes, size_t len, uint8_t *address, uint64_t now_secs, char *out, size_t capacity)',
+  ),
   // §19 relay pool. PLAT-003: the four calls the v4 -> v5 ABI bump this wrapper pins was taken for,
   // which no C-ABI wrapper bound, so an SDK-only host could not fail over off a dead relay.
   relay_add: lib.func('bool hop_relay_add(void *node, const char *url, bool configured)'),
@@ -337,6 +343,19 @@ export const signReach = (node, endpoint, ttlSecs) => {
   return out
 }
 // Verify a reach record. Returns { address (base58), addressBytes, endpoint, issuedAt, ttlSecs } or null.
+export const signTlsReach = (node, endpoint, ttlSecs) => {
+  let out = null
+  hop.sign_tls_reach_record(node, endpoint, ttlSecs, (_ctx, ptr, len) => (out = bytes(ptr, Number(len))), null)
+  return out
+}
+export const tlsReachContactCode = (record, address, nowSecs = Math.floor(Date.now() / 1000)) => {
+  const size = Number(hop.tls_reach_contact_code(record, record.length, address, BigInt(nowSecs), null, 0))
+  if (!size) return null
+  const out = Buffer.alloc(size)
+  if (Number(hop.tls_reach_contact_code(record, record.length, address, BigInt(nowSecs), out, size)) !== size) return null
+  return out.subarray(0, size - 1).toString('utf8')
+}
+
 export const verifyReach = (recordBytes, nowSecs = Math.floor(Date.now() / 1000)) => {
   let info = null
   const ok = hop.verify_reach_record(

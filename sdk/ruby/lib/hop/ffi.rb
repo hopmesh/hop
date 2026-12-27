@@ -70,7 +70,9 @@ module Hop
     ADDRESS_TO_BASE58      = fn("hop_address_to_base58", [P, P, SZ], SZ)
     ADDRESS_FROM_BASE58    = fn("hop_address_from_base58", [P, P], CH)
     SIGN_REACH_RECORD      = fn("hop_sign_reach_record", [P, P, I, P, P], V)
+    SIGN_TLS_REACH_RECORD  = fn("hop_sign_tls_reach_record", [P, P, I, P, P], V)
     VERIFY_REACH_RECORD    = fn("hop_verify_reach_record", [P, SZ, LL, P, P], CH)
+    TLS_REACH_CONTACT_CODE = fn("hop_tls_reach_contact_code", [P, SZ, P, LL, P, SZ], SZ)
     # §19 relay pool. PLAT-003: the four calls the v4 -> v5 ABI bump this wrapper pins was taken for,
     # which no C-ABI wrapper bound, so a host on the published SDKs could not fail over off a dead relay.
     RELAY_ADD              = fn("hop_relay_add", [P, P, CH], CH)
@@ -344,11 +346,19 @@ module Hop
       [total, out[0, Fiddle::SIZEOF_SIZE_T].unpack1(Fiddle::SIZEOF_SIZE_T == 8 ? "Q" : "L")]
     end
 
-    def self.sign_reach(node, endpoint, ttl_secs)
+    def self.sign_reach(node, endpoint, ttl_secs, tls: false)
       result = nil
       sink = Closure.new(V, [P, P, SZ]) { |_ctx, ptr, len| result = read_bytes(ptr, len) }
-      SIGN_REACH_RECORD.call(node, endpoint, ttl_secs, sink, nil)
+      (tls ? SIGN_TLS_REACH_RECORD : SIGN_REACH_RECORD).call(node, endpoint, ttl_secs, sink, nil)
       result
+    end
+
+    def self.tls_reach_contact_code(record, address, now_secs)
+      size = TLS_REACH_CONTACT_CODE.call(record, record.bytesize, address, now_secs, nil, 0)
+      return nil if size.zero?
+      out = Fiddle::Pointer.malloc(size, Fiddle::RUBY_FREE)
+      return nil unless TLS_REACH_CONTACT_CODE.call(record, record.bytesize, address, now_secs, out, size) == size
+      out[0, size - 1]
     end
 
     def self.verify_reach(record, now_secs)

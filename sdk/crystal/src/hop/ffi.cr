@@ -42,7 +42,9 @@ lib LibHop
   fun address_to_base58 = hop_address_to_base58(addr : UInt8*, out_buf : LibC::Char*, out_cap : LibC::SizeT) : LibC::SizeT
   fun address_from_base58 = hop_address_from_base58(text : LibC::Char*, out32 : UInt8*) : Bool
   fun sign_reach_record = hop_sign_reach_record(node : Void*, endpoint : LibC::Char*, ttl_secs : UInt32, sink : (Void*, UInt8*, LibC::SizeT ->), ctx : Void*) : Void
+  fun sign_tls_reach_record = hop_sign_tls_reach_record(node : Void*, endpoint : LibC::Char*, ttl_secs : UInt32, sink : (Void*, UInt8*, LibC::SizeT ->), ctx : Void*) : Void
   fun verify_reach_record = hop_verify_reach_record(bytes : UInt8*, len : LibC::SizeT, now_secs : UInt64, sink : (Void*, UInt8*, LibC::Char*, UInt64, UInt32 ->), ctx : Void*) : Bool
+  fun tls_reach_contact_code = hop_tls_reach_contact_code(bytes : UInt8*, len : LibC::SizeT, address : UInt8*, now_secs : UInt64, out : LibC::Char*, capacity : LibC::SizeT) : LibC::SizeT
   # §19 relay pool. PLAT-003: the four calls the v4 -> v5 ABI bump this wrapper pins was taken for,
   # which no C-ABI wrapper bound, so a host on the published SDKs could not fail over off a dead relay.
   fun relay_add = hop_relay_add(node : Void*, url : LibC::Char*, configured : Bool) : Bool
@@ -392,6 +394,26 @@ module Hop
         nil
       }, boxed)
       result
+    end
+
+    def self.sign_tls_reach(node : Void*, endpoint : String, ttl_secs : UInt32) : Bytes
+      result = Bytes.new(0)
+      boxed = Box.box(->(b : Bytes) { result = b })
+      LibHop.sign_tls_reach_record(node, endpoint, ttl_secs, ->(ctx : Void*, ptr : UInt8*, len : LibC::SizeT) {
+        Box(Proc(Bytes, Bytes)).unbox(ctx).call(Hop::FFI.read_bytes(ptr, len))
+        nil
+      }, boxed)
+      result
+    end
+
+    def self.tls_reach_contact_code(record : Bytes, address : Bytes, now_secs : UInt64) : String?
+      address = require_32(address, "address")
+      size = LibHop.tls_reach_contact_code(record.to_unsafe, record.size, address.to_unsafe, now_secs, Pointer(LibC::Char).null, 0)
+      return nil if size == 0
+      buf = Bytes.new(size)
+      written = LibHop.tls_reach_contact_code(record.to_unsafe, record.size, address.to_unsafe, now_secs, buf.to_unsafe.as(LibC::Char*), size)
+      return nil unless written == size
+      String.new(buf.to_unsafe, size - 1)
     end
 
     def self.verify_reach(record : Bytes, now_secs : UInt64) : Reach?

@@ -1526,11 +1526,8 @@ impl HopNode {
 
     /// Host: pending join requests for a RequestToJoin topic (each is a requester address).
     pub fn hps_pending(&self, path: String) -> Vec<Vec<u8>> {
-        self.node()
-            .hps_pending(&path)
-            .into_iter()
-            .map(|a| a.to_vec())
-            .collect()
+        let pending = self.node().hps_pending(&path);
+        pending.into_iter().map(|a| self.public_peer_address(&a)).collect()
     }
 
     /// Host: approve a pending requester, sealing them the keys. Returns the keys bundle id.
@@ -1588,11 +1585,8 @@ impl HopNode {
 
     /// Host: the retained-member set (addresses) for a topic.
     pub fn hps_members(&self, path: String) -> Vec<Vec<u8>> {
-        self.node()
-            .hps_members(&path)
-            .into_iter()
-            .map(|a| a.to_vec())
-            .collect()
+        let members = self.node().hps_members(&path);
+        members.into_iter().map(|a| self.public_peer_address(&a)).collect()
     }
 
     /// Topics this node hosts or follows; the app calls this at startup to rebuild its channel
@@ -2287,6 +2281,8 @@ mod tests {
     fn link(a: &HopNode, b: &HopNode) {
         a.tick(1_000);
         b.tick(1_000);
+        a.learn_contact_code(b.contact_code().unwrap()).unwrap();
+        b.learn_contact_code(a.contact_code().unwrap()).unwrap();
         a.connected(1, true);
         b.connected(1, false);
         pump(a, b);
@@ -2777,8 +2773,8 @@ mod tests {
         assert_eq!(resps.len(), 1);
         let info = decode_identity(resps[0].body.clone()).expect("a valid identity record decodes");
         assert_eq!(info.name, "Bob's Phone");
+        assert_eq!(info.address, b.legacy_address());
         assert_eq!(info.kind, "device");
-        assert_eq!(info.address, b.address());
     }
 
     #[test]

@@ -300,8 +300,9 @@ class HopEndpoint:
         from .wss_bearer import dial
 
         info = resolve(base_url, insecure_tls=insecure_tls)
+        address = ffi.to_b58(self.learn_contact_code(info["contact_code"])) if info["contact_code"] else info["address"]
         dial(self, info["wss_url"], _ssl_context(insecure_tls))
-        return info["address"]
+        return address
 
     def accept_service_request(self, request_id: bytes) -> bool:
         """Durably accept a service request by its 32-byte request id."""

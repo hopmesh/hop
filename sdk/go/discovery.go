@@ -29,9 +29,10 @@ func VerifyReach(record []byte, nowSecs uint64) (ReachInfo, bool) {
 }
 
 func (e *Endpoint) wellKnownBody(publicURL string, ttlSecs uint32) []byte {
-	rec := e.SignReach(publicURL, ttlSecs)
+	var rec []byte
+	e.withNode(func(n *node) { rec = signTLSReach(n, publicURL, ttlSecs) })
 	b, _ := json.Marshal(map[string]string{
-		"address":  e.Address(),
+		"address":  toB58(e.LegacyAddress()),
 		"endpoint": publicURL,
 		"reach":    base64.StdEncoding.EncodeToString(rec),
 	})
@@ -57,6 +58,10 @@ func (e *Endpoint) Attach(server *HTTPServer, publicURL string) error {
 
 // Resolve fetches + verifies baseURL's well-known, returning the reachable address (base58) + wss URL.
 func Resolve(client *http.Client, baseURL string) (address, wssURL string, err error) {
+	return resolve(client, baseURL, nil)
+}
+
+func resolve(client *http.Client, baseURL string, contactCode *string) (address, wssURL string, err error) {
 	base, err := url.Parse(baseURL)
 	if err != nil || base.Scheme != "https" || base.Host == "" || base.User != nil {
 		return "", "", fmt.Errorf("discovery base URL must be an HTTPS origin without credentials")
@@ -81,7 +86,8 @@ func Resolve(client *http.Client, baseURL string) (address, wssURL string, err e
 		return "", "", fmt.Errorf("well-known fetch failed: HTTP %d", res.StatusCode)
 	}
 	var body struct {
-		Reach string `json:"reach"`
+		Reach   string `json:"reach"`
+		Address string `json:"address"`
 	}
 	if err := json.NewDecoder(res.Body).Decode(&body); err != nil {
 		return "", "", err
@@ -90,9 +96,16 @@ func Resolve(client *http.Client, baseURL string) (address, wssURL string, err e
 	if err != nil {
 		return "", "", err
 	}
-	info, ok := verifyReach(rec, uint64(time.Now().Unix()))
+	now := uint64(time.Now().Unix())
+	info, ok := verifyReach(rec, now)
 	if !ok {
 		return "", "", fmt.Errorf("reach record failed verification (bad signature or expired)")
+	}
+	if body.Address != toB58(info.Address) {
+		return "", "", fmt.Errorf("well-known address does not match reach record")
+	}
+	if contactCode != nil && res.TLS != nil && len(res.TLS.VerifiedChains) > 0 {
+		*contactCode = tlsReachContactCode(rec, info.Address, now)
 	}
 	return toB58(info.Address), info.Endpoint, nil
 }
@@ -106,9 +119,17 @@ func (e *Endpoint) DialByName(baseURL string, insecureTLS bool) (string, error) 
 		tlsConfig = &tls.Config{InsecureSkipVerify: true} //nolint:gosec // dev/self-signed only
 		client = &http.Client{Transport: &http.Transport{TLSClientConfig: tlsConfig}}
 	}
-	address, wssURL, err := Resolve(client, baseURL)
+	var code string
+	address, wssURL, err := resolve(client, baseURL, &code)
 	if err != nil {
 		return "", err
+	}
+	if code != "" {
+		v2, err := e.LearnContactCode(code)
+		if err != nil {
+			return "", err
+		}
+		address = toB58(v2)
 	}
 	if err := e.dialWss(wssURL, tlsConfig); err != nil {
 		return "", err

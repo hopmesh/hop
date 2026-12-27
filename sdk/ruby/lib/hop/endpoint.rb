@@ -161,6 +161,7 @@ module Hop
 
     # Sign a self-certifying reachability record for this endpoint's address bound to `endpoint`.
     def sign_reach(endpoint, ttl_secs = 3600) = with_node { |n| Hop::FFI.sign_reach(n, endpoint, ttl_secs) }
+    def sign_tls_reach(endpoint, ttl_secs = 3600) = with_node { |n| Hop::FFI.sign_reach(n, endpoint, ttl_secs, tls: true) }
 
     # Start an HTTPS server (WSS bearer at /_hop + /.well-known/hop) IN ONE CALL. `public_url` is where
     # senders reach it, e.g. "wss://myaddress.com/_hop". Returns the server (call #shutdown to stop).
@@ -175,8 +176,9 @@ module Hop
       require "hop/discovery"
       require "hop/wss_bearer"
       info = Hop::Discovery.resolve(base_url, insecure_tls: insecure_tls)
+      address = info[:contact_code] ? Hop::FFI.to_b58(learn_contact_code(info[:contact_code])) : info[:address]
       Hop::WssBearer.dial(self, info[:wss_url], insecure_tls: insecure_tls)
-      info[:address]
+      address
     end
 
     # Register a teardown hook (e.g. a bearer's listening socket). #close runs these before freeing the

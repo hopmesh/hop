@@ -7731,6 +7731,20 @@ impl<S: Store> Node<S> {
         }
     }
 
+    /// Construct an HTTP response using the node's addressed identity policy.
+    pub fn create_http_response(
+        &mut self,
+        to: PubKeyBytes,
+        for_id: BundleId,
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+        opts: BundleOpts,
+    ) -> Result<Bundle> {
+        let payload = Payload::HttpResponse { status, headers, body, for_bundle_id: for_id };
+        self.create_addressed(to, &payload, opts)
+    }
+
     /// Seal an HTTP response back to a requester (gateway side).
     pub fn send_http_response(
         &mut self,
@@ -10825,61 +10839,11 @@ impl<S: Store> Node<S> {
                 let mut ack_after_processing = true;
                 // Route by payload. User content decrypts and commits its durable inbox state here;
                 // every other addressed protocol payload keeps its existing immediate processing.
-                let session_opened = self.open_addressed_session(&bundle);
-                let enveloped = session_opened.is_some();
-                let (opened, proven, service_pq_key) = match session_opened
-                    .map(Ok)
-                    .unwrap_or_else(|| self.open_addressed(&bundle))
-                {
-                    Ok(Payload::Proven { signer, sig, inner }) => {
-                        match self.open_proven(&bundle.inner.src, &bundle, signer, sig, inner) {
-                            Ok((payload, service_key, proven)) => {
-                                if !proven {
-                                    self.await_identity_card(bundle.inner.src);
-                                }
-                                (Ok(payload), proven, service_key)
-                            }
-                            _ => {
-                                self.ask_private_prekey(bundle.inner.src);
-                                return false;
-                            }
-                        }
-                    }
-                    other => (other, false, None),
+                let (opened, proven, service_pq_key) = match self.admit_addressed_inner(&bundle) {
+                    Ok(admitted) => admitted,
+                    Err(_) => return false,
                 };
-                if proven {
-                    self.note_signed_peer(&bundle.inner.src);
-                }
-                if let Ok(payload) = &opened {
-                    let old_ratchet = matches!(payload, Payload::SessionMessage { .. })
-                        && (self.pq_fallback(&bundle.inner.src).is_some()
-                            || self.sessions.contains_key(&bundle.inner.src));
-                    if !enveloped
-                        && !proven
-                        && self.refuses_classical(&bundle.inner.src, &bundle, payload)
-                    {
-                        self.tell_private_prekey(bundle.inner.src);
-                        self.report_outdated_peer(bundle.inner.src);
-                        return false;
-                    }
-                    if !proven
-                        && !enveloped
-                        && !old_ratchet
-                        && self
-                            .refuses_unsigned(&bundle.inner.src, payload)
-                            .unwrap_or(true)
-                    {
-                        self.tell_private_prekey(bundle.inner.src);
-                        return false;
-                    }
-                }
                 match opened {
-                    Ok(Payload::PeerMessage { .. }) => {
-                        // PROTO-007: Device-to-device user content is always forward-secret (Double
-                        // Ratchet). A bare PeerMessage send without a session ratchet is a protocol
-                        // violation; drop it without delivering to inbox or emitting an ACK.
-                        return false;
-                    }
                     Ok(payload @ Payload::SessionInit { .. })
                     | Ok(payload @ Payload::SessionInitPq { .. })
                     | Ok(payload @ Payload::SessionMessage { .. }) => {

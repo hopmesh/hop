@@ -9,6 +9,16 @@ require "hop/wss_bearer"
 require "stringio"
 
 class TestHop < Minitest::Test
+  def test_tls_discovery_only_exposes_contact_code_when_verified
+    server = Hop::Endpoint.new
+    body = Hop::Discovery.well_known_body(server, "wss://example.com/_hop")
+    record = Base64.strict_decode64(JSON.parse(body).fetch("reach"))
+    assert_equal server.contact_code, Hop::FFI.tls_reach_contact_code(record, server.legacy_address_bytes, Time.now.to_i)
+    assert_raises(RuntimeError) { Hop::Discovery.resolve("http://example.com") }
+  ensure
+    server&.close
+  end
+
   def test_contact_code_and_identity_event
     alice = Hop::FFI.node_new
     bob = Hop::FFI.node_new
@@ -161,7 +171,7 @@ class TestHop < Minitest::Test
 
     client = Hop::Endpoint.new
     address = client.dial_by_name("https://localhost:#{port}", insecure_tls: true)
-    assert_equal server.address, address
+    assert_equal Hop::FFI.to_b58(server.legacy_address_bytes), address
     status, body = client.request(address, "acme/orders", "create", "widget")
     assert_equal 201, status
     assert_equal "widget", body

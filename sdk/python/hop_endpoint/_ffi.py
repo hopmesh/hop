@@ -106,8 +106,11 @@ _lib.hop_address_to_base58.restype = c_size_t
 _lib.hop_address_from_base58.argtypes = [c_char_p, c_char_p]
 _lib.hop_address_from_base58.restype = c_bool
 _lib.hop_sign_reach_record.argtypes = [c_void_p, c_char_p, c_uint32, REACH_SIGN_SINK, c_void_p]
+_lib.hop_sign_tls_reach_record.argtypes = [c_void_p, c_char_p, c_uint32, REACH_SIGN_SINK, c_void_p]
 _lib.hop_verify_reach_record.argtypes = [c_char_p, c_size_t, c_uint64, REACH_VERIFY_SINK, c_void_p]
 _lib.hop_verify_reach_record.restype = c_bool
+_lib.hop_tls_reach_contact_code.argtypes = [c_char_p, c_size_t, c_char_p, c_uint64, c_char_p, c_size_t]
+_lib.hop_tls_reach_contact_code.restype = c_size_t
 # §19 relay pool. PLAT-003: the four calls the v4 -> v5 ABI bump this wrapper pins was taken for,
 # which no C-ABI wrapper bound, so a host on the published SDKs could not fail over off a dead relay.
 _lib.hop_relay_add.argtypes = [c_void_p, c_char_p, c_bool]
@@ -436,7 +439,7 @@ def from_b58(text: str) -> bytes:
     return out.raw[:32]
 
 
-def sign_reach(node, endpoint: str, ttl_secs: int) -> bytes:
+def sign_reach(node, endpoint: str, ttl_secs: int, *, tls: bool = False) -> bytes:
     """Sign a self-certifying reachability record for this node's address -> record bytes."""
     out: list[bytes] = []
 
@@ -444,8 +447,20 @@ def sign_reach(node, endpoint: str, ttl_secs: int) -> bytes:
     def sink(_ctx, ptr, length):
         out.append(C.string_at(ptr, length) if length else b"")
 
-    _lib.hop_sign_reach_record(node, endpoint.encode(), ttl_secs, sink, None)
+    sign = _lib.hop_sign_tls_reach_record if tls else _lib.hop_sign_reach_record
+    sign(node, endpoint.encode(), ttl_secs, sink, None)
     return out[0] if out else b""
+
+
+def tls_reach_contact_code(record: bytes, address: bytes, now_secs: int) -> str | None:
+    address = _require32(address, "address")
+    needed = _lib.hop_tls_reach_contact_code(record, len(record), address, now_secs, None, 0)
+    if not needed:
+        return None
+    out = C.create_string_buffer(needed)
+    if _lib.hop_tls_reach_contact_code(record, len(record), address, now_secs, out, needed) != needed:
+        return None
+    return out.value.decode()
 
 
 def verify_reach(record: bytes, now_secs: int) -> dict | None:

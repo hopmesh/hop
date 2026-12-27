@@ -154,6 +154,8 @@ typedef _VerifyReachC = Bool Function(Pointer<Uint8>, Size, Uint64,
     Pointer<NativeFunction<_ReachVerifySinkC>>, Pointer<Void>);
 typedef _VerifyReachDart = bool Function(Pointer<Uint8>, int, int,
     Pointer<NativeFunction<_ReachVerifySinkC>>, Pointer<Void>);
+typedef _TlsReachCodeC = Size Function(Pointer<Uint8>, Size, Pointer<Uint8>, Uint64, Pointer<Utf8>, Size);
+typedef _TlsReachCodeDart = int Function(Pointer<Uint8>, int, Pointer<Uint8>, int, Pointer<Utf8>, int);
 typedef _ClusterJoinC = Void Function(Pointer<Void>, Pointer<Uint8>);
 typedef _ClusterJoinDart = void Function(Pointer<Void>, Pointer<Uint8>);
 typedef _ClusterJoinPassC = Void Function(Pointer<Void>, Pointer<Uint8>, Size);
@@ -422,6 +424,8 @@ class HopFfi {
   late final _verifyReach =
       _lib.lookupFunction<_VerifyReachC, _VerifyReachDart>(
           'hop_verify_reach_record');
+  late final _signTlsReach = _lib.lookupFunction<_SignReachC, _SignReachDart>('hop_sign_tls_reach_record');
+  late final _tlsReachCode = _lib.lookupFunction<_TlsReachCodeC, _TlsReachCodeDart>('hop_tls_reach_contact_code');
   late final _clusterJoin =
       _lib.lookupFunction<_ClusterJoinC, _ClusterJoinDart>('hop_cluster_join');
   late final _clusterJoinPass =
@@ -1148,7 +1152,7 @@ class HopFfi {
   }
 
   // ---- reachability records (discovery) ----
-  Uint8List signReach(Pointer<Void> node, String endpoint, int ttlSecs) {
+  Uint8List signReach(Pointer<Void> node, String endpoint, int ttlSecs, {bool tls = false}) {
     Uint8List record = Uint8List(0);
     final ep = endpoint.toNativeUtf8();
     final cb = NativeCallable<_ReachSignSinkC>.isolateLocal(
@@ -1157,13 +1161,26 @@ class HopFfi {
       },
     );
     try {
-      _signReach(node, ep, ttlSecs, cb.nativeFunction, nullptr);
+      (tls ? _signTlsReach : _signReach)(node, ep, ttlSecs, cb.nativeFunction, nullptr);
     } finally {
       cb.close();
       calloc.free(ep);
     }
     return record;
   }
+
+  String? tlsReachContactCode(Uint8List record, Uint8List address, int nowSecs) =>
+      _withBytes(record, (ptr, len) => _withBytes(_require32(address, 'address'), (addr, _) {
+        final size = _tlsReachCode(ptr, len, addr, nowSecs, nullptr, 0);
+        if (size == 0) return null;
+        final out = calloc<Uint8>(size);
+        try {
+          if (_tlsReachCode(ptr, len, addr, nowSecs, out.cast<Utf8>(), size) != size) return null;
+          return out.cast<Utf8>().toDartString();
+        } finally {
+          calloc.free(out);
+        }
+      }));
 
   ReachInfo? verifyReach(Uint8List record, int nowSecs) {
     ReachInfo? info;

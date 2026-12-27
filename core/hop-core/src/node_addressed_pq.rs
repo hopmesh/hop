@@ -147,6 +147,68 @@ impl<S: Store> Node<S> {
         Err(Error::Other("hybrid peer key unavailable".into()))
     }
 
+    /// Open an addressed bundle through the same identity admission policy as normal delivery.
+    /// The returned sender is the authenticated routing key.
+    pub fn admit_addressed(&mut self, bundle: &Bundle) -> Result<(PubKeyBytes, Payload)> {
+        let (payload, _, _) = self.admit_addressed_inner(bundle)?;
+        Ok((bundle.inner.src, payload?))
+    }
+
+    pub(super) fn admit_addressed_inner(
+        &mut self,
+        bundle: &Bundle,
+    ) -> Result<(Result<Payload>, bool, Option<Vec<u8>>)> {
+        bundle.verify()?;
+        if bundle.is_private() || !is_for(bundle, &self.address()) {
+            return Err(Error::InvalidKey);
+        }
+        let session_opened = self.open_addressed_session(bundle);
+        let enveloped = session_opened.is_some();
+        let (opened, proven, service_key) = match session_opened
+            .map(Ok)
+            .unwrap_or_else(|| self.open_addressed(bundle))
+        {
+            Ok(Payload::Proven { signer, sig, inner }) => {
+                match self.open_proven(&bundle.inner.src, bundle, signer, sig, inner) {
+                    Ok((payload, service_key, proven)) => {
+                        if !proven {
+                            self.await_identity_card(bundle.inner.src);
+                        }
+                        (Ok(payload), proven, service_key)
+                    }
+                    Err(error) => {
+                        self.ask_private_prekey(bundle.inner.src);
+                        return Err(error);
+                    }
+                }
+            }
+            other => (other, false, None),
+        };
+        if proven {
+            self.note_signed_peer(&bundle.inner.src);
+        }
+        if let Ok(payload) = &opened {
+            if matches!(payload, Payload::PeerMessage { .. }) {
+                return Err(Error::Crypto("bare peer message refused"));
+            }
+            let old_ratchet = matches!(payload, Payload::SessionMessage { .. })
+                && (self.pq_fallback(&bundle.inner.src).is_some()
+                    || self.sessions.contains_key(&bundle.inner.src));
+            if !enveloped && !proven && self.refuses_classical(&bundle.inner.src, bundle, payload) {
+                self.tell_private_prekey(bundle.inner.src);
+                self.report_outdated_peer(bundle.inner.src);
+                return Err(Error::Crypto("classical peer refused"));
+            }
+            if !proven && !enveloped && !old_ratchet
+                && self.refuses_unsigned(&bundle.inner.src, payload).unwrap_or(true)
+            {
+                self.tell_private_prekey(bundle.inner.src);
+                return Err(Error::Crypto("unsigned pinned peer refused"));
+            }
+        }
+        Ok((opened, proven, service_key))
+    }
+
     /// An authenticated addressed session envelope, if this bundle is one.
     pub(super) fn open_addressed_session(&self, bundle: &Bundle) -> Option<Payload> {
         if bundle.is_private()

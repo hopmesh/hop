@@ -50,6 +50,9 @@ static void reach_verify_tramp(void *ctx, const uint8_t *a, const char *e, uint6
 static void call_sign_reach(const HopNode *node, const char *endpoint, uint32_t ttl, uintptr_t ctx) {
     hop_sign_reach_record(node, endpoint, ttl, reach_sign_tramp, (void *)ctx);
 }
+static void call_sign_tls_reach(const HopNode *node, const char *endpoint, uint32_t ttl, uintptr_t ctx) {
+    hop_sign_tls_reach_record(node, endpoint, ttl, reach_sign_tramp, (void *)ctx);
+}
 static bool call_verify_reach(const uint8_t *bytes, size_t len, uint64_t now, uintptr_t ctx) {
     return hop_verify_reach_record(bytes, len, now, reach_verify_tramp, (void *)ctx);
 }
@@ -874,6 +877,35 @@ func signReach(n *node, endpoint string, ttlSecs uint32) []byte {
 	defer h.Delete()
 	C.call_sign_reach(n.p, ce, C.uint32_t(ttlSecs), C.uintptr_t(h))
 	return out
+}
+
+func signTLSReach(n *node, endpoint string, ttlSecs uint32) []byte {
+	ce := C.CString(endpoint)
+	defer C.free(unsafe.Pointer(ce))
+	var out []byte
+	h := cgo.NewHandle(&out)
+	defer h.Delete()
+	C.call_sign_tls_reach(n.p, ce, C.uint32_t(ttlSecs), C.uintptr_t(h))
+	return out
+}
+
+func tlsReachContactCode(record, address []byte, nowSecs uint64) string {
+	if len(record) == 0 || len(address) != 32 {
+		return ""
+	}
+	p := (*C.uint8_t)(unsafe.Pointer(&record[0]))
+	a := (*C.uint8_t)(unsafe.Pointer(&address[0]))
+	size := C.hop_tls_reach_contact_code(p, C.uintptr_t(len(record)), a, C.uint64_t(nowSecs), nil, 0)
+	if size == 0 {
+		return ""
+	}
+	out := make([]byte, int(size))
+	if C.hop_tls_reach_contact_code(p, C.uintptr_t(len(record)), a, C.uint64_t(nowSecs), (*C.char)(unsafe.Pointer(&out[0])), size) != size {
+		return ""
+	}
+	runtime.KeepAlive(record)
+	runtime.KeepAlive(address)
+	return string(out[:len(out)-1])
 }
 
 func verifyReach(record []byte, nowSecs uint64) (ReachInfo, bool) {

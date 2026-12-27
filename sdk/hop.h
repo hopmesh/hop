@@ -617,6 +617,20 @@ bool hop_verify_reach_record(const uint8_t *bytes,
                                           uint32_t ttl_secs),
                              void *ctx);
 
+// Sign a reach record with its identity commitment for authenticated TLS only.
+void hop_sign_tls_reach_record(const struct HopNode *node, const char *endpoint,
+                               uint32_t ttl_secs,
+                               void (*sink)(void *ctx, const uint8_t *bytes, uintptr_t len),
+                               void *ctx);
+
+// Extract a contact code only from a verified record fetched over authenticated TLS.
+// expected_address is the routing address in the same response; now_secs must be nonzero.
+// Never call with cached, gossiped, plaintext, or unverified-TLS records.
+// Returns required output capacity including NUL, or zero on failure.
+uintptr_t hop_tls_reach_contact_code(const uint8_t *bytes, uintptr_t len,
+                                     const uint8_t *expected_address, uint64_t now_secs,
+                                     char *out, uintptr_t capacity);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif  // __cplusplus

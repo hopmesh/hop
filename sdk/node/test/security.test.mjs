@@ -9,7 +9,8 @@ import net from 'node:net'
 import tls from 'node:tls'
 import test from 'node:test'
 import { WebSocket } from 'ws'
-import { resolve } from '../lib/discovery.mjs'
+import { resolve, wellKnownBody } from '../lib/discovery.mjs'
+import { tlsReachContactCode } from '../lib/ffi.mjs'
 import { HopEndpoint, connectInProcess, raw } from '../lib/endpoint.mjs'
 import { selfSignedTls } from '../lib/dev-tls.mjs'
 import { listen, MAX_FRAME_BYTES } from '../lib/tcp-bearer.mjs'
@@ -23,6 +24,21 @@ import {
   serveWss,
   upgradeHeaderBytes,
 } from '../lib/wss-bearer.mjs'
+
+test('discovery never learns a contact code from injected fetch', async () => {
+  const endpoint = new HopEndpoint()
+  try {
+    const body = JSON.parse(wellKnownBody(endpoint, 'wss://example.com/_hop'))
+    const record = Buffer.from(body.reach, 'base64')
+    assert.equal(tlsReachContactCode(record, endpoint.legacyAddressBytes), endpoint.contactCode)
+    const result = await resolve('https://example.com', {
+      fetch: async () => ({ ok: true, json: async () => body }),
+    })
+    assert.equal(result.contactCode, null)
+  } finally {
+    endpoint.close()
+  }
+})
 
 class FakeWssEndpoint extends EventEmitter {
   constructor() {

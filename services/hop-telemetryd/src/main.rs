@@ -154,7 +154,10 @@ fn store_healthy() -> &'static std::sync::atomic::AtomicBool {
 /// to build by hand (no embedded quotes to escape).
 fn sign_well_known<S: Store>(node: &Node<S>, public_url: &str) -> Vec<u8> {
     let rec = node.sign_reach_record(public_url.to_string(), WELL_KNOWN_TTL_SECS);
-    let reach = base64::engine::general_purpose::STANDARD.encode(rec.to_bytes());
+    let code = node.contact_code().expect("collector contact code derivation failed");
+    let commitment = hop_core::pq_identity::ContactCode::decode(&code)
+        .expect("collector contact code invalid").commitment;
+    let reach = base64::engine::general_purpose::STANDARD.encode(rec.to_tls_bytes(&commitment));
     let address = bs58::encode(node.address()).into_string();
     format!("{{\"address\":\"{address}\",\"endpoint\":\"{public_url}\",\"reach\":\"{reach}\"}}")
         .into_bytes()
@@ -819,7 +822,9 @@ fn main() {
 
     if print_address {
         let identity = load_identity(&identity_file);
-        println!("{}", bs58::encode(identity.address()).into_string());
+        let (address, code) = hop_gateway::public_identity(&identity)
+            .expect("collector public identity derivation failed");
+        println!("{address}\n{code}");
         return;
     }
 
