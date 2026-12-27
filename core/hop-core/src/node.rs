@@ -9736,7 +9736,7 @@ impl<S: Store> Node<S> {
             Ok(Wire::Advert(a)) => self.on_advert(link, peer, a),
             Ok(Wire::Have(hs)) => self.on_have(link, hs),
             Ok(Wire::RecvBeacon { route, distance }) => self.on_recv_beacon(link, route, distance),
-            Err(_) => {}
+            Ok(Wire::LinkPq(_)) | Err(_) => {}
         }
     }
 
@@ -9837,7 +9837,7 @@ impl<S: Store> Node<S> {
                     Ok(Wire::RecvBeacon { route, distance }) => {
                         self.on_recv_beacon(link, route, distance)
                     }
-                    Err(_) => {}
+                    Ok(Wire::LinkPq(_)) | Err(_) => {}
                 }
             }
         }

@@ -409,6 +409,15 @@ pub enum Payload {
     /// keeps its session. Otherwise it drops its session and re-initiates a fresh
     /// handshake, which re-syncs the ratchet so subsequent messages decrypt again.
     SessionReset,
+    /// Hybrid first-contact message, sealed for the recipient.
+    SessionInitPq {
+        ek_pub: XPubKeyBytes,
+        spk_pub: XPubKeyBytes,
+        opk_id: Option<u32>,
+        kem_id: [u8; 8],
+        kem_ct: Vec<u8>,
+        msg: crate::session::RatchetMessage,
+    },
 }
 
 /// §39 private-bundle header. Present iff this is an **untraceable** bundle (DESIGN.md

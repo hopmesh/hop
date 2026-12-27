@@ -48,6 +48,7 @@ core/hop-core/src/telemetry.rs
 core/hop-core/src/util.rs
 core/hop-core/src/wire_emit.rs
 core/hop-core/src/wire_have.rs
+core/hop-core/src/wire_pq.rs
 core/hop-core/src/wire_reach.rs
 core/hop-core/src/wire_stamp.rs
 core/hop-core/src/wire_vectors.rs

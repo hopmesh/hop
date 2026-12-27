@@ -104,6 +104,8 @@ pub enum AdvertKind {
     /// key, so only same-app nodes can read it. A foreign app can carry/relay it but can't
     /// enumerate the topic. Never carries the content key.
     HpsTopic { nonce: [u8; 12], ct: Vec<u8> },
+    /// Identity-signed ML-KEM prekey, advertised on the key topic.
+    KemPreKey { ek: Vec<u8> },
     // NOTE: there is deliberately no receiver-beacon kind here any more. A `RecvBeacon { mailbox:
     // Tag }` advert used to flood three hops carrying the recipient's FULL mailbox tag inside a body
     // whose `publisher` field is its real address in cleartext, identity-signed: "address P owns
@@ -250,7 +252,7 @@ impl Advert {
     pub fn topic(&self) -> &str {
         match &self.body.kind {
             AdvertKind::Service { service, .. } => service,
-            AdvertKind::PreKey { .. } => TOPIC_KEYS,
+            AdvertKind::PreKey { .. } | AdvertKind::KemPreKey { .. } => TOPIC_KEYS,
             AdvertKind::Tombstone { .. } => TOPIC_CONTROL,
             AdvertKind::HpsTopic { .. } => TOPIC_HPS,
         }
@@ -287,6 +289,7 @@ fn validate_kind_structure(kind: &AdvertKind) -> Result<()> {
         }
         AdvertKind::Tombstone { .. } => true,
         AdvertKind::HpsTopic { ct, .. } => ct.len() <= MAX_HPS_TOPIC_BYTES,
+        AdvertKind::KemPreKey { ek } => ek.len() == crate::pq::PUBLIC_KEY_SIZE,
     };
     if valid {
         Ok(())

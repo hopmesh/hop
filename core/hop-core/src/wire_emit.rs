@@ -112,6 +112,7 @@ pub(crate) enum Wire {
         route: crate::crypto::MailboxRoute,
         distance: u8,
     },
+    LinkPq(crate::wire_pq::LinkPq),
 }
 
 /// Postcard encodes this two-variant enum with a one-byte discriminant (`Bundle = 0`, `Advert = 1`).
