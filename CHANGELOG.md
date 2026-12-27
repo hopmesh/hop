@@ -5,6 +5,32 @@ git-cliff. Do not edit by hand.
 ## Unreleased
 
 ### Bug Fixes
+- declare the padding tests to the wire guard and rebuild sim/pkg (3478106)
+- bucket sealed payload sizes (d4eae66)
+- pad sealed payloads and keep the address out of the first link packet (2aeb3e2)
+- prefer configured relays over learned ones (b720355)
+
+### Chore
+- pin CHop to the published v0.0.7 archive (3aea98f)
+- wire baseline at v0.0.7 (15851ff)
+- rebuild sim/pkg on 0.0.7 (d1e4513)
+- bump postcard from 1.1.3 to 1.2.0 in /fuzz (9905243)
+
+### Documentation
+- name the repository on the pull request CLAUDE.md cites (2dcfc0a)
+
+### Testing
+- a configured relay yields after two failures, not one (20fda68)
+## 0.0.7 (2026-12-27)
+
+### Bug Fixes
+- a second copy counts as sent once the store has taken it, and three more findings (60b7d56)
+- keep second copies within reach of a new process, and five more findings (705e34f)
+- keep the Dependabot notice to what it knows and pin the author checks (0677369)
+- leave Dependabot's release notes out of the auto-merge text check (7e3653c)
+- seal a first contact twice and send the second copy when the first may be dead (6b7bae6)
+- read a peer's run from its own signed advert, and give prekey adverts one order (2fd28d2)
+- refill a restarted peer's directory and pace advert offers (bf629d0)
 - a connection each round, reads bounded by the time left, a wider guard (fec237f)
 - exempt the applied revision, connect to each region, bound the wait by time (5224a80)
 - check that a replaced relay has stopped, and install nothing in the relay image (a616827)
@@ -28,10 +54,17 @@ git-cliff. Do not edit by hand.
 - test every wrapper against the release library (8cabd33)
 
 ### Chore
+- 0.0.7 (068426b)
+- rebuild the committed wasm pkg after the fixes that followed the check of the rework (a41ecb1)
+- rebuild the committed wasm pkg after the review changes to hop-core (9c07982)
+- rebuild the committed wasm pkg for the first-contact change (4f1cb68)
+- rebuild the committed wasm pkg after the prekey gossip change (6046ae6)
 - move the wire baseline and the interop pin to v0.0.6 (e86282b)
 - pin CHop to the published v0.0.6 archive (f6a5e94)
 
 ### Documentation
+- say what a second copy is, when it leaves and what it costs (b0bf483)
+- regenerate from conventional commits (c13f54d)
 - qualify the issue citation for the offline path guard (33df405)
 - say why some PR auto-merge runs fail with no steps (1d3ee1f)
 - regenerate from conventional commits (fab215f)
@@ -42,6 +75,11 @@ git-cliff. Do not edit by hand.
 - ask the relay from outside every 15 minutes and email when it stops answering (31fa5d5)
 - act on the review: three more answers that were not answers (db4dba6)
 - arm the branch protection audit and make two of its reads honest (948c287)
+
+### Testing
+- every first-contact test fails under the regression it names (7ffe7df)
+- a first message sent to a closed app never arrives (e86bd72)
+- a restarted node cannot send through a relay, and a busy relay hands out 64 prekeys (75d66b4)
 ## 0.0.6 (2026-12-24)
 
 ### Bug Fixes
