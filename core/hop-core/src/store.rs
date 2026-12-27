@@ -247,13 +247,15 @@ pub trait Store {
     fn held_len(&self, _id: &BundleId) -> Option<usize> {
         None
     }
-    /// Take `bundle` and let go of `victims` in one step: either every victim is gone and the
-    /// bundle is held, or nothing has changed, in memory and in whatever lies behind. `rehold` is
-    /// [`Store::rehydrate`]'s case. The node calls this in place of `put` once it has chosen what
-    /// gives way for a [`Store::shortfall`]. The store checks its room again here, with the
-    /// victims gone and the bundle's real size, because what it said before was an estimate and
-    /// this is the step that changes something. Default: refuses, so a store that reports a
-    /// shortfall and does not say how it trades custody loses nothing.
+    /// Take `bundle`, then let go of `victims`, in that order, and say whether the bundle is
+    /// held. The node calls this in place of `put` once it has chosen what gives way for a
+    /// [`Store::shortfall`]; `rehold` is [`Store::rehydrate`]'s case. Nothing is given up for a
+    /// bundle that is not held: the store first checks its room again, with the victims gone
+    /// and the bundle's real size, because what it said before was an estimate, and it takes
+    /// the bundle in before it lets anything go, so that a failure on the way loses nothing. A
+    /// victim it could not let go stays held, and the caller finds that out with
+    /// [`Store::contains`]. Default: refuses, so a store that reports a shortfall and does not
+    /// say how it trades custody loses nothing.
     fn displace(
         &mut self,
         _victims: &[BundleId],

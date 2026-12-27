@@ -11535,7 +11535,7 @@ impl<S: Store> Node<S> {
         let stored = match &room {
             Room::Free if rehydrating => self.store.rehydrate(bundle, self.now_ms),
             Room::Free => self.store.put(bundle, self.now_ms),
-            // One step in the store: the newcomer in, these out, or nothing at all.
+            // The store takes the newcomer first and lets these go after it.
             Room::Displace(victims) => {
                 self.store
                     .displace(victims, bundle, self.now_ms, rehydrating)
@@ -11544,9 +11544,15 @@ impl<S: Store> Node<S> {
         };
         if stored {
             if let Room::Displace(victims) = &room {
-                // Only now that the store has let them go do we forget them.
-                self.relay_order.retain(|held| !victims.contains(held));
-                for victim in victims {
+                // Only what the store has let go is forgotten. A victim it could not let go is
+                // still ours to carry, with all we know about it.
+                let gone: Vec<BundleId> = victims
+                    .iter()
+                    .copied()
+                    .filter(|victim| !self.store.contains(victim))
+                    .collect();
+                self.relay_order.retain(|held| !gone.contains(held));
+                for victim in &gone {
                     self.forget_relayed(victim);
                 }
             }
@@ -11671,8 +11677,8 @@ impl<S: Store> Node<S> {
     /// carried was delivered or ended. Here the window is asked first, as if the newcomer were
     /// already held: whichever bundle it would evict next gives way, and so on until the
     /// shortfall is covered. Nothing is changed here. The caller hands the victims to
-    /// [`Store::displace`], and forgets them only when the store has taken the newcomer in
-    /// their place. The limits:
+    /// [`Store::displace`], which takes the newcomer first and lets them go after, and it
+    /// forgets only those the store no longer holds. The limits:
     ///
     /// - all or nothing: if the victims do not cover the shortfall, none of them is named;
     /// - at most [`MAX_ROOM_EVICTIONS`] of them, so one large bundle cannot flush many small ones;

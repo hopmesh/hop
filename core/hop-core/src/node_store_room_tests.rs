@@ -5,9 +5,9 @@ use crate::wire_stamp::CARRIAGE_EPOCH_MS;
 
 /// A memory store with the two limits the Firestore store has: a number of bundles and a total
 /// of encoded bytes. Like that store, it refuses a newcomer that does not fit and says only
-/// `false`, and it trades a newcomer for victims in one step or not at all. `reports` switches
-/// off what it tells the node about its room, which is the store as it was before the node
-/// could ask.
+/// `false`, and in a trade it takes the newcomer first and lets the victims go after.
+/// `reports` switches off what it tells the node about its room, which is the store as it was
+/// before the node could ask.
 struct CappedStore {
     inner: MemoryStore,
     max_bundles: usize,
@@ -103,12 +103,14 @@ impl Store for CappedStore {
             return false;
         }
         let held = if rehold {
-            after.rehydrate(bundle, now_ms)
+            self.inner.rehydrate(bundle, now_ms)
         } else {
-            after.put(bundle, now_ms)
+            self.inner.put(bundle, now_ms)
         };
-        if held {
-            self.inner = after;
+        if held && !self.stuck {
+            for victim in victims {
+                self.inner.remove(victim);
+            }
         }
         held
     }
@@ -517,10 +519,36 @@ fn when_the_store_refuses_the_trade_nothing_is_given_up() {
     assert!(node.take_carriage().is_empty());
 }
 
-/// When the trade is made it is the store's one step: the node removes nothing itself. Only
-/// then does it forget what it kept about the bundle that went.
+/// A victim the store could not let go after it took the newcomer is still ours: the node
+/// carries both and forgets nothing about it. The next newcomer makes room for that much more.
 #[test]
-fn the_node_forgets_a_displaced_bundle_only_after_the_store_s_one_step() {
+fn a_victim_the_store_cannot_let_go_stays_ours() {
+    let (mut node, ids) = relay_carrying(CappedStore::new(10, usize::MAX), 10, 64);
+    node.relay_fwd.insert(ids[0], 1);
+    node.metered_attribution.insert(ids[0], (TENANT, 64));
+    node.store.stuck = true;
+    let newcomer = foreign(&Identity::generate(), 0, 64, BundleOpts::default());
+    let id = newcomer.id();
+    assert_eq!(node.ingest(newcomer), IngestOutcome::Held);
+    assert!(node.store.contains(&id) && node.store.contains(&ids[0]));
+    assert_eq!(node.store.have().ids.len(), 11);
+    assert!(node.relay_order.contains(&id) && node.relay_order.contains(&ids[0]));
+    assert!(node.relay_fwd.contains_key(&ids[0]));
+    assert!(node.forwarded.contains_key(&ids[0]));
+    assert!(node.metered_attribution.contains_key(&ids[0]));
+    assert!(node.take_carriage().is_empty());
+    node.store.stuck = false;
+    let next = foreign(&Identity::generate(), 1, 64, BundleOpts::default());
+    assert_eq!(node.ingest(next), IngestOutcome::Held);
+    assert_eq!(node.store.have().ids.len(), 10);
+    assert!(!node.store.contains(&ids[0]) && !node.store.contains(&ids[1]));
+    assert_eq!(node.relay_order.len(), 10);
+}
+
+/// The trade is the store's to make: the node removes nothing itself. Only when the store has
+/// let the bundle go does the node forget what it kept about it.
+#[test]
+fn the_node_forgets_a_displaced_bundle_once_the_store_has_let_it_go() {
     let (mut node, ids) = relay_carrying(CappedStore::new(10, usize::MAX), 10, 64);
     node.relay_fwd.insert(ids[0], 1);
     node.metered_attribution.insert(ids[0], (TENANT, 64));

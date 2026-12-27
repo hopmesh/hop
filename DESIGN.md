@@ -2142,8 +2142,9 @@ Everything below is built on plain datagrams; none of it requires a live end-to-
   the newcomer were already held: the bundles the window would evict next give way, at
   most `MAX_ROOM_EVICTIONS` of them and only when that is certain to make room, and when
   the window's next choice is the newcomer itself, the newcomer is refused. The store
-  then takes the newcomer and lets the others go in one step, so that a failure leaves
-  everything as it was. A bundle with no hop left displaces nothing, and a vaccine
+  then takes the newcomer first and lets the others go after it, so that a failure on
+  the way loses nothing: at worst it carries one bundle more than its limit until the
+  next newcomer. A bundle with no hop left displaces nothing, and a vaccine
   displaces only the oldest vaccine held, so a flood of them still cannot push genuine
   carriage out. Under Open
   policy, effective priority for unstamped or untenanted bundles is clamped to normal (4)

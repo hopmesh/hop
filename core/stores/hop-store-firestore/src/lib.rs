@@ -1319,52 +1319,67 @@ impl Store for FirestoreStore {
         let Ok(data) = bundle.to_bytes() else {
             return false;
         };
-        // What the victims really free, counted on a copy: a victim named twice or already
-        // gone frees nothing.
-        let mut candidate = self.inner.clone();
-        let mut batch = Vec::with_capacity(victims.len() + 1);
-        let mut freed_bytes = 0usize;
+        // The victims that are really held, each once, and what each frees. One named twice or
+        // already gone frees nothing.
+        let mut going: Vec<(BundleId, usize)> = Vec::with_capacity(victims.len());
         for victim in victims {
-            let Some(held) = candidate.remove(victim) else {
+            if going.iter().any(|(named, _)| named == victim) {
                 continue;
-            };
-            freed_bytes = freed_bytes.saturating_add(held.to_bytes().map_or(0, |b| b.len()));
-            batch.push(KvMutation::RemoveBundle { id: *victim });
+            }
+            if let Some(len) = self.held_len(victim) {
+                going.push((*victim, len));
+            }
         }
-        // The two limits `put` refuses on, with the victims gone and the bundle's real size.
-        // Nothing has been touched yet, so a newcomer that still does not fit costs nothing.
-        let held_bytes = self.held_bytes.saturating_sub(freed_bytes);
-        if candidate.held_count() >= self.startup_limits.max_bundles
-            || held_bytes.saturating_add(data.len()) > self.startup_limits.max_bytes
+        let freed: usize = going.iter().map(|(_, len)| *len).sum();
+        // The two limits `put` refuses on, as they will stand once the victims are gone, with
+        // the bundle's real size. Nothing has been touched yet, so a newcomer that would still
+        // not fit costs nothing.
+        if self.inner.held_count().saturating_sub(going.len()) >= self.startup_limits.max_bundles
+            || self
+                .held_bytes
+                .saturating_sub(freed)
+                .saturating_add(data.len())
+                > self.startup_limits.max_bytes
         {
             return false;
         }
+        // The newcomer first, written as `put` and `rehydrate` write one. Until the victims are
+        // gone the store carries one bundle more than its limit, and if a removal fails it goes
+        // on doing so until a later newcomer frees that much more. The other order would lose
+        // the victims to a failed write. An atomic batch is not used either: `Op::KvBatch`
+        // journals every batch for a day, the bundle's bytes with it, and cold open refuses a
+        // journal past its scan bounds, so it is not for one batch per arrival.
+        let lifetime = (bundle.inner.lifetime_ms as u64).min(hop_core::store::MAX_SEEN_LIFETIME_MS);
+        let expires_at = now_ms.saturating_add(lifetime);
+        let mut candidate = self.inner.clone();
         let held = if rehold {
-            candidate.rehydrate(bundle.clone(), now_ms)
+            candidate.rehydrate(bundle, now_ms)
         } else {
-            candidate.put(bundle.clone(), now_ms)
+            candidate.put(bundle, now_ms)
         };
         if !held || !candidate.contains(&id) {
             return false;
         }
-        batch.push(KvMutation::PutBundle {
-            bundle: Box::new(bundle),
-            now_ms,
-        });
-        // One commit for the removals and the write. Written one after the other, a failure
-        // between them would leave the victims gone and the newcomer not held.
-        if serialize_critical_batch(&batch).is_err()
-            || self
-                .commit_op(|ack| Op::KvBatch {
-                    mutations: batch,
-                    ack,
-                })
-                .is_err()
+        let data_len = data.len();
+        if self
+            .commit_op(|ack| Op::Write {
+                id,
+                data,
+                expires_at,
+                ack,
+            })
+            .is_err()
         {
             return false;
         }
         self.inner = candidate;
-        self.held_bytes = held_bytes.saturating_add(data.len());
+        self.held_bytes = self.held_bytes.saturating_add(data_len);
+        // Then the victims. One the mirror will not delete stays held, there and here.
+        for (victim, _) in going {
+            if self.remove(&victim).is_none() {
+                break;
+            }
+        }
         true
     }
 
@@ -4941,6 +4956,10 @@ mod tests {
         bundles: MirroredBundles,
         /// Reject the batch before this zero-based mutation is applied to the candidate state.
         fail_batch_at: Option<usize>,
+        /// Refuse every bundle write, or every bundle delete, from now on. Shared with the copy
+        /// the store keeps, so a test can switch them once it has filled the store.
+        refuse_puts: Arc<std::sync::atomic::AtomicBool>,
+        refuse_deletes: Arc<std::sync::atomic::AtomicBool>,
     }
 
     #[derive(Clone, Debug, PartialEq)]
@@ -5161,6 +5180,9 @@ mod tests {
             _data: &[u8],
             expires_at: u64,
         ) -> std::result::Result<(), String> {
+            if self.refuse_puts.load(Ordering::Relaxed) {
+                return Err("injected bundle write failure".into());
+            }
             self.ops.lock().unwrap().push(MirrorOp::Put {
                 id: *id,
                 expires_at,
@@ -5172,6 +5194,9 @@ mod tests {
             Ok(())
         }
         fn delete_bundle(&self, id: &BundleId) -> std::result::Result<(), String> {
+            if self.refuse_deletes.load(Ordering::Relaxed) {
+                return Err("injected bundle delete failure".into());
+            }
             self.ops.lock().unwrap().push(MirrorOp::Delete { id: *id });
             self.bundles.lock().unwrap().remove(id);
             Ok(())
@@ -7146,6 +7171,8 @@ mod tests {
             kv,
             bundles: Arc::default(),
             fail_batch_at: None,
+            refuse_puts: Arc::default(),
+            refuse_deletes: Arc::default(),
         };
         let store = FirestoreStore::open_with_mirror(mirror).unwrap();
         assert!(store.contains(&live_id), "held bundle rehydrated on open");
@@ -9256,9 +9283,10 @@ mod tests {
         mirror.bundles.lock().unwrap().contains_key(&bundle.id())
     }
 
-    /// The trade a node asks for once it has chosen what gives way.
+    /// The trade a node asks for once it has chosen what gives way: the newcomer is written
+    /// first, and only then is the other deleted.
     #[test]
-    fn displace_lets_the_victims_go_and_takes_the_newcomer() {
+    fn displace_takes_the_newcomer_first_and_then_lets_the_victims_go() {
         let mirror = FakeMirror::default();
         let mut store =
             FirestoreStore::open_with_mirror_limits(mirror.clone(), room_limits(2, 100_000))
@@ -9273,6 +9301,12 @@ mod tests {
         assert!(store.displace(&[a.id()], c.clone(), 2, false));
         assert!(!store.contains(&a.id()) && store.contains(&b.id()) && store.contains(&c.id()));
         assert!(!mirrored(&mirror, &a) && mirrored(&mirror, &b) && mirrored(&mirror, &c));
+        let ops = mirror.ops.lock().unwrap().clone();
+        assert!(
+            matches!(ops[ops.len() - 2], MirrorOp::Put { id, .. } if id == c.id()),
+            "the write comes first: {ops:?}"
+        );
+        assert_eq!(ops[ops.len() - 1], MirrorOp::Delete { id: a.id() });
         assert_eq!(
             store.shortfall(&sample_body(100)),
             Shortfall {
@@ -9282,14 +9316,30 @@ mod tests {
         );
     }
 
-    /// The mirror can refuse the commit. Then nothing has changed anywhere. Written one after
-    /// the other, the removal would have gone through here and the write would not.
+    /// The mirror can refuse a removal after it has taken the newcomer. Then the store carries
+    /// both: nothing is lost, and the bundle that should have gone is still counted, so the
+    /// next newcomer has that much more to make room for.
     #[test]
-    fn a_displacement_the_mirror_refuses_changes_nothing() {
-        let mirror = FakeMirror {
-            fail_batch_at: Some(1),
-            ..Default::default()
-        };
+    fn a_trade_whose_removal_the_mirror_refuses_keeps_both() {
+        let mirror = FakeMirror::default();
+        let mut store =
+            FirestoreStore::open_with_mirror_limits(mirror.clone(), room_limits(2, 100_000))
+                .unwrap();
+        let (a, b, c) = (sample_body(100), sample_body(100), sample_body(100));
+        assert!(store.put(a.clone(), 1));
+        assert!(store.put(b.clone(), 1));
+        mirror.refuse_deletes.store(true, Ordering::Relaxed);
+        assert!(store.displace(&[a.id()], c.clone(), 2, false));
+        assert!(store.contains(&a.id()) && store.contains(&b.id()) && store.contains(&c.id()));
+        assert!(mirrored(&mirror, &a) && mirrored(&mirror, &b) && mirrored(&mirror, &c));
+        assert_eq!(store.shortfall(&sample_body(100)).bundles, 2);
+    }
+
+    /// The mirror can refuse the write. Then nothing has changed anywhere, and nothing was
+    /// deleted for a newcomer that is not held. Removed first, the other would be gone here.
+    #[test]
+    fn a_trade_whose_write_the_mirror_refuses_changes_nothing() {
+        let mirror = FakeMirror::default();
         let (a, b, c) = (sample_body(100), sample_body(100), sample_body(100));
         let len = |bundle: &Bundle| bundle.to_bytes().unwrap().len();
         assert_eq!(len(&c), len(&a));
@@ -9301,6 +9351,7 @@ mod tests {
         assert!(store.put(a.clone(), 1));
         assert!(store.put(b.clone(), 1));
         assert_eq!(store.shortfall(&c).bytes, len(&c));
+        mirror.refuse_puts.store(true, Ordering::Relaxed);
         assert!(!store.displace(&[a.id()], c.clone(), 2, false));
         assert!(store.contains(&a.id()) && store.contains(&b.id()) && !store.contains(&c.id()));
         assert!(mirrored(&mirror, &a) && mirrored(&mirror, &b) && !mirrored(&mirror, &c));
@@ -9423,14 +9474,11 @@ mod tests {
         assert_eq!(store.shortfall(&c).bytes, len(&c) - len(&a) + len(&again));
     }
 
-    /// The relay of the test above when the mirror refuses the commit: the newcomer is turned
+    /// The relay of the test above when the mirror refuses the write: the newcomer is turned
     /// away, and the relay still carries everything it carried, in the mirror too.
     #[test]
-    fn a_node_whose_store_cannot_commit_the_trade_keeps_what_it_carries() {
-        let mirror = FakeMirror {
-            fail_batch_at: Some(1),
-            ..Default::default()
-        };
+    fn a_node_whose_store_cannot_write_the_newcomer_keeps_what_it_carries() {
+        let mirror = FakeMirror::default();
         let store: Box<dyn Store> = Box::new(
             FirestoreStore::open_with_mirror_limits(mirror.clone(), room_limits(3, 100_000))
                 .unwrap(),
@@ -9444,6 +9492,7 @@ mod tests {
                 hop_core::node::IngestOutcome::Held
             );
         }
+        mirror.refuse_puts.store(true, Ordering::Relaxed);
         assert_eq!(
             node.ingest(bundles[3].clone()),
             hop_core::node::IngestOutcome::Rejected
@@ -9456,6 +9505,32 @@ mod tests {
             .unwrap()
             .iter()
             .any(|op| matches!(op, MirrorOp::Delete { .. })));
+    }
+
+    /// And when the mirror takes the newcomer and refuses the removal: the relay carries the
+    /// newcomer and still carries the bundle that should have gone.
+    #[test]
+    fn a_node_whose_store_cannot_remove_what_gives_way_carries_both() {
+        let mirror = FakeMirror::default();
+        let store: Box<dyn Store> = Box::new(
+            FirestoreStore::open_with_mirror_limits(mirror.clone(), room_limits(3, 100_000))
+                .unwrap(),
+        );
+        let mut node = Node::with_store(Identity::generate(), store);
+        node.set_max_relayed(8192);
+        let bundles: Vec<Bundle> = (0..4).map(|_| sample_body(100)).collect();
+        for bundle in &bundles[..3] {
+            assert_eq!(
+                node.ingest(bundle.clone()),
+                hop_core::node::IngestOutcome::Held
+            );
+        }
+        mirror.refuse_deletes.store(true, Ordering::Relaxed);
+        assert_eq!(
+            node.ingest(bundles[3].clone()),
+            hop_core::node::IngestOutcome::Held
+        );
+        assert!(bundles.iter().all(|bundle| mirrored(&mirror, bundle)));
     }
 
     #[test]
