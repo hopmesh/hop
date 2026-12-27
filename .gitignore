@@ -86,6 +86,7 @@ drivers/apple/**/.build/
 # libhop xcframework (gitignored artifact; build-xcframework.sh)
 sdk/apple/Frameworks/
 drivers/apple/HopDriver/Frameworks/
+drivers/apple/HopDriver/.build-staging/
 drivers/apple/HopDriver/Sources/HopFFIBindings/hop.swift
 
 # Downloaded xcframework kept by tools/apple-pin-guard.py, keyed by the checksum it verifies
