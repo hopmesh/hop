@@ -103,6 +103,11 @@ struct Established {
     #[cfg(test)]
     hybrid: bool,
     sent_bundles: HashSet<crate::bundle::BundleId>,
+    /// Private bundles and vaccines sent on this link in the current [`PRIVATE_OFFER_WINDOW_MS`]:
+    /// `(start_ms, count)`.
+    private_window: (u64, u32),
+    /// What that window had no room for.
+    bundles_owed: OwedBundles,
     sent_adverts: HashSet<crate::discover::AdvertId>,
     /// Adverts sent on this link in the current [`ADVERT_OFFER_WINDOW_MS`]: `(start_ms, count)`.
     advert_window: (u64, u32),
@@ -126,6 +131,39 @@ struct Established {
     frag_last_recv_ms: u64,
     /// Consecutive AEAD decrypt failures on this established link (CAND-PROTO-B).
     decrypt_failures: u8,
+}
+
+/// Private bundles and vaccines one link still has to be sent. [`Node::tick`] sends on as the
+/// link's window reopens: `steered`, then `fresh`, then `rest`.
+///
+/// No list outgrows what a node may carry ([`Node::owed_room`]). A bundle that finds its list
+/// full is left out and `refill` is set: once the lists are empty the store is looked through
+/// again ([`Node::offer_bundles_to_link`]), and that finds whatever is held and unsent on the link.
+///
+/// Our own bundles get no place ahead of those we carry. The order on a link is visible to the
+/// next hop, and it would tell it which of them are ours.
+#[derive(Default)]
+struct OwedBundles {
+    /// What a live gradient steers down this very link: somebody at its far end is waiting for it.
+    steered: VecDeque<BundleId>,
+    /// What came in after the last look through the store and found the window full, in the
+    /// order it came in.
+    fresh: VecDeque<BundleId>,
+    /// Everything else we held at the last look through the store, ours and carried alike.
+    rest: VecDeque<BundleId>,
+    /// Something owed is in none of the lists: one of them was full, and so is not empty now.
+    refill: bool,
+    /// Addressed bundles of ours that were put off when they were due to leave wrapped because
+    /// of what we knew of their destination. For as long as we hold them they leave wrapped on
+    /// this link, whatever we have stopped knowing about it since.
+    wrapped: HashSet<BundleId>,
+}
+
+impl OwedBundles {
+    /// Whether [`Node::tick`] has anything to do for the link.
+    fn waiting(&self) -> bool {
+        !(self.steered.is_empty() && self.fresh.is_empty() && self.rest.is_empty())
+    }
 }
 
 /// Per-PEER gossip dedup that SURVIVES link re-establishment. The per-`Established` `sent_*` sets
@@ -357,10 +395,38 @@ fn route_key_from_prefix(prefix: &crypto::MailboxRoute) -> Tag {
 const LOCAL_LINK: LinkId = 0;
 
 /// Per-link inbound rate limit for §39 **private** bundles (F-07). Private bundles are unsigned
-/// and unlimited-mintable, so a hostile/buggy peer could flood them; a legitimate peer never
-/// approaches this. Traced (signed, attributable) bundles and stream carriers are NOT limited.
+/// and unlimited-mintable, so a hostile/buggy peer could flood them; a legitimate peer stays under
+/// it by pacing what it sends ([`MAX_PRIVATE_OFFERS_PER_WINDOW`]). Traced (signed, attributable)
+/// bundles and stream carriers are NOT limited.
 const PRIV_INGEST_WINDOW_MS: u64 = 1_000;
 const MAX_PRIV_BUNDLES_PER_WINDOW: u32 = 256;
+/// Most private bundles and vaccines a node puts on one link per [`PRIVATE_OFFER_WINDOW_MS`].
+///
+/// The far end drops what is over [`MAX_PRIV_BUNDLES_PER_WINDOW`] unread, and does not say so,
+/// while we record it as sent on that link. It counts by its own clock, which moves when its
+/// host ticks. Three of our windows come to one bundle fewer than it takes in one of its own, so
+/// a far end that is two ticks late, or a link that delivers three of our windows in one burst,
+/// still reads all of it. A longer stall still loses what is over: the pace is ours alone, and
+/// nothing comes back from the far end to say what it read.
+const MAX_PRIVATE_OFFERS_PER_WINDOW: u32 = MAX_PRIV_BUNDLES_PER_WINDOW / 3;
+/// The part of that which may go to the backlog no gradient steers down the link, all of it due at
+/// every link-up. The rest is left for what a live gradient does steer down the link and for what
+/// has only just come in. It is also all that the steered take at a tick while other bundles
+/// wait, so that those are not kept waiting for as long as the steered keep coming.
+const MAX_UNSTEERED_OFFERS_PER_WINDOW: u32 = MAX_PRIV_BUNDLES_PER_WINDOW / 4;
+/// A little under the one-second host tick, as for adverts ([`ADVERT_OFFER_WINDOW_MS`]).
+const PRIVATE_OFFER_WINDOW_MS: u64 = 900;
+/// Owed bundles one link looks at per tick. More than a window sends, so that those which no
+/// longer need sending are cleared out on the way, and few enough that a list of them does not
+/// hold a tick up.
+const MAX_OWED_LOOKS_PER_TICK: usize = 4 * MAX_PRIVATE_OFFERS_PER_WINDOW as usize;
+
+/// Whether a window that began at `start` and lasts `length` is over at `now`. A clock set back
+/// to before the window began ends it as well: it would otherwise stay as full as it was until
+/// the clock had caught up with where it had been.
+fn window_is_over(now: u64, start: u64, length: u64) -> bool {
+    now < start || now - start >= length
+}
 
 /// Second copies of first-contact messages kept back for ONE peer that has not answered
 /// (DESIGN.md §25). A peer that stays silent takes at most a quarter of [`MAX_HELD_COPIES`].
@@ -9798,6 +9864,18 @@ impl<S: Store> Node<S> {
         if retransmit {
             self.offer_bundles_to_all();
         }
+        // The private bundles and vaccines the pace held back go out as each link's window
+        // reopens. They go after the sweep above, so that a message whose life has just ended
+        // is not sent once more.
+        let owed: Vec<LinkId> = self
+            .links
+            .iter()
+            .filter(|(_, state)| matches!(state, LinkState::Up(est) if est.bundles_owed.waiting()))
+            .map(|(link, _)| *link)
+            .collect();
+        for link in owed {
+            self.offer_owed_bundles(link);
+        }
         if !self.pending_content.is_empty() || !self.first_contacts.is_empty() {
             let peers: HashSet<_> = self
                 .pending_content
@@ -10205,6 +10283,8 @@ impl<S: Store> Node<S> {
                 #[cfg(test)]
                 hybrid,
                 sent_bundles: prior.bundles,
+                private_window: (0, 0),
+                bundles_owed: OwedBundles::default(),
                 sent_adverts: prior.adverts,
                 advert_window: (0, 0),
                 adverts_owed: false,
@@ -10520,7 +10600,7 @@ impl<S: Store> Node<S> {
         }
         let now = self.now_ms;
         let (start, count) = self.priv_ingest.entry(from_link).or_insert((now, 0));
-        if now.saturating_sub(*start) >= PRIV_INGEST_WINDOW_MS {
+        if window_is_over(now, *start, PRIV_INGEST_WINDOW_MS) {
             *start = now;
             *count = 0;
         }
@@ -12083,8 +12163,8 @@ impl<S: Store> Node<S> {
         effective_priority as f64 * 100.0 + route
     }
 
-    /// Offer stored bundles to one link, applying the epidemic forward policy (DESIGN.md §6).
-    fn offer_bundles_to_link(&mut self, link: LinkId) {
+    /// What we stamp into the trace of a bundle we hand on.
+    fn trace_stamp(&self) -> (ShortAddr, ShortApp) {
         // Provenance privacy (§27): a DEVICE relay leaves its address OUT of the trace (stamps a
         // zeroed short-addr) so the recipient learns only the hop count + carrier type ("device"),
         // never WHICH devices carried it. Infra relays self-identify (their address is public) so a
@@ -12095,7 +12175,15 @@ impl<S: Store> Node<S> {
         } else {
             short_addr(&self.identity.address())
         };
-        let me_app = short_app(&self.trace_app);
+        (me_short, short_app(&self.trace_app))
+    }
+
+    /// Offer stored bundles to one link, applying the epidemic forward policy (DESIGN.md §6).
+    ///
+    /// Private bundles and vaccines are paced ([`MAX_PRIVATE_OFFERS_PER_WINDOW`]). What does not
+    /// fit is not recorded as sent and stays owed to the link, the steered first.
+    fn offer_bundles_to_link(&mut self, link: LinkId) {
+        let stamp = self.trace_stamp();
         let now = self.now_ms;
         // Snapshot ids, ordered by utility so the most-likely-to-deliver bundles go
         // first during a short contact (DESIGN.md §27).
@@ -12103,7 +12191,7 @@ impl<S: Store> Node<S> {
         // store reads, not the O(N log N) the per-comparison bundle_utility(id) used to do. Under
         // the held node Mutex that read storm (×fsync from synchronous=FULL) starved link Noise
         // handshakes and prekey gossip, which is what made messages hang "Securing" under load.
-        let mut loaded: Vec<(BundleId, Bundle, f64)> = self
+        let mut loaded: Vec<(BundleId, Bundle, bool, f64)> = self
             .store
             .have()
             .ids
@@ -12111,13 +12199,154 @@ impl<S: Store> Node<S> {
             .filter_map(|id| {
                 let b = self.store.get(&id)?;
                 let u = self.bundle_utility_of(&b, now);
-                Some((id, b, u))
+                let steered = self.steered_down(link, &b);
+                Some((id, b, steered, u))
             })
             .collect();
-        loaded.sort_by(|x, y| y.2.partial_cmp(&x.2).unwrap_or(std::cmp::Ordering::Equal));
-        for (id, b, _) in loaded {
-            self.offer_one_to_link(link, id, b, me_short, me_app, now);
+        loaded.sort_by(|x, y| {
+            y.2.cmp(&x.2)
+                .then_with(|| y.3.partial_cmp(&x.3).unwrap_or(std::cmp::Ordering::Equal))
+        });
+        let room = self.owed_room();
+        let mut steered_owed = VecDeque::new();
+        let mut rest_owed = VecDeque::new();
+        let mut refill = false;
+        for (id, b, steered, _) in loaded {
+            let (slots, owed) = if steered {
+                (MAX_PRIVATE_OFFERS_PER_WINDOW, &mut steered_owed)
+            } else {
+                (MAX_UNSTEERED_OFFERS_PER_WINDOW, &mut rest_owed)
+            };
+            if !self.offer_one_to_link(link, id, b, stamp, slots) {
+                if owed.len() < room {
+                    owed.push_back(id);
+                } else {
+                    refill = true;
+                }
+            }
         }
+        if let Some(LinkState::Up(est)) = self.links.get_mut(&link) {
+            // What came in since the last look keeps its turn in `fresh`. This look has come
+            // across it too, and whatever it sent of it is skipped when that turn comes.
+            let owed = &mut est.bundles_owed;
+            owed.steered = steered_owed;
+            owed.rest = rest_owed;
+            owed.refill = refill;
+        }
+    }
+
+    /// How many bundles one list of [`OwedBundles`] holds: as many as this node may carry.
+    fn owed_room(&self) -> usize {
+        self.max_relayed.max(DEFAULT_MAX_RELAYED)
+    }
+
+    /// Whether `link` has one of `slots` left in this window for a private bundle or a vaccine.
+    fn private_room(&mut self, link: LinkId, slots: u32) -> bool {
+        let now = self.now_ms;
+        let Some(LinkState::Up(est)) = self.links.get_mut(&link) else {
+            return false;
+        };
+        if window_is_over(now, est.private_window.0, PRIVATE_OFFER_WINDOW_MS) {
+            est.private_window = (now, 0);
+        }
+        est.private_window.1 < slots
+    }
+
+    /// Carry on where the pace stopped, as far as this window goes: what a gradient steers down
+    /// the link, then what has come in since the last look through the store, then the rest.
+    ///
+    /// While others wait, the steered stop at the backlog's share and leave them what remains of
+    /// the window. Once every list is empty, a look through the store finds what the lists had no
+    /// room for.
+    fn offer_owed_bundles(&mut self, link: LinkId) {
+        let Some(LinkState::Up(est)) = self.links.get_mut(&link) else {
+            return;
+        };
+        let owed = &mut est.bundles_owed;
+        let mut steered = std::mem::take(&mut owed.steered);
+        let mut fresh = std::mem::take(&mut owed.fresh);
+        let mut rest = std::mem::take(&mut owed.rest);
+        let mut refill = owed.refill;
+        let room = self.owed_room();
+        let mut looks = MAX_OWED_LOOKS_PER_TICK;
+        let slots = if fresh.is_empty() && rest.is_empty() {
+            MAX_PRIVATE_OFFERS_PER_WINDOW
+        } else {
+            MAX_UNSTEERED_OFFERS_PER_WINDOW
+        };
+        // A gradient that has run out since leaves what it steered to the backlog again.
+        for id in self.send_owed(link, &mut steered, slots, &mut looks, true) {
+            if rest.len() < room {
+                rest.push_back(id);
+            } else {
+                refill = true;
+            }
+        }
+        self.send_owed(
+            link,
+            &mut fresh,
+            MAX_PRIVATE_OFFERS_PER_WINDOW,
+            &mut looks,
+            false,
+        );
+        let slots = if steered.is_empty() && fresh.is_empty() {
+            MAX_UNSTEERED_OFFERS_PER_WINDOW
+        } else {
+            MAX_PRIVATE_OFFERS_PER_WINDOW
+        };
+        self.send_owed(link, &mut rest, slots, &mut looks, false);
+        let empty = steered.is_empty() && fresh.is_empty() && rest.is_empty();
+        if let Some(LinkState::Up(est)) = self.links.get_mut(&link) {
+            let owed = &mut est.bundles_owed;
+            if empty {
+                // Lists that held a backlog give their memory back, and the wrappers promised
+                // to bundles we no longer hold are forgotten.
+                (steered, fresh, rest) = Default::default();
+                owed.wrapped.retain(|id| self.store.contains(id));
+            }
+            owed.steered = steered;
+            owed.fresh = fresh;
+            owed.rest = rest;
+            owed.refill = refill;
+        }
+        if empty && refill {
+            self.offer_bundles_to_link(link);
+        }
+    }
+
+    /// Send from the front of one list of owed bundles for as long as this window has one of
+    /// `slots` left and `looks` lasts. With `steered`, those a gradient no longer steers down the
+    /// link are taken off unsent and returned.
+    fn send_owed(
+        &mut self,
+        link: LinkId,
+        list: &mut VecDeque<BundleId>,
+        slots: u32,
+        looks: &mut usize,
+        steered: bool,
+    ) -> Vec<BundleId> {
+        let stamp = self.trace_stamp();
+        let mut unsteered = Vec::new();
+        // The window is asked first: with no room in it nothing is loaded.
+        while *looks > 0 && !list.is_empty() && self.private_room(link, slots) {
+            let Some(id) = list.pop_front() else {
+                break;
+            };
+            *looks -= 1;
+            // Delivered, expired or evicted in the meantime: nothing is owed for it.
+            let Some(b) = self.store.get(&id) else {
+                continue;
+            };
+            if steered && !self.steered_down(link, &b) {
+                unsteered.push(id);
+                continue;
+            }
+            if !self.offer_one_to_link(link, id, b, stamp, slots) {
+                list.push_front(id);
+                break;
+            }
+        }
+        unsteered
     }
 
     /// F-09: offer a SINGLE just-arrived bundle to every link (except `except`, usually the link
@@ -12127,56 +12356,117 @@ impl<S: Store> Node<S> {
     /// forever"). Same spray/gradient/dedup decisions, just scoped to the one new bundle.
     fn offer_bundle_to_all_except(&mut self, id: BundleId, except: LinkId) {
         let Some(b) = self.store.get(&id) else { return };
-        let me_short = if self.trace_app == FABRIC_APP {
-            ShortAddr::default()
-        } else {
-            short_addr(&self.identity.address())
-        };
-        let me_app = short_app(&self.trace_app);
-        let now = self.now_ms;
+        let stamp = self.trace_stamp();
         let links: Vec<LinkId> = self
             .links
             .keys()
             .copied()
             .filter(|l| *l != except)
             .collect();
+        let room = self.owed_room();
         for l in links {
-            self.offer_one_to_link(l, id, b.clone(), me_short, me_app, now);
+            if self.offer_one_to_link(l, id, b.clone(), stamp, MAX_PRIVATE_OFFERS_PER_WINDOW) {
+                continue;
+            }
+            // No room in this window. It waits its turn: behind what a gradient steers down the
+            // link if it is one of those, and ahead of the backlog if it is not.
+            let steered = self.steered_down(l, &b);
+            let Some(LinkState::Up(est)) = self.links.get_mut(&l) else {
+                continue;
+            };
+            let owed = &mut est.bundles_owed;
+            let list = if steered {
+                &mut owed.steered
+            } else {
+                &mut owed.fresh
+            };
+            if list.len() < room {
+                list.push_back(id);
+            } else {
+                owed.refill = true;
+            }
         }
+    }
+
+    /// The peer an addressed bundle of ours is wrapped for when it leaves on a link to `peer`:
+    /// its destination on a private link, and on any other link a destination we know to be
+    /// reached privately. `promised` holds a bundle to the wrapper it was due when it was put
+    /// off.
+    fn wraps_for(
+        &self,
+        private: bool,
+        peer: &PubKeyBytes,
+        b: &Bundle,
+        promised: bool,
+    ) -> Option<PubKeyBytes> {
+        if b.inner.src != self.address() {
+            return None;
+        }
+        addressed_to(b)
+            .filter(|dst| private || (dst != peer && (promised || self.is_private_peer(dst))))
+    }
+
+    /// Whether a live gradient names `link` as a next hop for this bundle as it leaves on that
+    /// link: a private bundle by its own mailbox, an addressed one of ours that leaves wrapped
+    /// by the mailbox of its destination, which is what the next hop sees of either.
+    fn steered_down(&self, link: LinkId, b: &Bundle) -> bool {
+        let mailbox = match &b.inner.private {
+            Some(private) => private.mailbox,
+            None => match self.links.get(&link) {
+                Some(LinkState::Up(est)) => self
+                    .wraps_for(est.private, &est.peer, b, false)
+                    .map(|dst| crypto::mailbox_route(&crypto::mailbox_tag(&dst, MAILBOX_EPOCH))),
+                _ => None,
+            },
+        };
+        mailbox
+            .and_then(|prefix| self.recv_gradient.get(&route_key_from_prefix(&prefix)))
+            .is_some_and(|entry| {
+                entry
+                    .links
+                    .iter()
+                    .any(|(l, gl)| *l == link && gl.expires_at > self.now_ms)
+            })
     }
 
     /// Offer ONE already-loaded stored bundle to a single link, applying the epidemic forward,
     /// §39 gradient steering, and per-link dedup. Extracted from `offer_bundles_to_link` so a
     /// just-arrived bundle can be offered without a full-store rescan (F-09).
+    ///
+    /// False when a private bundle or a vaccine was about to leave and this window has already
+    /// taken `room` of them: nothing has been sent or released, and the bundle is still owed to
+    /// the link. Whatever would not have left anyway is settled here as it always was, pace or no
+    /// pace.
     fn offer_one_to_link(
         &mut self,
         link: LinkId,
         id: BundleId,
         b: Bundle,
-        me_short: ShortAddr,
-        me_app: ShortApp,
-        now: u64,
-    ) {
+        (me_short, me_app): (ShortAddr, ShortApp),
+        room: u32,
+    ) -> bool {
+        let now = self.now_ms;
         // A prior link's offer in this same pass may have removed it (custody release / drop).
         if !self.store.contains(&id) {
-            return;
+            return true;
         }
         let Some(LinkState::Up(est)) = self.links.get(&link) else {
-            return;
+            return true;
         };
         // Already sent this bundle on this link, OR the peer's custody beacon said it already holds
         // it: either way, do not re-offer (§35 duplicate-ingress suppression). Mode-1 exact set, so
         // no false positives; a recipient-gradient bundle still floods on links where the peer did
         // NOT claim it, so no flood floor is needed.
         if est.sent_bundles.contains(&id) || est.peer_has.contains(&id) {
-            return;
+            return true;
         }
         let peer = est.peer;
         let private = est.private;
+        let promised = est.bundles_owed.wrapped.contains(&id);
         // A private relay link never carries an addressed bundle for the relay itself: it is held
         // here until a path that does not reveal us exists.
         if private && b.inner.src == self.address() && addressed_to(&b) == Some(peer) {
-            return;
+            return true;
         }
         // Our short address never appears in a trace on a private link.
         let me_short = if private { [0u8; 8] } else { me_short };
@@ -12219,11 +12509,15 @@ impl<S: Store> Node<S> {
                     // If the bucket has ANY live next-hop but THIS link isn't one of them, skip it: the
                     // directed copy rides only the anonymity-set's links, never a leaf's.
                     if any_live && !this_link_is_a_next_hop {
-                        return;
+                        return true;
                     }
                 }
             }
         }
+        // An addressed bundle of ours that leaves inside a private one counts as that.
+        let wrap_for = self.wraps_for(private, &peer, &b, promised);
+        let paced =
+            wrap_for.is_some() || b.is_private() || matches!(b.inner.dst, Destination::Vaccine(_));
         {
             let meta = BundleMeta::from(&b);
             let direct = is_for(&b, &peer);
@@ -12238,59 +12532,59 @@ impl<S: Store> Node<S> {
             // travel under another id than the one the app holds, so ask by that one.
             let own = self.tx.contains_key(&self.display_id(&id));
 
-            let to_send: Option<Bundle> = match self.router.should_forward(&meta, &peer) {
+            let forward = match self.router.should_forward(&meta, &peer) {
                 ForwardDecision::Drop => {
                     self.store.remove(&id);
-                    None
+                    false
                 }
-                ForwardDecision::Hold => None,
-                ForwardDecision::Forward if direct => {
-                    let mut copy = b.clone();
-                    if copy.forwarded() {
-                        // Provenance (§27), except on a vaccine: see `stamp_provenance`.
-                        stamp_provenance(&mut copy, me_short, me_app);
-                        // Release custody only for fire-and-forget bundles. For request_ack
-                        // ones (carrier chunks, messages), keep custody until the delivery
-                        // ACK confirms receipt; handing to the destination is optimistic, and
-                        // a chunk it misses in a brief background window must be re-offerable
-                        // on its next wake, not deleted here (the ACK vaccine removes it for
-                        // real). Without this, a large transfer to a backgrounded device can
-                        // lose chunks the relay already dropped, and dedup blocks re-injection.
-                        if !own && !b.inner.flags.request_ack {
-                            self.store.remove(&id);
-                        }
-                        Some(copy)
-                    } else {
-                        None
-                    }
-                }
+                ForwardDecision::Hold => false,
                 // Destination is directly reachable on its own link, so deliver there,
                 // don't also flood it to relays (the dest would just dedup the copies).
-                ForwardDecision::Forward if dest_here => None,
-                ForwardDecision::Forward => {
-                    // Epidemic flood: hand a full copy to this neighbour and keep ours
-                    // so we keep flooding to other/future neighbours. Copies are bounded
-                    // by the hop limit and reclaimed by the delivery-ACK vaccine.
-                    let mut copy = b.clone();
-                    if copy.forwarded() {
-                        stamp_provenance(&mut copy, me_short, me_app); // provenance (§27)
-                        Some(copy)
-                    } else {
-                        None
+                ForwardDecision::Forward => direct || !dest_here,
+            };
+            if !forward {
+                return true;
+            }
+            // Up to here everything is as it would be with no pace. Only a record that is about
+            // to leave waits for room in the window, and nothing has been done for it yet.
+            if paced && !self.private_room(link, room) {
+                // On a private link every addressed bundle of ours is wrapped. On any other it
+                // is what we know of the destination that says so, and that can lapse.
+                if wrap_for.is_some() && !private {
+                    if let Some(LinkState::Up(est)) = self.links.get_mut(&link) {
+                        est.bundles_owed.wrapped.insert(id);
                     }
                 }
+                return false;
+            }
+            // Hand a full copy to this neighbour. Unless it is the destination itself this is
+            // the epidemic flood: we keep ours, so we keep flooding to other/future neighbours.
+            // Copies are bounded by the hop limit and reclaimed by the delivery-ACK vaccine.
+            let mut copy = b.clone();
+            let to_send: Option<Bundle> = if copy.forwarded() {
+                // Provenance (§27), except on a vaccine: see `stamp_provenance`.
+                stamp_provenance(&mut copy, me_short, me_app);
+                // Release custody only for fire-and-forget bundles. For request_ack
+                // ones (carrier chunks, messages), keep custody until the delivery
+                // ACK confirms receipt; handing to the destination is optimistic, and
+                // a chunk it misses in a brief background window must be re-offerable
+                // on its next wake, not deleted here (the ACK vaccine removes it for
+                // real). Without this, a large transfer to a backgrounded device can
+                // lose chunks the relay already dropped, and dedup blocks re-injection.
+                if direct && !own && !b.inner.flags.request_ack {
+                    self.store.remove(&id);
+                }
+                Some(copy)
+            } else {
+                None
             };
 
             if let Some(mut copy) = to_send {
-                if copy.inner.src == self.address() {
-                    if let Some(dst) = addressed_to(&copy) {
-                        if private || (dst != peer && self.is_private_peer(&dst)) {
-                            let Some(wrapper) = self.wrap_for_private_peer(&copy, dst) else {
-                                return;
-                            };
-                            copy = wrapper;
-                        }
-                    }
+                if let Some(dst) = wrap_for {
+                    let Some(wrapper) = self.wrap_for_private_peer(&copy, dst) else {
+                        return true;
+                    };
+                    copy = wrapper;
                 }
                 self.send_record(link, &Wire::Bundle(copy));
                 if self.observe {
@@ -12298,6 +12592,9 @@ impl<S: Store> Node<S> {
                 }
                 if let Some(LinkState::Up(est)) = self.links.get_mut(&link) {
                     est.sent_bundles.insert(id);
+                    if paced {
+                        est.private_window.1 += 1;
+                    }
                 }
                 // Record the first handoff of a not-ours bundle so eviction can prefer
                 // already-relayed, settled bundles over ones we haven't relayed yet (§6).
@@ -12326,6 +12623,7 @@ impl<S: Store> Node<S> {
                 }
             }
         }
+        true
     }
 
     /// Gossip directory adverts to one link: whatever the peer has not had from us, at most
@@ -26373,3 +26671,7 @@ mod first_contact_tests;
 #[cfg(test)]
 #[path = "node_receipt_tests.rs"]
 mod receipt_tests;
+
+#[cfg(test)]
+#[path = "node_private_pace_tests.rs"]
+mod private_pace_tests;

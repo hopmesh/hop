@@ -749,10 +749,44 @@ The cost problem: if everyone relays everything, relay storage is unbounded. So:
   of its own whose one-time prekey batch does not continue its last one: its process
   restarted, and its directory went with it. A peer is not offered a prekey advert of
   its own.
+- **Private bundles and vaccines are paced as well.** Recognizing one costs a key
+  agreement and anyone can make them (§39), so a receiver takes at most
+  `MAX_PRIV_BUNDLES_PER_WINDOW` per second on one link and drops the rest unread, by which
+  time the sender has recorded them as sent there. A link-up offers all that a node holds.
+  So a node puts at most `MAX_PRIVATE_OFFERS_PER_WINDOW` of them on a link per
+  `PRIVATE_OFFER_WINDOW_MS`. The pace is asked only for a record that is about to leave:
+  what a link would not have carried anyway is settled as it was before. What finds the
+  window full is not recorded as sent. It stays owed to the link and leaves at a later
+  tick, in this order: what a live gradient steers down the link, because somebody at its
+  far end is waiting for it; what has come in since the node last looked through all it
+  holds for the link; then the rest of what it held. That last part is the backlog every
+  link-up brings, and it gets at most `MAX_UNSTEERED_OFFERS_PER_WINDOW` of a window, so
+  that a bundle that has just come in finds room in the window it came in. At a tick the
+  steered stop at the same number while others wait, and leave them the remainder. A
+  node's own bundles are not put ahead of those it carries: the order on a link is visible
+  to the next hop and would tell it which are the node's own. An addressed bundle of the
+  node's own that leaves inside a private one counts as the private bundle it leaves as,
+  and takes its place by the mailbox its wrapper shows. If it is put off when what the node
+  knew of its destination called for the wrapper, it still leaves wrapped on that link.
+
+  The lists of what is owed hold ids, no more than the node may carry. A bundle that finds
+  its list full is left out, and once the lists are empty the node looks through its
+  store again for what is held and unsent on the link.
+
+  All of this limits what a node sends. The far end does not say what it read. It counts
+  by its own clock, which moves when its host ticks: three of the sender's windows stay
+  under its limit, so a far end that is two ticks late still reads everything, and one
+  that stalls for longer still drops what is over. A contact shorter than one window
+  carries one window's worth, and the next contact starts with the same bundles. A bundle
+  that is evicted, or whose life ends, before its turn is not sent. One that is owed to a
+  link while no gradient exists is not sent on that link once another link has become its
+  live next hop, as it would not have been had it come in then.
 
 (`discover::Directory`, tests `relay_cache_is_bounded_and_evicts_oldest`,
 `subscribed_topics_get_full_retention`, `subscribing_promotes_already_cached_adverts`;
-offers: `Node::offer_adverts_to_link`, tests in `node_prekey_gossip_tests.rs`.)
+offers: `Node::offer_adverts_to_link`, tests in `node_prekey_gossip_tests.rs`; private
+bundles and vaccines: `Node::offer_bundles_to_link`, `Node::offer_owed_bundles`, tests in
+`node_private_pace_tests.rs`.)
 
 ## 17. The shared fabric, Hop as an embeddable library
 
