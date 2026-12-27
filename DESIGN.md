@@ -2136,7 +2136,12 @@ Everything below is built on plain datagrams; none of it requires a live end-to-
   starts on a store it carried bundles in takes them back without trimming them to the
   default window. They are trimmed to the window in force when the host sets its window,
   when the node next takes custody of a bundle, and at its first tick, so a relay that
-  sets its window as it starts keeps its custody across a restart. Under Open
+  sets its window as it starts keeps its custody across a restart. A store can have a
+  capacity of its own (the Firestore store stops at a number of bundles and at a total of
+  bytes). When it is full, the node makes room before it gives a newcomer up: the newcomer
+  displaces relayed bundles in the order the window would evict them, at most
+  `MAX_ROOM_EVICTIONS` of them, only when that is certain to make room, and never a
+  not-yet-relayed bundle of higher utility. Under Open
   policy, effective priority for unstamped or untenanted bundles is clamped to normal (4)
   so priority=255 from a free identity buys no eviction immunity; an Open relay cannot be
   fair against pure Sybil volume because fresh identities cost nothing, so only stamped

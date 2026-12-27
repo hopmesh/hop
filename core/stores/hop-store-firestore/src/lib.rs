@@ -53,7 +53,7 @@ use base64::Engine;
 use hop_core::bundle::{Bundle, BundleId};
 use hop_core::store::{
     DurabilityHandle, DurabilityReadiness, HaveSet, KvMutation, KvPage, KvPageRow, MemoryStore,
-    Store,
+    Shortfall, Store,
 };
 use rand_core::{OsRng, RngCore};
 
@@ -1274,6 +1274,34 @@ impl Store for FirestoreStore {
         } else {
             false
         }
+    }
+
+    fn shortfall(&self, bundle: &Bundle) -> Shortfall {
+        // The same two limits `put` and `rehydrate` refuse on.
+        let held = self.inner.have().ids.len();
+        let bundles = held
+            .saturating_add(1)
+            .saturating_sub(self.startup_limits.max_bundles);
+        // The encoded size is needed only near the byte limit, so far from it the bundle is not
+        // encoded a second time.
+        let far_from_limit = self
+            .held_bytes
+            .saturating_add(2 * hop_core::bundle::MAX_BUNDLE_WIRE_BYTES)
+            <= self.startup_limits.max_bytes;
+        let bytes = if far_from_limit {
+            0
+        } else {
+            bundle.to_bytes().map_or(0, |data| {
+                self.held_bytes
+                    .saturating_add(data.len())
+                    .saturating_sub(self.startup_limits.max_bytes)
+            })
+        };
+        Shortfall { bundles, bytes }
+    }
+
+    fn held_len(&self, id: &BundleId) -> Option<usize> {
+        self.inner.get(id)?.to_bytes().ok().map(|data| data.len())
     }
 
     fn get(&self, id: &BundleId) -> Option<Bundle> {
@@ -9030,6 +9058,110 @@ mod tests {
             BundleOpts::default(),
         )
         .unwrap()
+    }
+
+    // --- room for a newcomer when the store is full by its own limits ------------------------
+
+    fn room_limits(max_bundles: usize, max_bytes: usize) -> StartupLimits {
+        StartupLimits {
+            max_bytes,
+            page_size: 10,
+            max_bundles,
+            max_eager_kv_rows: 10,
+            max_scanned_rows: 10,
+            max_scanned_bytes: 100_000,
+            max_pages: 10,
+            max_cleanup_operations: 10,
+        }
+    }
+
+    #[test]
+    fn shortfall_names_the_count_that_put_refuses_on() {
+        let mut store =
+            FirestoreStore::open_with_mirror_limits(FakeMirror::default(), room_limits(2, 100_000))
+                .unwrap();
+        let (a, b, c) = (sample_body(100), sample_body(100), sample_body(100));
+        assert!(store.shortfall(&a).is_none());
+        assert!(store.put(a.clone(), 1));
+        assert!(store.put(b, 1));
+        assert_eq!(
+            store.shortfall(&c),
+            Shortfall {
+                bundles: 1,
+                bytes: 0
+            }
+        );
+        assert!(!store.put(c.clone(), 1), "the store is full by count");
+        assert!(store.remove(&a.id()).is_some());
+        assert!(store.shortfall(&c).is_none());
+        assert!(store.put(c, 1));
+    }
+
+    #[test]
+    fn shortfall_names_the_bytes_that_put_refuses_on() {
+        let (a, b, c) = (sample_body(100), sample_body(100), sample_body(300));
+        let len = |bundle: &Bundle| bundle.to_bytes().unwrap().len();
+        let mut store = FirestoreStore::open_with_mirror_limits(
+            FakeMirror::default(),
+            room_limits(10, len(&a) + len(&b)),
+        )
+        .unwrap();
+        assert!(store.put(a.clone(), 1));
+        assert!(store.put(b.clone(), 1));
+        assert_eq!(store.held_len(&a.id()), Some(len(&a)));
+        assert_eq!(store.held_len(&c.id()), None);
+        assert_eq!(
+            store.shortfall(&c),
+            Shortfall {
+                bundles: 0,
+                bytes: len(&c)
+            }
+        );
+        assert!(!store.put(c.clone(), 1), "the store is full by bytes");
+        assert!(store.remove(&a.id()).is_some());
+        assert_eq!(store.shortfall(&c).bytes, len(&c) - len(&a));
+        assert!(store.remove(&b.id()).is_some());
+        assert!(store.shortfall(&c).is_none());
+        assert!(store.put(c, 1));
+    }
+
+    /// The path a relay runs: its node over this store, behind a box as `hop-relayd` holds it.
+    /// Before the node could ask the store for its room, the fourth bundle here was refused.
+    #[test]
+    fn a_node_over_a_store_full_by_count_takes_a_newcomer_and_gives_up_the_oldest() {
+        let mirror = FakeMirror::default();
+        let store: Box<dyn Store> = Box::new(
+            FirestoreStore::open_with_mirror_limits(mirror.clone(), room_limits(3, 100_000))
+                .unwrap(),
+        );
+        let mut node = Node::with_store(Identity::generate(), store);
+        node.set_max_relayed(8192);
+        let bundles: Vec<Bundle> = (0..4).map(|_| sample_body(100)).collect();
+        for bundle in &bundles {
+            assert_eq!(
+                node.ingest(bundle.clone()),
+                hop_core::node::IngestOutcome::Held
+            );
+        }
+        let deleted: Vec<BundleId> = mirror
+            .ops
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|op| match op {
+                MirrorOp::Delete { id } => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(deleted, vec![bundles[0].id()]);
+        let written = mirror
+            .ops
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|op| matches!(op, MirrorOp::Put { .. }))
+            .count();
+        assert_eq!(written, 4);
     }
 
     #[test]

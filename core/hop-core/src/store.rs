@@ -195,6 +195,23 @@ impl DurabilityHandle {
 // a false wire bump. Re-exported so `store::HaveSet` keeps working for every existing caller.
 pub use crate::wire_have::HaveSet;
 
+/// What a store that limits itself needs freed before [`Store::put`] could take one more bundle.
+/// Both are zero when it has room.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Shortfall {
+    /// Held bundles that must go first.
+    pub bundles: usize,
+    /// Encoded bytes that must go first.
+    pub bytes: usize,
+}
+
+impl Shortfall {
+    /// The store has room.
+    pub fn is_none(&self) -> bool {
+        self.bundles == 0 && self.bytes == 0
+    }
+}
+
 /// Store of in-flight bundles plus a time-bounded dedup set. Backed by memory
 /// ([`MemoryStore`]) or a database (`hop-store-sqlite`).
 ///
@@ -216,6 +233,19 @@ pub trait Store {
     /// under memory/relay pressure MUST override.
     fn rehydrate(&mut self, bundle: Bundle, now_ms: u64) -> bool {
         self.put(bundle, now_ms)
+    }
+    /// What must be freed before `put` could take `bundle`, for a store with a capacity of its
+    /// own. Such a store refuses a newcomer when it is full, and `put` says only `false`, as it
+    /// does for a duplicate. The node asks this first, so that it can make room by its custody
+    /// policy instead of giving the newcomer up. Default: a store without a capacity of its own
+    /// never lacks room.
+    fn shortfall(&self, _bundle: &Bundle) -> Shortfall {
+        Shortfall::default()
+    }
+    /// The bytes a held bundle counts against the store's own byte capacity. Only a store that
+    /// reports a byte shortfall needs it. Default: unknown.
+    fn held_len(&self, _id: &BundleId) -> Option<usize> {
+        None
     }
     /// Fetch a stored bundle by id.
     fn get(&self, id: &BundleId) -> Option<Bundle>;
@@ -395,6 +425,12 @@ impl Store for Box<dyn Store> {
     }
     fn rehydrate(&mut self, bundle: Bundle, now_ms: u64) -> bool {
         (**self).rehydrate(bundle, now_ms)
+    }
+    fn shortfall(&self, bundle: &Bundle) -> Shortfall {
+        (**self).shortfall(bundle)
+    }
+    fn held_len(&self, id: &BundleId) -> Option<usize> {
+        (**self).held_len(id)
     }
     fn get(&self, id: &BundleId) -> Option<Bundle> {
         (**self).get(id)
@@ -972,6 +1008,72 @@ mod tests {
             boxed.remove(&b.id()).is_none(),
             "remove forwards (already pruned, so nothing left to remove)"
         );
+    }
+
+    #[test]
+    fn boxed_store_forwards_the_room_a_store_reports() {
+        // `hop-relayd` holds its store behind a box. If the box answered with the trait's
+        // defaults, a full Firestore store would look as if it had room and the node would never
+        // make any.
+        struct FullStore(MemoryStore);
+        impl Store for FullStore {
+            fn put(&mut self, bundle: Bundle, now_ms: u64) -> bool {
+                self.0.put(bundle, now_ms)
+            }
+            fn shortfall(&self, _bundle: &Bundle) -> Shortfall {
+                Shortfall {
+                    bundles: 1,
+                    bytes: 7,
+                }
+            }
+            fn held_len(&self, _id: &BundleId) -> Option<usize> {
+                Some(5)
+            }
+            fn get(&self, id: &BundleId) -> Option<Bundle> {
+                self.0.get(id)
+            }
+            fn remove(&mut self, id: &BundleId) -> Option<Bundle> {
+                self.0.remove(id)
+            }
+            fn seen(&self, id: &BundleId) -> bool {
+                self.0.seen(id)
+            }
+            fn contains(&self, id: &BundleId) -> bool {
+                self.0.contains(id)
+            }
+            fn have(&self) -> HaveSet {
+                self.0.have()
+            }
+            fn prune(&mut self, now_ms: u64) {
+                self.0.prune(now_ms)
+            }
+            fn apply_kv_batch(
+                &mut self,
+                mutations: &[KvMutation],
+            ) -> std::result::Result<(), String> {
+                self.0.apply_kv_batch(mutations)
+            }
+            fn put_kv_if_absent_critical(
+                &mut self,
+                key: &str,
+                value: Vec<u8>,
+            ) -> std::result::Result<bool, String> {
+                self.0.put_kv_if_absent_critical(key, value)
+            }
+        }
+        let b = bundle(1_000);
+        let boxed: Box<dyn Store> = Box::new(FullStore(MemoryStore::new()));
+        assert_eq!(
+            boxed.shortfall(&b),
+            Shortfall {
+                bundles: 1,
+                bytes: 7
+            }
+        );
+        assert_eq!(boxed.held_len(&b.id()), Some(5));
+        let plain: Box<dyn Store> = Box::new(MemoryStore::new());
+        assert!(plain.shortfall(&b).is_none());
+        assert_eq!(plain.held_len(&b.id()), None);
     }
 
     #[test]

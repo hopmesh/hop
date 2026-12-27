@@ -241,6 +241,11 @@ pub const DEFAULT_MAX_RELAYED_DISTINCT_SENDERS: usize = 256;
 /// and only drops a not-yet-relayed bundle when nothing else can be freed.
 pub const EVICT_GRACE_MS: u64 = 180_000; // 3 minutes
 
+/// The most relayed bundles one newcomer may displace from a store that is full by its own
+/// capacity (see `make_room_for`). One covers a limit on the number of bundles. A limit on
+/// bytes can need more, and this bound keeps one large bundle from flushing many small ones.
+pub const MAX_ROOM_EVICTIONS: usize = 8;
+
 /// Default cap on the learned-route table (DESIGN.md §27). Mobile-tier; cloud nodes
 /// raise it via [`Node::set_route_capacity`] to become the long-memory backbone.
 pub const DEFAULT_MAX_ROUTES: usize = 2_048;
@@ -11498,6 +11503,10 @@ impl<S: Store> Node<S> {
         // immune / vaccine checks above return early).
         let rehydrating =
             from_link == LOCAL_LINK && self.store.seen(&id) && !self.store.contains(&id);
+        // A duplicate is refused whatever room there is, so nothing gives way to one.
+        if rehydrating || !self.store.seen(&id) {
+            self.make_room_for(&bundle);
+        }
         let stored = if rehydrating {
             self.store.rehydrate(bundle, self.now_ms)
         } else {
@@ -11589,17 +11598,72 @@ impl<S: Store> Node<S> {
                 .or_else(|| self.pick_evict_victim(now, false));
             let Some((idx, id)) = victim else { break };
             self.relay_order.remove(idx);
-            self.store.remove(&id);
-            self.relay_fwd.remove(&id);
-            self.forwarded.remove(&id);
-            for state in self.links.values_mut() {
-                if let LinkState::Up(established) = state {
-                    established.sent_bundles.remove(&id);
-                }
+            self.drop_relayed(&id);
+        }
+    }
+
+    /// Let go of a relayed bundle that has already left `relay_order`.
+    fn drop_relayed(&mut self, id: &BundleId) {
+        self.store.remove(id);
+        self.relay_fwd.remove(id);
+        self.forwarded.remove(id);
+        for state in self.links.values_mut() {
+            if let LinkState::Up(established) = state {
+                established.sent_bundles.remove(id);
             }
-            for sent in self.peer_sent.values_mut() {
-                sent.bundles.remove(&id);
+        }
+        for sent in self.peer_sent.values_mut() {
+            sent.bundles.remove(id);
+        }
+    }
+
+    /// Make room in a store that limits itself, before it is asked to take `bundle`.
+    ///
+    /// Such a store refuses a newcomer when it is full ([`Store::shortfall`]), and the window
+    /// never gets to act, because [`Node::evict_relayed_if_needed`] runs only after a bundle has
+    /// been stored. A relay whose store was full therefore refused every new bundle until one it
+    /// carried was delivered or ended. Here the newcomer displaces relayed bundles in the order
+    /// the window would evict them, under three limits:
+    ///
+    /// - only when that is certain to make room: the victims are chosen first, and if they do
+    ///   not cover the shortfall nothing is evicted and the store refuses as before;
+    /// - at most [`MAX_ROOM_EVICTIONS`] of them, so one large bundle cannot flush many small ones;
+    /// - a bundle we have not yet relayed and held past [`EVICT_GRACE_MS`] is not displaced by a
+    ///   newcomer of lower utility: then the newcomer is the one that loses, as under the window.
+    fn make_room_for(&mut self, bundle: &Bundle) {
+        let need = self.store.shortfall(bundle);
+        if need.is_none() {
+            return;
+        }
+        let now = self.now_ms;
+        let newcomer = self.bundle_utility_of(bundle, now);
+        let before = self.relay_order.clone();
+        let mut victims = Vec::new();
+        let (mut bundles, mut bytes) = (0usize, 0usize);
+        while bundles < need.bundles || bytes < need.bytes {
+            if victims.len() == MAX_ROOM_EVICTIONS {
+                break;
             }
+            let (idx, id) = match self.pick_evict_victim(now, true) {
+                Some(settled) => settled,
+                None => match self.pick_evict_victim(now, false) {
+                    Some(unsettled) if self.bundle_utility(&unsettled.1, now) <= newcomer => {
+                        unsettled
+                    }
+                    _ => break,
+                },
+            };
+            self.relay_order.remove(idx);
+            bundles += 1;
+            bytes = bytes.saturating_add(self.store.held_len(&id).unwrap_or(0));
+            victims.push(id);
+        }
+        if bundles < need.bundles || bytes < need.bytes {
+            self.relay_order = before;
+            return;
+        }
+        for id in victims {
+            self.drop_relayed(&id);
         }
     }
 
@@ -26704,3 +26768,7 @@ mod private_pace_tests;
 #[cfg(test)]
 #[path = "node_rehydrate_custody_tests.rs"]
 mod rehydrate_custody_tests;
+
+#[cfg(test)]
+#[path = "node_store_room_tests.rs"]
+mod store_room_tests;
