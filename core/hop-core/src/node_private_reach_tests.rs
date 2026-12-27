@@ -260,6 +260,35 @@ fn private_peer_survives_store_restart() {
     assert!(!restarted.is_private_peer(&peer));
 }
 
+/// A relay keeps every wrapper it is handed, so a restart must offer the same one again.
+#[test]
+fn a_restart_offers_the_same_wrapper() {
+    let identity = Identity::generate();
+    let peer = Identity::generate().address();
+    let mut node = Node::new(Identity::from_secret_bytes(&identity.to_secret_bytes()));
+    node.tick(1000);
+    let inner = Bundle::create(
+        &node.identity,
+        Destination::Device(peer),
+        &peer,
+        &Payload::ServiceResponse {
+            for_bundle_id: [7; 32],
+            status: 0,
+            body: vec![1, 2, 3],
+        },
+        BundleOpts::default(),
+    )
+    .unwrap();
+    assert!(node.store.put(inner.clone(), 1000));
+    let first = node.wrap_for_private_peer(&inner, peer).unwrap();
+
+    let store = node.clone_store();
+    let mut restarted = Node::with_store(identity, store);
+    restarted.tick(1001);
+    let again = restarted.wrap_for_private_peer(&inner, peer).unwrap();
+    assert_eq!(again.id(), first.id());
+}
+
 #[test]
 fn spool_after_first_beacon_is_requested_without_reconnect() {
     let mut nodes = [

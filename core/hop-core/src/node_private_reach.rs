@@ -99,6 +99,44 @@ pub(super) struct PrivateReach {
 }
 
 impl<S: Store> Node<S> {
+    /// Where the wrapper for the bundle `id` is kept. A relay holds a wrapper until its inner
+    /// bundle expires, so sealing a new one after a restart would leave it one more copy of every
+    /// bundle we still hold, each time we start.
+    fn wrapper_key(id: &BundleId) -> String {
+        format!("private-wrapper/{}", bs58::encode(id).into_string())
+    }
+
+    pub(super) fn restore_private_wrappers(&mut self) {
+        for (key, bytes) in self.store.list_kv("private-wrapper/") {
+            let id = key
+                .strip_prefix("private-wrapper/")
+                .and_then(|name| bs58::decode(name).into_vec().ok())
+                .and_then(|id| BundleId::try_from(id).ok())
+                .filter(|id| self.store.contains(id));
+            match (id, Bundle::from_bytes(&bytes)) {
+                (Some(id), Ok(wrapper)) => {
+                    self.private_reach.wrappers.insert(id, wrapper);
+                }
+                _ => self.store.remove_kv(&key),
+            }
+        }
+    }
+
+    /// Forget the wrappers `keep` turns down, in memory and in the store.
+    fn retain_wrappers(&mut self, keep: impl Fn(&S, &BundleId) -> bool) {
+        let dropped: Vec<BundleId> = self
+            .private_reach
+            .wrappers
+            .keys()
+            .filter(|id| !keep(&self.store, id))
+            .copied()
+            .collect();
+        for id in dropped {
+            self.private_reach.wrappers.remove(&id);
+            self.store.remove_kv(&Self::wrapper_key(&id));
+        }
+    }
+
     pub(super) fn restore_private_peers(&mut self) {
         let Some(bytes) = self.store.get_kv("private-reach-peers") else {
             return;
@@ -279,8 +317,8 @@ impl<S: Store> Node<S> {
         if accepted_any {
             self.forget_evicted_adverts();
             if accepted_kem {
-                self.private_reach.wrappers.retain(|id, _| {
-                    self.store.get(id).and_then(|bundle| addressed_to(&bundle)) != Some(from)
+                self.retain_wrappers(|store, id| {
+                    store.get(id).and_then(|bundle| addressed_to(&bundle)) != Some(from)
                 });
             }
             self.heal_session_against_fresh_prekey(from);
@@ -397,9 +435,11 @@ impl<S: Store> Node<S> {
             return None;
         }
         self.stamp_originated_bundle(&mut wrapper);
-        self.private_reach
-            .wrappers
-            .retain(|key, _| self.store.contains(key));
+        self.retain_wrappers(|store, id| store.contains(id));
+        // Best effort: a failed write costs a relay one extra copy after a restart, not privacy.
+        if let Ok(bytes) = wrapper.to_bytes() {
+            let _ = self.store.put_kv_critical(&Self::wrapper_key(&id), bytes);
+        }
         self.private_reach.wrappers.insert(id, wrapper.clone());
         Some(wrapper)
     }

@@ -1998,6 +1998,7 @@ impl<S: Store> Node<S> {
         node.rehydrate();
         node.refresh_pq_expiry();
         node.restore_private_peers();
+        node.restore_private_wrappers();
         node
     }
 
