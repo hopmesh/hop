@@ -423,6 +423,18 @@ internal class Central(
     // pure, unit-tested DialState; `dial` provides its mutual exclusion (held across every call below).
     private val dialState = DialState()
     private val gattByAddr = HashMap<String, BluetoothGatt>()
+    private class Visit(
+        val gatt: BluetoothGatt,
+        var characteristics: List<BluetoothGattCharacteristic> = emptyList(),
+        var expected: BluetoothGattCharacteristic? = null,
+        var opening: ByteArray? = null,
+        var socket: BluetoothSocket? = null,
+        val read: MutableList<String> = mutableListOf(),
+        val opened: MutableList<String> = mutableListOf(),
+        val skipped: MutableList<String> = mutableListOf(),
+    )
+    private val visits = HashMap<String, Visit>()
+    private val linksByGatt = HashMap<BluetoothGatt, MutableSet<Link>>()
     // android-05: the per-dial 12s timeout Runnable, keyed by MAC, so a completing dial can cancel it
     // before it fires against a newer GATT for the same address.
     private val dialTimeouts = HashMap<String, Runnable>()
@@ -450,15 +462,20 @@ internal class Central(
         scanning = false
         currentMode = -1
         val gatts: List<BluetoothGatt>
+        val sockets: List<BluetoothSocket>
         val timeouts: List<Runnable>
         synchronized(dial) {
             gatts = gattByAddr.values.toList()
             gattByAddr.clear()
+            sockets = visits.values.mapNotNull { it.socket }
+            visits.clear()
+            linksByGatt.clear()
             timeouts = dialTimeouts.values.toList()
             dialTimeouts.clear()
             dialState.clearInFlight()
         }
         gatts.forEach { try { it.close() } catch (_: Exception) {} }
+        sockets.forEach { try { it.close() } catch (_: Exception) {} }
         timeouts.forEach { main.removeCallbacks(it) }
     }
 
@@ -512,221 +529,244 @@ internal class Central(
     }
 
     private fun tryDial(dev: BluetoothDevice, pre: ByteArray?) {
-        if (stopped) return   // an in-flight scan callback must not revive a stopped bearer
+        if (stopped || (pre != null && haveLinkToPrefix(pre))) return
         val addr = dev.address
-        // Address-based suppression: peers whose advert has NO mfg prefix (pre=null - the macOS/iOS
-        // peripherals) skip the prefix gate and were re-dialed on EVERY advert just to cancel after the
-        // PSM read (the redial storm: ~99% wasted GATT connects, a battery/radio killer on BLE-only
-        // nodes). Once we've resolved this MAC's peerId, suppress re-dials while we hold that link.
-        if (pre != null && haveLinkToPrefix(pre)) return // R4 (advert carries the mfg prefix)
-        val bkey = pre?.toHex() ?: addr
-        // android-04: decide + claim the dial slot atomically under `dial`. The old code read inFlight,
-        // backoff, addrToBkey on separate unlocked ops, so two concurrent dials could both pass the gate
-        // (duplicate GATT connects → leaked client slots → the one-MAC wedge). Claim inFlight here.
-        val g: BluetoothGatt = synchronized(dial) {
-            // android-04: decide + claim the dial slot atomically under `dial` (DialState.tryClaim: free
-            // slot, not in flight, not already linked to this MAC's peer, past any R2 backoff window).
-            if (!dialState.tryClaim(addr, bkey, System.currentTimeMillis(), haveLinkTo)) return
-            Log.d(TAG, "DIALING addr=$addr prefix=${pre?.toHex()} inFlight=${dialState.inFlightCount()}")
-            // connectGatt must run on the caller (main) thread; it returns synchronously, so it is safe
-            // to hold `dial` across it (no reentrant GATT callback fires before we return here).
-            val gatt = dev.connectGatt(ctx, false, gattCb, BluetoothDevice.TRANSPORT_LE) // autoConnect=false
-            gattByAddr[addr] = gatt
-            gatt
+        val key = pre?.toHex() ?: addr
+        val existing = synchronized(dial) {
+            if (!dialState.tryClaim(addr, key, System.currentTimeMillis(), haveLinkTo)) return
+            gattByAddr[addr]
         }
-        // android-05: the timeout is identity-checked (only acts if gattByAddr[addr] is STILL this g) and
-        // is cancelled by every dial completion/failure via clearDialTimeout(). Without the identity
-        // check, an old timeout firing after a fast fail + a fresh re-dial would close the NEW gatt,
-        // spuriously bump failCount, and free inFlight while the new GATT is still connecting.
-        val timeout = object : Runnable {
-            override fun run() {
-                val stillOurs = synchronized(dial) {
-                    if (gattByAddr[addr] !== g) { dialTimeouts.remove(addr, this); false }
-                    else { dialTimeouts.remove(addr); gattByAddr.remove(addr); true }
-                }
-                if (!stillOurs) return
-                // A stuck dial is most often service-discovery that never completes: an iOS peer
-                // rotated its random MAC or re-published its GATT server, and Android's cached
-                // (now-empty) service list makes discoverServices() return nothing forever - the
-                // 6-minute pixel→xr wedge. refresh() drops that cache so the next dial re-reads.
-                Log.w(TAG, "DIAL TIMEOUT addr=$addr → refresh cache + closing GATT")
-                refreshGattCache(g)
-                g.close(); fail(addr)
+        if (existing != null) {
+            synchronized(dial) { visits[addr] = Visit(existing) }
+            restartTimeout(existing)
+            refreshGattCache(existing)
+            if (!existing.discoverServices()) finishVisit(existing, true)
+            return
+        }
+        val g = try {
+            dev.connectGatt(ctx, false, gattCb, BluetoothDevice.TRANSPORT_LE)
+        } catch (e: Exception) {
+            synchronized(dial) { dialState.fail(addr, System.currentTimeMillis(), (0..1000L).random()) }
+            return
+        }
+        val adopted = synchronized(dial) {
+            if (stopped) {
+                dialState.release(addr)
+                false
+            } else {
+                gattByAddr[addr] = g
+                visits[addr] = Visit(g)
+                true
             }
         }
-        synchronized(dial) { dialTimeouts[addr] = timeout }
-        main.postDelayed(timeout, DIAL_TIMEOUT_MS) // R6
+        if (!adopted) { g.close(); return }
+        restartTimeout(g)
     }
 
-    /// android-05: cancel + forget the pending dial-timeout for this MAC. Called from every dial
-    /// completion/failure path so a stale timeout can never act against a newer dial to the same addr.
-    private fun clearDialTimeout(addr: String) {
-        val t = synchronized(dial) { dialTimeouts.remove(addr) } ?: return
-        main.removeCallbacks(t)
+    private fun restartTimeout(g: BluetoothGatt) {
+        val addr = g.device.address
+        val timeout = object : Runnable {
+            override fun run() {
+                val active = synchronized(dial) {
+                    if (gattByAddr[addr] !== g || dialTimeouts[addr] !== this) false
+                    else { dialTimeouts.remove(addr); true }
+                }
+                if (active) finishVisit(g, true)
+            }
+        }
+        val old = synchronized(dial) {
+            if (visits[addr]?.gatt !== g) return
+            dialTimeouts.put(addr, timeout)
+        }
+        old?.let { main.removeCallbacks(it) }
+        main.postDelayed(timeout, DIAL_TIMEOUT_MS)
     }
 
-    /// Clear Android's cached GATT service list for this connection via the hidden
-    /// `BluetoothGatt.refresh()` (reflection). Best-effort: invalidates a stale/empty cache so the
-    /// next `discoverServices()` against the same device re-reads its services from scratch.
     private fun refreshGattCache(g: BluetoothGatt) {
-        // Best-effort: the hidden refresh() can vanish/throw on a given OEM ROM. Log the failure with
-        // context (which device, why) instead of swallowing it silently, so a stale-cache dial-timeout
-        // wedge on a specific handset is diagnosable from logcat rather than invisible.
-        val addr = runCatching { g.device.address }.getOrNull() ?: "?"
         runCatching { g.javaClass.getMethod("refresh").invoke(g) }
-            .onFailure { Log.w(TAG, "GATT cache refresh unavailable addr=$addr: ${it.javaClass.simpleName}: ${it.message}") }
+            .onFailure { Log.w(TAG, "GATT cache refresh unavailable: ${it.javaClass.simpleName}") }
     }
 
     private val gattCb = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
             val addr = g.device.address
+            if (synchronized(dial) { gattByAddr[addr] !== g }) return
             if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
-                Log.d(TAG, "GATT connected addr=$addr -> discoverServices")
                 g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH)
-                g.discoverServices()
+                if (synchronized(dial) { dialState.hasVisited(addr) }) refreshGattCache(g)
+                if (!g.discoverServices()) finishVisit(g, true)
             } else {
-                Log.d(TAG, "GATT state addr=$addr status=$status newState=$newState -> close()")
-                clearDialTimeout(addr)
-                g.close(); forgetGatt(addr, g); fail(addr) // ALWAYS close (§7.2)
+                finishVisit(g, true)
+                synchronized(dial) { if (gattByAddr[addr] === g) gattByAddr.remove(addr) }
+                g.close()
             }
         }
 
         override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
-            val ch = g.getService(SERVICE_UUID.uuid)?.getCharacteristic(ENDPOINT_CHAR)
-            if (ch != null) {
-                Log.d(TAG, "GATT services discovered addr=${g.device.address} -> readCharacteristic")
-                g.readCharacteristic(ch)
-            } else {
-                val addr = g.device.address
-                Log.w(TAG, "GATT service/char missing addr=$addr → close()")
-                clearDialTimeout(addr)
-                g.close(); forgetGatt(addr, g); fail(addr)
+            val addr = g.device.address
+            val chars = if (status == BluetoothGatt.GATT_SUCCESS) {
+                g.services.filter { it.uuid == SERVICE_UUID.uuid }
+                    .mapNotNull { it.getCharacteristic(ENDPOINT_CHAR) }.take(8)
+            } else emptyList()
+            synchronized(dial) {
+                val visit = visits[addr]?.takeIf { it.gatt === g } ?: return
+                visit.characteristics = chars
+                dialState.instances(addr, chars.size)
             }
+            restartTimeout(g)
+            readNext(g)
         }
 
-        // R1: API 33+ delivers the 4-arg form...
-        override fun onCharacteristicRead(
-            g: BluetoothGatt,
-            ch: BluetoothGattCharacteristic,
-            value: ByteArray,
-            status: Int,
-        ) = handleRead(g, value, status)
+        override fun onServiceChanged(g: BluetoothGatt) {
+            val addr = g.device.address
+            synchronized(dial) {
+                if (gattByAddr[addr] !== g || visits.containsKey(addr)) return
+                if (!dialState.claimServiceChange(addr)) return
+                visits[addr] = Visit(g)
+            }
+            restartTimeout(g)
+            refreshGattCache(g)
+            if (!g.discoverServices()) finishVisit(g, true)
+        }
 
-        // R1: ...but API 29-32 (the entire sub-33 field) delivers ONLY this deprecated 3-arg form.
+        override fun onCharacteristicRead(
+            g: BluetoothGatt, ch: BluetoothGattCharacteristic, value: ByteArray, status: Int,
+        ) = handleRead(g, ch, value, status)
+
         @Deprecated("Deprecated in API 33")
-        override fun onCharacteristicRead(
-            g: BluetoothGatt,
-            ch: BluetoothGattCharacteristic,
-            status: Int,
-        ) {
+        override fun onCharacteristicRead(g: BluetoothGatt, ch: BluetoothGattCharacteristic, status: Int) {
             @Suppress("DEPRECATION")
-            handleRead(g, ch.value ?: ByteArray(0), status)
+            handleRead(g, ch, ch.value ?: ByteArray(0), status)
         }
     }
 
-    private fun handleRead(g: BluetoothGatt, value: ByteArray, status: Int) {
+    private fun readNext(g: BluetoothGatt) {
         val addr = g.device.address
-        if (status != BluetoothGatt.GATT_SUCCESS || value.size < 18) {
-            Log.w(TAG, "GATT read bad status=$status size=${value.size} addr=$addr → close()")
-            clearDialTimeout(addr)
-            g.close(); forgetGatt(addr, g); fail(addr); return
+        val ch = synchronized(dial) {
+            val visit = visits[addr]?.takeIf { it.gatt === g } ?: return
+            val index = dialState.nextInstance(addr)
+            if (index == null) null else visit.characteristics[index].also { visit.expected = it }
         }
-        val peerId = value.copyOfRange(2, 18)
-        // remember MAC→peerId (prefix-less advert suppression) + promote the backoff key to the stable
-        // 6-byte nodeId prefix (R2).
-        synchronized(dial) { dialState.promote(addr, peerId) }
-        if (haveLinkTo(peerId)) { // R4: already linked → no redundant CoC
-            Log.d(TAG, "GATT read: already linked to ${peerId.toHex().take(8)} -> cancel dial")
-            synchronized(dial) { dialState.succeededForAddr(addr) } // reached the peer → clear backoff/failCount
-            clearDialTimeout(addr)
-            g.close(); forgetGatt(addr, g); synchronized(dial) { dialState.release(addr) }; return
+        if (ch == null) { finishVisit(g, false); return }
+        restartTimeout(g)
+        if (!g.readCharacteristic(ch)) handleRead(g, ch, ByteArray(0), BluetoothGatt.GATT_FAILURE)
+    }
+
+    private fun handleRead(g: BluetoothGatt, ch: BluetoothGattCharacteristic, value: ByteArray, status: Int) {
+        val addr = g.device.address
+        val visit = synchronized(dial) {
+            val v = visits[addr]?.takeIf { it.gatt === g } ?: return
+            val expected = v.expected ?: return
+            if (expected !== ch || expected.instanceId != ch.instanceId ||
+                expected.service.instanceId != ch.service.instanceId) return
+            v.expected = null
+            v
         }
-        val psm = ((value[0].toInt() and 0xff) shl 8) or (value[1].toInt() and 0xff)
-        Log.d(TAG, "READ psm=$psm peer=${peerId.toHex().take(8)} addr=$addr -> openL2CAP")
-        val dev = g.device
+        restartTimeout(g)
+        val psm = if (value.size >= 2) ((value[0].toInt() and 255) shl 8) or (value[1].toInt() and 255) else 0
+        if (status != BluetoothGatt.GATT_SUCCESS || value.size < 18 || psm == 0) {
+            synchronized(dial) { visit.skipped += "read" }
+            readNext(g)
+            return
+        }
+        val peer = value.copyOfRange(2, 18)
+        val label = peer.toHex().take(12)
+        val open = synchronized(dial) {
+            if (visits[addr] !== visit) return
+            visit.read += label
+            dialState.readPeer(addr, peer, System.currentTimeMillis(), haveLinkTo).also {
+                if (it) visit.opening = peer else visit.skipped += label
+            }
+        }
+        if (!open) { readNext(g); return }
+        restartTimeout(g)
         thread(name = "l2cap-dial") {
+            var socket: BluetoothSocket? = null
             try {
-                val sock = dev.createInsecureL2capChannel(psm)
-                sock.connect()
-                Log.d(TAG, "L2CAP dialed psm=$psm addr=$addr - wrapping link")
-                g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_BALANCED)
-                // android-05/06: the socket is connected but the link is not yet UP (no HELLO). Cancel the
-                // dial timeout (this dial reached L2CAP), free inFlight, but DO NOT declare success here.
-                // Backoff-reset now happens on HELLO-complete (dialerLinkUp) so a peer that accepts L2CAP
-                // and never completes HELLO still accrues backoff via dialerLinkClosed(fail) instead of
-                // being re-dialed on every advert with failCount pinned to zero.
-                clearDialTimeout(addr)
-                synchronized(dial) { dialState.release(addr) }
-                val link = Link(
-                    sock,
-                    mintLinkId(),
-                    isDialer = true,
-                    myId,
-                    onUp = { l -> dialerLinkUp(addr); onLink(l) },
-                    onData,
-                    onClose = { l -> dialerLinkClosed(g, addr, l); onClose(l) },
-                )
-                // PLAT-001: this thread blocks in connect(), so the `stopped` check in tryDial is long
-                // past by the time the socket is up. Adopt through the bearer, which refuses (and we
-                // then close) if the transport was switched off while we were connecting. This is the
-                // widest window of the three: it is the one the Pixel 7 regression noted at :416 hit.
-                if (!onAdopt(link)) {
-                    Log.i(TAG, "L2CAP dialed but bearer is stopped addr=$addr - dropping")
-                    // close() runs the onClose chain SYNCHRONOUSLY, so dialerLinkClosed has already
-                    // freed the dial slot and (unless CLOSE_GATT_AFTER_L2CAP) closed + forgotten the
-                    // GATT. Repeating either here double-closed the same BluetoothGatt. Mirror the
-                    // success path below instead: only the flagged case still owes a close.
-                    link.close("bearer-stopped")
-                    if (CLOSE_GATT_AFTER_L2CAP) { g.close(); forgetGatt(addr, g) }
-                    return@thread
+                val sock = g.device.createInsecureL2capChannel(psm)
+                socket = sock
+                val accepted = synchronized(dial) {
+                    if (visits[addr] !== visit || visit.opening !== peer) false
+                    else { visit.socket = sock; true }
                 }
-                if (CLOSE_GATT_AFTER_L2CAP) { g.close(); forgetGatt(addr, g) } // R5 (flagged, default off)
-                link.start()
+                if (!accepted) { sock.close(); return@thread }
+                sock.connect()
+                val link = Link(
+                    sock, mintLinkId(), isDialer = true, myId,
+                    onUp = { l -> dialerLinkUp(peer); onLink(l) },
+                    onData,
+                    onClose = { l -> dialerLinkClosed(g, addr, peer, l); onClose(l) },
+                )
+                val active = synchronized(dial) {
+                    if (visits[addr] !== visit || visit.opening !== peer) false
+                    else {
+                        visit.socket = null
+                        visit.opening = null
+                        visit.opened += label
+                        linksByGatt.getOrPut(g) { mutableSetOf() }.add(link)
+                        true
+                    }
+                }
+                if (!active) { sock.close(); return@thread }
+                if (!onAdopt(link)) link.close("bearer-stopped") else link.start()
+                restartTimeout(g)
+                readNext(g)
             } catch (e: IOException) {
-                Log.w(TAG, "L2CAP dial failed psm=$psm addr=$addr: ${e.message} → close()")
-                clearDialTimeout(addr)
-                g.close(); forgetGatt(addr, g); fail(addr)
+                socket?.let { runCatching { it.close() } }
+                val active = synchronized(dial) {
+                    if (visits[addr] !== visit || visit.opening !== peer) false
+                    else {
+                        visit.socket = null
+                        visit.opening = null
+                        visit.skipped += label
+                        if (!stopped && !bearerStopped()) dialState.peerFailed(peer, System.currentTimeMillis(), (0..1000L).random())
+                        else dialState.peerCancelled(peer)
+                        true
+                    }
+                }
+                if (active) { restartTimeout(g); readNext(g) }
             }
         }
     }
 
-    /// android-06: the dialed link completed HELLO (reached UP). NOW clear backoff + failure count -
-    /// this is the point that proves a real, reachable Hop peer, not merely an accepted L2CAP socket.
-    private fun dialerLinkUp(addr: String) {
-        synchronized(dial) { dialState.succeededForAddr(addr) }
-    }
-
-    private fun dialerLinkClosed(g: BluetoothGatt, addr: String, l: Link) {
-        if (!CLOSE_GATT_AFTER_L2CAP) {
-            try { g.close() } catch (_: Exception) {}
-            forgetGatt(addr, g)
+    private fun finishVisit(g: BluetoothGatt, aborted: Boolean) {
+        val addr = g.device.address
+        val result = synchronized(dial) {
+            val v = visits[addr]?.takeIf { it.gatt === g } ?: return
+            visits.remove(addr)
+            v.opening?.let {
+                if (!stopped && !bearerStopped()) dialState.peerFailed(it, System.currentTimeMillis(), (0..1000L).random())
+                else dialState.peerCancelled(it)
+            }
+            if (!stopped && !bearerStopped()) dialState.endVisit(addr, System.currentTimeMillis(), aborted, (0..1000L).random())
+            else dialState.release(addr)
+            val close = linksByGatt[g].isNullOrEmpty()
+            if (close && gattByAddr[addr] === g) gattByAddr.remove(addr)
+            Triple(v, close, dialTimeouts.remove(addr))
         }
-        synchronized(dial) { dialState.release(addr) }
-        // android-06: a link that never reached UP (accepted L2CAP but no HELLO - a wedged/half-dead peer
-        // stack) must accrue backoff, or it is re-dialed on every advert forever with failCount at zero,
-        // monopolizing a dial slot. Only a link that was actually UP resets backoff.
-        //
-        // PLAT-001: unless WE tore it down. A link closed because this bearer stopped (the user switched
-        // the transport off, or the adapter went STATE_OFF) never reached UP, so the `else` branch used
-        // to charge a dial failure to a peer that did nothing wrong: the next enable started with that
-        // peer already in backoff, and repeated toggling could push it to the ~2 min quarantine cap.
-        // Backoff models PEER reachability, so a local teardown must not feed it.
-        if (l.up) {
-            if (l.stableUp()) synchronized(dial) { dialState.clearBackoffForAddr(addr) } // §6 reset after long-lived link
-        } else if (!stopped && !bearerStopped()) {
-            fail(addr) // connect-then-no-HELLO: count it as a failed dial
+        result.third?.let { main.removeCallbacks(it) }
+        result.first.socket?.let { runCatching { it.close() } }
+        Log.d(TAG, "VISIT dev=$addr instances=${result.first.characteristics.size} read=${result.first.read} opened=${result.first.opened} skipped=${result.first.skipped} aborted=$aborted")
+        if (result.second) g.close()
+    }
+
+    private fun dialerLinkUp(peer: ByteArray) {
+        synchronized(dial) { dialState.succeededForAddr(peer) }
+    }
+
+    private fun dialerLinkClosed(g: BluetoothGatt, addr: String, peer: ByteArray, l: Link) {
+        val close = synchronized(dial) {
+            linksByGatt[g]?.let { links ->
+                links.remove(l)
+                if (links.isEmpty()) linksByGatt.remove(g)
+            }
+            if (!l.up && !stopped && !bearerStopped()) dialState.peerFailed(peer, System.currentTimeMillis(), (0..1000L).random())
+            else if (!l.up) dialState.peerCancelled(peer)
+            val unused = visits[addr]?.gatt !== g && linksByGatt[g].isNullOrEmpty()
+            if (unused && gattByAddr[addr] === g) gattByAddr.remove(addr)
+            unused
         }
-    }
-
-    /// R7: a failed dial to [addr] - free the slot and grow the count-based backoff (DialState.fail).
-    private fun fail(addr: String) {
-        synchronized(dial) { dialState.fail(addr, System.currentTimeMillis(), (0..1000L).random()) }
-    }
-
-    /// android-05: identity-checked GATT forget - only drop the map entry if it STILL points at `g`, so a
-    /// concurrent re-dial's fresh GATT is never accidentally removed by an old callback for the same MAC.
-    private fun forgetGatt(addr: String, g: BluetoothGatt) {
-        synchronized(dial) { if (gattByAddr[addr] === g) gattByAddr.remove(addr) }
+        if (close) g.close()
     }
 }
 

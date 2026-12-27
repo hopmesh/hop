@@ -66,6 +66,70 @@ class DialStateTest {
         assertTrue(d.tryClaim("AA", p.copyOfRange(0, 6).toHex(), 0, never))
     }
 
+    @Test fun siblingStillDueWhenOnlyLastPeerLinked() {
+        val d = DialState()
+        d.tryClaim("AA", "AA", 0, never)
+        d.promote("AA", peer(1))
+        d.promote("AA", peer(2))
+        d.endVisit("AA", 0, false, 0)
+        assertTrue(d.tryClaim("AA", "AA", 1) { it.contentEquals(peer(2)) })
+    }
+
+    @Test fun linkedPrefixlessVisitExpiresAtQuarantine() {
+        val d = DialState()
+        d.tryClaim("AA", "AA", 0, never)
+        d.promote("AA", peer(1))
+        d.endVisit("AA", 0, false, 0)
+        assertFalse(d.tryClaim("AA", "AA", BACKOFF_QUARANTINE_MS - 1, always))
+        assertTrue(d.tryClaim("AA", "AA", BACKOFF_QUARANTINE_MS, always))
+    }
+
+    @Test fun visitSkipsLinkedDuplicateAndBackedOffPeers() {
+        val d = DialState()
+        d.tryClaim("AA", "AA", 0, never)
+        d.instances("AA", 3)
+        assertEquals(0, d.nextInstance("AA"))
+        assertFalse(d.readPeer("AA", peer(1), 0, always))
+        assertEquals(1, d.nextInstance("AA"))
+        assertTrue(d.readPeer("AA", peer(2), 0, never))
+        assertEquals(2, d.nextInstance("AA"))
+        assertFalse(d.readPeer("AA", peer(2), 0, never))
+    }
+
+    @Test fun readFailureDoesNotChargeDeviceIfAnotherReadSucceeds() {
+        val d = DialState()
+        d.tryClaim("AA", "AA", 0, never)
+        d.instances("AA", 2)
+        assertEquals(0, d.nextInstance("AA"))
+        assertEquals(1, d.nextInstance("AA"))
+        d.readPeer("AA", peer(2), 0, never)
+        d.endVisit("AA", 0, false, 0)
+        assertEquals(0, d.failCountOf("AA"))
+    }
+
+    @Test fun abortedVisitRotatesAndPrefixedMismatchChargesDevice() {
+        val d = DialState()
+        val key = peer(9).copyOfRange(0, 6).toHex()
+        d.tryClaim("AA", key, 0, never)
+        d.instances("AA", 2)
+        assertEquals(0, d.nextInstance("AA"))
+        d.readPeer("AA", peer(1), 0, never)
+        d.endVisit("AA", 0, true, 0)
+        assertEquals(1, d.failCountOf(key))
+        d.tryClaim("AA", key, 10_000, never)
+        d.instances("AA", 2)
+        assertEquals(1, d.nextInstance("AA"))
+    }
+
+    @Test fun peerFailuresAreIndependentAndInstancesAreCapped() {
+        val d = DialState()
+        d.tryClaim("AA", "AA", 0, never)
+        assertEquals(8, d.instances("AA", 99))
+        d.peerFailed(peer(1), 0, 0)
+        assertFalse(d.readPeer("AA", peer(1), 1, never))
+        assertTrue(d.readPeer("AA", peer(2), 1, never))
+    }
+
     // ---- R2 backoff window + R7 count-based growth ------------------------------------------------
 
     @Test fun backoffWindowBlocksUntilItExpires() {
@@ -92,12 +156,12 @@ class DialStateTest {
         }
     }
 
-    @Test fun promoteMovesBackoffKeyToTheStablePrefix() {
+    @Test fun promoteKeepsDeviceBackoffKey() {
         val d = DialState()
         val p = peer(0x7)
         d.tryClaim("AA", "AA", 0, never)
-        d.promote("AA", p) // bkey MAC -> 6-byte prefix
-        assertEquals(p.copyOfRange(0, 6).toHex(), d.bkeyOf("AA"))
+        d.promote("AA", p)
+        assertEquals("AA", d.bkeyOf("AA"))
         assertArrayEqualsSafe(p, d.peerIdFor("AA"))
     }
 
