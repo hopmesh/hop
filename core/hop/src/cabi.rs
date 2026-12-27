@@ -531,6 +531,73 @@ pub unsafe extern "C" fn hop_node_address(node: *const HopNode, out: *mut u8) ->
     })
 }
 
+/// Resolve a routing key or known v2 address into the 32-byte routing key.
+#[no_mangle]
+pub unsafe extern "C" fn hop_node_resolve_address(node: *const HopNode, address: *const u8, out: *mut u8) -> bool {
+    catch(false, || {
+        let Some(node) = node_ref(node) else { return false };
+        if address.is_null() || out.is_null() { return false }
+        let Ok(routing) = node.resolve_address(slice(address, 32).to_vec()) else { return false };
+        std::ptr::copy_nonoverlapping(routing.as_ptr(), out, 32);
+        true
+    })
+}
+
+/// Copy the contact code including its NUL terminator. Returns required capacity, or 0 on error.
+#[no_mangle]
+pub unsafe extern "C" fn hop_node_contact_code(node: *const HopNode, out: *mut c_char, capacity: usize) -> usize {
+    catch(0, || {
+        let Some(node) = node_ref(node) else { return 0 };
+        let Ok(code) = node.contact_code() else { return 0 };
+        let bytes = code.as_bytes();
+        let required = bytes.len() + 1;
+        if !out.is_null() && capacity >= required {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), out.cast(), bytes.len());
+            *out.add(bytes.len()) = 0;
+        }
+        required
+    })
+}
+
+/// Learn a contact code and write the resulting v2 address to `out`.
+#[no_mangle]
+pub unsafe extern "C" fn hop_learn_contact_code(node: *const HopNode, code: *const c_char, out: *mut u8) -> bool {
+    catch(false, || {
+        let (Some(node), Some(code), false) = (node_ref(node), cstr(code), out.is_null()) else { return false };
+        let Ok(address) = node.learn_contact_code(code.to_string()) else { return false };
+        std::ptr::copy_nonoverlapping(address.as_ptr(), out, 32);
+        true
+    })
+}
+
+/// Poll identity events. Each byte field is valid only during the callback; absent fields are NULL.
+#[no_mangle]
+pub unsafe extern "C" fn hop_poll_identity_events(
+    node: *const HopNode,
+    sink: Option<extern "C" fn(*mut c_void, *const u8, *const c_char, *const u8, *const u8, *const u8, *const u8, *const u8, *const u8)>,
+    ctx: *mut c_void,
+) -> bool {
+    let (Some((node, _guard)), Some(sink)) = (node_guard(node), sink) else { return false };
+    let Ok(events) = catch(Err(crate::FfiError::Hop("identity event polling failed".into())), || node.poll_identity_events()) else { return false };
+    for event in events {
+        let kind = c_string_lossy(event.kind);
+        let ptr = |value: &[u8]| if value.is_empty() { std::ptr::null() } else { value.as_ptr() };
+        sink(ctx, event.id.as_ptr(), kind.as_ptr(), ptr(&event.routing_key), ptr(&event.old_address),
+            ptr(&event.new_address), ptr(&event.expected), ptr(&event.received), ptr(&event.request_id));
+    }
+    true
+}
+
+/// Acknowledge an identity event after the host has durably acted on it.
+#[no_mangle]
+pub unsafe extern "C" fn hop_accept_identity_event(node: *const HopNode, id: *const u8) -> bool {
+    catch(false, || {
+        let Some(node) = node_ref(node) else { return false };
+        if id.is_null() { return false }
+        node.accept_identity_event(slice(id, 32).to_vec()).unwrap_or(false)
+    })
+}
+
 /// Write this node's 32-byte identity secret into `out` (room for 32 bytes) so the host can persist
 /// it (e.g. in the Keychain) and restore the node later with `hop_node_with_secret`/`hop_node_open`.
 /// Returns the number of bytes written (32), or 0 on NULL.

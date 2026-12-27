@@ -449,12 +449,27 @@ pub struct QueueItem {
     pub hops: u8,
 }
 
+/// A durable identity notification. Empty fields do not apply to its kind.
+#[cfg_attr(feature = "full", derive(uniffi::Record))]
+pub struct IdentityEvent {
+    pub id: Vec<u8>,
+    pub kind: String,
+    pub routing_key: Vec<u8>,
+    pub old_address: Vec<u8>,
+    pub new_address: Vec<u8>,
+    pub expected: Vec<u8>,
+    pub received: Vec<u8>,
+    pub request_id: Vec<u8>,
+}
+
 /// Errors crossing the FFI boundary.
 #[derive(Debug, thiserror::Error)]
 #[cfg_attr(feature = "full", derive(uniffi::Error))]
 pub enum FfiError {
     #[error("invalid key length (want 32 bytes)")]
     BadKey,
+    #[error("unknown identity")]
+    UnknownIdentity,
     #[error("hop error: {0}")]
     Hop(String),
 }
@@ -961,9 +976,79 @@ impl HopNode {
         self.node().identity_secret().to_vec()
     }
 
-    /// This node's hop address (Ed25519 public key).
+    /// This node's routing address (Ed25519 public key).
     pub fn address(&self) -> Vec<u8> {
         self.node().address().to_vec()
+    }
+
+    /// Resolve a known v2 address or pass through a legacy routing key.
+    pub fn resolve_address(&self, address: Vec<u8>) -> std::result::Result<Vec<u8>, FfiError> {
+        let address = to32(&address)?;
+        let node = self.node();
+        if let Some(routing) = node.routing_for_address(&address) {
+            return Ok(routing.to_vec());
+        }
+        if hop_core::crypto::address_to_x(&address).is_some() {
+            return Ok(address.to_vec());
+        }
+        Err(FfiError::UnknownIdentity)
+    }
+
+    /// Contact code carrying this node's routing key and identity commitment.
+    pub fn contact_code(&self) -> std::result::Result<String, FfiError> {
+        self.node().contact_code().map_err(|e| FfiError::Hop(e.to_string()))
+    }
+
+    /// Learn a contact code and return its v2 address.
+    pub fn learn_contact_code(&self, code: String) -> std::result::Result<Vec<u8>, FfiError> {
+        let parsed = hop_core::pq_identity::ContactCode::decode(&code)
+            .map_err(|e| FfiError::Hop(e.to_string()))?;
+        let address = parsed.address().map_err(|e| FfiError::Hop(e.to_string()))?;
+        self.node().learn_contact_code(&code).map_err(|e| FfiError::Hop(e.to_string()))?;
+        Ok(address.to_vec())
+    }
+
+    /// Poll durable identity events without acknowledging them.
+    pub fn poll_identity_events(&self) -> std::result::Result<Vec<IdentityEvent>, FfiError> {
+        use hop_core::node::identity::IdentityEvent as CoreEvent;
+        let items = self.node().poll_identity_events().map_err(|e| FfiError::Hop(e.to_string()))?;
+        Ok(items.into_iter().map(|item| {
+            let mut event = IdentityEvent {
+                id: item.id.to_vec(), kind: String::new(), routing_key: Vec::new(),
+                old_address: Vec::new(), new_address: Vec::new(), expected: Vec::new(),
+                received: Vec::new(), request_id: Vec::new(),
+            };
+            match item.event {
+                CoreEvent::Moved { routing_key, old_address, new_address } => {
+                    event.kind = "moved".into();
+                    event.routing_key = routing_key.to_vec();
+                    event.old_address = old_address.to_vec();
+                    event.new_address = new_address.to_vec();
+                }
+                CoreEvent::Conflict { routing_key, expected, received } => {
+                    event.kind = "conflict".into();
+                    event.routing_key = routing_key.to_vec();
+                    event.expected = expected.to_vec();
+                    event.received = received.to_vec();
+                }
+                CoreEvent::OutdatedPeer { routing_key } => {
+                    event.kind = "outdated_peer".into();
+                    event.routing_key = routing_key.to_vec();
+                }
+                CoreEvent::RequestExpired { routing_key, id } => {
+                    event.kind = "request_expired".into();
+                    event.routing_key = routing_key.to_vec();
+                    event.request_id = id.to_vec();
+                }
+            }
+            event
+        }).collect())
+    }
+
+    /// Acknowledge an event only after its effects have been persisted by the host.
+    pub fn accept_identity_event(&self, id: Vec<u8>) -> std::result::Result<bool, FfiError> {
+        let id = to32(&id)?;
+        self.node().accept_identity_event(&id).map_err(|e| FfiError::Hop(e.to_string()))
     }
 
     /// A bearer connection came up; `initiator` = we dialed it (BLE central).
