@@ -121,6 +121,15 @@ fn kem_trial_budget_bounds_each_link_and_the_global_total() {
     }
     node.pq_receive_link.set(Some(9));
     assert!(node.find_kem_prekey(|_| Some(())).is_none());
+
+    let node = Node::new(Identity::generate());
+    node.pq_receive_peer.set(Some([7; 32]));
+    node.pq_receive_link.set(Some(1));
+    for _ in 0..32 {
+        assert!(node.find_kem_prekey(|_| Some(())).is_some());
+    }
+    node.pq_receive_link.set(Some(2));
+    assert!(node.find_kem_prekey(|_| Some(())).is_none());
 }
 
 #[test]

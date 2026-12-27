@@ -89,10 +89,10 @@ fn repeated_recognition_in_one_receive_pass_reuses_the_match() {
     let bundle = private_bundle(&mut alice, &bob);
     bob.pq_receive_link.set(Some(1));
     assert!(bob.envelope_match(&bundle).is_some());
-    let first = bob.pq_trials.borrow().1;
+    let first = bob.pq_trials.borrow().total;
     assert!(first > 0);
     assert!(bob.envelope_match(&bundle).is_some());
-    assert_eq!(bob.pq_trials.borrow().1, first);
+    assert_eq!(bob.pq_trials.borrow().total, first);
 }
 
 #[test]

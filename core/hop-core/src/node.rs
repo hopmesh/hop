@@ -1376,8 +1376,9 @@ pub struct Node<S: Store = MemoryStore> {
     /// ML-KEM prekey pairs derived so far, by epoch.
     kem_cache: std::cell::RefCell<HashMap<u64, crate::pq::KemPreKey>>,
     pq_receive_link: std::cell::Cell<Option<LinkId>>,
+    pq_receive_peer: std::cell::Cell<Option<PubKeyBytes>>,
     pq_recognition: std::cell::RefCell<Option<(BundleId, Option<node_envelope_pq::EnvelopeMatch>)>>,
-    pq_trials: std::cell::RefCell<(u64, usize, HashMap<LinkId, usize>)>,
+    pq_trials: std::cell::RefCell<node_session_pq::PqTrialBudget>,
     /// Retained prekey secrets by public, so late session inits still resolve, including a bounded
     /// window of PAST epochs' secrets across a rotation (core-03).
     spk_secrets: HashMap<XPubKeyBytes, zeroize::Zeroizing<[u8; 32]>>,
@@ -1889,6 +1890,7 @@ impl<S: Store> Node<S> {
             envelope_keys: HashMap::new(),
             kem_cache: Default::default(),
             pq_receive_link: Default::default(),
+            pq_receive_peer: Default::default(),
             pq_recognition: Default::default(),
             pq_trials: Default::default(),
             spk_secrets,
@@ -10179,9 +10181,13 @@ impl<S: Store> Node<S> {
 
     fn process_bundle(&mut self, from_link: LinkId, bundle: Bundle) -> bool {
         let previous_link = self.pq_receive_link.replace(Some(from_link));
+        let previous_peer = self
+            .pq_receive_peer
+            .replace((!bundle.is_private()).then_some(bundle.inner.src));
         let previous_recognition = self.pq_recognition.replace(None);
         let result = self.process_bundle_inner(from_link, bundle);
         self.pq_receive_link.set(previous_link);
+        self.pq_receive_peer.set(previous_peer);
         self.pq_recognition.replace(previous_recognition);
         result
     }

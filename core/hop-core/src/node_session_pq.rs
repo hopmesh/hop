@@ -77,6 +77,14 @@ impl PqPeerState {
 
 const MAX_INBOUND_PQ_ROWS: usize = 1024;
 
+#[derive(Default)]
+pub(super) struct PqTrialBudget {
+    start_ms: u64,
+    pub(super) total: usize,
+    links: HashMap<LinkId, usize>,
+    peers: HashMap<PubKeyBytes, usize>,
+}
+
 impl<S: Store> Node<S> {
     fn pq_state(&self, peer: &PubKeyBytes) -> PqPeerState {
         self.store
@@ -518,14 +526,24 @@ impl<S: Store> Node<S> {
             return true;
         }
         let mut budget = self.pq_trials.borrow_mut();
-        if self.now_ms.saturating_sub(budget.0) >= 60_000 {
-            *budget = (self.now_ms, 0, HashMap::new());
+        if self.now_ms.saturating_sub(budget.start_ms) >= 60_000 {
+            *budget = PqTrialBudget {
+                start_ms: self.now_ms,
+                ..Default::default()
+            };
         }
-        if budget.1 >= 256 || budget.2.get(&link).copied().unwrap_or(0) >= 32 {
+        let peer = self.pq_receive_peer.get();
+        if budget.total >= 256
+            || budget.links.get(&link).copied().unwrap_or(0) >= 32
+            || peer.is_some_and(|peer| budget.peers.get(&peer).copied().unwrap_or(0) >= 32)
+        {
             return false;
         }
-        budget.1 += 1;
-        *budget.2.entry(link).or_default() += 1;
+        budget.total += 1;
+        *budget.links.entry(link).or_default() += 1;
+        if let Some(peer) = peer {
+            *budget.peers.entry(peer).or_default() += 1;
+        }
         true
     }
 
