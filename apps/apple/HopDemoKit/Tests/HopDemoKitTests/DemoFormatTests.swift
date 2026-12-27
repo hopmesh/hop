@@ -1,8 +1,10 @@
 import XCTest
+
+@testable import HopDemoKit
+
 #if canImport(CoreGraphics)
 import CoreGraphics
 #endif
-@testable import HopDemoKit
 
 // Headless unit tests for the demo app's extracted non-UI logic. These run under macOS
 // `swift test`; the SwiftUI/UIKit/WebKit/AVFoundation screens are excluded (see the CI gate note
@@ -370,6 +372,13 @@ final class DemoFormatTests: XCTestCase {
         XCTAssertEqual(d?.name, "Bob")
     }
 
+    func testHopQRDecodeContactCode() {
+        let payload = HopQR.encode(address: "hop2:ExampleCode", name: "Alice")
+        XCTAssertEqual(payload, "hop2:ExampleCode|Alice")
+        XCTAssertEqual(HopQR.decode(payload)?.address, "hop2:ExampleCode")
+        XCTAssertEqual(HopQR.decode(payload)?.name, "Alice")
+    }
+
     func testHopQRDecodeNoName() {
         let d = HopQR.decode("AbC123")
         XCTAssertEqual(d?.address, "AbC123")
@@ -514,7 +523,9 @@ final class DemoFormatTests: XCTestCase {
         let q = [(name: "tag", value: Optional("BT")), (name: "enabled", value: Optional("false"))]
         XCTAssertEqual(DemoFormat.parseBearerURL(scheme: "hopdemo", host: "bearer", queryItems: q),
                        .setEnabled(tag: "BT", enabled: false))
-        let on = [(name: "tag", value: Optional("LAN")), (name: "enabled", value: Optional("true"))]
+        let on = [
+            (name: "tag", value: Optional("LAN")), (name: "enabled", value: Optional("true")),
+        ]
         XCTAssertEqual(DemoFormat.parseBearerURL(scheme: "hopdemo", host: "bearer", queryItems: on),
                        .setEnabled(tag: "LAN", enabled: true))
     }
@@ -544,13 +555,16 @@ final class DemoFormatTests: XCTestCase {
                                                queryItems: [(name: "enabled", value: Optional("false"))]))
         XCTAssertNil(DemoFormat.parseBearerURL(scheme: "hopdemo", host: "bearer",
                                                queryItems: [(name: "tag", value: Optional("")),
-                                                            (name: "enabled", value: Optional("false"))]))
+                    (name: "enabled", value: Optional("false")),
+                ]))
     }
 
     /// The bearer link must not be mistaken for a send, and vice versa: the send hook is a
     /// send-as-user primitive, so the two surfaces must stay disjoint.
     func testBearerAndSendParsersDoNotOverlap() {
-        let bearerQ = [(name: "tag", value: Optional("BT")), (name: "enabled", value: Optional("false"))]
+        let bearerQ = [
+            (name: "tag", value: Optional("BT")), (name: "enabled", value: Optional("false")),
+        ]
         XCTAssertNil(DemoFormat.parseAutomationURL(scheme: "hopdemo", host: "bearer", queryItems: bearerQ))
         let sendQ = [(name: "to", value: Optional("abc")), (name: "text", value: Optional("m"))]
         XCTAssertNil(DemoFormat.parseBearerURL(scheme: "hopdemo", host: "send", queryItems: sendQ))

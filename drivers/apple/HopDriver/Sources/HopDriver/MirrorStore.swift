@@ -92,7 +92,9 @@ enum MirrorStore {
     /// of NSFileProtectionCompleteUntilFirstUserAuthentication) keeps the bytes encrypted at rest yet lets
     /// the write SUCCEED any time after the first post-boot unlock, so a locked background receive
     /// persists. The node store (hop.db) remains the source of truth; this only closes the mirror gap.
-    static let uiMirrorProtection: Data.WritingOptions = [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
+    static let uiMirrorProtection: Data.WritingOptions = [
+        .atomic, .completeFileProtectionUntilFirstUserAuthentication,
+    ]
 
     static var messagesFileURL: URL { try! HopStorage.applicationSupportURL(fileName: "messages.json") }
     static var channelsFileURL: URL { try! HopStorage.applicationSupportURL(fileName: "channels.json") }
@@ -496,6 +498,22 @@ enum MirrorStore {
                 try writeDurable(data, to: contactsFileURL)
                 completion?(true)
             } catch { completion?(false) }
+        }
+    }
+
+    static func saveContactsNow(_ peers: [HopBearer.Peer]) -> Bool {
+        writer.runNow(key: "contacts") {
+            let snapshot = peers.map {
+                StoredContact(
+                    address: $0.address, name: $0.name, platform: $0.platform, app: $0.app)
+            }
+            guard let data = try? JSONEncoder().encode(snapshot),
+                data.count <= RetentionPolicy.defaults.contactMirrorBytes
+            else { return false }
+            do {
+                try writeDurable(data, to: contactsFileURL)
+                return true
+            } catch { return false }
         }
     }
 

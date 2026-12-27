@@ -9,6 +9,17 @@
 
 import type { HopBearer, HopLoraRadio, HopRelayPool } from "./types";
 
+export interface NativeIdentityEvent {
+  id: string;
+  kind: string;
+  routingKey: string;
+  oldAddress: string | null;
+  newAddress: string | null;
+  expected: string | null;
+  received: string | null;
+  requestId: string | null;
+}
+
 export interface NativeStatus {
   relayed: number;
   delivered: boolean;
@@ -56,6 +67,12 @@ export interface HopNativeModule {
 
   // ---- identity + config ----
   address(handle: number): Promise<string>; // base58
+  legacyAddress(handle: number): Promise<string>;
+  contactCode(handle: number): Promise<string>;
+  learnContactCode(handle: number, code: string): Promise<string>;
+  resolveAddress(handle: number, address: string): Promise<string>;
+  pollIdentityEvents(handle: number): Promise<NativeIdentityEvent[]>;
+  acceptIdentityEvent(handle: number, id: string): Promise<boolean>;
   secret(handle: number): Promise<string>; // base64
   setName(handle: number, name: string): Promise<void>;
   subscribe(handle: number, topic: string): Promise<void>;

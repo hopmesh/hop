@@ -87,7 +87,9 @@ export default function App(): React.JSX.Element {
   const [status, setStatus] = useState<string>('starting');
   const [error, setError] = useState<string | null>(null);
   const [address, setAddress] = useState<string | null>(null);
+  const [contactCode, setContactCode] = useState<string | null>(null);
   const [peers, setPeers] = useState<Peer[]>([]);
+  const [identityWarnings, setIdentityWarnings] = useState<Record<string, string>>({});
   const [selected, setSelected] = useState<string | null>(null);
   const [draft, setDraft] = useState('');
   const [received, setReceived] = useState<Received[]>([]);
@@ -99,6 +101,8 @@ export default function App(): React.JSX.Element {
   const [peerDraft, setPeerDraft] = useState('');
   const [peerNote, setPeerNote] = useState<string | null>(null);
 
+  const peersRef = useRef(peers);
+  peersRef.current = peers;
   const self = useRef<HopNode | null>(null);
   const peer = useRef<HopNode | null>(null);
   const wire = useRef<Loopback | null>(null);
@@ -134,6 +138,8 @@ export default function App(): React.JSX.Element {
 
   useEffect(() => {
     let cancelled = false;
+    let stopIdentityTimer = () => {};
+    let pollingIdentity = false;
 
     (async () => {
       try {
@@ -153,7 +159,12 @@ export default function App(): React.JSX.Element {
         await mine.setName('This device');
         await other.setName('Loopback peer');
 
-        const [myAddr, peerAddr] = await Promise.all([mine.address(), other.address()]);
+        const [myAddr, myCode, otherCode] = await Promise.all([
+          mine.address(), mine.contactCode(), other.contactCode(),
+        ]);
+        const [peerAddr] = await Promise.all([
+          mine.learnContactCode(otherCode), other.learnContactCode(myCode),
+        ]);
 
         // Subscribe before the pump starts, or the first inbound message can land before there is a
         // listener and simply never appear.
@@ -186,9 +197,45 @@ export default function App(): React.JSX.Element {
         );
 
         await Promise.all([mine.start(250), other.start(250)]);
+        const identityTimer = setInterval(async () => {
+          if (cancelled || pollingIdentity) return;
+          pollingIdentity = true;
+          try {
+            for (const event of await mine.pollIdentityEvents()) {
+              if (event.kind === 'moved' && event.oldAddress && event.newAddress) {
+                const oldAddress = event.oldAddress, newAddress = event.newAddress;
+                setPeers(previous => {
+                  const oldPeer = previous.find(p => p.address === oldAddress);
+                  const remaining = previous.filter(p => p.address !== oldAddress);
+                  return oldPeer && !remaining.some(p => p.address === newAddress)
+                    ? [...remaining, {...oldPeer, address: newAddress}] : remaining;
+                });
+                setReceived(previous => previous.map(message =>
+                  message.from === oldAddress ? {...message, from: newAddress} : message));
+                setSelected(previous => previous === oldAddress ? newAddress : previous);
+                await mine.acceptIdentityEvent(event.id);
+              } else if (event.kind === 'conflict' || event.kind === 'outdated_peer' ||
+                         event.kind === 'request_expired') {
+                const label = event.kind === 'conflict' ? 'Identity conflict' :
+                  event.kind === 'outdated_peer' ? 'Peer needs an update' : 'Request expired';
+                for (const item of peersRef.current) {
+                  if (await mine.resolveAddress(item.address) === event.routingKey) {
+                    setIdentityWarnings(previous => ({...previous, [item.address]: label}));
+                  }
+                }
+              }
+            }
+          } catch (e) {
+            setPeerNote(`identity update failed: ${String(e)}`);
+          } finally {
+            pollingIdentity = false;
+          }
+        }, 1000);
+        stopIdentityTimer = () => clearInterval(identityTimer);
 
         // The stand-in peer echoes nothing; it exists so this device has somewhere real to send.
         setAddress(myAddr);
+        setContactCode(myCode);
         setPeers([
           {
             address: peerAddr,
@@ -211,6 +258,7 @@ export default function App(): React.JSX.Element {
 
     return () => {
       cancelled = true;
+      stopIdentityTimer();
       wire.current?.stop();
       relayGeneration.current += 1;
       const previousRelay = relay.current;
@@ -228,7 +276,8 @@ export default function App(): React.JSX.Element {
   }, [dialRelay]);
 
   const addPeer = useCallback(async () => {
-    const typed = peerDraft.trim();
+    const input = peerDraft.trim();
+    const typed = input.split('|', 1)[0];
     if (typed.length === 0) {
       setPeerNote('paste an address first');
       return;
@@ -245,22 +294,33 @@ export default function App(): React.JSX.Element {
       // Real validation, by the same base58 decoder the native SDKs use: it returns null for anything
       // that is not exactly a 32-byte address. Adding an unparseable string would produce a peer row
       // that silently never receives anything.
-      const decoded = await HopAddress.fromBase58(typed);
-      if (decoded == null) {
-        setPeerNote('not a Hop address: base58 of 32 bytes expected');
+      let peerAddress = typed;
+      if (typed.startsWith('hop2:')) {
+        const node = self.current;
+        if (!node) {
+          setPeerNote('node unavailable');
+          return;
+        }
+        peerAddress = await node.learnContactCode(typed);
+      } else if (await HopAddress.fromBase58(typed) == null) {
+        setPeerNote('not a Hop code or address');
         return;
       }
+      if (peerAddress === address || peers.some(p => p.address === peerAddress)) {
+        setPeerNote('already in the list or this device');
+        return;
+      }
+      setPeers(prev => [
+        ...prev,
+        {address: peerAddress, label: 'Relay peer, another device', transport: 'relay', kind: 'relay'},
+      ]);
+      setSelected(peerAddress);
+      setPeerDraft('');
+      setPeerNote('added');
     } catch (e) {
       setPeerNote(`could not read that address: ${String(e)}`);
       return;
     }
-    setPeers(prev => [
-      ...prev,
-      {address: typed, label: 'Relay peer, another device', transport: 'relay', kind: 'relay'},
-    ]);
-    setSelected(typed);
-    setPeerDraft('');
-    setPeerNote('added');
   }, [address, peerDraft, peers]);
 
   const send = useCallback(async () => {
@@ -323,6 +383,9 @@ export default function App(): React.JSX.Element {
         <Text style={styles.h2}>This device</Text>
         <Text style={styles.mono} testID="own-address" selectable>
           {address}
+        </Text>
+        <Text style={styles.mono} testID="own-contact-code" selectable>
+          {contactCode}
         </Text>
         <Text style={styles.dim} testID="own-address-short">
           {address ? shortAddress(address) : ''}
@@ -399,6 +462,7 @@ export default function App(): React.JSX.Element {
                   <Text style={styles.rowTitle}>{item.label}</Text>
                   <Text style={styles.dim} testID={`peer-address-${index}`}>
                     {shortAddress(item.address)}
+                    {identityWarnings[item.address] ? ` · ${identityWarnings[item.address]}` : ''}
                   </Text>
                   {/* A word, not the glyph: how this peer is reachable is the one thing a human, and a
                       test, must not have to infer from an icon. */}

@@ -5,18 +5,19 @@ import Network
 import UserNotifications
 import CryptoKit
 import HopObjC
+import HopContract
 // The shared cross-platform transport layer (sibling SwiftPM package). Core = Bearer/LinkSink contract
 // + BearerManager registry + randomNodeId/log; Ble/Lan/Relay = the proven clean-room bearers. The
 // driver forms BLE + LAN + cloud-relay links through these (one BearerManager, role-aware).
-import HopContract
 import HopBearerBle
+// Re-export the generated FFI types (HopNode records like HpsTopicInfo, HpsAccess, TraceHopInfo…)
+// so a host that imports HopDriver sees them without importing HopFFIBindings directly.
+@_exported import HopFFIBindings
 import HopBearerLan
 import HopBearerMultipeer
 import HopBearerRelay
 import HopBearerMeshtastic
-// Re-export the generated FFI types (HopNode records like HpsTopicInfo, HpsAccess, TraceHopInfo…)
-// so a host that imports HopDriver sees them without importing HopFFIBindings directly.
-@_exported import HopFFIBindings
+
 #if canImport(UIKit)
 import UIKit
 #endif
@@ -210,6 +211,7 @@ public final class HopBearer: NSObject, ObservableObject {
     // remain `HopBearer.Peer` etc. but no longer bulk up the class body.
 
     @Published public var myAddress = ""
+    @Published public var myContactCode = ""
     @Published public var myName = ""
     /// Privacy: when on, we stop broadcasting our presence advert (name + address), so we don't
     /// show up by name in others' nearby lists. We stay fully relay-capable and reachable by anyone
@@ -321,6 +323,7 @@ public final class HopBearer: NSObject, ObservableObject {
     // BearerManager. Multipeer (Wi-Fi P2P), the cloud relay, and hops:// endpoints remain in-driver.
     var nameByAddr = BoundedLruMap<Data, String>(maximum: RetentionPolicy.defaults.metadataEntries)
     var contacts: [Data: Peer] = [:]   // app-side contact book (address → peer) (internal: test seam)
+    @Published public var identityWarnings: [Data: String] = [:]
     /// Our own raw 32-byte address (for marking our own hps posts).
     public var myAddressData: Data { myAddrCache }
     /// True once `start()` has wired the runtime (bearers up, `myAddress` published). Used by the
@@ -446,10 +449,16 @@ public final class HopBearer: NSObject, ObservableObject {
         started = true
         loadMessages()   // restore chat history from the previous run
         loadContacts()   // restore the address book so past conversations are reachable when offline
+        let identityEvents = core.sync { (try? node.pollIdentityEvents()) ?? [] }
+        applyIdentityEvents(identityEvents)
         loadChannels()   // restore channel (hps) message threads
         loadHpsTopics()  // restore hosted/subscribed channels (the node persists them)
         myName = name
         myAddress = HopBearer.base58(myAddrCache)   // address is cached + immutable (no node call)
+        core.async { [weak self] in
+            guard let self, let code = try? self.node.contactCode() else { return }
+            DispatchQueue.main.async { self.myContactCode = code }
+        }
         idNote = "\(IdentityStore.note) → \(myAddress.prefix(8))"
         // Node setup runs on `core` (the only queue allowed to touch the node), in order:
         //  • setName - what hop.identify reports for us (§29).
@@ -698,7 +707,8 @@ public final class HopBearer: NSObject, ObservableObject {
         }
         bearerMgr.start()
         let tags = [isRelayOnly ? nil : "BLE", isFull ? "LAN" : nil, isFull ? "LoRa" : nil,
-                    (wantsRelay && config.defaultRelay != nil) ? "Relay" : nil].compactMap { $0 }.joined(separator: "+")
+            (wantsRelay && config.defaultRelay != nil) ? "Relay" : nil,
+        ].compactMap { $0 }.joined(separator: "+")
         NSLog("HOPLOG shared bearers started (\(tags)) id=\(HopBearer.shortHex(bearerId))")
     }
 
@@ -756,6 +766,7 @@ public final class HopBearer: NSObject, ObservableObject {
         core.async { [weak self] in
             guard let self else { return }
             let outgoing = self.node.drainOutgoing()
+            let identityEvents = (try? self.node.pollIdentityEvents()) ?? []
             let inbox = self.node.takeInbox()
             let svcResponses = self.node.takeServiceResponses()
             let svcRequests = self.node.takeServiceRequests()
@@ -767,6 +778,7 @@ public final class HopBearer: NSObject, ObservableObject {
             DispatchQueue.main.async {
                 guard !self.shuttingDown else { return }
                 self.applyOutgoing(outgoing)
+                self.applyIdentityEvents(identityEvents)
                 self.scheduleRefresh()
                 self.applyInbox(inbox)
                 self.applyServiceResponses(svcResponses)
@@ -778,6 +790,43 @@ public final class HopBearer: NSObject, ObservableObject {
                 self.applyHpsInvites(hpsInvs)
                 // apple-r3-01: persist NOW (don't wait out the 1s debounce) on a background wake.
                 if flushAfter { self.flushPendingSaves() }
+            }
+        }
+    }
+
+    func applyIdentityEvents(_ events: [IdentityEvent]) {
+        for event in events {
+            if event.kind == "moved", event.oldAddress.count == 32, event.newAddress.count == 32 {
+                let old = event.oldAddress
+                let new = event.newAddress
+                let moved = Self.moveIdentity(
+                    old: old, new: new, contacts: contacts, messages: messages)
+                contacts = moved.0
+                messages = moved.1
+                if let label = contacts[new]?.name { nameByAddr[new] = label }
+                guard MirrorStore.saveMessages(messages),
+                    MirrorStore.saveContactsNow(Array(contacts.values))
+                else {
+                    persistenceError = "failed to persist contact move"
+                    continue
+                }
+                core.async { _ = try? self.node.acceptIdentityEvent(id: event.id) }
+            } else if event.kind == "conflict" || event.kind == "outdated_peer"
+                || event.kind == "request_expired"
+            {
+                let label =
+                    event.kind == "conflict"
+                    ? "Identity conflict"
+                    : event.kind == "outdated_peer" ? "Peer needs an update" : "Request expired"
+                let keys = Array(contacts.keys)
+                core.async {
+                    let matches = keys.filter {
+                        (try? self.node.resolveAddress(address: $0)) == event.routingKey
+                    }
+                    DispatchQueue.main.async {
+                        for key in matches { self.identityWarnings[key] = label }
+                    }
+                }
             }
         }
     }

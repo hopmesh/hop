@@ -114,6 +114,7 @@ class HopBearer internal constructor(
     /// the peer is offline / out of range / after a restart (mirrors iOS).
     private val contacts = HashMap<List<Byte>, Peer>()
     val seen = mutableStateListOf<Peer>()
+    val identityWarnings = mutableStateMapOf<List<Byte>, String>()
     /// Directly-linked peer address → the transport carrying it ("BT" / "Relay"); mesh peers
     /// (reached multi-hop) have no entry. Mirrors iOS's link-type indicators.
     val linkTransports = mutableStateMapOf<List<Byte>, String>()
@@ -159,6 +160,7 @@ class HopBearer internal constructor(
         val inboxId: ByteArray? = null,
     )
     var myAddress = mutableStateOf("")
+    var myContactCode = mutableStateOf("")
     var myName = mutableStateOf("")
     // Core also READS our name/address/private-mode (publishPresence, LAN discovery), so those live
     // in @Volatile backing fields the core thread reads; the mutableStateOf above is the UI mirror,
@@ -372,11 +374,14 @@ class HopBearer internal constructor(
         notifier.ensureChannel()
         loadMessages()      // restore chat history from the previous run
         loadContacts()      // restore the address book so past conversations are reachable when offline
+        applyIdentityEvents()
         hps.loadChannels()  // restore channel (hps) message threads
         hps.loadTopics()    // restore hosted/subscribed channels (the node persists them)
         myNameVal = name; onUi { myName.value = name }
         val addr58 = addressBase58(node.address())
-        myAddressVal = addr58; onUi { myAddress.value = addr58 }
+        myAddressVal = addr58
+        val contactCode = node.contactCode()
+        onUi { myAddress.value = addr58; myContactCode.value = contactCode }
         // android-r2-05: the self-address targeting line prints our full base58 address; the harness
         // needs it, but a release build must not leak identity to logcat. Debug builds only.
         if (DriverFlags.verboseContentLogs)
@@ -735,6 +740,7 @@ class HopBearer internal constructor(
     ) == PendingAdmission.ACCEPTED
 
     private fun pump() {
+        applyIdentityEvents()
         for (pkt in node.drainOutgoing()) {
             // The shared BearerManager (BLE + LAN + Wi-Fi Direct + Relay) owns every link now, so
             // route each outgoing packet to it by link id.
@@ -1033,7 +1039,10 @@ class HopBearer internal constructor(
     /// Add a contact by base58 address (manual entry or scanned QR). Returns false if invalid.
     /// An empty name resolves via hop.identify; a provided name is kept as the local alias.
     fun addContact(name: String, base58: String): Boolean {
-        val addr = runCatching { addressFromBase58(base58.trim()) }.getOrNull() ?: return false
+        val input = base58.trim()
+        val addr = runCatching {
+            if (input.startsWith("hop2:")) node.learnContactCode(input) else addressFromBase58(input)
+        }.getOrNull() ?: return false
         if (addr.size != 32 || addr.contentEquals(node.address())) return false
         if (!RetentionPolicy.canAddContact(contacts.size, contacts.containsKey(addr.toList()))) return false
         val alias = name.trim()
@@ -1052,6 +1061,59 @@ class HopBearer internal constructor(
         nameByAddr[p.address.toList()] = p.name
         saveContacts(force = true)
     }
+    private fun applyIdentityEvents() {
+        val events = runCatching { node.pollIdentityEvents() }.getOrElse {
+            reportPersistenceFailure("identity events")
+            return
+        }
+        for (event in events) {
+            if (event.kind == "moved" && event.oldAddress.size == 32 && event.newAddress.size == 32) {
+                val oldKey = event.oldAddress.toList()
+                val newKey = event.newAddress.toList()
+                val old = contacts.remove(oldKey)
+                if (old != null && !contacts.containsKey(newKey)) {
+                    contacts[newKey] = old.copy(address = event.newAddress)
+                }
+                old?.let { nameByAddr[newKey] = contacts[newKey]?.name ?: it.name }
+                val oldText = addressBase58(event.oldAddress)
+                val newText = addressBase58(event.newAddress)
+                val current = messageSnapshot()
+                fun moved(rows: List<Message>) = ContactBook.moveMessages(rows, oldText, newText)
+                val updated = moved(current)
+                val records = contacts.values.map {
+                    ContactRecord(addressBase58(it.address), it.name, it.platform, it.app)
+                }
+                val contactsJson = ContactBook.encode(records).toByteArray()
+                if (!persistMessagesNow(updated) ||
+                    !mirror.writeNow("contacts") { mirror.write(contactsFile, contactsJson) }) {
+                    reportPersistenceFailure("contact move")
+                    continue
+                }
+                startupMessages = updated
+                val known = current.mapTo(HashSet()) { it.localId }
+                onUi {
+                    val (oldRows, added) = messages.toList().partition { it.localId in known }
+                    messages.clear()
+                    messages.addAll(moved(oldRows) + moved(added))
+                    core.post { startupMessages = emptyList() }
+                }
+                runCatching { node.acceptIdentityEvent(event.id) }
+            } else if (event.kind == "conflict" || event.kind == "outdated_peer" ||
+                event.kind == "request_expired") {
+                val label = when (event.kind) {
+                    "conflict" -> "Identity conflict"
+                    "outdated_peer" -> "Peer needs an update"
+                    else -> "Request expired"
+                }
+                val matches = contacts.keys.filter {
+                    runCatching { node.resolveAddress(it.toByteArray()).contentEquals(event.routingKey) }
+                        .getOrDefault(false)
+                }
+                onUi { matches.forEach { identityWarnings[it] = label } }
+            }
+        }
+    }
+
     private fun saveContacts(force: Boolean = false) {
         val now = System.currentTimeMillis()
         if (!force && now - lastContactSaveMs < 4000) return   // throttle (refresh runs often)

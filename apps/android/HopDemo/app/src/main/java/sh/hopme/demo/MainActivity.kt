@@ -423,8 +423,8 @@ fun StatusScreen(bearer: HopBearer) {
                     title = { Text("My Hop code") },
                     text = {
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            val bmp = remember(bearer.myAddress.value, bearer.myName.value) {
-                                runCatching { makeQrBitmap("${bearer.myAddress.value}|${bearer.myName.value}") }.getOrNull()
+                            val bmp = remember(bearer.myContactCode.value, bearer.myName.value) {
+                                runCatching { makeQrBitmap("${bearer.myContactCode.value}|${bearer.myName.value}") }.getOrNull()
                             }
                             bmp?.let { Image(it.asImageBitmap(), "qr", Modifier.size(240.dp)) }
                             Spacer(Modifier.height(8.dp))
@@ -813,7 +813,8 @@ fun ChatsScreen(bearer: HopBearer, onPick: (HopBearer.Peer) -> Unit) {
 @Composable
 private fun PeerRow(bearer: HopBearer, p: HopBearer.Peer, onPick: (HopBearer.Peer) -> Unit) {
     val locked = bearer.secured.contains(p.address.toList())
-    val subline = listOf(HopBearer.shortHex(p.address), platformLabel(p.platform), p.app)
+    val subline = listOf(HopBearer.shortHex(p.address), platformLabel(p.platform), p.app,
+        bearer.identityWarnings[p.address.toList()] ?: "")
         .filter { it.isNotEmpty() }.joinToString(" · ")
     ListItem(
         leadingContent = {

@@ -12,6 +12,19 @@ const { toBase64, fromBase64, utf8ToBytes } = require("../lib/base64.js");
 const { Hop, HopAddress } = require("../lib/index.js");
 const { __setHopNativeForTesting } = require("../lib/native.js");
 
+test("identity events stay pending until explicitly accepted", async () => {
+  const native = makeNative();
+  const node = new HopNode(native, makeEmitter(), 7);
+  assert.equal(await node.contactCode(), "hop2:code");
+  assert.equal(await node.learnContactCode("hop2:code"), "new-address");
+  assert.equal(await node.resolveAddress("new-address"), "routing");
+  const [event] = await node.pollIdentityEvents();
+  assert.equal(event.oldAddress, "old");
+  assert.equal(event.newAddress, "new-address");
+  assert.equal(native.calls.some(call => call.name === "acceptIdentityEvent"), false);
+  assert.equal(await node.acceptIdentityEvent(event.id), true);
+});
+
 // A fake emitter that lets a test push events and records listeners.
 function makeEmitter() {
   const listeners = new Map();
@@ -43,6 +56,15 @@ function makeNative(overrides = {}) {
     openKeyed: (...a) => record("openKeyed", a, 10),
     closeNode: (...a) => record("closeNode", a, undefined),
     address: (...a) => record("address", a, "z6Mkexample"),
+    legacyAddress: (...a) => record("legacyAddress", a, "routing"),
+    contactCode: (...a) => record("contactCode", a, "hop2:code"),
+    learnContactCode: (...a) => record("learnContactCode", a, "new-address"),
+    resolveAddress: (...a) => record("resolveAddress", a, "routing"),
+    pollIdentityEvents: (...a) => record("pollIdentityEvents", a, [
+      { id: "event-id", kind: "moved", routingKey: "routing", oldAddress: "old",
+        newAddress: "new-address", expected: null, received: null, requestId: null },
+    ]),
+    acceptIdentityEvent: (...a) => record("acceptIdentityEvent", a, true),
     secret: (...a) => record("secret", a, toBase64(new Uint8Array(32).fill(1))),
     setName: (...a) => record("setName", a, undefined),
     subscribe: (...a) => record("subscribe", a, undefined),
