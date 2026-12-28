@@ -6,7 +6,7 @@ func TestEveryFixedWidthArgumentRequiresExactly32Bytes(t *testing.T) {
 	n := nodeNew()
 	defer n.free()
 	n.tick(1)
-	exact := n.address()
+	exact := n.legacyAddress()
 	for _, size := range []int{0, 1, 31, 33} {
 		invalid := make([]byte, size)
 		if _, err := n.acceptInbox(make([]byte, size)); err == nil {
@@ -93,6 +93,13 @@ func TestRawRoundTrip(t *testing.T) {
 	b.publishPrekey()
 	pump()
 
+	code, err := b.contactCode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = a.learnContactCode(code); err != nil {
+		t.Fatal(err)
+	}
 	reqID, err := a.sendServiceRequest(b.address(), "weather", "report", []byte("temp=21"))
 	if err != nil {
 		t.Fatal(err)

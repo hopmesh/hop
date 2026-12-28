@@ -366,7 +366,9 @@ class HopNodeIntegrationTest {
         val b = HopNode.open(":memory:", appSecret = appSecret)
         assertNotNull(a, "node A must open")
         assertNotNull(b, "node B must open")
-        return Pair(a!!, b!!)
+        assertNotNull(a!!.learnContactCode(b!!.contactCode()))
+        assertNotNull(b.learnContactCode(a.contactCode()))
+        return Pair(a, b)
     }
 
     /** [hpsPair] plus the loopback handshake, closing both nodes afterwards. */
@@ -797,6 +799,10 @@ class HopNodeIntegrationTest {
                         if (!moved) break
                     }
                 }
+                pump()
+                assertNotNull(host.learnContactCode(member.contactCode()))
+                host.publishPrekey()
+                member.publishPrekey()
                 pump()
                 val reqId = host.sendServiceRequest(member.address(), "svc", "m", byteArrayOf(1, 2))
                 assertNotNull(reqId)

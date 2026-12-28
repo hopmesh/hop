@@ -522,6 +522,12 @@ internal abstract class StandingSink<S : Any> {
 // A call that arrives with no sink being served has nowhere to go: it is dropped, and where the C
 // side asks whether the item was accepted the answer is no, which leaves the item queued.
 
+internal class StandingIdentitySink : StandingSink<IdentitySink>(), IdentitySink {
+    override fun invoke(ctx: Pointer?, id: Pointer?, kind: String?, routing: Pointer?, old: Pointer?, new: Pointer?, expected: Pointer?, received: Pointer?, requestId: Pointer?) {
+        current?.invoke(ctx, id, kind, routing, old, new, expected, received, requestId)
+    }
+}
+
 internal class StandingDrainSink : StandingSink<DrainSink>(), DrainSink {
     override fun invoke(ctx: Pointer?, link: Long, bytes: Pointer?, len: NativeLong) {
         current?.invoke(ctx, link, bytes, len)
@@ -581,6 +587,7 @@ internal class StandingHpsTopicInfoSink : StandingSink<HpsTopicInfoSink>(), HpsT
 /** The only callback objects libhop is ever handed: one per callback type, for every node. */
 internal object StandingSinks {
     val drain = StandingDrainSink()
+    val identity = StandingIdentitySink()
     val inbox = StandingInboxSink()
     val serviceReq = StandingServiceReqSink()
     val serviceResp = StandingServiceRespSink()
@@ -592,7 +599,7 @@ internal object StandingSinks {
     val hpsTopicInfo = StandingHpsTopicInfoSink()
 
     val all: List<Callback> =
-        listOf(drain, inbox, serviceReq, serviceResp, hpsMessage, hpsInvite, hpsAddr, hpsId, hpsTopic, hpsTopicInfo)
+        listOf(drain, identity, inbox, serviceReq, serviceResp, hpsMessage, hpsInvite, hpsAddr, hpsId, hpsTopic, hpsTopicInfo)
 }
 
 /** One owner for native handle acquisition, calls, reentrant callbacks, and destruction. */
@@ -736,7 +743,9 @@ class HopNode private constructor(rawPtr: Pointer) : AutoCloseable {
                 received?.getByteArray(0, 32), requestId?.getByteArray(0, 32)
             ))
         }
-        check(C.hop_poll_identity_events(handle, sink, null).toBool())
+        StandingSinks.identity.serving(sink) {
+            check(C.hop_poll_identity_events(handle, StandingSinks.identity, null).toBool())
+        }
         events
     }
 

@@ -366,6 +366,7 @@ def send_service_request(node, dst: bytes, service: str, method: str, args: byte
 
 
 def send_service_response(node, to: bytes, for_request_id: bytes, status: int, body: bytes) -> bool:
+    _require32(for_request_id, "request ID")
     resolve_address(node, to)
     return bool(
         _lib.hop_send_service_response(
