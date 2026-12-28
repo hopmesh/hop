@@ -252,6 +252,11 @@ pub const DEFAULT_MAX_RELAYED_DISTINCT_SENDERS: usize = 256;
 /// and only drops a not-yet-relayed bundle when nothing else can be freed.
 pub const EVICT_GRACE_MS: u64 = 180_000; // 3 minutes
 
+/// The most relayed bundles one newcomer may displace from a store that is full by its own
+/// capacity (see `room_for`). One covers a limit on the number of bundles. A limit on
+/// bytes can need more, and this bound keeps one large bundle from flushing many small ones.
+pub const MAX_ROOM_EVICTIONS: usize = 8;
+
 /// Default cap on the learned-route table (DESIGN.md §27). Mobile-tier; cloud nodes
 /// raise it via [`Node::set_route_capacity`] to become the long-memory backbone.
 pub const DEFAULT_MAX_ROUTES: usize = 2_048;
@@ -1911,6 +1916,24 @@ impl Node<MemoryStore> {
 enum CustodyOwner {
     Tenant(TenantId),
     Sender(PubKeyBytes),
+}
+
+/// A relayed bundle that is not held yet, as the window would see it once it were: under whom
+/// it would count, and what it would be worth.
+struct Arriving {
+    id: BundleId,
+    owner: CustodyOwner,
+    utility: f64,
+}
+
+/// What a store with a capacity of its own needs before it can take a newcomer.
+enum Room {
+    /// It has room.
+    Free,
+    /// These relayed bundles give way to it, all of them or none.
+    Displace(Vec<BundleId>),
+    /// It is full, and of what we carry and the newcomer, the newcomer is the one that loses.
+    Refused,
 }
 
 impl<S: Store> Node<S> {
@@ -11970,12 +11993,41 @@ impl<S: Store> Node<S> {
         // immune / vaccine checks above return early).
         let rehydrating =
             from_link == LOCAL_LINK && self.store.seen(&id) && !self.store.contains(&id);
-        let stored = if rehydrating {
-            self.store.rehydrate(bundle, self.now_ms)
+        // The attribution this bundle will carry once it is held (see the cap below).
+        let attributed = metered_tenant.filter(|_| {
+            self.metered_attribution.len() < MAX_METERED_ATTRIBUTION
+                || self.metered_attribution.contains_key(&id)
+        });
+        // A duplicate is refused whatever room there is, so nothing gives way to one.
+        let room = if rehydrating || !self.store.seen(&id) {
+            self.room_for(&bundle, attributed)
         } else {
-            self.store.put(bundle, self.now_ms)
+            Room::Free
+        };
+        let stored = match &room {
+            Room::Free if rehydrating => self.store.rehydrate(bundle, self.now_ms),
+            Room::Free => self.store.put(bundle, self.now_ms),
+            // The store takes the newcomer first and lets these go after it.
+            Room::Displace(victims) => {
+                self.store
+                    .displace(victims, bundle, self.now_ms, rehydrating)
+            }
+            Room::Refused => false,
         };
         if stored {
+            if let Room::Displace(victims) = &room {
+                // Only what the store has let go is forgotten. A victim it could not let go is
+                // still ours to carry, with all we know about it.
+                let gone: Vec<BundleId> = victims
+                    .iter()
+                    .copied()
+                    .filter(|victim| !self.store.contains(victim))
+                    .collect();
+                self.relay_order.retain(|held| !gone.contains(held));
+                for victim in &gone {
+                    self.forget_relayed(victim);
+                }
+            }
             // §35: record the VERIFIED attribution for this held bundle, but do NOT bill yet.
             // Billing is DELIVERY-justified (decision 2): we charge this tenant only if/when we
             // later see proof the bundle was delivered (an ACK or §39 vaccine purges our copy,
@@ -12030,17 +12082,13 @@ impl<S: Store> Node<S> {
                 break;
             };
             self.store.remove(&victim);
+            if self.store.contains(&victim) {
+                // The store could not let it go: it is still ours to carry, and still counted.
+                self.relay_vaccines.push_front(victim);
+                break;
+            }
             self.relay_order.retain(|x| *x != victim);
-            self.relay_fwd.remove(&victim);
-            self.forwarded.remove(&victim);
-            for state in self.links.values_mut() {
-                if let LinkState::Up(established) = state {
-                    established.sent_bundles.remove(&victim);
-                }
-            }
-            for sent in self.peer_sent.values_mut() {
-                sent.bundles.remove(&victim);
-            }
+            self.forget_relayed(&victim);
         }
     }
 
@@ -12060,19 +12108,112 @@ impl<S: Store> Node<S> {
                 .pick_evict_victim(now, true)
                 .or_else(|| self.pick_evict_victim(now, false));
             let Some((idx, id)) = victim else { break };
-            self.relay_order.remove(idx);
             self.store.remove(&id);
-            self.relay_fwd.remove(&id);
-            self.forwarded.remove(&id);
-            for state in self.links.values_mut() {
-                if let LinkState::Up(established) = state {
-                    established.sent_bundles.remove(&id);
-                }
+            if self.store.contains(&id) {
+                // The store could not let it go (a durable delete failed). It is still ours to
+                // carry, so it keeps its place, and the next arrival tries again.
+                break;
             }
-            for sent in self.peer_sent.values_mut() {
-                sent.bundles.remove(&id);
+            self.relay_order.remove(idx);
+            self.forget_relayed(&id);
+        }
+    }
+
+    /// Forget what we keep about a relayed bundle the store no longer holds. Its place in
+    /// `relay_order` is the caller's to remove.
+    fn forget_relayed(&mut self, id: &BundleId) {
+        self.relay_fwd.remove(id);
+        self.forwarded.remove(id);
+        self.relay_vaccines.retain(|held| held != id);
+        // Let go before any proof of delivery: never billed, and counted as the carriage gap,
+        // as `tick` counts every attributed bundle it finds gone. Done here so that a storage
+        // sample taken before the next tick does not still count its bytes.
+        if let Some((tenant, bytes)) = self.metered_attribution.remove(id) {
+            self.record_carriage(tenant, bytes);
+        }
+        for state in self.links.values_mut() {
+            if let LinkState::Up(established) = state {
+                established.sent_bundles.remove(id);
             }
         }
+        for sent in self.peer_sent.values_mut() {
+            sent.bundles.remove(id);
+        }
+    }
+
+    /// Decide what gives way in a store that limits itself, before it is asked to take `bundle`.
+    ///
+    /// Such a store refuses a newcomer when it is full ([`Store::shortfall`]), and the window
+    /// never gets to act, because [`Node::evict_relayed_if_needed`] runs only after a bundle has
+    /// been stored. A relay whose store was full therefore refused every new bundle until one it
+    /// carried was delivered or ended. Here the window is asked first, as if the newcomer were
+    /// already held: whichever bundle it would evict next gives way, and so on until the
+    /// shortfall is covered. Nothing is changed here. The caller hands the victims to
+    /// [`Store::displace`], which takes the newcomer first and lets them go after, and it
+    /// forgets only those the store no longer holds. The limits:
+    ///
+    /// - all or nothing: if the victims do not cover the shortfall, none of them is named;
+    /// - at most [`MAX_ROOM_EVICTIONS`] of them, so one large bundle cannot flush many small ones;
+    /// - when the window's next choice is the newcomer itself, the newcomer is the one that
+    ///   loses, as it would be under the window;
+    /// - a bundle with no hop left to travel displaces nothing: the router drops it at the
+    ///   first offer, so it would cost a bundle we could still deliver and deliver nothing.
+    ///
+    /// A vaccine displaces only the oldest vaccine we hold, and nothing when we hold none.
+    /// Minting one is free, and [`MAX_RELAYED_VACCINES`] exists so that a flood of them evicts
+    /// its own oldest and never genuine carriage. A full store must not open a way round that.
+    fn room_for(&mut self, bundle: &Bundle, attributed: Option<TenantId>) -> Room {
+        let need = self.store.shortfall(bundle);
+        if need.is_none() {
+            return Room::Free;
+        }
+        if bundle.env.hop_limit == 0 {
+            return Room::Refused;
+        }
+        // An id can outlive its bundle in these lists until the next tick. Such an id frees
+        // nothing, so it must not be counted as room.
+        self.relay_order.retain(|id| self.store.contains(id));
+        self.relay_vaccines.retain(|id| self.store.contains(id));
+        if matches!(bundle.inner.dst, Destination::Vaccine(_)) {
+            return match self.relay_vaccines.front().copied() {
+                Some(oldest)
+                    if need.bundles <= 1
+                        && self.store.held_len(&oldest).unwrap_or(0) >= need.bytes =>
+                {
+                    Room::Displace(vec![oldest])
+                }
+                _ => Room::Refused,
+            };
+        }
+        let now = self.now_ms;
+        let arriving = Arriving {
+            id: bundle.id(),
+            owner: attributed.map_or(CustodyOwner::Sender(bundle.inner.src), CustodyOwner::Tenant),
+            utility: self.utility_with(bundle, now, attributed.is_some()),
+        };
+        let before = self.relay_order.clone();
+        let mut victims = Vec::new();
+        let (mut bundles, mut bytes) = (0usize, 0usize);
+        while (bundles < need.bundles || bytes < need.bytes) && victims.len() < MAX_ROOM_EVICTIONS {
+            let next = self
+                .pick_evict_victim_with(now, true, Some(&arriving))
+                .or_else(|| self.pick_evict_victim_with(now, false, Some(&arriving)));
+            let Some((idx, id)) = next.filter(|(_, id)| *id != arriving.id) else {
+                break;
+            };
+            self.relay_order.remove(idx);
+            bundles += 1;
+            // Sizes are read only for a byte shortfall: a count is covered by the bundle alone.
+            if need.bytes > 0 {
+                bytes = bytes.saturating_add(self.store.held_len(&id).unwrap_or(0));
+            }
+            victims.push(id);
+        }
+        self.relay_order = before;
+        if bundles < need.bundles || bytes < need.bytes {
+            return Room::Refused;
+        }
+        Room::Displace(victims)
     }
 
     fn bundle_custody_owner(&self, id: &BundleId) -> CustodyOwner {
@@ -12090,7 +12231,27 @@ impl<S: Store> Node<S> {
     /// undelivered bundles from another tenant within their fair share. When `settled_only`, consider
     /// only bundles we've already relayed once and held past [`EVICT_GRACE_MS`], the preferred, safe-to-drop set.
     fn pick_evict_victim(&self, now: u64, settled_only: bool) -> Option<(usize, BundleId)> {
-        let candidates: Vec<(usize, BundleId)> = self
+        self.pick_evict_victim_with(now, settled_only, None)
+    }
+
+    /// [`Node::pick_evict_victim`] with one bundle that is not held yet counted in, as the last
+    /// in the order: it counts toward its owner's share, and it is a candidate like any bundle
+    /// we have not yet relayed. Its index, when it is the one picked, is `relay_order.len()`.
+    fn pick_evict_victim_with(
+        &self,
+        now: u64,
+        settled_only: bool,
+        arriving: Option<&Arriving>,
+    ) -> Option<(usize, BundleId)> {
+        let owner_of = |id: &BundleId| match arriving {
+            Some(arriving) if arriving.id == *id => arriving.owner,
+            _ => self.bundle_custody_owner(id),
+        };
+        let utility_of = |id: &BundleId| match arriving {
+            Some(arriving) if arriving.id == *id => arriving.utility,
+            _ => self.bundle_utility(id, now),
+        };
+        let mut candidates: Vec<(usize, BundleId)> = self
             .relay_order
             .iter()
             .enumerate()
@@ -12103,15 +12264,19 @@ impl<S: Store> Node<S> {
             })
             .map(|(idx, id)| (idx, *id))
             .collect();
+        if let Some(arriving) = arriving.filter(|_| !settled_only) {
+            candidates.push((self.relay_order.len(), arriving.id));
+        }
         if candidates.is_empty() {
             return None;
         }
 
         let mut owner_counts: HashMap<CustodyOwner, usize> = HashMap::new();
         for id in &self.relay_order {
-            *owner_counts
-                .entry(self.bundle_custody_owner(id))
-                .or_default() += 1;
+            *owner_counts.entry(owner_of(id)).or_default() += 1;
+        }
+        if let Some(arriving) = arriving {
+            *owner_counts.entry(arriving.owner).or_default() += 1;
         }
         let num_owners = owner_counts
             .len()
@@ -12123,7 +12288,7 @@ impl<S: Store> Node<S> {
             let over_allocated: Vec<&(usize, BundleId)> = candidates
                 .iter()
                 .filter(|(_, id)| {
-                    let owner = self.bundle_custody_owner(id);
+                    let owner = owner_of(id);
                     owner_counts.get(&owner).copied().unwrap_or(0) > fair_share
                 })
                 .collect();
@@ -12131,19 +12296,13 @@ impl<S: Store> Node<S> {
                 return over_allocated
                     .into_iter()
                     .min_by(|(ia, a), (ib, b)| {
-                        let count_a = owner_counts
-                            .get(&self.bundle_custody_owner(a))
-                            .copied()
-                            .unwrap_or(0);
-                        let count_b = owner_counts
-                            .get(&self.bundle_custody_owner(b))
-                            .copied()
-                            .unwrap_or(0);
+                        let count_a = owner_counts.get(&owner_of(a)).copied().unwrap_or(0);
+                        let count_b = owner_counts.get(&owner_of(b)).copied().unwrap_or(0);
                         count_b
                             .cmp(&count_a)
                             .then_with(|| {
-                                self.bundle_utility(a, now)
-                                    .partial_cmp(&self.bundle_utility(b, now))
+                                utility_of(a)
+                                    .partial_cmp(&utility_of(b))
                                     .unwrap_or(std::cmp::Ordering::Equal)
                             })
                             .then(ia.cmp(ib))
@@ -12153,8 +12312,8 @@ impl<S: Store> Node<S> {
         }
 
         candidates.into_iter().min_by(|(ia, a), (ib, b)| {
-            self.bundle_utility(a, now)
-                .partial_cmp(&self.bundle_utility(b, now))
+            utility_of(a)
+                .partial_cmp(&utility_of(b))
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then(ia.cmp(ib))
         })
@@ -12646,12 +12805,17 @@ impl<S: Store> Node<S> {
     /// Under Open policy (or for untenanted bundles), priority is clamped to the default normal
     /// level (4) so an unauthenticated priority=255 from a free identity buys no eviction immunity.
     fn bundle_utility_of(&self, b: &Bundle, now: u64) -> f64 {
+        self.utility_with(b, now, self.metered_attribution.contains_key(&b.id()))
+    }
+
+    /// [`Node::bundle_utility_of`] for a bundle whose attribution the caller knows: one that is
+    /// about to be held has none recorded yet, and must be weighed as it will be once it is.
+    fn utility_with(&self, b: &Bundle, now: u64, attributed: bool) -> f64 {
         let route = match b.inner.dst {
             Destination::Device(d) => self.routes.utility(&d, now),
             _ => 0.0,
         };
-        let effective_priority = if matches!(self.access_policy, AccessPolicy::Open)
-            || !self.metered_attribution.contains_key(&b.id())
+        let effective_priority = if matches!(self.access_policy, AccessPolicy::Open) || !attributed
         {
             b.inner.priority.min(4)
         } else {
@@ -27182,3 +27346,7 @@ mod private_pace_tests;
 #[cfg(test)]
 #[path = "node_rehydrate_custody_tests.rs"]
 mod rehydrate_custody_tests;
+
+#[cfg(test)]
+#[path = "node_store_room_tests.rs"]
+mod store_room_tests;

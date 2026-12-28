@@ -195,6 +195,23 @@ impl DurabilityHandle {
 // a false wire bump. Re-exported so `store::HaveSet` keeps working for every existing caller.
 pub use crate::wire_have::HaveSet;
 
+/// What a store that limits itself needs freed before [`Store::put`] could take one more bundle.
+/// Both are zero when it has room.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Shortfall {
+    /// Held bundles that must go first.
+    pub bundles: usize,
+    /// Encoded bytes that must go first.
+    pub bytes: usize,
+}
+
+impl Shortfall {
+    /// The store has room.
+    pub fn is_none(&self) -> bool {
+        self.bundles == 0 && self.bytes == 0
+    }
+}
+
 /// Store of in-flight bundles plus a time-bounded dedup set. Backed by memory
 /// ([`MemoryStore`]) or a database (`hop-store-sqlite`).
 ///
@@ -216,6 +233,37 @@ pub trait Store {
     /// under memory/relay pressure MUST override.
     fn rehydrate(&mut self, bundle: Bundle, now_ms: u64) -> bool {
         self.put(bundle, now_ms)
+    }
+    /// What must be freed before `put` could take `bundle`, for a store with a capacity of its
+    /// own. Such a store refuses a newcomer when it is full, and `put` says only `false`, as it
+    /// does for a duplicate. The node asks this first, so that it can make room by its custody
+    /// policy instead of giving the newcomer up. Default: a store without a capacity of its own
+    /// never lacks room.
+    fn shortfall(&self, _bundle: &Bundle) -> Shortfall {
+        Shortfall::default()
+    }
+    /// The bytes a held bundle counts against the store's own byte capacity. Only a store that
+    /// reports a byte shortfall needs it. Default: unknown.
+    fn held_len(&self, _id: &BundleId) -> Option<usize> {
+        None
+    }
+    /// Take `bundle`, then let go of `victims`, in that order, and say whether the bundle was
+    /// taken. The node calls this in place of `put` once it has chosen what gives way for a
+    /// [`Store::shortfall`]; `rehold` is [`Store::rehydrate`]'s case. Nothing is given up for a
+    /// bundle that is not taken, or for one the store already held: the store first checks its
+    /// room again, with the victims gone and the bundle's real size, because what it said
+    /// before was an estimate, and it takes the bundle in before it lets anything go, so that a
+    /// failure on the way loses nothing. A victim it could not let go stays held, and the
+    /// caller finds that out with [`Store::contains`]. Default: refuses, so a store that
+    /// reports a shortfall and does not say how it trades custody loses nothing.
+    fn displace(
+        &mut self,
+        _victims: &[BundleId],
+        _bundle: Bundle,
+        _now_ms: u64,
+        _rehold: bool,
+    ) -> bool {
+        false
     }
     /// Fetch a stored bundle by id.
     fn get(&self, id: &BundleId) -> Option<Bundle>;
@@ -396,6 +444,21 @@ impl Store for Box<dyn Store> {
     fn rehydrate(&mut self, bundle: Bundle, now_ms: u64) -> bool {
         (**self).rehydrate(bundle, now_ms)
     }
+    fn shortfall(&self, bundle: &Bundle) -> Shortfall {
+        (**self).shortfall(bundle)
+    }
+    fn held_len(&self, id: &BundleId) -> Option<usize> {
+        (**self).held_len(id)
+    }
+    fn displace(
+        &mut self,
+        victims: &[BundleId],
+        bundle: Bundle,
+        now_ms: u64,
+        rehold: bool,
+    ) -> bool {
+        (**self).displace(victims, bundle, now_ms, rehold)
+    }
     fn get(&self, id: &BundleId) -> Option<Bundle> {
         (**self).get(id)
     }
@@ -528,6 +591,11 @@ impl MemoryStore {
         self.held.insert(id, bundle);
         self.enforce_seen_cap();
         true
+    }
+
+    /// How many bundles are held, without listing them.
+    pub fn held_count(&self) -> usize {
+        self.held.len()
     }
 
     /// The receiver-anchored dedup expiry (epoch-ms) recorded for `id` at `put`/`put_with_expiry`
@@ -972,6 +1040,92 @@ mod tests {
             boxed.remove(&b.id()).is_none(),
             "remove forwards (already pruned, so nothing left to remove)"
         );
+    }
+
+    #[test]
+    fn boxed_store_forwards_the_room_a_store_reports() {
+        // `hop-relayd` holds its store behind a box. If the box answered with the trait's
+        // defaults, a full Firestore store would look as if it had room and the node would never
+        // make any.
+        struct FullStore(MemoryStore);
+        impl Store for FullStore {
+            fn put(&mut self, bundle: Bundle, now_ms: u64) -> bool {
+                self.0.put(bundle, now_ms)
+            }
+            fn shortfall(&self, _bundle: &Bundle) -> Shortfall {
+                Shortfall {
+                    bundles: 1,
+                    bytes: 7,
+                }
+            }
+            fn held_len(&self, _id: &BundleId) -> Option<usize> {
+                Some(5)
+            }
+            fn displace(
+                &mut self,
+                victims: &[BundleId],
+                bundle: Bundle,
+                now_ms: u64,
+                rehold: bool,
+            ) -> bool {
+                // Says yes only to the one call the test makes, so a box that dropped or
+                // reordered an argument fails.
+                victims == [[9u8; 32]] && now_ms == 77 && rehold && self.0.put(bundle, now_ms)
+            }
+            fn get(&self, id: &BundleId) -> Option<Bundle> {
+                self.0.get(id)
+            }
+            fn remove(&mut self, id: &BundleId) -> Option<Bundle> {
+                self.0.remove(id)
+            }
+            fn seen(&self, id: &BundleId) -> bool {
+                self.0.seen(id)
+            }
+            fn contains(&self, id: &BundleId) -> bool {
+                self.0.contains(id)
+            }
+            fn have(&self) -> HaveSet {
+                self.0.have()
+            }
+            fn prune(&mut self, now_ms: u64) {
+                self.0.prune(now_ms)
+            }
+            fn apply_kv_batch(
+                &mut self,
+                mutations: &[KvMutation],
+            ) -> std::result::Result<(), String> {
+                self.0.apply_kv_batch(mutations)
+            }
+            fn put_kv_if_absent_critical(
+                &mut self,
+                key: &str,
+                value: Vec<u8>,
+            ) -> std::result::Result<bool, String> {
+                self.0.put_kv_if_absent_critical(key, value)
+            }
+        }
+        let b = bundle(1_000);
+        let mut boxed: Box<dyn Store> = Box::new(FullStore(MemoryStore::new()));
+        assert_eq!(
+            boxed.shortfall(&b),
+            Shortfall {
+                bundles: 1,
+                bytes: 7
+            }
+        );
+        assert_eq!(boxed.held_len(&b.id()), Some(5));
+        assert!(!boxed.displace(&[[9u8; 32]], b.clone(), 77, false));
+        assert!(!boxed.contains(&b.id()));
+        assert!(boxed.displace(&[[9u8; 32]], b.clone(), 77, true));
+        assert!(boxed.contains(&b.id()));
+        let mut plain: Box<dyn Store> = Box::new(MemoryStore::new());
+        assert!(plain.shortfall(&b).is_none());
+        assert_eq!(plain.held_len(&b.id()), None);
+        // A store that says nothing about trading custody refuses the trade and keeps what it has.
+        assert!(plain.put(b.clone(), 0));
+        let other = bundle(2_000);
+        assert!(!plain.displace(&[b.id()], other.clone(), 0, false));
+        assert!(plain.contains(&b.id()) && !plain.contains(&other.id()));
     }
 
     #[test]

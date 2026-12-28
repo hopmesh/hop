@@ -48,9 +48,14 @@ with tempfile.TemporaryDirectory(prefix="runtime-rollout-test-") as temp:
     ref = lambda name: f"{registry}/{name}@sha256:" + "1" * 64
     def outputs(sha, name="hop-relayd"):
         return {"drift_inputs": {"value": {"deployment_source_sha": sha, images[name]["recorded_as"]: ref(name)}}}
+    # The slowest of these runs took 1.1 s when measured (97 runs, 2026-12-27). One that is still
+    # going after LIMIT seconds is stopped and the test fails at that call. Without the limit the
+    # test waits on it for as long as the job may run, and a `drained` that never gives up is one
+    # of the faults this file is here to catch.
+    LIMIT = 30
     def run(*args, env=None):
         return subprocess.run([sys.executable, str(root / "tools/runtime-rollout.py"), *args], cwd=root,
-                              env=env, text=True, capture_output=True)
+                              env=env, text=True, capture_output=True, timeout=LIMIT)
     def image(name, recorded, at, expected, code=0):
         record = root / "record.json"
         record.write_text(json.dumps(recorded))
