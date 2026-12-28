@@ -1,18 +1,18 @@
-# Calls a self-hosted Hop endpoint over TCP. The address would normally come from an HNS lookup; here
-# you paste the one server.cr printed.
-#   crystal run examples/client.cr -- <server-address> [host] [port]
+# Calls a self-hosted Hop endpoint over TCP using the contact code server.cr printed.
+#   crystal run examples/client.cr -- <contact-code> [host] [port]
 require "json"
 require "../src/hop"
 
-address = ARGV[0]?
-unless address
-  STDERR.puts "usage: crystal run examples/client.cr -- <server-address> [host] [port]"
+contact_code = ARGV[0]?
+unless contact_code
+  STDERR.puts "usage: crystal run examples/client.cr -- <contact-code> [host] [port]"
   exit(2)
 end
 host = ARGV[1]? || "localhost"
 port = (ARGV[2]? || "9944").to_i
 
 client = Hop::Endpoint.new
+address = client.learn_contact_code(contact_code)
 Hop::TcpBearer.dial(client, host, port)
 
 begin

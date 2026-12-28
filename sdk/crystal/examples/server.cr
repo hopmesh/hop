@@ -1,5 +1,5 @@
 # A standalone, self-hostable Hop endpoint (the two-process deployment shape). Run this, then run
-# client.cr with the address it prints. This one uses the idiomatic Crystal CHANNEL surface: the
+# client.cr with the contact code it prints. This one uses the idiomatic Crystal CHANNEL surface: the
 # endpoint hands verified requests to a Channel and a fiber consumes them in a loop (equivalent to the
 # hop.on block handler, just channels). In production HNS would resolve a name to this host/port/key,
 # and you would persist the key so the address is stable across restarts.
@@ -24,6 +24,7 @@ end
 Hop::TcpBearer.listen(server, port)
 puts "hop endpoint listening on tcp://0.0.0.0:#{port}"
 puts "address: #{server.address}"
-puts "\ntry it:\n  crystal run examples/client.cr -- #{server.address} localhost #{port}"
+puts "contact code: #{server.contact_code}"
+puts "\ntry it:\n  crystal run examples/client.cr -- #{server.contact_code} localhost #{port}"
 
 sleep # keep the endpoint (and its pump fiber) alive

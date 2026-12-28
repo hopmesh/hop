@@ -1,5 +1,5 @@
 """A standalone, self-hostable Hop endpoint (the two-process deployment shape). Run this, then run
-client.py with the address it prints. In production HNS would resolve a name to this host/port/key, and
+client.py with the contact code it prints. In production HNS would resolve a name to this host/port/key, and
 you would persist the key so the address is stable across restarts."""
 import json
 import os
@@ -25,7 +25,8 @@ def handle(req, reply):
 listen(server, port)
 print(f"hop endpoint listening on tcp://0.0.0.0:{port}", flush=True)
 print(f"address: {server.address}", flush=True)
-print(f"\ntry it:\n  python3 examples/client.py {server.address} localhost {port}", flush=True)
+print(f"contact code: {server.contact_code}", flush=True)
+print(f"\ntry it:\n  python3 examples/client.py {server.contact_code} localhost {port}", flush=True)
 
 while True:  # keep the endpoint (and its daemon pump thread) alive
     time.sleep(3600)

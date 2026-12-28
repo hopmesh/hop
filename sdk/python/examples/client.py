@@ -1,7 +1,6 @@
-"""Calls a self-hosted Hop endpoint over TCP. The address would normally come from an HNS lookup; here
-you paste the one server.py printed.
+"""Calls a self-hosted Hop endpoint over TCP using the contact code server.py printed.
 
-    python3 examples/client.py <server-address> [host] [port]
+    python3 examples/client.py <contact-code> [host] [port]
 """
 import json
 import sys
@@ -11,13 +10,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from hop_endpoint import HopEndpoint, dial  # noqa: E402
 
 if len(sys.argv) < 2:
-    print("usage: python3 examples/client.py <server-address> [host] [port]", file=sys.stderr)
+    print("usage: python3 examples/client.py <contact-code> [host] [port]", file=sys.stderr)
     sys.exit(2)
-address = sys.argv[1]
+contact_code = sys.argv[1]
 host = sys.argv[2] if len(sys.argv) > 2 else "localhost"
 port = int(sys.argv[3]) if len(sys.argv) > 3 else 9944
 
 client = HopEndpoint()
+address = client.learn_contact_code(contact_code)
 dial(client, host, port)
 
 try:

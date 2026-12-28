@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
 # A standalone, self-hostable Hop endpoint (the two-process deployment shape). Run this, then run
-# client.rb with the address it prints. In production HNS would resolve a name to this host/port/key,
+# client.rb with the contact code it prints. In production HNS would resolve a name to this host/port/key,
 # and you would persist the key so the address is stable across restarts.
 $LOAD_PATH.unshift File.expand_path("../lib", __dir__)
 require "json"
@@ -20,6 +20,7 @@ end
 Hop::TcpBearer.listen(server, port)
 puts "hop endpoint listening on tcp://0.0.0.0:#{port}"
 puts "address: #{server.address}"
-puts "\ntry it:\n  ruby examples/client.rb #{server.address} localhost #{port}"
+puts "contact code: #{server.contact_code}"
+puts "\ntry it:\n  ruby examples/client.rb #{server.contact_code} localhost #{port}"
 
 sleep # keep the endpoint (and its pump thread) alive

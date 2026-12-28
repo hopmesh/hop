@@ -1,21 +1,21 @@
 # frozen_string_literal: true
 
-# Calls a self-hosted Hop endpoint over TCP. The address would normally come from an HNS lookup; here
-# you paste the one server.rb printed.
-#   ruby examples/client.rb <server-address> [host] [port]
+# Calls a self-hosted Hop endpoint over TCP using the contact code server.rb printed.
+#   ruby examples/client.rb <contact-code> [host] [port]
 $LOAD_PATH.unshift File.expand_path("../lib", __dir__)
 require "json"
 require "hop"
 
-address = ARGV[0]
-unless address
-  warn "usage: ruby examples/client.rb <server-address> [host] [port]"
+contact_code = ARGV[0]
+unless contact_code
+  warn "usage: ruby examples/client.rb <contact-code> [host] [port]"
   exit(2)
 end
 host = ARGV[1] || "localhost"
 port = (ARGV[2] || "9944").to_i
 
 client = Hop::Endpoint.new
+address = client.learn_contact_code(contact_code)
 Hop::TcpBearer.dial(client, host, port)
 
 begin
