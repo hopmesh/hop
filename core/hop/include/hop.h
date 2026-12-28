@@ -603,6 +603,13 @@ void hop_sign_reach_record(const struct HopNode *node,
                            void (*sink)(void *ctx, const uint8_t *bytes, uintptr_t len),
                            void *ctx);
 
+// Sign a reach record with the identity commitment for serving over authenticated TLS only.
+void hop_sign_tls_reach_record(const struct HopNode *node,
+                               const char *endpoint,
+                               uint32_t ttl_secs,
+                               void (*sink)(void *ctx, const uint8_t *bytes, uintptr_t len),
+                               void *ctx);
+
 // Verify a reachability record. `now_secs` = current Unix time to enforce expiry (0 skips the expiry
 // check). Returns true iff valid; on a valid record invokes `sink(ctx, address32, endpoint_cstr,
 // issued_at, ttl_secs)` once. Self-certifying: the record is checked against the address it names,
@@ -617,19 +624,16 @@ bool hop_verify_reach_record(const uint8_t *bytes,
                                           uint32_t ttl_secs),
                              void *ctx);
 
-// Sign a reach record with its identity commitment for authenticated TLS only.
-void hop_sign_tls_reach_record(const struct HopNode *node, const char *endpoint,
-                               uint32_t ttl_secs,
-                               void (*sink)(void *ctx, const uint8_t *bytes, uintptr_t len),
-                               void *ctx);
-
-// Extract a contact code only from a verified record fetched over authenticated TLS.
-// expected_address is the routing address in the same response; now_secs must be nonzero.
-// Never call with cached, gossiped, plaintext, or unverified-TLS records.
-// Returns required output capacity including NUL, or zero on failure.
-uintptr_t hop_tls_reach_contact_code(const uint8_t *bytes, uintptr_t len,
-                                     const uint8_t *expected_address, uint64_t now_secs,
-                                     char *out, uintptr_t capacity);
+// Extract a contact code from a verified reach record fetched over authenticated TLS.
+// `expected_address` is the 32-byte routing address from the same TLS response.
+// Callers must not use this with cached, gossiped, plaintext, or unverified-TLS records.
+// Returns the required NUL-terminated buffer size, or zero when verification fails.
+uintptr_t hop_tls_reach_contact_code(const uint8_t *bytes,
+                                     uintptr_t len,
+                                     const uint8_t *expected_address,
+                                     uint64_t now_secs,
+                                     char *out,
+                                     uintptr_t capacity);
 
 #ifdef __cplusplus
 }  // extern "C"
