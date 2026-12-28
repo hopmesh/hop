@@ -5,25 +5,109 @@ git-cliff. Do not edit by hand.
 ## Unreleased
 
 ### Bug Fixes
-- declare the padding tests to the wire guard and rebuild sim/pkg (3478106)
-- bucket sealed payload sizes (d4eae66)
-- pad sealed payloads and keep the address out of the first link packet (2aeb3e2)
-- prefer configured relays over learned ones (b720355)
+- use contact codes in standalone SDK examples (30e7166)
+- update SDK examples for peer identity (d38e5d3)
+- update SDK tests for post-quantum identities (8fef2ea)
 
 ### Chore
+- move the wire baseline to v0.1.0 (8774532)
+- pin the v0.1.0 archive (54b17e1)
+
+### Testing
+- learn the server by contact code in the acceptance run (0fb39c8)
+- exclude the forgery tests from the wire source manifest (ec1bc84)
+## 0.1.0 (2026-12-28)
+
+### Bug Fixes
+- the trade adds exactly one bundle and keeps its deadline (bdaf0f2)
+- a full store takes the newcomer before it lets anything go (ddd76d5)
+- a full store trades custody in one step (b43d9a4)
+- a vaccine displaces only a vaccine in a full store (38932ef)
+- make room in a full store before a newcomer is refused (352ff51)
+- say when custody restored at start is trimmed (b2378a8)
+- keep what a relay carried across its restart (cd9c0a3)
+- make the callbacks once for the process (afbedb6)
+- hand libhop one callback per node and function (5d8bcc2)
+- close the gaps the review found in the sent rows (ff1a671)
+- keep a durable record of the messages our app sent (fab2054)
+- stop tracking generated Apple staging files (d0e7c18)
+- include new Rust inputs in freshness check (b9d586d)
+- rebuild Apple FFI from current source (bdd0736)
+- pace the private bundles and vaccines a node puts on a link (ed5e054)
+- reuse private wrappers across restarts and keep the KEM budget above the ingest limit (599e8d8)
+- keep a chat row that is added while the message list is being saved (b033c02)
+- list private-reach files in the wire guard and format ffi.dart (95e8467)
+- use one fixed mailbox bucket and ask for it on every beacon (9fc537e)
+- bound hybrid decapsulation per peer (f3b4440)
+- wait for a matching prekey on hybrid rollover (a27e66f)
+- bound hybrid key lifecycle and channel rekeys (3e00b98)
+- guard concurrent BLE visits (63e1f02)
+- separate device and peer backoff (b1d34be)
+- visit every BLE service instance (5a6bb5c)
+- prefer configured relays over learned ones (b720355)
+- close the gaps the post-quantum review found (10e6e76)
+
+### Build
+- rebuild sim/pkg on the merged tree (304de1b)
+- rebuild sim/pkg with the handshake key exchange (63a5b03)
+
+### Chore
+- 0.1.0 (eddf69a)
+- rebuild sim/pkg for the store's trade order (493e024)
+- rebuild the sim package for the custody trade (b1902e6)
+- rebuild the sim package for the vaccine rule (030c273)
+- rebuild the sim package for the store room change (8aaa509)
+- rebuild the sim package (f307339)
+- rebuild the sim package after the comment changes (8907a33)
+- rebuild the sim package for the custody change (0a5d3a5)
+- rebuild the sim package on the merged tree (3d58593)
+- rebuild the committed wasm pkg for the private pacing change (89aade2)
+- rebuild sim/pkg for the review fixes (a759fd3)
+- rebuild sim/pkg for relay identity (b9c396b)
 - pin CHop to the published v0.0.7 archive (3aea98f)
 - wire baseline at v0.0.7 (15851ff)
 - rebuild sim/pkg on 0.0.7 (d1e4513)
 - bump postcard from 1.1.3 to 1.2.0 in /fuzz (9905243)
 
 ### Documentation
+- correct regional handoff description (89a3009)
+- describe relay identity and mailbox limits (fe62fd8)
+- regenerate from conventional commits (d42d84f)
+- state hybrid downgrade and rekey limits (4d6cccc)
+- one visit reads every Hop service instance on a device (0728cd8)
 - name the repository on the pull request CLAUDE.md cites (2dcfc0a)
+- describe hybrid post-quantum protection and what stays exposed (39e44fa)
+
+### Features
+- expose identity in WASM and remaining SDKs (a28180b)
+- expose contact identity in SDK wrappers (52a29ab)
+- map pinned peer identities in native API (9d5f3a7)
+- expose identity contact and event primitives (df5df98)
+- append identity commitment to TLS reach records (381070c)
+- authenticate relay links with a throwaway identity (f9fe8cd)
+- add private prekey reach and wrapped delivery (9c9b5eb)
+- turn on hybrid post-quantum encryption by default (4de16b6)
+
+### Other
+- keep Hop.swift formatting, add only linkUpPrivate (4d3a814)
 
 ### Testing
+- a command that never ends fails the test in 30 s (2f9b3a9)
+- pin the vaccine rule at its two edges (21607b8)
+- list the receipt tests in the wire guard (4fdeb41)
+- reject unknown v2 identity (5763ad0)
+- update embedded ABI fixture for identity calls (a49b01d)
+- list the private pace tests in the wire guard (9a0f5a9)
+- a restart of the recipient never costs a running sender its receipt (f028f53)
+- list the addressed PQ tests in the guard exclusions (de482e2)
 - a configured relay yields after two failures, not one (20fda68)
+- prove recorded traffic stays closed, rebuild sim/pkg (6819d16)
 ## 0.0.7 (2026-12-27)
 
 ### Bug Fixes
+- declare the padding tests to the wire guard and rebuild sim/pkg (3478106)
+- bucket sealed payload sizes (d4eae66)
+- pad sealed payloads and keep the address out of the first link packet (2aeb3e2)
 - a second copy counts as sent once the store has taken it, and three more findings (60b7d56)
 - keep second copies within reach of a new process, and five more findings (705e34f)
 - keep the Dependabot notice to what it knows and pin the author checks (0677369)
@@ -69,6 +153,13 @@ git-cliff. Do not edit by hand.
 - say why some PR auto-merge runs fail with no steps (1d3ee1f)
 - regenerate from conventional commits (fab215f)
 - regenerate from conventional commits (b5d1bf0)
+
+### Features
+- hybrid addressed traffic and session envelope, off until enabled (1195325)
+- hybrid post-quantum sessions and peer upgrade, off until enabled (cfd3a25)
+- hybrid post-quantum link upgrade, off until enabled (9949ae1)
+- post-quantum wire types and their frozen corpus (0b856dc)
+- add ML-KEM-1024 hybrid primitives (58e3213)
 
 ### Other
 - keep the outside check and its policy only while relays are on (09de4b8)

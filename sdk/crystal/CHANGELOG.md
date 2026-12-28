@@ -2,6 +2,22 @@
 
 Notable changes, generated from [conventional commits](https://www.conventionalcommits.org) by
 git-cliff. Do not edit by hand.
+## Unreleased
+
+### Bug Fixes
+- use contact codes in standalone SDK examples (30e7166)
+- update SDK examples for peer identity (d38e5d3)
+## 0.1.0 (2026-12-28)
+
+### Chore
+- 0.1.0 (eddf69a)
+
+### Documentation
+- regenerate from conventional commits (d42d84f)
+
+### Features
+- expose identity in WASM and remaining SDKs (a28180b)
+- expose contact identity in SDK wrappers (52a29ab)
 ## 0.0.7 (2026-12-27)
 
 ### CI

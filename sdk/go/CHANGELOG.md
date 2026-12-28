@@ -5,6 +5,7 @@ git-cliff. Do not edit by hand.
 ## Unreleased
 
 ### Bug Fixes
+- update SDK examples for peer identity (d38e5d3)
 - remove template disclaimers, document CLA and DCO, and add DCO workflow (2bbcbc6)
 - align SDK READMEs and deny.toml with core Apache-2.0 license (84474f5)
 - close the round-2 closure-audit reopens (ABI-009, CLAIM-015, CLAIM-016, PROC-002, INFRA-015) (190f4c9)
@@ -25,6 +26,7 @@ git-cliff. Do not edit by hand.
 - drop the root license, license per-component (FSL-1.1-ALv2) (#146) (570c680)
 
 ### Documentation
+- regenerate from conventional commits (d42d84f)
 - regenerate from conventional commits (c13f54d)
 - regenerate from conventional commits (fab215f)
 - regenerate from conventional commits (b5d1bf0)
@@ -73,6 +75,8 @@ git-cliff. Do not edit by hand.
 - regenerate from conventional commits (7eb4bed)
 
 ### Features
+- expose identity in WASM and remaining SDKs (a28180b)
+- expose contact identity in SDK wrappers (52a29ab)
 - publish verified mirror releases from main (d20b4ac)
 - add endpoint acceptance runner (0ad10ef)
 - run this repository's own CI, and repoint every canonical-repo gate at hopmesh/hop (d6f9618)
@@ -85,4 +89,8 @@ git-cliff. Do not edit by hand.
 
 ### Other
 - one consistent endpoint surface across node/python/go/elixir (#125) (b6f9884)
+
+### Testing
+- learn the server by contact code in the acceptance run (0fb39c8)
+- exclude the forgery tests from the wire source manifest (ec1bc84)
 
