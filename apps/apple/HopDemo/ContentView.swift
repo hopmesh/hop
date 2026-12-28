@@ -112,7 +112,7 @@ struct ContentView: View {
             }
             .navigationTitle(bearer.totalUnread > 0 ? "Chats (\(bearer.totalUnread))" : "Chats")
             .navigationDestination(for: HopBearer.Peer.self) { peer in
-                ChatView(bearer: bearer, peer: peer)
+                ChatView(bearer: bearer, peer: bearer.current(peer))
             }
             .toolbar {
                 ToolbarItemGroup(placement: .primaryAction) {
@@ -778,7 +778,7 @@ struct ChannelView: View {
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 8) {
                             ForEach(bearer.hpsThreads[topicId] ?? []) { m in
-                                let mine = m.sender == bearer.myAddressData
+                                let mine = bearer.isMine(m.sender)
                                 VStack(alignment: mine ? .trailing : .leading, spacing: 2) {
                                     Text(bearer.displayName(m.sender))
                                         .font(.caption2).foregroundStyle(.secondary)

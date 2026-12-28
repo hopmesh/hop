@@ -23,6 +23,8 @@ extension HopBearer {
             addr = addressFromBase58(text: input)
         }
         guard addr.count == 32, addr != myAddrCache else { return false }
+        // A bare post-quantum address the node has not learned cannot be written to.
+        guard core.sync(execute: { (try? node.resolveAddress(address: addr)) != nil }) else { return false }
         guard RetentionPolicy.canAddContact(
             currentCount: contacts.count,
             alreadyKnown: contacts[addr] != nil

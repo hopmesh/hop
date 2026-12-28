@@ -190,6 +190,7 @@ public final class HopBearer: NSObject, ObservableObject {
         // Our address is immutable (derived from the seed). Cache it now - at init no queue is
         // running yet, so this lone read is safe - so UI/render paths never touch `node` for it.
         self.myAddrCache = node.address()
+        self.myRoutingCache = node.legacyAddress()
         self.myShortAddr = HopBearer.shortData(myAddrCache)
         super.init()
     }
@@ -198,6 +199,7 @@ public final class HopBearer: NSObject, ObservableObject {
     /// hopping to `core`. Internal (not private) so the per-concern sibling extension files (Hps/Services)
     /// can reach it; still module-private.
     let myAddrCache: Data
+    let myRoutingCache: Data  // our address before ABI 8, still on saved rows
     let myShortAddr: Data  // 8-byte short form (for resolving our own trace hops, §27)
 
     // NOTE: the legacy BLE service/characteristic UUIDs (F09000xx…) and the iBeacon proximity UUID moved
@@ -341,9 +343,25 @@ public final class HopBearer: NSObject, ObservableObject {
     // BearerManager. Multipeer (Wi-Fi P2P), the cloud relay, and hops:// endpoints remain in-driver.
     var nameByAddr = BoundedLruMap<Data, String>(maximum: RetentionPolicy.defaults.metadataEntries)
     var contacts: [Data: Peer] = [:]  // app-side contact book (address → peer) (internal: test seam)
+    /// Addresses that changed when a contact was pinned, so an open chat follows its contact.
+    @Published public var movedAddresses: [Data: Data] = [:]
+    /// The row a screen opened with, as it is addressed now.
+    public func current(_ peer: Peer) -> Peer {
+        guard let moved = movedAddresses[peer.address] else { return peer }
+        return contacts[moved]
+            ?? Peer(
+                address: moved, name: peer.name, hops: peer.hops, active: peer.active,
+                platform: peer.platform, app: peer.app)
+    }
     @Published public var identityWarnings: [Data: String] = [:]
     /// Our own raw 32-byte address (for marking our own hps posts).
     public var myAddressData: Data { myAddrCache }
+    /// Whether a channel row is one we posted, including rows saved before the address changed.
+    public func isMine(_ sender: Data) -> Bool { sender == myAddrCache || sender == myRoutingCache }
+    /// The key that stays the same across the address change. Call on `core` or through `core.sync`.
+    func routingKey(_ address: Data) -> Data {
+        (try? node.resolveAddress(address: address)) ?? address
+    }
     /// True once `start()` has wired the runtime (bearers up, `myAddress` published). Used by the
     /// TEST/AUTOMATION cold-launch send to retry until the runtime is live rather than fire blind.
     public var isReady: Bool { !myAddress.isEmpty }
@@ -842,6 +860,7 @@ public final class HopBearer: NSObject, ObservableObject {
                 let new = event.newAddress
                 let moved = Self.moveIdentity(
                     old: old, new: new, contacts: contacts, messages: messages)
+                movedAddresses[old] = new
                 contacts = moved.0
                 messages = moved.1
                 if let label = contacts[new]?.name { nameByAddr[new] = label }

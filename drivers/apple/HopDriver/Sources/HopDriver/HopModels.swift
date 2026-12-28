@@ -112,12 +112,15 @@ extension HopBearer {
 
     /// An hps:// topic we host (`hosting`) or follow (`subscribed`), keyed by host+path.
     public struct HpsTopic: Identifiable {
-        public var id: String { "\(HopBearer.base58(host))/\(path)" }
+        public var id: String { "\(HopBearer.base58(key ?? host))/\(path)" }
         public let host: Data        // the node that hosts the topic (us, if hosting)
         public let path: String
         public let isChannel: Bool   // channel (anyone writes) vs service (only owner broadcasts)
         public let hosting: Bool     // true = we registered it; false = we subscribed to it
         public var access: HpsAccess = .open   // key-handoff policy (for topics we host)
+        /// Saved threads are filed under this: the host's routing key, which does not change when the
+        /// host is pinned and `host` becomes its post-quantum address.
+        public var key: Data? = nil
         /// Whether we can post: a channel (anyone), or a service we host.
         public var writable: Bool { isChannel || hosting }
     }
