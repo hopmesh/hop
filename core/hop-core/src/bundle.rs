@@ -418,6 +418,12 @@ pub enum Payload {
         kem_ct: Vec<u8>,
         msg: crate::session::RatchetMessage,
     },
+    /// Authenticated inner payload for peers that have learned the signer's identity card.
+    Proven {
+        signer: PubKeyBytes,
+        sig: crate::wire_pq::HybridSignature,
+        inner: Vec<u8>,
+    },
 }
 
 /// §39 private-bundle header. Present iff this is an **untraceable** bundle (DESIGN.md
@@ -585,7 +591,28 @@ impl Bundle {
         Self::create_sealed(from, dst, sealed, opts)
     }
 
-    fn create_sealed(
+    pub(crate) fn create_addressed_enveloped(
+        from: &Identity,
+        dst: Destination,
+        key: &[u8; 32],
+        payload: &Payload,
+        opts: BundleOpts,
+    ) -> Result<Self> {
+        let mut plaintext = postcard::to_allocvec(payload)?;
+        plaintext.resize(padded_len(plaintext.len()), 0);
+        let aad = crate::wire_pq::addressed_aad(
+            &opts.app,
+            &dst,
+            opts.created_at,
+            opts.lifetime_ms,
+            &opts.flags,
+            opts.priority,
+        )?;
+        let sealed = crate::pq::seal_addressed(key, &from.address(), &aad, &plaintext)?;
+        Self::create_sealed(from, dst, sealed, opts)
+    }
+
+    pub(crate) fn create_sealed(
         from: &Identity,
         dst: Destination,
         sealed: Sealed,

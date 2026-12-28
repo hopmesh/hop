@@ -14,6 +14,7 @@ server.on('acme/orders', async (req, reply) => {
 
 // wire the two endpoints together (in-process bearer; swap for TCP to make it reachable by any device)
 connectInProcess(server, client)
+client.learnContactCode(server.contactCode)
 
 console.log('server address:', server.address)
 console.log('client address:', client.address)

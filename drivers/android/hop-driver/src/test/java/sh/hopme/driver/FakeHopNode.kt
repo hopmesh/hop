@@ -4,6 +4,7 @@ import uniffi.hop.HnsCacheEntry
 import uniffi.hop.HnsLookupResult
 import uniffi.hop.HnsRecord
 import uniffi.hop.HopNodeInterface
+import uniffi.hop.IdentityEvent
 import uniffi.hop.HpsAccess
 import uniffi.hop.HpsInvite
 import uniffi.hop.HpsKind
@@ -112,6 +113,12 @@ class FakeHopNode(
 
     // ---- HopNodeInterface -----------------------------------------------------
     override fun address(): ByteArray = addr
+    override fun legacyAddress(): ByteArray = addr
+    override fun resolveAddress(address: ByteArray): ByteArray = address
+    override fun contactCode(): String = "hop2:test"
+    override fun learnContactCode(code: String): ByteArray = addr
+    override fun pollIdentityEvents(): List<IdentityEvent> = emptyList()
+    override fun acceptIdentityEvent(id: ByteArray): Boolean = true
     override fun name(): String = nameVal
     override fun setName(name: String) { nameVal = name }
     override fun secret(): ByteArray = ByteArray(32) { 0x5 }
@@ -181,7 +188,7 @@ class FakeHopNode(
         return removed
     }
     override fun takeServiceRequests(): List<ServiceReq> = drain(pendingServiceRequests)
-    // ABI 7 (ABI-002): polling is non-destructive in the real node; the fake keeps the same shape,
+    // ABI 8 (ABI-002): polling is non-destructive in the real node; the fake keeps the same shape,
     // an accept or reject is acknowledged only for a request it still holds.
     val acceptedServiceRequestIds = mutableListOf<ByteArray>()
     val rejectedServiceRequestIds = mutableListOf<ByteArray>()

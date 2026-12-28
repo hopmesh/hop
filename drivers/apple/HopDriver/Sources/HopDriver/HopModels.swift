@@ -23,6 +23,34 @@ extension HopBearer {
         public func hash(into h: inout Hasher) { h.combine(address) }
     }
 
+    static func moveIdentity(
+        old: Data, new: Data, contacts: [Data: Peer],
+        messages: [Message]
+    ) -> ([Data: Peer], [Message]) {
+        var merged = contacts
+        if let source = merged.removeValue(forKey: old), merged[new] == nil {
+            merged[new] = Peer(
+                address: new, name: source.name, hops: source.hops,
+                active: source.active, platform: source.platform, app: source.app)
+        }
+        var inboxIds = Set<Data>()
+        var outgoingIds = Set<Data>()
+        let history = messages.compactMap { item -> Message? in
+            var item = item
+            if item.peerAddr == old { item.peerAddr = new }
+            if item.peerAddr == new {
+                if item.incoming, let id = item.inboxId, !inboxIds.insert(id).inserted {
+                    return nil
+                }
+                if !item.incoming, let id = item.bundleId, !outgoingIds.insert(id).inserted {
+                    return nil
+                }
+            }
+            return item
+        }
+        return (merged, history)
+    }
+
     /// One chat message bubble (incoming or outgoing) with its render + delivery-tracking metadata.
     public struct Message: Identifiable {
         public let id = UUID()
@@ -84,12 +112,15 @@ extension HopBearer {
 
     /// An hps:// topic we host (`hosting`) or follow (`subscribed`), keyed by host+path.
     public struct HpsTopic: Identifiable {
-        public var id: String { "\(HopBearer.base58(host))/\(path)" }
+        public var id: String { "\(HopBearer.base58(key ?? host))/\(path)" }
         public let host: Data        // the node that hosts the topic (us, if hosting)
         public let path: String
         public let isChannel: Bool   // channel (anyone writes) vs service (only owner broadcasts)
         public let hosting: Bool     // true = we registered it; false = we subscribed to it
         public var access: HpsAccess = .open   // key-handoff policy (for topics we host)
+        /// Saved threads are filed under this: the host's routing key, which does not change when the
+        /// host is pinned and `host` becomes its post-quantum address.
+        public var key: Data? = nil
         /// Whether we can post: a channel (anyone), or a service we host.
         public var writable: Bool { isChannel || hosting }
     }

@@ -19,6 +19,17 @@ class ContactBookTest {
     private val addrA = "H1pMeshAddr11111111111111111111111111111AbC"
     private val addrB = "9xQrStUvWxYz2233445566778899AaBbCcDdEeFfGgH"
 
+    @Test fun identityMoveKeepsHistoryAfterReplay() {
+        val first = HopBearer.Message(1, addrA, "first", true, inboxId = byteArrayOf(1))
+        val second = HopBearer.Message(2, addrA, "second", false, bundleId = byteArrayOf(2))
+        val moved = ContactBook.moveMessages(listOf(first, second), addrA, addrB)
+        assertEquals(listOf("first", "second"), moved.map { it.text })
+        assertTrue(moved.all { it.peer == addrB })
+        val replay = ContactBook.moveMessages(moved, addrA, addrB)
+        assertEquals(moved, replay)
+        assertEquals(2, ContactBook.moveMessages(moved + first, addrA, addrB).size)
+    }
+
     @Test fun singleContactRoundTrips() {
         val orig = listOf(ContactRecord(addrA, "Pixel 7", platform = "android", app = "Hop Debug"))
         val decoded = ContactBook.decode(ContactBook.encode(orig))

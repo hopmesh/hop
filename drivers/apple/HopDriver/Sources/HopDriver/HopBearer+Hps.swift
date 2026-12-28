@@ -58,9 +58,10 @@ extension HopBearer {
     /// Optimistic UI insert for a topic we host (main-thread @Published mutation). Shared by both the
     /// sync and async `hpsRegister` so the two never drift.
     private func insertHostedTopic(_ p: String, channel: Bool, access: HpsAccess) {
-        if !hpsTopics.contains(where: { $0.host == myAddrCache && $0.path == p }) {
-            hpsTopics.insert(HpsTopic(host: myAddrCache, path: p, isChannel: channel,
-                                      hosting: true, access: access), at: 0)
+        let topic = HpsTopic(host: myAddrCache, path: p, isChannel: channel,
+                             hosting: true, access: access, key: myRoutingCache)
+        if !hpsTopics.contains(where: { $0.id == topic.id }) {
+            hpsTopics.insert(topic, at: 0)
         }
     }
 
@@ -74,8 +75,10 @@ extension HopBearer {
 
     private func hpsSubscribe(host: Data, path: String, isChannel: Bool) {
         core.async { [weak self] in _ = try? self?.node.hpsSubscribe(host: host, path: path) }
-        if !hpsTopics.contains(where: { $0.host == host && $0.path == path }) {
-            hpsTopics.insert(HpsTopic(host: host, path: path, isChannel: isChannel, hosting: false), at: 0)
+        let topic = HpsTopic(host: host, path: path, isChannel: isChannel, hosting: false,
+                             key: core.sync { routingKey(host) })
+        if !hpsTopics.contains(where: { $0.id == topic.id }) {
+            hpsTopics.insert(topic, at: 0)
         }
         pump()
     }
@@ -108,9 +111,10 @@ extension HopBearer {
         let host = inv.host, path = inv.path
         core.async { [weak self] in _ = try? self?.node.hpsAcceptInvite(host: host, path: path) }
         hpsInvites.removeAll { $0.path == inv.path && $0.host == inv.host }
-        if !hpsTopics.contains(where: { $0.host == inv.host && $0.path == inv.path }) {
-            hpsTopics.insert(HpsTopic(host: inv.host, path: inv.path,
-                                      isChannel: inv.kind == .channel, hosting: false), at: 0)
+        let topic = HpsTopic(host: inv.host, path: inv.path, isChannel: inv.kind == .channel,
+                             hosting: false, key: core.sync { routingKey(inv.host) })
+        if !hpsTopics.contains(where: { $0.id == topic.id }) {
+            hpsTopics.insert(topic, at: 0)
         }
         pump()
     }
@@ -202,10 +206,11 @@ extension HopBearer {
         core.async { [weak self] in
             guard let self else { return }
             let mine = self.node.hpsMyTopics()
+            let keys = mine.map { self.routingKey($0.host) }
             DispatchQueue.main.async {
-                for t in mine {
+                for (t, key) in zip(mine, keys) {
                     let topic = HpsTopic(host: t.host, path: t.path, isChannel: t.kind == .channel,
-                                         hosting: t.hosting, access: t.access)
+                                         hosting: t.hosting, access: t.access, key: key)
                     if !self.hpsTopics.contains(where: { $0.id == topic.id }) { self.hpsTopics.append(topic) }
                 }
             }

@@ -987,8 +987,8 @@ def extract_wrapper_bindings(surface_dir: str) -> dict:
 # 1. Server clustering (hop_cluster_*): only bound by server-side endpoints
 #    (Node, Python, Ruby, Crystal, Go). Mobile (Apple, Android, Flutter) and
 #    microcontroller (Embedded) SDKs do not host cluster nodes.
-# 2. Reachability records (hop_sign_reach_record, hop_verify_reach_record): public
-#    HTTPS endpoint discovery documents. Client SDKs do not sign reach records.
+# 2. Reachability records: the Apple, Android and embedded wrappers do not host
+#    HTTPS discovery or extract contact codes from discovery records.
 # 3. Wire bundle validation (hop_validate_wire_bundle): relay/router diagnostics.
 # 4. Multi-hop status and routing (hop_send_to, hop_message_status, hop_is_secured):
 #    specialized routing/inspection APIs not bound in server endpoint wrappers or
@@ -997,7 +997,7 @@ def extract_wrapper_bindings(surface_dir: str) -> dict:
 #    microcontroller (Embedded) uses in-memory state only.
 # 6. Go Cgo sink trampolines: cgo cannot pass Go funcs directly to C function
 #    pointers without C trampolines in the cgo preamble; direct C.hop_* calls in Go
-#    cover the remaining non-sink functions.
+#    cover the remaining non-sink functions, including TLS contact-code extraction.
 WRAPPER_EXCLUSIONS = {
     "apple": {
         "hop_cluster_join",
@@ -1007,6 +1007,8 @@ WRAPPER_EXCLUSIONS = {
         "hop_cluster_set_quorum",
         "hop_cluster_would_drop",
         "hop_sign_reach_record",
+        "hop_sign_tls_reach_record",
+        "hop_tls_reach_contact_code",
         "hop_validate_wire_bundle",
         "hop_verify_reach_record",
     },
@@ -1018,6 +1020,8 @@ WRAPPER_EXCLUSIONS = {
         "hop_cluster_set_quorum",
         "hop_cluster_would_drop",
         "hop_sign_reach_record",
+        "hop_sign_tls_reach_record",
+        "hop_tls_reach_contact_code",
         "hop_validate_wire_bundle",
         "hop_verify_reach_record",
     },
@@ -1038,6 +1042,8 @@ WRAPPER_EXCLUSIONS = {
         "hop_node_rehydrate_dropped",
         "hop_send_to",
         "hop_sign_reach_record",
+        "hop_sign_tls_reach_record",
+        "hop_tls_reach_contact_code",
         "hop_validate_wire_bundle",
         "hop_verify_reach_record",
     },
@@ -1063,6 +1069,7 @@ WRAPPER_EXCLUSIONS = {
         "hop_send_message",
         "hop_send_to",
         "hop_sign_reach_record",
+        "hop_sign_tls_reach_record",
         "hop_validate_wire_bundle",
         "hop_verify_reach_record",
     },

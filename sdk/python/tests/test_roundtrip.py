@@ -29,7 +29,7 @@ class RoundTrip(unittest.TestCase):
         node = _ffi.node_new()
         try:
             _ffi.tick(node, 1)
-            exact = _ffi.address(node)
+            exact = _ffi.legacy_address(node)
             for size in (0, 1, 31, 33):
                 invalid = b"x" * size
                 calls = (
@@ -218,6 +218,7 @@ class RoundTrip(unittest.TestCase):
         server.on("acme/orders", lambda req, reply: reply(200, b"got:" + req.args))
         connect_in_process(server, client)
         try:
+            client.learn_contact_code(server.contact_code)
             status, body = client.request(server.address_bytes, "acme/orders", "create", b"temp=21")
             self.assertEqual(status, 200)
             self.assertEqual(body, b"got:temp=21")
@@ -239,6 +240,7 @@ class RoundTrip(unittest.TestCase):
         server.on("flaky", handler)
         connect_in_process(server, client)
         try:
+            client.learn_contact_code(server.contact_code)
             res = {}
             def do_req():
                 try:
@@ -265,6 +267,7 @@ class RoundTrip(unittest.TestCase):
         client = HopEndpoint()
         dial(client, "localhost", 9949)
         try:
+            client.learn_contact_code(server.contact_code)
             status, body = client.request(server.address, "acme/orders", "create", b"widget")
             self.assertEqual(status, 201)
             self.assertEqual(body, b"widget")
@@ -370,7 +373,7 @@ class Cluster(unittest.TestCase):
 
     def test_reply_holds_node_ownership_until_native_return(self):
         endpoint = HopEndpoint(tick_ms=1000)
-        address = endpoint.address_bytes
+        address = endpoint.legacy_address_bytes
         reply = _Reply(endpoint, address, b"r" * 32)
         entered = threading.Event()
         release = threading.Event()

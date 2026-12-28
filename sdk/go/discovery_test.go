@@ -1,6 +1,7 @@
 package hop
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -43,13 +44,46 @@ func TestReachRecordSignVerify(t *testing.T) {
 	defer e.Close()
 	rec := e.SignReach("wss://myaddress.com/_hop", 3600)
 	info, ok := VerifyReach(rec, uint64(time.Now().Unix()))
-	if !ok || info.Endpoint != "wss://myaddress.com/_hop" || e.Address() != toB58(info.Address) {
+	if !ok || info.Endpoint != "wss://myaddress.com/_hop" || toB58(e.LegacyAddress()) != toB58(info.Address) {
 		t.Fatalf("verify failed: ok=%v info=%+v", ok, info)
 	}
 	bad := append([]byte(nil), rec...)
 	bad[len(bad)-1] ^= 0xff
 	if _, ok := VerifyReach(bad, 0); ok {
 		t.Fatal("tampered record must not verify")
+	}
+}
+
+func TestResolveContactCodeRequiresVerifiedTLS(t *testing.T) {
+	server, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	body := server.wellKnownBody("wss://example.com/_hop", 3600)
+	verified := true
+	client := &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		state := &tls.ConnectionState{}
+		if verified {
+			state.VerifiedChains = [][]*x509.Certificate{{{}}}
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(body)), TLS: state, Request: r}, nil
+	})}
+	var code string
+	if _, _, err := resolve(client, "https://example.com", &code); err != nil {
+		t.Fatal(err)
+	}
+	expected, err := server.ContactCode()
+	if err != nil || code != expected {
+		t.Fatalf("contact code mismatch: %v", err)
+	}
+	verified = false
+	code = ""
+	if _, _, err := resolve(client, "https://example.com", &code); err != nil {
+		t.Fatal(err)
+	}
+	if code != "" {
+		t.Fatal("unverified TLS exposed a contact code")
 	}
 }
 
@@ -123,8 +157,8 @@ func TestDiscoveryRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dialByName: %v", err)
 	}
-	if address != server.Address() {
-		t.Fatalf("resolved %s, expected %s", address, server.Address())
+	if address != toB58(server.LegacyAddress()) {
+		t.Fatalf("resolved %s, expected %s", address, toB58(server.LegacyAddress()))
 	}
 
 	status, body, err := client.Request(address, "acme/orders", "create", []byte("widget"))

@@ -138,8 +138,16 @@ int main(int argc, char **argv) {
   const uint8_t secret[32] = {0x60};
   node = hop_node_open(":memory:", NULL, 0, secret, sizeof(secret));
   uint8_t address[32], peer[32], msg_id[32] = {0};
-  if (!node || !hop_node_address(node, address) || !write_all(address, 32) ||
-      !read_all(peer, 32))
+  // From ABI 8 hop_node_address is the post-quantum address, which an older
+  // peer cannot use. Both sides trade the routing key, as an old peer learns it
+  // from the mesh.
+#if HOP_ABI_VERSION >= 8
+  if (!node || !hop_node_legacy_address(node, address))
+#else
+  if (!node || !hop_node_address(node, address))
+#endif
+    return 2;
+  if (!write_all(address, 32) || !read_all(peer, 32))
     return 2;
   uint64_t now = (uint64_t)time(NULL) * 1000;
   hop_node_tick(node, now);

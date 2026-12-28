@@ -10,6 +10,7 @@
   "legs": {"message": true, "ack": true, "service": true, "channel": true},
   "expect": {
     "previous_to_head": {"message": true, "ack": true, "service": true, "channel": true},
-    "head_to_previous": {"message": true, "ack": true, "service": true, "channel": true}
+    "head_to_previous": {"message": true, "ack": true, "service": true, "channel": true},
+    "head_to_head": {"message": true, "ack": true, "service": true, "channel": true}
   }
 }

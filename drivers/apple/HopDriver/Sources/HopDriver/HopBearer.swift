@@ -1,24 +1,25 @@
-import Foundation
 import CoreBluetooth
-import MultipeerConnectivity
-import Network
-import UserNotifications
 import CryptoKit
-import HopObjC
+import Foundation
+import HopBearerBle
+import HopBearerLan
+import HopBearerMeshtastic
+import HopBearerMultipeer
+import HopBearerRelay
 // The shared cross-platform transport layer (sibling SwiftPM package). Core = Bearer/LinkSink contract
 // + BearerManager registry + randomNodeId/log; Ble/Lan/Relay = the proven clean-room bearers. The
 // driver forms BLE + LAN + cloud-relay links through these (one BearerManager, role-aware).
 import HopContract
-import HopBearerBle
-import HopBearerLan
-import HopBearerMultipeer
-import HopBearerRelay
-import HopBearerMeshtastic
 // Re-export the generated FFI types (HopNode records like HpsTopicInfo, HpsAccess, TraceHopInfo…)
 // so a host that imports HopDriver sees them without importing HopFFIBindings directly.
 @_exported import HopFFIBindings
+import HopObjC
+import MultipeerConnectivity
+import Network
+import UserNotifications
+
 #if canImport(UIKit)
-import UIKit
+    import UIKit
 #endif
 
 /// The Hop identity secret is a **random 32-byte value generated once and kept in the device
@@ -102,13 +103,20 @@ public final class HopBearer: NSObject, ObservableObject {
         /// Explicitly configured trusted Meshtastic/LoRa accessory peripheral identifier (UUID).
         /// Default is nil ("no accessory"), denying auto-connect to arbitrary advertising devices (PLAT-006).
         public var meshtasticPeripheralId: UUID?
-        public init(dbPath: String, deviceSeed: Data, appSecret: Data,
-                    displayName: String, defaultRelay: String?, role: Role = .full,
-                    dbKey: Data = Data(), socksProxy: String? = nil,
-                    meshtasticPeripheralId: UUID? = nil) {
-            self.dbPath = dbPath; self.deviceSeed = deviceSeed; self.appSecret = appSecret
-            self.displayName = displayName; self.defaultRelay = defaultRelay; self.role = role
-            self.dbKey = dbKey; self.socksProxy = socksProxy
+        public init(
+            dbPath: String, deviceSeed: Data, appSecret: Data,
+            displayName: String, defaultRelay: String?, role: Role = .full,
+            dbKey: Data = Data(), socksProxy: String? = nil,
+            meshtasticPeripheralId: UUID? = nil
+        ) {
+            self.dbPath = dbPath
+            self.deviceSeed = deviceSeed
+            self.appSecret = appSecret
+            self.displayName = displayName
+            self.defaultRelay = defaultRelay
+            self.role = role
+            self.dbKey = dbKey
+            self.socksProxy = socksProxy
             self.meshtasticPeripheralId = meshtasticPeripheralId
         }
     }
@@ -161,7 +169,10 @@ public final class HopBearer: NSObject, ObservableObject {
     }
     /// Run an arbitrary node mutation on `core` (no return value), then pump.
     func nodeDo(_ work: @escaping (HopNode) -> Void) {
-        core.async { [weak self] in guard let self else { return }; work(self.node) }
+        core.async { [weak self] in
+            guard let self else { return }
+            work(self.node)
+        }
         pump()
     }
 
@@ -173,11 +184,13 @@ public final class HopBearer: NSObject, ObservableObject {
         // from other apps: only apps built with the same secret can discover/join them (§32).
         // F-25: open the store SQLCipher-encrypted with the device-derived db key (empty key ⇒ plain,
         // same as open). Only actually encrypts when libhop is built `--features sqlcipher`.
-        self.node = HopNode.openKeyed(dbPath: config.dbPath, secret: config.deviceSeed,
-                                      appSecret: config.appSecret, key: config.dbKey)
+        self.node = HopNode.openKeyed(
+            dbPath: config.dbPath, secret: config.deviceSeed,
+            appSecret: config.appSecret, key: config.dbKey)
         // Our address is immutable (derived from the seed). Cache it now - at init no queue is
         // running yet, so this lone read is safe - so UI/render paths never touch `node` for it.
         self.myAddrCache = node.address()
+        self.myRoutingCache = node.legacyAddress()
         self.myShortAddr = HopBearer.shortData(myAddrCache)
         super.init()
     }
@@ -186,7 +199,8 @@ public final class HopBearer: NSObject, ObservableObject {
     /// hopping to `core`. Internal (not private) so the per-concern sibling extension files (Hps/Services)
     /// can reach it; still module-private.
     let myAddrCache: Data
-    let myShortAddr: Data   // 8-byte short form (for resolving our own trace hops, §27)
+    let myRoutingCache: Data  // our address before ABI 8, still on saved rows
+    let myShortAddr: Data  // 8-byte short form (for resolving our own trace hops, §27)
 
     // NOTE: the legacy BLE service/characteristic UUIDs (F09000xx…) and the iBeacon proximity UUID moved
     // to the shared bearer with the transport code. HopBearerBle owns SERVICE_UUID / ENDPOINT_CHAR and
@@ -210,11 +224,13 @@ public final class HopBearer: NSObject, ObservableObject {
     // remain `HopBearer.Peer` etc. but no longer bulk up the class body.
 
     @Published public var myAddress = ""
+    @Published public var myContactCode = ""
     @Published public var myName = ""
     /// Privacy: when on, we stop broadcasting our presence advert (name + address), so we don't
     /// show up by name in others' nearby lists. We stay fully relay-capable and reachable by anyone
     /// who already has our address (e.g. via a scanned QR / manual add). Persisted.
-    @Published public var privateMode: Bool = UserDefaults.standard.bool(forKey: "hop.privateMode") {
+    @Published public var privateMode: Bool = UserDefaults.standard.bool(forKey: "hop.privateMode")
+    {
         didSet {
             UserDefaults.standard.set(privateMode, forKey: "hop.privateMode")
             if privateMode { retractPresence() } else { publishPresence() }
@@ -223,36 +239,40 @@ public final class HopBearer: NSObject, ObservableObject {
             mcBearer.setAdvertising(!privateMode)
         }
     }
-    @Published public var idNote = ""   // identity persistence outcome (diagnostic)
+    @Published public var idNote = ""  // identity persistence outcome (diagnostic)
     @Published public var status = "starting…" { didSet { NSLog("HOPLOG status: \(status)") } }
     @Published public internal(set) var persistenceError: String?
-    @Published public var reachable: [Peer] = []   // discovered now (direct + mesh)
-    @Published public var seen: [Peer] = []        // historical, not currently reachable
+    @Published public var reachable: [Peer] = []  // discovered now (direct + mesh)
+    @Published public var seen: [Peer] = []  // historical, not currently reachable
     @Published public var secured: Set<Data> = []  // addresses we have a forward-secret session with
-    @Published public var routed: Set<Data> = []   // addresses we've learned a live route to (§27)
+    @Published public var routed: Set<Data> = []  // addresses we've learned a live route to (§27)
     @Published public var transports: [TransportStatus] = []  // per-bearer status (all run at once)
-    @Published public var relayStatus = "not connected"        // cloud relay link state
+    @Published public var relayStatus = "not connected"  // cloud relay link state
     /// A relay the user pinned by direct address (persisted). A device only ever talks to ONE
     /// relay - routing is anycast - so pinning overrides the default anycast target for testing
     /// a specific relay, rather than publishing presence to several at once.
-    @Published public var pinnedRelay: String? = UserDefaults.standard.string(forKey: "hop.pinnedRelay")
+    @Published public var pinnedRelay: String? = UserDefaults.standard.string(
+        forKey: "hop.pinnedRelay")
     @Published public var linkTransports: [Data: Set<String>] = [:]  // direct peer → transport(s) carrying it
-    @Published public var relays: [Peer] = []   // connected cloud relays (named by their domain via hop.identify)
-    @Published public var endpoints: [Peer] = []   // directly-dialed hops:// endpoints (§30; not relays)
-    @Published public var hnsCache: [HnsCacheRow] = []   // live HNS cache w/ ticking TTLs (§30, debug)
+    @Published public var relays: [Peer] = []  // connected cloud relays (named by their domain via hop.identify)
+    @Published public var endpoints: [Peer] = []  // directly-dialed hops:// endpoints (§30; not relays)
+    @Published public var hnsCache: [HnsCacheRow] = []  // live HNS cache w/ ticking TTLs (§30, debug)
 
     // hps:// pub/sub - services & channels (§32). Topics we host or subscribe to, the messages
     // per topic (one thread each), per-topic unread, and invites we've received.
     @Published public var hpsTopics: [HpsTopic] = []
-    @Published public var hpsThreads: [String: [HpsMsgRow]] = [:] { didSet { scheduleChannelSave() } }   // topic id → its messages
-    @Published public var hpsUnread: [String: Int] = [:]            // topic id → unread count
-    @Published public var hpsInvites: [HpsInvite] = []              // invites received (FFI record)
-    var activeTopic: String?                                 // topic on screen (not counted)
+    @Published public var hpsThreads: [String: [HpsMsgRow]] = [:] {
+        didSet { scheduleChannelSave() }
+    }  // topic id → its messages
+    @Published public var hpsUnread: [String: Int] = [:]  // topic id → unread count
+    @Published public var hpsInvites: [HpsInvite] = []  // invites received (FFI record)
+    var activeTopic: String?  // topic on screen (not counted)
 
     /// Resolved display name per 8-byte short address, for resolving trace hops (§27/§29).
     @Published public var nameByShort: [Data: String] = [:]
-    @Published public var serviceLog: [String] = []   // hop.identify + custom service-call activity (§29)
-    var identities = BoundedLruMap<Data, IdentityInfo>(maximum: RetentionPolicy.defaults.metadataEntries)
+    @Published public var serviceLog: [String] = []  // hop.identify + custom service-call activity (§29)
+    var identities = BoundedLruMap<Data, IdentityInfo>(
+        maximum: RetentionPolicy.defaults.metadataEntries)
     var identifyAsked = BoundedLruSet<Data>(maximum: RetentionPolicy.defaults.metadataEntries)
     var identifyReqs = BoundedLruSet<Data>(maximum: RetentionPolicy.defaults.metadataEntries)
     @Published public var messages: [Message] = [] {
@@ -271,17 +291,19 @@ public final class HopBearer: NSObject, ObservableObject {
         }
     }
     /// Latest hops:// result per domain, rendered for the UI ("200 · <body>" or an error).
-    @Published public var hopsResults: [String: String] = [:]   // domain → rendered text (§30)
+    @Published public var hopsResults: [String: String] = [:]  // domain → rendered text (§30)
     @Published public var queue: [QueueRow] = []
-    @Published public var unread: [String: Int] = [:] { didSet { updateAppBadge() } }   // peer name → unread incoming count
-    var activePeer: String?              // chat currently on screen (not counted) (internal: sibling files)
-    var loadingMessages = false          // suppress save while restoring history
+    @Published public var unread: [String: Int] = [:] { didSet { updateAppBadge() } }  // peer name → unread incoming count
+    var activePeer: String?  // chat currently on screen (not counted) (internal: sibling files)
+    var loadingMessages = false  // suppress save while restoring history
     private var applyingRetention = false
     let pendingQuota = PendingQuota()
-    var durableInboxIds = BoundedLruSet<Data>(maximum: RetentionPolicy.defaults.globalMessages +
-        RetentionPolicy.defaults.pendingGlobalMessages + RetentionPolicy.defaults.journalRecords)
-    var durableHpsIds = BoundedLruSet<Data>(maximum: RetentionPolicy.defaults.globalMessages +
-        RetentionPolicy.defaults.journalRecords)
+    var durableInboxIds = BoundedLruSet<Data>(
+        maximum: RetentionPolicy.defaults.globalMessages
+            + RetentionPolicy.defaults.pendingGlobalMessages
+            + RetentionPolicy.defaults.journalRecords)
+    var durableHpsIds = BoundedLruSet<Data>(
+        maximum: RetentionPolicy.defaults.globalMessages + RetentionPolicy.defaults.journalRecords)
     private var messageSaveWork: DispatchWorkItem?  // debounced history write
     private var channelSaveWork: DispatchWorkItem?  // debounced channel-thread write
     private var messageCompactionDeadline = CompactionDeadline()
@@ -295,13 +317,13 @@ public final class HopBearer: NSObject, ObservableObject {
     /// Shared app secret for Hop Debug - all our demo devices use it so they interoperate. A
     /// different app (different secret) can't see or join these channels. Exposed so a host can
     /// build the dev `Config`; to test cross-app isolation, change it on one device.
-    public static let appSecret = Data(repeating: 0x48, count: 32) // "H" ×32 - dev build only
+    public static let appSecret = Data(repeating: 0x48, count: 32)  // "H" ×32 - dev build only
     // Wi-Fi bearer (MultipeerConnectivity) - a second transport feeding the same node.
     // The MCSession / advertiser / browser / link tables that lived here now belong to
     // `mcBearer` (bearers/apple/HopBearerMultipeer). The driver no longer mints Multipeer link ids
     // from a private 10_000 space: BearerManager owns the id space for every transport, which is what
     // lets Multipeer be switched off at runtime like the others.
-    var wifiBlocked = false             // MC failed to start (e.g. local-network denied)
+    var wifiBlocked = false  // MC failed to start (e.g. local-network denied)
     // Cloud relay is owned ENTIRELY by the shared RelayBearer (bearers/apple/HopBearerRelay), registered
     // in startSharedBearers(). apple-r2-01: the legacy in-driver relay dial (WS/TCP on relayLinkId 20000)
     // was deleted. It was dead code whose only public entry (connectRelay) could open a SECOND concurrent
@@ -320,26 +342,45 @@ public final class HopBearer: NSObject, ObservableObject {
     // shared BleBearer / LanBearer (HopBearerBle / HopBearerLan), which mint their links through the
     // BearerManager. Multipeer (Wi-Fi P2P), the cloud relay, and hops:// endpoints remain in-driver.
     var nameByAddr = BoundedLruMap<Data, String>(maximum: RetentionPolicy.defaults.metadataEntries)
-    var contacts: [Data: Peer] = [:]   // app-side contact book (address → peer) (internal: test seam)
+    var contacts: [Data: Peer] = [:]  // app-side contact book (address → peer) (internal: test seam)
+    /// Addresses that changed when a contact was pinned, so an open chat follows its contact.
+    @Published public var movedAddresses: [Data: Data] = [:]
+    /// The row a screen opened with, as it is addressed now.
+    public func current(_ peer: Peer) -> Peer {
+        guard let moved = movedAddresses[peer.address] else { return peer }
+        return contacts[moved]
+            ?? Peer(
+                address: moved, name: peer.name, hops: peer.hops, active: peer.active,
+                platform: peer.platform, app: peer.app)
+    }
+    @Published public var identityWarnings: [Data: String] = [:]
     /// Our own raw 32-byte address (for marking our own hps posts).
     public var myAddressData: Data { myAddrCache }
+    /// Whether a channel row is one we posted, including rows saved before the address changed.
+    public func isMine(_ sender: Data) -> Bool { sender == myAddrCache || sender == myRoutingCache }
+    /// The key that stays the same across the address change. Call on `core` or through `core.sync`.
+    func routingKey(_ address: Data) -> Data {
+        (try? node.resolveAddress(address: address)) ?? address
+    }
     /// True once `start()` has wired the runtime (bearers up, `myAddress` published). Used by the
     /// TEST/AUTOMATION cold-launch send to retry until the runtime is live rather than fire blind.
     public var isReady: Bool { !myAddress.isEmpty }
     /// Contacts as a sorted list (for the invite picker).
-    public var contactList: [Peer] { contacts.values.sorted { $0.name.lowercased() < $1.name.lowercased() } }
-    var userNamed = Set<Data>()        // contacts the user named (identify won't override) (internal: sibling files)
+    public var contactList: [Peer] {
+        contacts.values.sorted { $0.name.lowercased() < $1.name.lowercased() }
+    }
+    var userNamed = Set<Data>()  // contacts the user named (identify won't override) (internal: sibling files)
     // hops:// fetches awaiting an HNS resolution: domain → the path to request once the
     // record resolves (DESIGN.md §30).
-    var pendingHops: [String: String] = [:]   // internal: test seam
+    var pendingHops: [String: String] = [:]  // internal: test seam
     // In-flight hops:// requests: request id → the domain it's for, so a response can be
     // matched back and rendered into `hopsResults`.
-    var hopsReqs: [Data: String] = [:]   // internal: test seam
+    var hopsReqs: [Data: String] = [:]  // internal: test seam
     // The hops:// WebView path (DESIGN.md §30): callback-style fetches that feed a WKWebView
     // (the manual `hopsResults` field above is for the text test box only). Request id →
     // completion, and per-domain queues for requests issued before HNS resolves.
-    var hopsWebReqs: [Data: (HopResponse) -> Void] = [:]   // internal: test seam
-    var hopsWebPending: [String: [(path: String, completion: (HopResponse) -> Void)]] = [:]   // internal: test seam
+    var hopsWebReqs: [Data: (HopResponse) -> Void] = [:]  // internal: test seam
+    var hopsWebPending: [String: [(path: String, completion: (HopResponse) -> Void)]] = [:]  // internal: test seam
     /// Test seam (cov/apple-hns): when set, `openHops`/`hopsFetch` ask this closure for the domain's
     /// `HnsLookupResult` instead of the real node. A fresh headless node with no peers and no internet
     /// always settles `resolveHns` to `.pending` when online (hop-core queues a retry and defers - it can
@@ -362,7 +403,7 @@ public final class HopBearer: NSObject, ObservableObject {
     private var tickTimer: Timer?
     private var started = false
     private var shuttingDown = false
-    private var appActive = true   // our app foreground state, carried in presence
+    private var appActive = true  // our app foreground state, carried in presence
     // Real Wi-Fi availability (MC's session object stays non-nil even when the radio is
     // off in Settings, so we can't infer the radio from it).
     private let pathMonitor = NWPathMonitor()
@@ -428,7 +469,8 @@ public final class HopBearer: NSObject, ObservableObject {
     /// The shared BLE bearer, kept as a ref so a background wake can poke its `wake()` to re-arm
     /// scanning + re-adopt connected peripherals promptly (it self-recovers on `.poweredOn` too).
     /// A central-only host (hopmac) suppresses advertising so it scans/dials but stays undiscoverable.
-    private lazy var bleBearer = BleBearer(myId: bearerId, suppressAdvertising: config.role == .centralOnly)
+    private lazy var bleBearer = BleBearer(
+        myId: bearerId, suppressAdvertising: config.role == .centralOnly)
     /// Link ids currently owned by the `BearerManager`, so `applyOutgoing` routes their packets to it.
     /// Written from the sink callbacks (BLE I/O thread / LAN queue) and read in `applyOutgoing` (main) -
     /// guarded by `bearerLinksLock`.
@@ -444,12 +486,19 @@ public final class HopBearer: NSObject, ObservableObject {
     public func start(name: String) {
         guard !started else { return }
         started = true
-        loadMessages()   // restore chat history from the previous run
-        loadContacts()   // restore the address book so past conversations are reachable when offline
-        loadChannels()   // restore channel (hps) message threads
+        loadMessages()  // restore chat history from the previous run
+        loadContacts()  // restore the address book so past conversations are reachable when offline
+        identityWarnings = MirrorStore.loadIdentityWarnings()
+        let identityEvents = core.sync { (try? node.pollIdentityEvents()) ?? [] }
+        applyIdentityEvents(identityEvents)
+        loadChannels()  // restore channel (hps) message threads
         loadHpsTopics()  // restore hosted/subscribed channels (the node persists them)
         myName = name
-        myAddress = HopBearer.base58(myAddrCache)   // address is cached + immutable (no node call)
+        myAddress = HopBearer.base58(myAddrCache)  // address is cached + immutable (no node call)
+        core.async { [weak self] in
+            guard let self, let code = try? self.node.contactCode() else { return }
+            DispatchQueue.main.async { self.myContactCode = code }
+        }
         idNote = "\(IdentityStore.note) → \(myAddress.prefix(8))"
         // Node setup runs on `core` (the only queue allowed to touch the node), in order:
         //  • setName - what hop.identify reports for us (§29).
@@ -468,38 +517,46 @@ public final class HopBearer: NSObject, ObservableObject {
             self.node.subscribe(topic: HopBearer.presenceService)
             _ = try? self.node.publishPrekey()
         }
-        publishPresence()   // enqueues its node.publishService on core after the block above
+        publishPresence()  // enqueues its node.publishService on core after the block above
 
         if isFull {
             #if os(iOS)
-            // User-notification auth is an iOS-app concern; on a bare macOS CLI host (hopmac)
-            // `UNUserNotificationCenter.current()` throws (no bundle/entitlement). Guard it.
-            UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+                // User-notification auth is an iOS-app concern; on a bare macOS CLI host (hopmac)
+                // `UNUserNotificationCenter.current()` throws (no bundle/entitlement). Guard it.
+                UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) {
+                    _, _ in
+                }
             #endif
 
             #if canImport(UIKit)
-            // Re-publish presence with our foreground/background state on each transition
-            // (iOS suspends us shortly after backgrounding, so the "bg" advert is our last
-            // word until we return - peers show that as our state). The shared LAN and Relay
-            // bearers manage their own lifecycle/backoff, so foreground only needs the flag + Wi-Fi.
-            let nc = NotificationCenter.default
-            nc.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
-                guard let self else { return }
-                self.appActive = true
-                // apple-02: setBackground(false) resets the liveness deadline AND ends the bg-task
-                // assertion (nothing to protect in the foreground).
-                self.bleBearer.setBackground(false)
-                self.publishPresence(); self.restartWiFi()
-                self.pump()
-            }
-            nc.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
-                guard let self else { return }
-                self.appActive = false
-                // apple-02: setBackground(true) relaxes the liveness deadline AND takes a bg-task
-                // assertion when links are live, so a suspend doesn't kill an in-flight receive.
-                self.bleBearer.setBackground(true)
-                self.publishPresence(); self.pump()
-            }
+                // Re-publish presence with our foreground/background state on each transition
+                // (iOS suspends us shortly after backgrounding, so the "bg" advert is our last
+                // word until we return - peers show that as our state). The shared LAN and Relay
+                // bearers manage their own lifecycle/backoff, so foreground only needs the flag + Wi-Fi.
+                let nc = NotificationCenter.default
+                nc.addObserver(
+                    forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main
+                ) { [weak self] _ in
+                    guard let self else { return }
+                    self.appActive = true
+                    // apple-02: setBackground(false) resets the liveness deadline AND ends the bg-task
+                    // assertion (nothing to protect in the foreground).
+                    self.bleBearer.setBackground(false)
+                    self.publishPresence()
+                    self.restartWiFi()
+                    self.pump()
+                }
+                nc.addObserver(
+                    forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main
+                ) { [weak self] _ in
+                    guard let self else { return }
+                    self.appActive = false
+                    // apple-02: setBackground(true) relaxes the liveness deadline AND takes a bg-task
+                    // assertion when links are live, so a suspend doesn't kill an in-flight receive.
+                    self.bleBearer.setBackground(true)
+                    self.publishPresence()
+                    self.pump()
+                }
             #endif
         }
 
@@ -521,7 +578,7 @@ public final class HopBearer: NSObject, ObservableObject {
                     // cellular or wired). An internet-connected phone resolves HNS itself by
                     // servicing `takeDnsLookups()` in `pump()` (DESIGN.md §30).
                     let on = path.status == .satisfied
-                    self.core.async { self.node.setInternet(on: on) }   // node on core
+                    self.core.async { self.node.setInternet(on: on) }  // node on core
                     self.refresh()
                 }
             }
@@ -545,14 +602,15 @@ public final class HopBearer: NSObject, ObservableObject {
     /// rename propagates. The advert's publisher field is our address - that's all a
     /// peer needs to seal a message back to us (DESIGN.md §4, §23).
     private func publishPresence() {
-        guard !privateMode else { return }   // private: don't broadcast our name/address
+        guard !privateMode else { return }  // private: don't broadcast our name/address
         // summary carries app-level metadata: "state|platform|app". Read main state, publish on core.
         let meta = "\(appActive ? "fg" : "bg")|ios|\(HopBearer.appName)"
         let title = myName
         core.async { [weak self] in
-            _ = try? self?.node.publishService(service: HopBearer.presenceService,
-                                               title: title, summary: meta, tags: [],
-                                               ttlMs: HopBearer.presenceTtlMs)
+            _ = try? self?.node.publishService(
+                service: HopBearer.presenceService,
+                title: title, summary: meta, tags: [],
+                ttlMs: HopBearer.presenceTtlMs)
         }
     }
 
@@ -562,8 +620,9 @@ public final class HopBearer: NSObject, ObservableObject {
         let meta = "\(appActive ? "fg" : "bg")|ios|\(HopBearer.appName)"
         let title = myName
         core.async { [weak self] in
-            _ = try? self?.node.publishService(service: HopBearer.presenceService,
-                                               title: title, summary: meta, tags: [], ttlMs: 1000)
+            _ = try? self?.node.publishService(
+                service: HopBearer.presenceService,
+                title: title, summary: meta, tags: [], ttlMs: 1000)
         }
         pump()
     }
@@ -606,7 +665,7 @@ public final class HopBearer: NSObject, ObservableObject {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed != myName else { return }
         myName = trimmed
-        core.async { [weak self] in self?.node.setName(name: trimmed) }   // hop.identify (§29)
+        core.async { [weak self] in self?.node.setName(name: trimmed) }  // hop.identify (§29)
         UserDefaults.standard.set(trimmed, forKey: "hop.displayName")
         publishPresence()
         pump()
@@ -656,10 +715,10 @@ public final class HopBearer: NSObject, ObservableObject {
     private func startSharedBearers() {
         HopBearerBle.bleQueue = bleQueue
         HopBearerBle.bleRunLoop = IOThread.shared.runLoop
-        bleBearer.setBackground(!appActive)   // seed liveness flag (no links yet, so no assertion taken)
+        bleBearer.setBackground(!appActive)  // seed liveness flag (no links yet, so no assertion taken)
         bearerMgr.sink = bearerSink
         if !isRelayOnly {
-            bearerMgr.register(bleBearer)   // BLE (central-only suppresses advertising via config.role)
+            bearerMgr.register(bleBearer)  // BLE (central-only suppresses advertising via config.role)
             // Multipeer now registers like every other transport instead of being minted in-driver, so
             // it flows through the manager's global link-id space and gains a runtime switch. That
             // switch is the point: MC carries local Apple traffic, so without it a delivery could not
@@ -667,11 +726,13 @@ public final class HopBearer: NSObject, ObservableObject {
             bearerMgr.register(mcBearer)
         }
         if isFull {
-            bearerMgr.register(LanBearer(myId: bearerId))   // LAN (mDNS + TCP) - full host only
+            bearerMgr.register(LanBearer(myId: bearerId))  // LAN (mDNS + TCP) - full host only
             // Meshtastic/LoRa: relay Hop traffic through a connected Meshtastic radio's mesh, reaching
             // peers far past BLE/Wi-Fi range. Surfaces as "LoRa"; with no radio paired it simply scans
             // and forms no links. Full host only (needs the app's Bluetooth role, not the headless nodes).
-            bearerMgr.register(MeshtasticBearer(myId: bearerId, trustedPeripheralIdentifier: config.meshtasticPeripheralId))
+            bearerMgr.register(
+                MeshtasticBearer(
+                    myId: bearerId, trustedPeripheralIdentifier: config.meshtasticPeripheralId))
         }
         // Cloud relay (WebSocket) as a shared bearer - ONE outbound link to the backbone, on any host that
         // wants a relay (full app, or the relay-only test client) with a relay configured.
@@ -685,26 +746,31 @@ public final class HopBearer: NSObject, ObservableObject {
             // Discovered candidate, which can never demote this Configured one.
             let seed = pinnedRelay ?? relay
             _ = node.relayAdd(url: seed, configured: true)
-            bearerMgr.register(RelayBearer(
-                seedURL: seed,
-                resolveURL: { [weak self] in
-                    guard let self else { return nil }
-                    let next = self.node.relayNext()
-                    return next.isEmpty ? nil : next
-                },
-                reportOutcome: { [weak self] url, ok in self?.node.relayReport(url: url, ok: ok) },
-                socksProxy: config.socksProxy
-            ))
+            bearerMgr.register(
+                RelayBearer(
+                    seedURL: seed,
+                    resolveURL: { [weak self] in
+                        guard let self else { return nil }
+                        let next = self.node.relayNext()
+                        return next.isEmpty ? nil : next
+                    },
+                    reportOutcome: { [weak self] url, ok in self?.node.relayReport(url: url, ok: ok)
+                    },
+                    socksProxy: config.socksProxy
+                ))
         }
         bearerMgr.start()
-        let tags = [isRelayOnly ? nil : "BLE", isFull ? "LAN" : nil, isFull ? "LoRa" : nil,
-                    (wantsRelay && config.defaultRelay != nil) ? "Relay" : nil].compactMap { $0 }.joined(separator: "+")
+        let tags = [
+            isRelayOnly ? nil : "BLE", isFull ? "LAN" : nil, isFull ? "LoRa" : nil,
+            (wantsRelay && config.defaultRelay != nil) ? "Relay" : nil,
+        ].compactMap { $0 }.joined(separator: "+")
         NSLog("HOPLOG shared bearers started (\(tags)) id=\(HopBearer.shortHex(bearerId))")
     }
 
     /// True iff `link` is owned by the shared `BearerManager` (read on main in `applyOutgoing`).
     fileprivate func bearerLinksContains(_ link: UInt64) -> Bool {
-        bearerLinksLock.lock(); defer { bearerLinksLock.unlock() }
+        bearerLinksLock.lock()
+        defer { bearerLinksLock.unlock() }
         return bearerLinks.contains(link)
     }
 
@@ -730,8 +796,11 @@ public final class HopBearer: NSObject, ObservableObject {
         let trimmed = url?.trimmingCharacters(in: .whitespaces)
         let pinned = (trimmed?.isEmpty == false) ? trimmed : nil
         pinnedRelay = pinned
-        if let pinned { UserDefaults.standard.set(pinned, forKey: "hop.pinnedRelay") }
-        else { UserDefaults.standard.removeObject(forKey: "hop.pinnedRelay") }
+        if let pinned {
+            UserDefaults.standard.set(pinned, forKey: "hop.pinnedRelay")
+        } else {
+            UserDefaults.standard.removeObject(forKey: "hop.pinnedRelay")
+        }
         // apple-06: the ACTIVE relay is the shared RelayBearer (registered with `pinnedRelay ?? default`
         // at startup). Dialing the legacy connectRelay path here opened a SECOND concurrent relay link to
         // a different relay while the shared bearer kept its original socket (split-brain: duplicated
@@ -756,6 +825,7 @@ public final class HopBearer: NSObject, ObservableObject {
         core.async { [weak self] in
             guard let self else { return }
             let outgoing = self.node.drainOutgoing()
+            let identityEvents = (try? self.node.pollIdentityEvents()) ?? []
             let inbox = self.node.takeInbox()
             let svcResponses = self.node.takeServiceResponses()
             let svcRequests = self.node.takeServiceRequests()
@@ -767,6 +837,7 @@ public final class HopBearer: NSObject, ObservableObject {
             DispatchQueue.main.async {
                 guard !self.shuttingDown else { return }
                 self.applyOutgoing(outgoing)
+                self.applyIdentityEvents(identityEvents)
                 self.scheduleRefresh()
                 self.applyInbox(inbox)
                 self.applyServiceResponses(svcResponses)
@@ -782,18 +853,69 @@ public final class HopBearer: NSObject, ObservableObject {
         }
     }
 
+    func applyIdentityEvents(_ events: [IdentityEvent]) {
+        for event in events {
+            if event.kind == "moved", event.oldAddress.count == 32, event.newAddress.count == 32 {
+                let old = event.oldAddress
+                let new = event.newAddress
+                let moved = Self.moveIdentity(
+                    old: old, new: new, contacts: contacts, messages: messages)
+                movedAddresses[old] = new
+                contacts = moved.0
+                messages = moved.1
+                if let label = contacts[new]?.name { nameByAddr[new] = label }
+                guard MirrorStore.saveMessages(messages),
+                    MirrorStore.saveContactsNow(Array(contacts.values))
+                else {
+                    persistenceError = "failed to persist contact move"
+                    continue
+                }
+                core.async { _ = try? self.node.acceptIdentityEvent(id: event.id) }
+            } else if event.kind == "conflict" || event.kind == "outdated_peer"
+                || event.kind == "request_expired"
+            {
+                let label =
+                    event.kind == "conflict"
+                    ? "Identity conflict"
+                    : event.kind == "outdated_peer" ? "Peer needs an update" : "Request expired"
+                let keys = Array(contacts.keys)
+                core.async {
+                    let matches = keys.filter {
+                        (try? self.node.resolveAddress(address: $0)) == event.routingKey
+                    }
+                    DispatchQueue.main.async {
+                        // No contact to show it on, so nothing to persist: accept it, or
+                        // unshown events fill the core's bounded event store.
+                        guard !matches.isEmpty else {
+                            self.core.async { _ = try? self.node.acceptIdentityEvent(id: event.id) }
+                            return
+                        }
+                        var warnings = self.identityWarnings
+                        for key in matches { warnings[key] = label }
+                        guard MirrorStore.saveIdentityWarnings(warnings) else {
+                            self.persistenceError = "failed to persist identity warning"
+                            return
+                        }
+                        self.identityWarnings = warnings
+                        self.core.async { _ = try? self.node.acceptIdentityEvent(id: event.id) }
+                    }
+                }
+            }
+        }
+    }
+
     /// Route outgoing packets to their link (main). The shared BearerManager owns BLE + LAN + relay;
     /// Multipeer and the direct hops:// endpoint links are the only transports the driver still mints
     /// itself. (apple-r2-01: the legacy in-driver relay dial on relayLinkId was deleted; relay is the
     /// shared RelayBearer only.)
     func applyOutgoing(_ outgoing: [OutPacket]) {
         for pkt in outgoing {
-            if bearerLinksContains(pkt.link) {              // shared BearerManager (BLE + LAN + relay) owns it
+            if bearerLinksContains(pkt.link) {  // shared BearerManager (BLE + LAN + relay) owns it
                 bearerMgr.send(pkt.bytes, on: pkt.link)
             } else if false {
                 // Multipeer packets now leave through bearerMgr.send like every other transport.
             } else if let ws = endpointWS[pkt.link] {
-                ws.send(.data(pkt.bytes)) { _ in }         // direct hops:// endpoint link (§30)
+                ws.send(.data(pkt.bytes)) { _ in }  // direct hops:// endpoint link (§30)
             }
         }
     }
@@ -822,7 +944,10 @@ public final class HopBearer: NSObject, ObservableObject {
     // (fireHops / fireHopsWeb / fetchReachRecord) stay in HopBearer+Radios.swift.
 
     /// The chat for `peer` is on screen: clear its badge and stop counting it.
-    public func openChat(_ peer: String) { activePeer = peer; unread[peer] = 0 }
+    public func openChat(_ peer: String) {
+        activePeer = peer
+        unread[peer] = 0
+    }
     /// The chat closed.
     public func closeChat() { activePeer = nil }
     /// Total unread across all peers (for the title badge).
@@ -832,12 +957,12 @@ public final class HopBearer: NSObject, ObservableObject {
     /// backgrounded/closed. iOS 16+ API; ignore the completion error (best-effort).
     private func updateAppBadge() {
         #if canImport(UIKit)
-        let n = totalUnread
-        if #available(iOS 16.0, *) {
-            UNUserNotificationCenter.current().setBadgeCount(n)
-        } else {
-            UIApplication.shared.applicationIconBadgeNumber = n
-        }
+            let n = totalUnread
+            if #available(iOS 16.0, *) {
+                UNUserNotificationCenter.current().setBadgeCount(n)
+            } else {
+                UIApplication.shared.applicationIconBadgeNumber = n
+            }
         #endif
     }
 
@@ -857,7 +982,7 @@ public final class HopBearer: NSObject, ObservableObject {
     /// Coalesce rapid mutations into one disk write (≤1 write/sec) so appending a burst of
     /// messages doesn't re-encode the whole history each time.
     private func scheduleMessageSave() {
-        guard !loadingMessages, !shuttingDown else { return }   // don't echo the load back to disk
+        guard !loadingMessages, !shuttingDown else { return }  // don't echo the load back to disk
         messageSaveWork?.cancel()
         let delay = messageCompactionDeadline.nextDelay(
             now: ProcessInfo.processInfo.systemUptime, debounce: 1, maximumDelay: 5
@@ -903,7 +1028,7 @@ public final class HopBearer: NSObject, ObservableObject {
         } else {
             persistenceError = "failed to persist messages"
         }
-        writeAutomationDump()   // TEST/AUTOMATION: mirror self-addr + rx/tx for the headless harness
+        writeAutomationDump()  // TEST/AUTOMATION: mirror self-addr + rx/tx for the headless harness
     }
 
     // MARK: - Automation control surface (TEST/AUTOMATION hook - headless harness only)
@@ -919,8 +1044,9 @@ public final class HopBearer: NSObject, ObservableObject {
     /// Rewrite the automation mirror (last ~100 rx + tx). Called on every message change (from
     /// `saveMessages`) and once at startup so `self` is discoverable even before any traffic.
     func writeAutomationDump() {
-        MirrorStore.writeAutomationDump(messages: messages, myAddress: myAddress,
-                                        myName: myName, autoEnvSeen: HopBearer.autoEnvSeen)
+        MirrorStore.writeAutomationDump(
+            messages: messages, myAddress: myAddress,
+            myName: myName, autoEnvSeen: HopBearer.autoEnvSeen)
     }
 
     private func scheduleChannelSave() {
@@ -963,8 +1089,11 @@ public final class HopBearer: NSObject, ObservableObject {
         guard let loaded = MirrorStore.loadMessages() else { return }
         durableInboxIds.replace(with: loaded.durableIds)
         let restored = RetentionPolicy.retain(loaded.messages)
-        if !MirrorStore.saveMessages(restored) { persistenceError = "failed to reconcile messages" }
-        else { durableInboxIds.replace(with: restored.compactMap(\.inboxId)) }
+        if !MirrorStore.saveMessages(restored) {
+            persistenceError = "failed to reconcile messages"
+        } else {
+            durableInboxIds.replace(with: restored.compactMap(\.inboxId))
+        }
         loadingMessages = true
         // An outgoing message still in flight when we quit KEEPS sending: the node persists the bundle and
         // re-sprays it after restart until its delivery ACK (node.rs rehydrate). MirrorStore restores it
@@ -980,10 +1109,12 @@ public final class HopBearer: NSObject, ObservableObject {
     /// Add a peer to the address book and persist immediately (e.g. on send / manual add) so the
     /// conversation is reachable even if we quit before the next throttled save.
     public func rememberContact(_ peer: Peer) {
-        guard RetentionPolicy.canAddContact(
-            currentCount: contacts.count,
-            alreadyKnown: contacts[peer.address] != nil
-        ) else { return }
+        guard
+            RetentionPolicy.canAddContact(
+                currentCount: contacts.count,
+                alreadyKnown: contacts[peer.address] != nil
+            )
+        else { return }
         if contacts[peer.address] == nil { contacts[peer.address] = peer }
         nameByAddr[peer.address] = peer.name
         saveContacts(force: true)
@@ -1021,7 +1152,8 @@ public final class HopBearer: NSObject, ObservableObject {
     func loadContacts() {
         guard let loaded = MirrorStore.loadContacts() else { return }
         for c in loaded.sorted(by: { $0.address.lexicographicallyPrecedes($1.address) })
-            .prefix(RetentionPolicy.defaults.contacts) where contacts[c.address] == nil {
+            .prefix(RetentionPolicy.defaults.contacts) where contacts[c.address] == nil
+        {
             contacts[c.address] = c
             nameByAddr[c.address] = c.name
         }
@@ -1056,7 +1188,7 @@ public final class HopBearer: NSObject, ObservableObject {
         let routed: Set<Data>
         let queue: [QueueItem]
         let hnsCache: [HnsCacheEntry]
-        let statuses: [Data: MessageStatus]   // outgoing bundleId → delivery status
+        let statuses: [Data: MessageStatus]  // outgoing bundleId → delivery status
     }
 
     /// Coalesced UI refresh: read everything the node knows on `core` (the only queue allowed to
@@ -1080,9 +1212,12 @@ public final class HopBearer: NSObject, ObservableObject {
             let queue = self.node.queue()
             let hns = self.node.hnsCache()
             var statuses = [Data: MessageStatus]()
-            for bid in bundleIds where statuses[bid] == nil { statuses[bid] = self.node.messageStatus(id: bid) }
-            let snap = RefreshSnapshot(browse: browse, peerLinks: peerLinks, secured: secured,
-                                       routed: routed, queue: queue, hnsCache: hns, statuses: statuses)
+            for bid in bundleIds where statuses[bid] == nil {
+                statuses[bid] = self.node.messageStatus(id: bid)
+            }
+            let snap = RefreshSnapshot(
+                browse: browse, peerLinks: peerLinks, secured: secured,
+                routed: routed, queue: queue, hnsCache: hns, statuses: statuses)
             DispatchQueue.main.async { self.applyRefresh(snap) }
         }
     }
@@ -1103,14 +1238,19 @@ public final class HopBearer: NSObject, ObservableObject {
             if RetentionPolicy.canAddContact(
                 currentCount: contacts.count,
                 alreadyKnown: contacts[peer.address] != nil
-            ) { contacts[peer.address] = peer }
+            ) {
+                contacts[peer.address] = peer
+            }
         }
         let here = Set(reachable.map { $0.address })
         seen = contacts.filter { !here.contains($0.key) }
-            .map { Peer(address: $0.key, name: $0.value.name, hops: 0,
-                        active: false, platform: $0.value.platform, app: $0.value.app) }
+            .map {
+                Peer(
+                    address: $0.key, name: $0.value.name, hops: 0,
+                    active: false, platform: $0.value.platform, app: $0.value.app)
+            }
             .sorted { $0.address.lexicographicallyPrecedes($1.address) }
-        saveContacts()   // throttled - persist the address book
+        saveContacts()  // throttled - persist the address book
 
         // Forward-secret sessions (lock icon) + learned live routes (§27) - computed on core.
         secured = snap.secured
@@ -1126,10 +1266,11 @@ public final class HopBearer: NSObject, ObservableObject {
         // BLE, LAN and relay. That is the whole point of the extraction, and it deletes the special
         // case that made Multipeer the one transport a user could not switch off.
         let pls = snap.peerLinks
-        let active = bearerMgr.activeTransports()          // short tag → live link count
-        transports = RefreshMapper.transportStatuses(active: active, states: bearerMgr.bearerStates(),
-                                                     p2pActive: !mcBearer.blocked,
-                                                     p2pLinks: active["P2P"] ?? 0)
+        let active = bearerMgr.activeTransports()  // short tag → live link count
+        transports = RefreshMapper.transportStatuses(
+            active: active, states: bearerMgr.bearerStates(),
+            p2pActive: !mcBearer.blocked,
+            p2pLinks: active["P2P"] ?? 0)
 
         // Map each direct neighbour to the transport(s) carrying it (the route). Shared-bearer links are
         // minted by the BearerManager (baseLinkId 1_000_000+), so the legacy link-id ranges can't tag
@@ -1139,9 +1280,9 @@ public final class HopBearer: NSObject, ObservableObject {
         for pl in pls {
             let t: String
             if bearerLinksContains(pl.link), let tag = bearerMgr.transportName(of: pl.link) {
-                t = tag                          // shared bearer: real transport ("BT"/"LAN"/"Relay")
+                t = tag  // shared bearer: real transport ("BT"/"LAN"/"Relay")
             } else {
-                t = RefreshMapper.legacyTransportTag(pl.link)   // node-minted link (Multipeer / legacy)
+                t = RefreshMapper.legacyTransportTag(pl.link)  // node-minted link (Multipeer / legacy)
             }
             lt[pl.address, default: []].insert(t)
         }
@@ -1153,7 +1294,9 @@ public final class HopBearer: NSObject, ObservableObject {
         // "1 hop · BT" (never "2 hops"), and a peer with no live link at 2 hops stays in the mesh.
         reachable = reachable.map { p in
             var p = p
-            if let t = lt[p.address], t.contains("BT") || t.contains("P2P") || t.contains("LAN") { p.hops = 1 }
+            if let t = lt[p.address], t.contains("BT") || t.contains("P2P") || t.contains("LAN") {
+                p.hops = 1
+            }
             return p
         }
 
@@ -1164,13 +1307,17 @@ public final class HopBearer: NSObject, ObservableObject {
         // link (there are none after the cutover, kept for safety). Endpoints (30_000+) are dialed directly
         // and never join the backbone (§30), so they're listed separately below.
         relays = pls.filter { pl in
-            if bearerLinksContains(pl.link) { return bearerMgr.transportName(of: pl.link) == "Relay" }
+            if bearerLinksContains(pl.link) {
+                return bearerMgr.transportName(of: pl.link) == "Relay"
+            }
             return (20_000..<30_000).contains(pl.link)
         }.map { pl in
-            let name = identities[pl.address]?.name.isEmpty == false
+            let name =
+                identities[pl.address]?.name.isEmpty == false
                 ? identities[pl.address]!.name
                 : (nameByAddr[pl.address] ?? HopBearer.shortHex(pl.address))
-            return Peer(address: pl.address, name: name, hops: 1, platform: "cloud", app: "Hop Relay")
+            return Peer(
+                address: pl.address, name: name, hops: 1, platform: "cloud", app: "Hop Relay")
         }
         .sorted { $0.name < $1.name }
 
@@ -1179,10 +1326,12 @@ public final class HopBearer: NSObject, ObservableObject {
         // range so the new shared-bearer links (BearerManager baseLinkId 1_000_000+ - ordinary
         // BLE/LAN peers) are NOT misclassified as endpoints. Named by the domain via hop.identify.
         endpoints = pls.filter { (30_000..<40_000).contains($0.link) }.map { pl in
-            let name = identities[pl.address]?.name.isEmpty == false
+            let name =
+                identities[pl.address]?.name.isEmpty == false
                 ? identities[pl.address]!.name
                 : (nameByAddr[pl.address] ?? HopBearer.shortHex(pl.address))
-            return Peer(address: pl.address, name: name, hops: 1, platform: "cloud", app: "hops endpoint")
+            return Peer(
+                address: pl.address, name: name, hops: 1, platform: "cloud", app: "hops endpoint")
         }
         .sorted { $0.name < $1.name }
 
@@ -1199,15 +1348,21 @@ public final class HopBearer: NSObject, ObservableObject {
         queue = RefreshMapper.mapQueue(snap.queue)
         // Live HNS cache snapshot (ticks down each refresh as the node clock advances, §30).
         hnsCache = RefreshMapper.mapHnsCache(snap.hnsCache)
-        if reachable.count != lastReachLog { NSLog("HOPLOG reachable=\(reachable.count)"); lastReachLog = reachable.count }
+        if reachable.count != lastReachLog {
+            NSLog("HOPLOG reachable=\(reachable.count)")
+            lastReachLog = reachable.count
+        }
         let relayN = queue.filter { !$0.own }.count
-        if relayN != lastRelayLog { NSLog("HOPLOG relayQueue=\(relayN) total=\(queue.count)"); lastRelayLog = relayN }
+        if relayN != lastRelayLog {
+            NSLog("HOPLOG relayQueue=\(relayN) total=\(queue.count)")
+            lastRelayLog = relayN
+        }
 
         for i in messages.indices where !messages[i].incoming {
             guard let bid = messages[i].bundleId, let s = snap.statuses[bid] else { continue }
             messages[i].relayed = s.relayed
             messages[i].deliveryHops = s.deliveryHops
-            messages[i].deliveryMs = s.deliveryMs   // forward-path (A→B) latency from the ACK
+            messages[i].deliveryMs = s.deliveryMs  // forward-path (A→B) latency from the ACK
             if s.delivered && messages[i].deliveredAt == nil {
                 messages[i].delivered = true
                 messages[i].deliveredAt = Date()  // our clock: send→delivered is skew-free

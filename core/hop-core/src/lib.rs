@@ -19,6 +19,7 @@ pub mod hps;
 pub mod link;
 pub mod node;
 pub mod pq;
+pub mod pq_identity;
 pub mod reach;
 pub mod relay;
 pub mod relay_pool;

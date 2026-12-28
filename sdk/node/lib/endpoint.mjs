@@ -7,7 +7,7 @@
 // delivery is delay-tolerant and offline-safe. core is poll-model, so the endpoint runs a pump loop.
 import { EventEmitter } from 'node:events'
 import https from 'node:https'
-import { hop, addr, bytes, b58, fromB58, signReach, assertAbi, require32 } from './ffi.mjs'
+import { hop, addr, bytes, b58, fromB58, signReach, signTlsReach, assertAbi, require32 } from './ffi.mjs'
 import { serveWss, dialWss } from './wss-bearer.mjs'
 import { wellKnownBody, resolve as resolveWellKnown, WELL_KNOWN_PATH } from './discovery.mjs'
 
@@ -111,6 +111,55 @@ export class HopEndpoint extends EventEmitter {
     const o = Buffer.alloc(32)
     this.#native((node) => hop.node_address(node, o))
     return o
+  }
+
+  get legacyAddressBytes() {
+    const out = Buffer.alloc(32)
+    if (!this.#native((node) => hop.node_legacy_address(node, out))) throw new Error('legacy address unavailable')
+    return out
+  }
+
+  get contactCode() {
+    return this.#native((node) => {
+      const size = Number(hop.node_contact_code(node, null, 0))
+      if (!size) throw new Error('contact code unavailable')
+      const out = Buffer.alloc(size)
+      if (Number(hop.node_contact_code(node, out, size)) !== size) throw new Error('contact code unavailable')
+      return out.subarray(0, size - 1).toString('utf8')
+    })
+  }
+
+  learnContactCode(code) {
+    const out = Buffer.alloc(32)
+    if (!this.#native((node) => hop.learn_contact_code(node, code, out))) throw new Error('invalid contact code')
+    return out
+  }
+
+  resolveAddress(address) {
+    const out = Buffer.alloc(32)
+    if (!this.#native((node) => hop.node_resolve_address(node, require32(address, 'address'), out))) {
+      const error = new Error('unknown v2 identity')
+      error.name = 'UnknownIdentity'
+      throw error
+    }
+    return out
+  }
+
+  pollIdentityEvents() {
+    return this.#native((node) => {
+      const events = []
+      const ok = hop.poll_identity_events(node, (_ctx, id, kind, routing, oldAddress, newAddress, expected, received, requestId) => {
+        const optional = (pointer) => pointer == null ? null : addr(pointer)
+        events.push({ id: addr(id), kind, routingKey: addr(routing), oldAddress: optional(oldAddress),
+          newAddress: optional(newAddress), expected: optional(expected), received: optional(received), requestId: optional(requestId) })
+      }, null)
+      if (!ok) throw new Error('identity event polling failed')
+      return events
+    })
+  }
+
+  acceptIdentityEvent(id) {
+    return this.#native((node) => hop.accept_identity_event(node, require32(id, 'event id')))
   }
 
   get isPersistent() {
@@ -240,6 +289,10 @@ export class HopEndpoint extends EventEmitter {
     return this.#native((node) => signReach(node, endpoint, ttlSecs))
   }
 
+  signTlsReach(endpoint, ttlSecs = 3600) {
+    return this.#native((node) => signTlsReach(node, endpoint, ttlSecs))
+  }
+
   // Wire this endpoint into an existing http/https server IN ONE CALL: the WSS bearer at `path` and
   // the /.well-known/hop discovery responder. Pass `publicUrl` (e.g. "wss://myaddress.com/_hop"), the
   // address senders will reach. On a Hop-dedicated server this also answers the well-known request;
@@ -274,10 +327,11 @@ export class HopEndpoint extends EventEmitter {
   // Resolve a base HTTPS URL to a verified endpoint, dial its WSS, and return the reachable address.
   // The caller then request(address, ...). Pass insecureTLS:true only for a dev/self-signed cert.
   async dialByName(baseUrl, { insecureTLS = false } = {}) {
-    const fetchImpl = insecureTLS ? insecureFetch : fetch
-    const { address, wssUrl } = await resolveWellKnown(baseUrl, { fetch: fetchImpl })
+    const fetchImpl = insecureTLS ? insecureFetch : undefined
+    const { address, wssUrl, contactCode } = await resolveWellKnown(baseUrl, { fetch: fetchImpl })
+    const destination = contactCode ? b58(this.learnContactCode(contactCode)) : address
     dialWss(this, wssUrl, { rejectUnauthorized: !insecureTLS })
-    return address
+    return destination
   }
 
   // ---- bearer seam: a bearer registers a link + a send function, and feeds inbound frames ----

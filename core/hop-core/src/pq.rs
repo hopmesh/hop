@@ -1,6 +1,9 @@
 //! Hybrid X25519 and ML-KEM-1024 primitives. This module does not change the wire format.
 
-use chacha20poly1305::{aead::Aead, ChaCha20Poly1305, Key, KeyInit, Nonce};
+use chacha20poly1305::{
+    aead::{Aead, Payload as AeadPayload},
+    ChaCha20Poly1305, Key, KeyInit, Nonce,
+};
 use libcrux_ml_kem::mlkem1024::{
     portable, MlKem1024Ciphertext, MlKem1024KeyPair, MlKem1024PublicKey,
 };
@@ -262,6 +265,50 @@ pub fn seal_envelope(key: &[u8; 32], sender: &[u8; 32], plaintext: &[u8]) -> Res
         nonce,
         ciphertext,
     })
+}
+
+/// Seal an addressed payload under the session key and bind its immutable header.
+pub fn seal_addressed(
+    key: &[u8; 32],
+    sender: &[u8; 32],
+    aad: &[u8],
+    plaintext: &[u8],
+) -> Result<Sealed> {
+    let ephemeral_pub = random_x25519_public();
+    let mut nonce = [0u8; 12];
+    OsRng.fill_bytes(&mut nonce);
+    let ciphertext = envelope_cipher(key, sender, &ephemeral_pub)
+        .encrypt(
+            &Nonce::from(nonce),
+            AeadPayload {
+                msg: plaintext,
+                aad,
+            },
+        )
+        .map_err(|_| Error::Crypto("encrypt failed"))?;
+    Ok(Sealed {
+        ephemeral_pub,
+        nonce,
+        ciphertext,
+    })
+}
+
+/// Open an addressed payload only under the same immutable header.
+pub fn open_addressed(
+    key: &[u8; 32],
+    sender: &[u8; 32],
+    aad: &[u8],
+    sealed: &Sealed,
+) -> Result<Vec<u8>> {
+    envelope_cipher(key, sender, &sealed.ephemeral_pub)
+        .decrypt(
+            &Nonce::from(sealed.nonce),
+            AeadPayload {
+                msg: sealed.ciphertext.as_slice(),
+                aad,
+            },
+        )
+        .map_err(|_| Error::Crypto("decrypt failed"))
 }
 
 /// Open an envelope sent by `sender` under `key`.

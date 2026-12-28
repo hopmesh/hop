@@ -35,6 +35,7 @@ const HopNode = 'void *'
 // Callback prototypes. core drains/polls invoke these SYNCHRONOUSLY during the call, so a transient
 // JS function passed at the call site is exactly right (no persistent registration needed).
 export const DrainSink = koffi.proto('void DrainSink(void *ctx, uint64_t link, uint8_t *bytes, size_t len)')
+export const IdentitySink = koffi.proto('void IdentitySink(void *ctx, uint8_t *id, const char *kind, uint8_t *routing, uint8_t *old_address, uint8_t *new_address, uint8_t *expected, uint8_t *received, uint8_t *request_id)')
 export const InboxSink = koffi.proto(
   'bool InboxSink(void *ctx, uint8_t *inbox_id, uint8_t *from, const char *content_type, uint8_t *body, size_t body_len, uint8_t hops, uint64_t created_at)',
 )
@@ -94,6 +95,12 @@ const rawHop = {
   node_free: lib.func('void hop_node_free(void *node)'),
   node_is_encrypted: lib.func('bool hop_node_is_encrypted(void *node)'),
   node_address: lib.func('bool hop_node_address(void *node, uint8_t *out)'),
+  node_legacy_address: lib.func('bool hop_node_legacy_address(void *node, uint8_t *out)'),
+  node_resolve_address: lib.func('bool hop_node_resolve_address(void *node, uint8_t *address, uint8_t *out)'),
+  node_contact_code: lib.func('size_t hop_node_contact_code(void *node, char *out, size_t capacity)'),
+  learn_contact_code: lib.func('bool hop_learn_contact_code(void *node, const char *code, uint8_t *out)'),
+  poll_identity_events: lib.func('bool hop_poll_identity_events(void *node, IdentitySink *sink, void *ctx)'),
+  accept_identity_event: lib.func('bool hop_accept_identity_event(void *node, uint8_t *id)'),
   node_secret: lib.func('size_t hop_node_secret(void *node, uint8_t *out)'),
   node_set_name: lib.func('void hop_node_set_name(void *node, const char *name)'),
   node_tick: lib.func('void hop_node_tick(void *node, uint64_t now_ms)'),
@@ -126,6 +133,12 @@ const rawHop = {
   ),
   verify_reach_record: lib.func(
     'bool hop_verify_reach_record(uint8_t *bytes, size_t len, uint64_t now_secs, ReachVerifySink *sink, void *ctx)',
+  ),
+  sign_tls_reach_record: lib.func(
+    'void hop_sign_tls_reach_record(void *node, const char *endpoint, uint32_t ttl_secs, ReachSignSink *sink, void *ctx)',
+  ),
+  tls_reach_contact_code: lib.func(
+    'size_t hop_tls_reach_contact_code(uint8_t *bytes, size_t len, uint8_t *address, uint64_t now_secs, char *out, size_t capacity)',
   ),
   // §19 relay pool. PLAT-003: the four calls the v4 -> v5 ABI bump this wrapper pins was taken for,
   // which no C-ABI wrapper bound, so an SDK-only host could not fail over off a dead relay.
@@ -300,7 +313,7 @@ export const hop = {
   },
 }
 
-const ABI_EXPECTED = 7
+const ABI_EXPECTED = 8
 export function assertAbi() {
   const got = hop.abi_version()
   if (got !== ABI_EXPECTED) {
@@ -330,6 +343,19 @@ export const signReach = (node, endpoint, ttlSecs) => {
   return out
 }
 // Verify a reach record. Returns { address (base58), addressBytes, endpoint, issuedAt, ttlSecs } or null.
+export const signTlsReach = (node, endpoint, ttlSecs) => {
+  let out = null
+  hop.sign_tls_reach_record(node, endpoint, ttlSecs, (_ctx, ptr, len) => (out = bytes(ptr, Number(len))), null)
+  return out
+}
+export const tlsReachContactCode = (record, address, nowSecs = Math.floor(Date.now() / 1000)) => {
+  const size = Number(hop.tls_reach_contact_code(record, record.length, address, BigInt(nowSecs), null, 0))
+  if (!size) return null
+  const out = Buffer.alloc(size)
+  if (Number(hop.tls_reach_contact_code(record, record.length, address, BigInt(nowSecs), out, size)) !== size) return null
+  return out.subarray(0, size - 1).toString('utf8')
+}
+
 export const verifyReach = (recordBytes, nowSecs = Math.floor(Date.now() / 1000)) => {
   let info = null
   const ok = hop.verify_reach_record(

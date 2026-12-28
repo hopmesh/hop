@@ -225,6 +225,15 @@ printf 'x' >> "$repo/core/hop-core/vectors/pq-v1.json"
 commit_fixture "$repo" pq-drift
 expect_fail "frozen PQ corpus rejects one changed byte" "$repo" "$base"
 
+repo="$(base_v8_fixture pq-v2-corpus-drift)"
+printf 'pub const PQ_WIRE_VERSION: u8 = 2;\n' > "$repo/core/hop-core/src/wire_pq.rs"
+printf '{"pq_wire_version":2}\n' > "$repo/core/hop-core/vectors/pq-v2.json"
+commit_fixture "$repo" pq-v2-baseline
+base="$(git -C "$repo" rev-parse HEAD)"
+printf 'x' >> "$repo/core/hop-core/vectors/pq-v2.json"
+commit_fixture "$repo" pq-v2-drift
+expect_fail "frozen PQ v2 corpus rejects one changed byte" "$repo" "$base"
+
 fixture="$(canonical_v10_with_v9_fork divergent-history)" || {
   echo "FAIL: could not create divergent-history fixture" >&2
   exit 1
@@ -474,8 +483,12 @@ check_live_manifest_coverage() {
     ["core/hop-core/src/node_link_pq_tests.rs"]="unit tests for the handshake key exchange"
     ["core/hop-core/src/node_session_pq_tests.rs"]="unit tests for hybrid sessions"
     ["core/hop-core/src/node_private_reach.rs"]="private-reach state machine; the Advert and Payload layouts it encodes are hashed in discover.rs and bundle.rs"
+    ["core/hop-core/src/node_classical_cutoff.rs"]="local deferred request storage and cutoff policy, not wire encoding"
+    ["core/hop-core/src/node_classical_cutoff_tests.rs"]="unit tests for local cutoff and deferred requests"
     ["core/hop-core/src/node_private_pace_tests.rs"]="unit tests for the pace of private bundles; they decode the records a node read off a link"
     ["core/hop-core/src/node_private_reach_tests.rs"]="unit tests for private reach"
+    ["core/hop-core/src/node_identity_tests.rs"]="unit tests for private identity"
+    ["core/hop-core/src/pq_forgery_tests.rs"]="unit tests that forged traffic is refused; they build payloads defined in bundle.rs"
     ["core/hop-core/src/reach.rs"]="retired byte-layout split into wire_reach.rs (ReachClaim and ReachRecord postcard layouts moved; reach.rs is verification and bounds checks)"
     ["core/hop-core/src/wire_emit_tests.rs"]="unit test module for wire_emit.rs"
     ["core/hop-core/src/wire_overlap_tests.rs"]="unit tests decoding the previous stable wire corpus"
@@ -490,6 +503,9 @@ check_live_manifest_coverage() {
     "core/hop-core/src/discover.rs"
     "core/hop-core/src/hps.rs"
     "core/hop-core/src/link.rs"
+    "core/hop-core/src/node_identity.rs"
+    "core/hop-core/src/node_service_pq.rs"
+    "core/hop-core/src/node_session_proven.rs"
     "core/hop-core/src/session.rs"
     "core/hop-core/src/telemetry.rs"
     "core/hop-core/src/util.rs"
@@ -535,5 +551,5 @@ else
   exit 1
 fi
 
-[ "$PASSED" -eq 30 ] || { echo "FAIL: expected 30 fixtures, ran $PASSED" >&2; exit 1; }
+[ "$PASSED" -eq 31 ] || { echo "FAIL: expected 31 fixtures, ran $PASSED" >&2; exit 1; }
 echo "wire version guard self-test passed: $PASSED fixtures"

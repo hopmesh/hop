@@ -30,11 +30,41 @@ private def insecure_tls_socket(port : Int32) : OpenSSL::SSL::Socket::Client
 end
 
 describe Hop do
+  it "extracts a contact code from a TLS reach record" do
+    endpoint = Hop::Endpoint.new
+    begin
+      body = JSON.parse(Hop::Discovery.well_known_body(endpoint, "wss://example.test/_hop"))
+      record = Base64.decode(body["reach"].as_s)
+      Hop::FFI.tls_reach_contact_code(record, endpoint.legacy_address_bytes, Time.utc.to_unix.to_u64).should eq(endpoint.contact_code)
+      expect_raises(Exception) { Hop::Discovery.resolve("http://example.test") }
+    ensure
+      endpoint.close
+    end
+  end
+
+  it "round trips contact codes and identity events" do
+    alice = Hop::FFI.node_new
+    bob = Hop::FFI.node_new
+    begin
+      address = Hop::FFI.learn_contact_code(bob, Hop::FFI.contact_code(alice))
+      address.should eq(Hop::FFI.address(alice))
+      Hop::FFI.resolve_address(bob, address).should eq(Hop::FFI.legacy_address(alice))
+      event = Hop::FFI.poll_identity_events(bob).first
+      event.kind.should eq("moved")
+      event.new_address.should eq(address)
+      Hop::FFI.accept_identity_event(bob, event.id).should be_true
+      Hop::FFI.poll_identity_events(bob).should be_empty
+    ensure
+      Hop::FFI.node_free(alice)
+      Hop::FFI.node_free(bob)
+    end
+  end
+
   it "requires exact fixed-width buffers before every native call" do
     node = Hop::FFI.node_new
     begin
       Hop::FFI.tick(node, 1_u64)
-      exact = Hop::FFI.address(node)
+      exact = Hop::FFI.legacy_address(node)
       [0, 1, 31, 33].each do |size|
         invalid = Bytes.new(size)
         expect_raises(ArgumentError, "exactly 32 bytes") { Hop::FFI.accept_inbox(node, invalid) }
@@ -70,7 +100,7 @@ describe Hop do
       info = Hop::FFI.verify_reach(rec, Time.utc.to_unix.to_u64)
       info.should_not be_nil
       info.not_nil!.endpoint.should eq "wss://myaddress.com/_hop"
-      Hop::FFI.to_b58(info.not_nil!.address).should eq e.address
+      Hop::FFI.to_b58(info.not_nil!.address).should eq Hop::FFI.to_b58(e.legacy_address_bytes)
 
       bad = rec.dup
       bad[bad.size - 1] = bad[bad.size - 1] ^ 0xFF_u8
@@ -190,6 +220,7 @@ describe Hop do
     client = Hop::Endpoint.new
     begin
       Hop.connect_in_process(server, client)
+      client.learn_contact_code(server.contact_code)
       status, body = client.request(server.address_bytes, "acme/orders", "create", "temp=21")
       status.should eq 200
       String.new(body).should eq "got:temp=21"
@@ -231,7 +262,7 @@ describe Hop do
     client = Hop::Endpoint.new
     begin
       address = client.dial_by_name("https://localhost:#{port}", insecure_tls: true)
-      address.should eq server.address
+      address.should eq Hop::FFI.to_b58(server.legacy_address_bytes)
       status, body = client.request(address, "acme/orders", "create", "widget")
       status.should eq 201
       String.new(body).should eq "widget"
@@ -258,7 +289,7 @@ describe Hop do
 
   # PLAT-003: sdk/hop.h justified the v4 -> v5 ABI bump with the §19 relay-pool calls, and this SDK
   # asserted that level at load while binding none of them, so an SDK-only host could not fail over:
-  # the only reachable behavior was retrying one configured URL forever. It now pins ABI 7 and binds
+  # the only reachable behavior was retrying one configured URL forever. It now pins ABI 8 and binds
   # the pool, so this drives the failover the header describes through the published Endpoint
   # surface, on ONE endpoint that is never restarted.
   it "fails the relay pool over to another endpoint without restarting the endpoint" do
@@ -313,6 +344,7 @@ describe Hop do
 
     Hop.connect_in_process(server, client)
     begin
+      client.learn_contact_code(server.contact_code)
       ch = Channel({UInt16, Bytes}).new
       spawn do
         res = client.request(server.address_bytes, "flaky", "call", "test", timeout: 3.seconds)

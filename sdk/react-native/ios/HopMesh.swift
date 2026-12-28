@@ -344,6 +344,80 @@ final class HopMesh: RCTEventEmitter {
     resolve(HopAddress.base58(node.address))
   }
 
+  @objc(legacyAddress:resolver:rejecter:)
+  func legacyAddress(
+    _ handle: Int, resolver resolve: RCTPromiseResolveBlock, rejecter reject: RCTPromiseRejectBlock
+  ) {
+    guard let node = node(handle) else { return reject("hop_error", "unknown node handle", nil) }
+    resolve(HopAddress.base58(node.legacyAddress))
+  }
+
+  @objc(contactCode:resolver:rejecter:)
+  func contactCode(
+    _ handle: Int, resolver resolve: RCTPromiseResolveBlock, rejecter reject: RCTPromiseRejectBlock
+  ) {
+    guard let node = node(handle), let code = node.contactCode else {
+      return reject("hop_error", "contact code unavailable", nil)
+    }
+    resolve(code)
+  }
+
+  @objc(learnContactCode:code:resolver:rejecter:)
+  func learnContactCode(
+    _ handle: Int, code: String, resolver resolve: RCTPromiseResolveBlock,
+    rejecter reject: RCTPromiseRejectBlock
+  ) {
+    guard let node = node(handle), let address = node.learnContactCode(code) else {
+      return reject("hop_error", "invalid contact code", nil)
+    }
+    resolve(HopAddress.base58(address))
+  }
+
+  @objc(resolveAddress:address:resolver:rejecter:)
+  func resolveAddress(
+    _ handle: Int, address: String, resolver resolve: RCTPromiseResolveBlock,
+    rejecter reject: RCTPromiseRejectBlock
+  ) {
+    guard let node = node(handle), let parsed = HopAddress.fromBase58(address),
+      let routing = node.resolveAddress(parsed)
+    else {
+      return reject("hop_error", "unknown identity", nil)
+    }
+    resolve(HopAddress.base58(routing))
+  }
+
+  @objc(pollIdentityEvents:resolver:rejecter:)
+  func pollIdentityEvents(
+    _ handle: Int, resolver resolve: RCTPromiseResolveBlock, rejecter reject: RCTPromiseRejectBlock
+  ) {
+    guard let node = node(handle) else { return reject("hop_error", "unknown node handle", nil) }
+    var events: [[String: Any]] = []
+    let ok = node.pollIdentityEvents { event in
+      events.append([
+        "id": self.b64(event.id), "kind": event.kind,
+        "routingKey": HopAddress.base58(event.routingKey),
+        "oldAddress": event.oldAddress.map(HopAddress.base58) as Any? ?? NSNull(),
+        "newAddress": event.newAddress.map(HopAddress.base58) as Any? ?? NSNull(),
+        "expected": event.expected.map(self.b64) as Any? ?? NSNull(),
+        "received": event.received.map(self.b64) as Any? ?? NSNull(),
+        "requestId": event.requestId.map(self.b64) as Any? ?? NSNull(),
+      ])
+    }
+    guard ok else { return reject("hop_error", "identity event poll failed", nil) }
+    resolve(events)
+  }
+
+  @objc(acceptIdentityEvent:eventId:resolver:rejecter:)
+  func acceptIdentityEvent(
+    _ handle: Int, eventId: String, resolver resolve: RCTPromiseResolveBlock,
+    rejecter reject: RCTPromiseRejectBlock
+  ) {
+    guard let node = node(handle), let id = Data(base64Encoded: eventId), id.count == 32 else {
+      return reject("hop_error", "invalid identity event", nil)
+    }
+    resolve(node.acceptIdentityEvent(id))
+  }
+
   @objc(secret:resolver:rejecter:)
   func secret(_ handle: Int, resolver resolve: RCTPromiseResolveBlock, rejecter reject: RCTPromiseRejectBlock) {
     guard let node = node(handle) else { return reject("hop_error", "unknown node handle", nil) }

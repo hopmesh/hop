@@ -140,32 +140,52 @@ ML-KEM-1024 (FIPS 203, `libcrux-ml-kem`), so reading it takes breaking both.
   (`Sealed.ciphertext = kem_ct || AEAD`) and its recognition token mixes the KEM secret. Once both
   ends hold the session's envelope key, bundles are sealed and recognized under it at the classical
   size.
-- **Addressed traffic.** Service, HTTP, stream and channel-key payloads are sealed hybrid when the
-  destination's KEM key is known. A channel host rotates its content key when every retained member's
-  KEM key is known. Failed local queueing retries the same persisted generation. Queueing does not
-  prove delivery to an offline member. Admitting a legacy member rotates again before granting keys.
-- **No downgrade after local use.** A peer counts as hybrid while its KEM advert is held, and is
-  pinned after a local send uses its key or session. Inbound-only peer state is bounded and expires.
-  Adverts alone write nothing durable, so gossip cannot fill the store. A message to a pinned peer
-  waits for a usable key. An addressed call fails rather than using a cached key past its deadline.
-- **Advert-only downgrade exception.** Learning a verified KEM advert alone does not pin the peer.
-  If that advert expires, is evicted, or is lost on restart before a hybrid send or session,
-  a later send can use classical encryption, including when only an older relay supplies a
-  classical prekey.
+- **Addressed traffic.** Service, HTTP, stream and channel-key payloads are sealed hybrid. A channel
+  host rotates its content key when every retained member's KEM key is known. Failed local queueing
+  retries the same persisted generation. Queueing does not prove delivery to an offline member.
+- **No new classical sessions or calls.** A node starts no session and makes no addressed call
+  without the peer's ML-KEM key, and refuses both from a peer it does not know to have one. The
+  message, call, response or channel-control payload waits in the deferred queue while the key is
+  asked for, survives a restart, is bounded, and expires with an identity event. A chat that already
+  has a session continues with a classical peer, and its ratchet messages go out even before the
+  key is heard again. Refusing raises an `outdated peer` event.
+
+### Post-quantum identity (ML-DSA-65)
+
+Someone who breaks Ed25519 still cannot act as a peer who pinned you.
+
+- **Keys and address.** The ML-DSA-65 key is derived from the identity seed. The v2 address is a
+  hash over the Ed25519 key and a commitment to the ML-DSA key, chosen so it is not a curve point.
+  The wire keeps the 32-byte Ed25519 *routing key*, so released relays need no change.
+- **Contact code.** `hop2:` carries the routing key and the commitment. Scanning one pins the peer.
+- **Cards and pins.** A card (both public keys' signatures over the ML-DSA key and the KEM key
+  hash) travels only inside `hop.prekey`. A scanned code, a user's own send, or an accepted
+  conversation pins it. A commitment never changes without a new code, and a different one raises a
+  `conflict` event. A pinned peer's KEM key is used only if it matches the card.
+- **Signing.** Any session start or addressed payload to a peer whose card we hold, pinned or not,
+  is wrapped in `Payload::Proven` (Ed25519 and ML-DSA over sender, recipient, times and body), or
+  sealed under a session envelope once a signed handshake has established one. A chat started
+  before the pin moves to a signed handshake after it has carried messages both ways.
+- **Refusal.** From a pinned peer, an unsigned addressed payload is refused, except `hop.prekey`,
+  `SessionReset`, ACKs and ratchet messages on a session already held. A pin from a scanned code
+  refuses at once. A pin from a card merely seen refuses only after that peer has signed to us, so
+  handshakes and channel keys it sent before it held our card are not lost.
+- **Unverifiable signatures.** A signed payload from a peer we have neither pinned nor hold a card
+  for is read as unsigned; the card is asked for, and answers to that peer wait for it.
+- **Reach records** may carry the commitment after the signed bytes. It is trusted only when fetched
+  over TLS from the address it names.
 
 **What stays exposed**
 
-- Traffic with peers that have not updated.
-- Every service call, and any first contact, made before the destination's KEM key has arrived.
-  This includes both copies of a first contact made from the signed prekey alone.
+- Chats that began with a peer that has not updated.
 - The outer seal of a traced message. Its content is inside the hybrid ratchet.
-- A peer we have only heard an advert from, once that advert has left the directory.
 - Traced ACKs and `SessionReset`, which are static seals and carry no message content.
 - Recorded first contacts, to someone who later takes the identity seed and also breaks X25519.
-- Identity. Addresses and signatures are still Ed25519, so a later break allows forgery from that
-  point on. It does not open recorded traffic.
+- Forgery by someone who breaks Ed25519, in these places: presence names, listing withdrawals, one
+  channel member posing as another, link identity, contacts never pinned, peers with no ML-DSA key
+  (accepted until v0.3.0), and a first-seen pin whose owner has not yet signed to us.
 - Timing and the mailbox bucket, which this does not change.
-- The fact of a first contact: at about 3.5 KB it is recognizable by size.
+- The fact of a first contact: its size is recognizable.
 
 **Egress addressing nuance (A):** an internet bundle is sealed to a *gateway
 capability*, not a specific gateway. v1 approach: payload is sealed per-gateway at
@@ -635,6 +655,37 @@ hop/
 - **`hop-sim`** lets us validate routing (delivery ratio, overhead, latency under
   churn/partition) without phones, essential, because field-testing a mesh by hand
   is brutal.
+
+### ABI identity-address audit
+
+The ABI accepts a routing key or a known v2 address as a peer input. `resolve_peer`
+maps it to the routing key before core uses it. An unknown v2 address is rejected.
+For a peer output, `public_peer_address` returns the pinned v2 address when known,
+the node's own v2 address for itself, and otherwise the routing key. Wire slots,
+identity events and signed reach claims retain their explicitly named routing keys.
+
+| Function or surface | Direction | Address treatment |
+|---|---|---|
+| `hop_node_address` | out | Own v2 address. |
+| `hop_node_legacy_address` | out | Routing key, explicitly requested for legacy interoperability. |
+| `hop_node_contact_code` | out | Contact code containing the routing key and commitment. |
+| `hop_learn_contact_code` | in, out | Validated code in; learned v2 address out. |
+| `hop_node_resolve_address` | in, out | Known v2 or routing key in; routing key out for explicit resolution. |
+| `hop_poll_identity_events` | out | Routing key, old and new addresses are distinct fields required for contact migration. |
+| `hop_send_message`, `hop_send_to`, `hop_is_secured` | in | Destination or peer mapped with `resolve_peer`. |
+| `hop_send_service_request`, `hop_send_service_response` | in | Destination or requester mapped with `resolve_peer`. |
+| `hop_cluster_mark_done`, `hop_cluster_would_drop` | in | Requester's address mapped with `resolve_peer` to preserve cluster dedup keys. |
+| `hop_poll_inbox`, `hop_poll_service_requests`, `hop_poll_service_responses` | out | Sender mapped with `public_peer_address`. |
+| `hop_hps_subscribe`, `hop_hps_invite`, `hop_hps_accept_invite`, `hop_hps_decline_invite` | in | Host or destination mapped with `resolve_peer`. |
+| `hop_hps_approve`, `hop_hps_deny`, `hop_hps_rekey` | in | Requester or each removed member mapped with `resolve_peer`. |
+| `hop_poll_hps_messages`, `hop_poll_hps_invites` | out | Sender or host mapped with `public_peer_address`. |
+| `hop_hps_pending`, `hop_hps_members`, `hop_hps_my_topics`, `hop_hps_browse` | out | Requester, member or host mapped with `public_peer_address`. |
+| UniFFI `peers`, `peer_links`, `browse`, `queue`, HNS results and cache | out | Known identities mapped with `public_peer_address`; unknown routing keys remain usable. |
+| UniFFI `is_secured`, `knows_route`, `send_to`, HTTP and HPS operations | in | Peer addresses mapped with `resolve_peer`. |
+| `hop_address_to_base58`, `hop_address_from_base58` | in, out | Byte encoding only; neither changes nor validates identity mappings. |
+| `hop_sign_reach_record`, `hop_verify_reach_record`, `hop_sign_tls_reach_record`, `hop_tls_reach_contact_code` | in, out | Signed claim and expected address use the routing key required for signature verification; TLS contact-code extraction emits the v2 binding. |
+| Message trace hops and relay link identities | out | Routing keys identify wire-level forwarding hops, not contact identities. |
+| Bundle ids, event ids, topic keys, request ids, secrets and mailbox prefixes | in, out | Not peer addresses; passed unchanged. |
 
 ---
 
@@ -2202,7 +2253,25 @@ Independent of the shared content key, **every `hps://` message is signed by its
 service's key for a broadcast, the member's own identity for a channel post. The content key is
 *confidentiality only*; the signature is *authenticity*. A leaked content key lets someone
 **read**, but they still can't forge a service broadcast (no service signing key) nor
-impersonate another member (signatures are per-identity).
+ impersonate another member (signatures are per-identity). Those member signatures remain
+ Ed25519-only: an attacker who breaks Ed25519 can impersonate a member. A system that acts on
+ who asked must use an authenticated service call, not a channel post.
+
+A service's ML-DSA-65 key is separate from its host's identity key. Derive a service identity
+seed with BLAKE3 `derive_key("hop service identity v1", service_signing_seed)`, then derive the
+ML-DSA seed with `derive_key("hop identity ml-dsa-65 v1", service_identity_seed)`. In a proven
+key grant or rekey, an optional postcard `Option<Vec<u8>>` carrying the 1,952-byte ML-DSA public
+key follows the serialized `HpsKeys` or `HpsRekey` inside the signed `Proven` payload. The
+subscriber commits that key with its subscription and associates it with the service's
+Ed25519 verify key. A new key for the same Ed25519 service identity is refused; an authenticated
+service rekey can change both keys. The key is never learned from a broadcast.
+
+An official service broadcast may append a postcard `Option<Vec<u8>>` containing an ML-DSA-65
+signature after the serialized `HpsPublish`, before its padding. Ed25519 verification remains
+mandatory. If the subscriber has the service's ML-DSA key and the extra signature is present,
+both signatures cover the existing `hop.hps.publish.v2` signing bytes and both must verify.
+A missing extra signature remains acceptable in this release. This release accepts the extra
+signature but does not send it; channel member posts do not use the extension.
 
 ### Subscribe / join, and access modes
 

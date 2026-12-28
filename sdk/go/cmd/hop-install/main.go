@@ -603,7 +603,7 @@ func verifyInstalledShape(root string) error {
 	if err != nil {
 		return err
 	}
-	if !strings.Contains(string(header), "#define HOP_ABI_VERSION 7") {
+	if !strings.Contains(string(header), "#define HOP_ABI_VERSION 8") {
 		return fmt.Errorf("release header does not declare the expected ABI version")
 	}
 	return nil

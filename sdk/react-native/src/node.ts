@@ -208,6 +208,36 @@ export class HopNode {
     return this.native.address(this.handle);
   }
 
+  async legacyAddress(): Promise<string> {
+    this.assertOpen();
+    return this.native.legacyAddress(this.handle);
+  }
+
+  async contactCode(): Promise<string> {
+    this.assertOpen();
+    return this.native.contactCode(this.handle);
+  }
+
+  async learnContactCode(code: string): Promise<string> {
+    this.assertOpen();
+    return this.native.learnContactCode(this.handle, code);
+  }
+
+  async resolveAddress(address: string): Promise<string> {
+    this.assertOpen();
+    return this.native.resolveAddress(this.handle, address);
+  }
+
+  async pollIdentityEvents() {
+    this.assertOpen();
+    return this.native.pollIdentityEvents(this.handle);
+  }
+
+  async acceptIdentityEvent(id: string): Promise<boolean> {
+    this.assertOpen();
+    return this.native.acceptIdentityEvent(this.handle, id);
+  }
+
   /** This node's 32-byte identity secret; persist it to restore the node later. */
   async secret(): Promise<Uint8Array> {
     this.assertOpen();

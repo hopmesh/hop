@@ -42,8 +42,19 @@ use crate::stream::StreamReassembler;
 use crate::telemetry::TelemetryBatch;
 use crate::{short_app, AppId, ShortApp, FABRIC_APP};
 
+#[path = "node_classical_cutoff.rs"]
+mod classical_cutoff;
+#[path = "node_identity.rs"]
+pub mod identity;
+#[cfg(test)]
+#[path = "pq_forgery_tests.rs"]
+mod pq_forgery_tests;
 #[path = "node_private_reach.rs"]
 mod private_reach;
+#[path = "node_service_pq.rs"]
+mod service_pq;
+#[path = "node_session_proven.rs"]
+pub(crate) mod session_proven;
 use private_reach::addressed_to;
 
 // Every byte this node layer puts on the wire is decided in `wire_emit`, which is the file the
@@ -847,12 +858,37 @@ enum Answered {
 /// user content, so if the peer's prekey isn't known yet the message waits here.
 #[derive(Clone, Serialize, Deserialize)]
 struct PendingContent {
-    display_id: BundleId, // the handle returned to the UI (stable across the deferral)
+    display_id: BundleId,
     dst: PubKeyBytes,
     content_type: String,
     body: Vec<u8>,
     request_ack: bool,
-    private: bool, // §39: send untraceably (no cleartext src/dst, floods, recognized by tag)
+    private: bool,
+    kind: PendingContentKind,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+enum PendingContentKind {
+    Message,
+    Request {
+        kind: RequestKind,
+        expires_at_ms: u64,
+    },
+    /// A one-way addressed payload (a response or channel control) waiting for the peer's key.
+    Control {
+        app: AppId,
+        expires_at_ms: u64,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+struct LegacyPendingContent {
+    display_id: BundleId,
+    dst: PubKeyBytes,
+    content_type: String,
+    body: Vec<u8>,
+    request_ack: bool,
+    private: bool,
 }
 
 /// The response variant an outstanding directed request is allowed to consume.
@@ -1430,6 +1466,9 @@ pub struct Node<S: Store = MemoryStore> {
     prekey_epoch: u64,
     /// Enables KEM prekey publication and PQ session initiation.
     pq_sessions_enabled: bool,
+    /// Test premise: this node runs a build from before the classical cutoff.
+    #[cfg(test)]
+    predates_cutoff: bool,
     pq_next_expiry: Option<u64>,
     pq_next_inbound_expiry: u64,
     /// Private-envelope keys by peer, mirrored from the `session-pq/` rows.
@@ -1971,6 +2010,8 @@ impl<S: Store> Node<S> {
             prekey,
             prekey_epoch: 0,
             pq_sessions_enabled: true,
+            #[cfg(test)]
+            predates_cutoff: false,
             pq_next_expiry: None,
             pq_next_inbound_expiry: 0,
             envelope_keys: HashMap::new(),
@@ -2481,7 +2522,7 @@ impl<S: Store> Node<S> {
         }
         // Restore the deferred-content queue (sent messages awaiting a prekey, §25).
         if let Some(b) = self.store.get_kv("pending_content") {
-            match postcard::from_bytes::<Vec<PendingContent>>(&b) {
+            match Self::decode_pending_content(&b) {
                 Ok(v) => {
                     for pc in &v {
                         self.tx.entry(pc.display_id).or_default();
@@ -2493,6 +2534,8 @@ impl<S: Store> Node<S> {
                 Err(_) => self.rehydrate_report.note("pending_content"),
             }
         }
+
+        self.restore_durable_aliases();
 
         // Restore forward-secret sessions so a restart / beacon-mode relaunch resumes the
         // ratchet instead of desyncing the peer (DESIGN.md §25). A dropped session here is the
@@ -3044,6 +3087,7 @@ impl<S: Store> Node<S> {
         if content_type.len().saturating_add(body.len()) > MAX_CARRIER_CONTENT_BYTES {
             return Err(Error::Other("message exceeds carrier stream limit".into()));
         }
+        self.note_identity_user_send(dst);
         // Resolve the prekey BEFORE encrypting so we never advance the ratchet only to defer
         // (which would silently drop a real ciphertext and desync the session).
         let spk_pub = match self.directory.prekey(&dst) {
@@ -3078,6 +3122,7 @@ impl<S: Store> Node<S> {
         if content_type.len().saturating_add(body.len()) > MAX_CARRIER_CONTENT_BYTES {
             return Err(Error::Other("message exceeds carrier stream limit".into()));
         }
+        self.note_identity_user_send(dst);
         // Require ratcheting device-to-device (DESIGN.md §25): if we can build a forward-secret
         // payload now, send it; otherwise we have no prekey yet: DON'T static-seal, queue the
         // content and return a stable handle. It flushes the moment a prekey arrives.
@@ -3137,13 +3182,14 @@ impl<S: Store> Node<S> {
             body,
             request_ack,
             private,
+            kind: PendingContentKind::Message,
         };
         let mut candidate = self.pending_content.clone();
         candidate.push(pending);
         let rows = [
             KvMutation::Put {
                 key: "pending_content".into(),
-                value: postcard::to_allocvec(&candidate)?,
+                value: Self::encode_pending_content(&candidate)?,
             },
             KvMutation::Put {
                 key: "pending_seq".into(),
@@ -3209,25 +3255,62 @@ impl<S: Store> Node<S> {
 
     /// A traced, identity-signed bundle around an already ratcheted `payload`.
     fn traced_content_bundle(
-        &self,
+        &mut self,
         dst: PubKeyBytes,
         payload: &Payload,
         request_ack: bool,
     ) -> Result<Bundle> {
-        let bundle = Bundle::create(
-            &self.identity,
-            Destination::Device(dst),
-            &dst,
-            payload,
-            BundleOpts {
-                created_at: self.now_ms,
-                flags: BundleFlags {
-                    request_ack,
-                    ..Default::default()
-                },
+        let opts = BundleOpts {
+            created_at: self.now_ms,
+            flags: BundleFlags {
+                request_ack,
                 ..Default::default()
             },
-        )?;
+            ..Default::default()
+        };
+        let session_key = if self.session_is_proven(&dst) {
+            self.envelope_send_key(&dst)
+        } else {
+            None
+        };
+        let ratchet_message = matches!(payload, Payload::SessionMessage { .. });
+        let protected = if session_key.is_none() && self.holds_identity_card(&dst)? {
+            Some(self.wrap_proven(&dst, payload.clone(), opts.created_at, opts.lifetime_ms)?)
+        } else {
+            None
+        };
+        let payload = protected.as_ref().unwrap_or(payload);
+        let bundle = if let Some(key) = session_key {
+            Bundle::create_addressed_enveloped(
+                &self.identity,
+                Destination::Device(dst),
+                &key,
+                payload,
+                opts,
+            )?
+        } else if let Some(key) = self.known_kem_key(&dst) {
+            // The cached key as well as the advertised one: a restarted app has no directory yet.
+            Bundle::create_hybrid(
+                &self.identity,
+                Destination::Device(dst),
+                &dst,
+                &key,
+                payload,
+                opts,
+            )?
+        } else if self.peer_supports_pq(&dst) && !ratchet_message {
+            return Err(Error::Other("hybrid peer key unavailable".into()));
+        } else {
+            // A message on an established session is protected by its ratchet, so it goes out
+            // even before we hear the peer's key again. A new handshake never does.
+            Bundle::create(
+                &self.identity,
+                Destination::Device(dst),
+                &dst,
+                payload,
+                opts,
+            )?
+        };
         self.ensure_delivery_within_limits(&bundle)?;
         Ok(bundle)
     }
@@ -3313,6 +3396,21 @@ impl<S: Store> Node<S> {
         inner: Payload,
         request_ack: bool,
     ) -> Result<Bundle> {
+        let opts = BundleOpts {
+            created_at: private_created_at(self.now_ms),
+            lifetime_ms: self.default_lifetime_ms,
+            flags: BundleFlags {
+                request_ack,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let inner =
+            if matches!(inner, Payload::SessionInitPq { .. }) && self.holds_identity_card(&dst)? {
+                self.wrap_proven(&dst, inner, opts.created_at, opts.lifetime_ms)?
+            } else {
+                inner
+            };
         let wrapped = Payload::Private {
             sender: self.identity.address(),
             inner: Box::new(inner),
@@ -3331,17 +3429,7 @@ impl<S: Store> Node<S> {
                 &dst,
                 MAILBOX_EPOCH,
             ))),
-            BundleOpts {
-                // ADV18-08: coarsen the cleartext, id-bound created_at so it is not a per-message
-                // sender timing fingerprint.
-                created_at: private_created_at(self.now_ms),
-                lifetime_ms: self.default_lifetime_ms,
-                flags: BundleFlags {
-                    request_ack,
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
+            opts,
         )
     }
 
@@ -3349,11 +3437,95 @@ impl<S: Store> Node<S> {
     /// prekey advert is accepted, and on tick). Anything still without a prekey stays queued.
     fn flush_pending_content(&mut self) {
         if self.pending_content.is_empty() {
+            self.cleanup_finished_request_aliases();
             return;
         }
         let original = std::mem::take(&mut self.pending_content);
         let mut still = Vec::new();
+        let mut expired = Vec::new();
         for pc in original.iter().cloned() {
+            if let PendingContentKind::Request {
+                kind,
+                expires_at_ms,
+            } = pc.kind
+            {
+                if self.tx_alias.values().any(|id| *id == pc.display_id) {
+                    continue;
+                }
+                if self.now_ms >= expires_at_ms {
+                    // A full event inbox must not keep a dead body in the queue.
+                    let _ = self.push_identity_event(identity::IdentityEvent::RequestExpired {
+                        routing_key: pc.dst,
+                        id: pc.display_id,
+                    });
+                    expired.push(pc.display_id);
+                    continue;
+                }
+                if !self.can_send_addressed(&pc.dst).unwrap_or(false) {
+                    still.push(pc);
+                    continue;
+                }
+                let payload: Payload = match postcard::from_bytes(&pc.body) {
+                    Ok(payload) => payload,
+                    Err(_) => {
+                        still.push(pc);
+                        continue;
+                    }
+                };
+                let opts = BundleOpts {
+                    created_at: self.now_ms,
+                    ..Default::default()
+                };
+                let sent = self
+                    .create_addressed(pc.dst, &payload, opts)
+                    .and_then(|bundle| {
+                        self.ensure_delivery_within_limits(&bundle)?;
+                        self.deliver_authorized_request_with_alias(
+                            bundle,
+                            pc.dst,
+                            kind,
+                            Some(pc.display_id),
+                        )
+                    });
+                if sent.is_err() {
+                    still.push(pc);
+                }
+                continue;
+            }
+            if let PendingContentKind::Control { app, expires_at_ms } = pc.kind {
+                if self.now_ms >= expires_at_ms {
+                    let _ = self.push_identity_event(identity::IdentityEvent::RequestExpired {
+                        routing_key: pc.dst,
+                        id: pc.display_id,
+                    });
+                    expired.push(pc.display_id);
+                    continue;
+                }
+                if !self.can_send_addressed(&pc.dst).unwrap_or(false) {
+                    still.push(pc);
+                    continue;
+                }
+                let opts = BundleOpts {
+                    app,
+                    created_at: self.now_ms,
+                    ..Default::default()
+                };
+                let sent = postcard::from_bytes::<Payload>(&pc.body)
+                    .map_err(Error::from)
+                    .and_then(|payload| self.create_addressed(pc.dst, &payload, opts))
+                    .and_then(|bundle| {
+                        self.ensure_delivery_within_limits(&bundle)?;
+                        let id = bundle.id();
+                        self.tx_alias.insert(id, pc.display_id);
+                        self.forwarded
+                            .insert(id, (self.identity.address(), pc.dst, self.now_ms));
+                        self.deliver(bundle)
+                    });
+                if sent.is_err() {
+                    still.push(pc);
+                }
+                continue;
+            }
             if self.sent.contains_key(&pc.display_id)
                 || self
                     .store
@@ -3402,6 +3574,10 @@ impl<S: Store> Node<S> {
         }
         if self.persist_pending_content(&still).is_ok() {
             self.pending_content = still;
+            for id in expired {
+                self.tx.remove(&id);
+            }
+            self.cleanup_finished_request_aliases();
         } else {
             // A failed queue-state write cannot make already-accepted deferred content disappear.
             self.pending_content = original;
@@ -3447,8 +3623,7 @@ impl<S: Store> Node<S> {
         // The same for a hybrid handshake that no one-time prekey tracks.
         if self.pq_init_outlived(dst)
             && self
-                .directory
-                .kem_prekey_with_time(dst, self.now_ms)
+                .identity_kem_with_time(dst)
                 .zip(self.directory.prekey_standing(dst))
                 .is_some_and(|((_, kem_created), (spk_created, _, _))| {
                     prekey_epoch(spk_created) >= prekey_epoch(kem_created)
@@ -3456,12 +3631,24 @@ impl<S: Store> Node<S> {
         {
             self.delete_session(dst)?;
         }
+        if !self.sessions.contains_key(dst) && !self.peer_supports_pq(dst) && !self.is_old_build() {
+            self.ask_private_prekey(*dst);
+            return Ok(None);
+        }
         let marked = self.peer_supports_pq(dst);
         let current_pq = self.current_session_is_pq(dst);
-        let upgrade = marked && !current_pq;
-        if upgrade
-            && (!self.pq_sessions_enabled || self.directory.kem_prekey(dst, self.now_ms).is_none())
-        {
+        // A newly pinned peer gets a signed handshake, but only once this session has carried
+        // messages both ways. Replacing it before the first answer would leave the peer unable to
+        // tell us which copy of a first contact it read.
+        let settled = self
+            .sessions
+            .get(dst)
+            .is_none_or(|ps| ps.init_material.is_none() && ps.session.has_sent());
+        let unproven = self
+            .identity_pin(dst)?
+            .is_some_and(|pin| pin.mldsa_pk.is_none() || (settled && !self.session_is_proven(dst)));
+        let upgrade = (marked && !current_pq) || unproven;
+        if upgrade && (!self.pq_sessions_enabled || self.identity_kem(dst).is_none()) {
             return Ok(None);
         }
         let inner = postcard::to_allocvec(&SessionInner { content_type, body })?;
@@ -4302,6 +4489,9 @@ impl<S: Store> Node<S> {
             });
         }
         removals.extend(self.pq_forget_mutation(peer)?);
+        removals.push(KvMutation::Remove {
+            key: Self::identity_session_key(peer),
+        });
         removals.extend(
             self.held_copies
                 .iter()
@@ -5037,7 +5227,9 @@ impl<S: Store> Node<S> {
         for id in expired {
             self.unanchored_outstanding_requests.remove(&id);
             self.outgoing_carriers.remove(&id);
-            self.tx.remove(&id);
+            // The status is filed under the handle the caller holds, not the wire id.
+            let display = self.display_id(&id);
+            self.tx.remove(&display);
         }
         for id in custody {
             self.pending.remove(&id);
@@ -5053,6 +5245,16 @@ impl<S: Store> Node<S> {
         bundle: Bundle,
         responder: PubKeyBytes,
         kind: RequestKind,
+    ) -> Result<BundleId> {
+        self.deliver_authorized_request_with_alias(bundle, responder, kind, None)
+    }
+
+    fn deliver_authorized_request_with_alias(
+        &mut self,
+        bundle: Bundle,
+        responder: PubKeyBytes,
+        kind: RequestKind,
+        display_id: Option<BundleId>,
     ) -> Result<BundleId> {
         if !self.clock_anchored {
             return Err(Error::Other(
@@ -5076,8 +5278,14 @@ impl<S: Store> Node<S> {
                 custody_ids: custody_ids.clone(),
             },
         );
-        let mut mutations = Vec::with_capacity(custody.len() + 2);
+        let mut mutations = Vec::with_capacity(custody.len() + 3);
         mutations.push(Self::outstanding_requests_mutation(&candidate)?);
+        if let Some(display) = display_id.filter(|display| *display != id) {
+            mutations.push(KvMutation::Put {
+                key: Self::durable_alias_key(&id),
+                value: display.to_vec(),
+            });
+        }
         if let Some(carrier) = &carrier {
             mutations.push(KvMutation::Put {
                 key: Self::outgoing_carrier_key(&id),
@@ -5094,14 +5302,18 @@ impl<S: Store> Node<S> {
 
         self.outstanding_requests = candidate;
         self.unanchored_outstanding_requests.remove(&id);
-        self.tx.entry(id).or_default();
+        let display = display_id.unwrap_or(id);
+        if display != id {
+            self.tx_alias.insert(id, display);
+        }
+        self.tx.entry(display).or_default();
         self.forwarded
             .insert(id, (self.identity.address(), responder, self.now_ms));
         let stored = self.activate_delivery_custody(id, &custody, carrier);
         for custody_id in stored {
             self.offer_bundle_to_all_except(custody_id, LOCAL_LINK);
         }
-        Ok(id)
+        Ok(display)
     }
 
     /// §39 (sec-priv-07): flood a delivery vaccine revealing only `token`, so every node carrying a copy
@@ -5140,7 +5352,51 @@ impl<S: Store> Node<S> {
             Ok(Payload::Private { sender, inner }) => (sender, inner),
             _ => return false, // recognized but not a well-formed private payload
         };
-        match *inner {
+        let (inner, proven) = match *inner {
+            Payload::Proven { signer, sig, inner } => {
+                match self.open_proven(&sender, bundle, signer, sig, inner) {
+                    Ok((payload @ Payload::SessionInitPq { .. }, None, proven)) => {
+                        if !proven {
+                            self.await_identity_card(sender);
+                        }
+                        (payload, proven)
+                    }
+                    _ => {
+                        self.ask_private_prekey(sender);
+                        return false;
+                    }
+                }
+            }
+            payload => (payload, false),
+        };
+        if proven {
+            self.note_signed_peer(&sender);
+        }
+        let session_envelope = self.session_is_proven(&sender)
+            && self
+                .envelope_match(bundle)
+                .and_then(|found| found.session)
+                .is_some_and(|(peer, key)| {
+                    peer == sender && self.envelope_current_key(&sender) == Some(key)
+                });
+        // A ratchet message is authenticated by the session it belongs to, so messages in
+        // flight on the session from before the pin are still read.
+        let old_ratchet = matches!(inner, Payload::SessionMessage { .. })
+            && (self.pq_fallback(&sender).is_some() || self.sessions.contains_key(&sender));
+        if !proven && !session_envelope && self.refuses_classical(&sender, bundle, &inner) {
+            self.tell_private_prekey(sender);
+            self.report_outdated_peer(sender);
+            return false;
+        }
+        if !proven
+            && !session_envelope
+            && !old_ratchet
+            && self.refuses_unsigned(&sender, &inner).unwrap_or(true)
+        {
+            self.tell_private_prekey(sender);
+            return false;
+        }
+        match inner {
             // A private delivery ACK for one of OUR sends: stop carrying/tracking it and mark
             // it Delivered. (No relay vaccine, the acked id can't ride in cleartext without
             // linking, so other relays drop their copy by TTL; the §39 storage cost.)
@@ -5196,7 +5452,7 @@ impl<S: Store> Node<S> {
             // spoof (no ratchet proves `sender`). Drop it here so we neither inbox nor ACK it;
             // read_message would refuse to surface it anyway, but not inboxing avoids emitting a
             // private ACK to the impersonated address.
-            Payload::PeerMessage { .. } => false,
+            Payload::PeerMessage { .. } | Payload::Proven { .. } => false,
             Payload::Carrier {
                 seq: 0,
                 bytes,
@@ -5216,9 +5472,17 @@ impl<S: Store> Node<S> {
             // stage it now; persistence/authentication failure stops this copy before ACK or seen.
             payload @ (Payload::SessionInit { .. }
             | Payload::SessionInitPq { .. }
-            | Payload::SessionMessage { .. }) => self
-                .stage_inbound_message(bundle, sender, payload, false, true)
-                .is_ok(),
+            | Payload::SessionMessage { .. }) => {
+                if proven {
+                    self.stage_inbound_message_with_proof(
+                        bundle, sender, payload, false, true, true,
+                    )
+                    .is_ok()
+                } else {
+                    self.stage_inbound_message(bundle, sender, payload, false, true)
+                        .is_ok()
+                }
+            }
             _ => true,
         }
     }
@@ -5419,6 +5683,18 @@ impl<S: Store> Node<S> {
         authenticated: bool,
         private: bool,
     ) -> Result<()> {
+        self.stage_inbound_message_with_proof(bundle, from, payload, authenticated, private, false)
+    }
+
+    fn stage_inbound_message_with_proof(
+        &mut self,
+        bundle: &Bundle,
+        from: PubKeyBytes,
+        payload: Payload,
+        authenticated: bool,
+        private: bool,
+        proven: bool,
+    ) -> Result<()> {
         if !self.app_payload_policy.supports(AppQueueKind::PeerInbox) {
             return Err(Error::Other(
                 "peer inbox disabled for this node role".into(),
@@ -5450,7 +5726,8 @@ impl<S: Store> Node<S> {
         if !self.preserve_dirty_copies_for(&from) {
             return Err(Error::Other("sent row persistence failed".into()));
         }
-        let mut prepared = self.prepare_inbound_message(from, payload, authenticated)?;
+        let mut prepared =
+            self.prepare_inbound_message_with_proof(from, payload, authenticated, proven)?;
         let used_opk = prepared.used_opk;
         // The other copy of a message this node opened under a handshake whose session it did
         // not keep. Opening it again would show the message twice.
@@ -5524,7 +5801,8 @@ impl<S: Store> Node<S> {
         let replacing_classical = prepared.pq_authenticated.is_some()
             && prepared.session.is_some()
             && self.sessions.contains_key(&from)
-            && !self.current_session_is_pq(&from);
+            && (!self.current_session_is_pq(&from)
+                || (self.identity_pin(&from)?.is_some() && !self.session_is_proven(&from)));
         let mut mutations = Vec::with_capacity(6);
         if let Some(init) = &prepared.pq_authenticated {
             mutations.extend(self.pq_inbound_budget_mutations(&from)?);
@@ -5538,6 +5816,21 @@ impl<S: Store> Node<S> {
             mutations.push(self.pq_fallback_mutation(&from, fallback.clone())?);
         }
         if let Some(candidate) = &prepared.session {
+            if proven {
+                if let (Some(pin), Some(handshake), Some(init)) = (
+                    self.identity_pin(&from)?,
+                    candidate.established_by,
+                    &prepared.pq_authenticated,
+                ) {
+                    if pin.mldsa_pk.is_some() && handshake == init.ephemeral {
+                        mutations.push(Self::proven_session_mutation(
+                            &from,
+                            &pin.commit,
+                            &handshake,
+                        ));
+                    }
+                }
+            }
             let persisted = PersistedSession {
                 session: candidate.clone(),
                 last_touched_ms: self.now_ms,
@@ -5661,7 +5954,8 @@ impl<S: Store> Node<S> {
         let replacing_classical = prepared.pq_authenticated.is_some()
             && prepared.session.is_some()
             && self.sessions.contains_key(&from)
-            && !self.current_session_is_pq(&from);
+            && (!self.current_session_is_pq(&from)
+                || (self.identity_pin(&from)?.is_some() && !self.session_is_proven(&from)));
         if prepared.pq_authenticated.is_some() || prepared.pq_fallback.is_some() {
             let mutation = if let Some(init) = &prepared.pq_authenticated {
                 self.pq_inbound_mutation(&from, init.clone(), prepared.session.is_some())?
@@ -5728,6 +6022,29 @@ impl<S: Store> Node<S> {
         payload: Payload,
         authenticated: bool,
     ) -> Result<PreparedInbound> {
+        self.prepare_inbound_message_with_proof(from, payload, authenticated, false)
+    }
+
+    fn prepare_inbound_message_with_proof(
+        &mut self,
+        from: PubKeyBytes,
+        payload: Payload,
+        authenticated: bool,
+        proven: bool,
+    ) -> Result<PreparedInbound> {
+        // A peer known to have ML-KEM is not a classical one: it fell back because it had not
+        // heard our key yet, and it is read without adopting the session.
+        if matches!(payload, Payload::SessionInit { .. })
+            && !self.sessions.contains_key(&from)
+            && !self.peer_supports_pq(&from)
+            && !self.is_old_build()
+        {
+            if authenticated {
+                self.tell_private_prekey(from);
+                self.report_outdated_peer(from);
+            }
+            return Err(Error::Crypto("new classical sessions are refused"));
+        }
         let (payload, pq) = match payload {
             Payload::SessionInitPq {
                 ek_pub,
@@ -5822,7 +6139,9 @@ impl<S: Store> Node<S> {
                         } else {
                             let we_win = if pq.is_none() && marked {
                                 true
-                            } else if pq.is_some() && !current_pq {
+                            } else if pq.is_some()
+                                && (!current_pq || (proven && !self.session_is_proven(&from)))
+                            {
                                 false
                             } else {
                                 match ps.established_by {
@@ -6136,16 +6455,20 @@ impl<S: Store> Node<S> {
         body: Vec<u8>,
         max_resp: u32,
     ) -> Result<BundleId> {
+        let payload = Payload::HttpRequest {
+            host,
+            method,
+            url,
+            headers,
+            body,
+            max_resp_bytes: max_resp,
+        };
+        if !self.can_send_addressed(&endpoint)? {
+            return self.defer_addressed_request(endpoint, payload, RequestKind::Http);
+        }
         let bundle = self.create_addressed(
             endpoint,
-            &Payload::HttpRequest {
-                host,
-                method,
-                url,
-                headers,
-                body,
-                max_resp_bytes: max_resp,
-            },
+            &payload,
             BundleOpts {
                 created_at: self.now_ms,
                 ..Default::default()
@@ -6593,20 +6916,32 @@ impl<S: Store> Node<S> {
             return Ok(None);
         };
         let proof = self.hps_proof(path, &self.identity.address());
-        let bundle = self.create_addressed(
-            sub.host,
-            &Payload::HpsLeave {
-                path: path.to_string(),
-                proof,
-            },
-            BundleOpts {
+        let leave = Payload::HpsLeave {
+            path: path.to_string(),
+            proof,
+        };
+        // Leaving takes effect here at once. Without the host's key the notice itself waits.
+        let (id, custody, carrier, deferred) = if self.can_send_addressed(&sub.host)? {
+            let bundle = self.create_addressed(
+                sub.host,
+                &leave,
+                BundleOpts {
+                    app: self.app.id,
+                    created_at: self.now_ms,
+                    ..Default::default()
+                },
+            )?;
+            self.ensure_delivery_within_limits(&bundle)?;
+            let (id, custody, carrier) = self.prepare_delivery_custody(bundle)?;
+            (id, custody, carrier, None)
+        } else {
+            let kind = PendingContentKind::Control {
                 app: self.app.id,
-                created_at: self.now_ms,
-                ..Default::default()
-            },
-        )?;
-        self.ensure_delivery_within_limits(&bundle)?;
-        let (id, custody, carrier) = self.prepare_delivery_custody(bundle)?;
+                expires_at_ms: self.deferred_expiry(),
+            };
+            let (queue, id) = self.queue_addressed(sub.host, &leave, kind)?;
+            (id, Vec::new(), None, Some(queue))
+        };
 
         let replay_topics: Vec<_> = self
             .hps_replays
@@ -6629,6 +6964,9 @@ impl<S: Store> Node<S> {
         mutations.push(KvMutation::Remove {
             key: Self::hps_sub_key(path),
         });
+        mutations.push(KvMutation::Remove {
+            key: Self::hps_service_pq_key(path),
+        });
         mutations.extend(
             replay_topics
                 .iter()
@@ -6649,6 +6987,12 @@ impl<S: Store> Node<S> {
             bundle: Box::new(bundle),
             now_ms: self.now_ms,
         }));
+        if let Some(queue) = &deferred {
+            mutations.push(KvMutation::Put {
+                key: "pending_content".into(),
+                value: Self::encode_pending_content(queue)?,
+            });
+        }
         self.store
             .apply_kv_batch(&mutations)
             .map_err(|e| Error::Other(format!("leave persistence failed: {e}")))?;
@@ -6673,11 +7017,19 @@ impl<S: Store> Node<S> {
         }
 
         self.tx.entry(id).or_default();
-        self.forwarded
-            .insert(id, (self.identity.address(), sub.host, self.now_ms));
-        let stored = self.activate_delivery_custody(id, &custody, carrier);
-        for custody_id in stored {
-            self.offer_bundle_to_all_except(custody_id, LOCAL_LINK);
+        match deferred {
+            Some(queue) => {
+                self.pending_content = queue;
+                self.ask_private_prekey(sub.host);
+            }
+            None => {
+                self.forwarded
+                    .insert(id, (self.identity.address(), sub.host, self.now_ms));
+                let stored = self.activate_delivery_custody(id, &custody, carrier);
+                for custody_id in stored {
+                    self.offer_bundle_to_all_except(custody_id, LOCAL_LINK);
+                }
+            }
         }
         Ok(Some(id))
     }
@@ -7022,15 +7374,29 @@ impl<S: Store> Node<S> {
         if bundle.inner.app != self.app.id {
             return true;
         }
-        let Ok(Payload::HpsPublish {
-            topic_tag,
-            epoch,
-            nonce,
-            ciphertext,
-            sig,
-        }) = bundle.open(&hps::broadcast_identity())
+        let Ok(plaintext) = hps::broadcast_identity().open(&bundle.inner.payload) else {
+            return true;
+        };
+        let Ok((
+            Payload::HpsPublish {
+                topic_tag,
+                epoch,
+                nonce,
+                ciphertext,
+                sig,
+            },
+            remainder,
+        )) = postcard::take_from_bytes::<Payload>(&plaintext)
         else {
             return true;
+        };
+        let pq_signature = match remainder.first() {
+            None | Some(0) => None,
+            Some(1) => match postcard::take_from_bytes::<Option<Vec<u8>>>(remainder) {
+                Ok((signature, tail)) if tail.iter().all(|byte| *byte == 0) => signature,
+                _ => return true,
+            },
+            _ => return true,
         };
         let (Ok(nonce12), Ok(sig64)) = (
             <[u8; 12]>::try_from(nonce.as_slice()),
@@ -7080,6 +7446,36 @@ impl<S: Store> Node<S> {
             &sig64,
         ) {
             return true;
+        }
+        if let (Some(service_key), Some(pq_signature)) = (service_pubkey, pq_signature) {
+            let public = match self.hps_service_pq_public(&path, &service_key) {
+                Ok(Some(public)) => public,
+                Ok(None) => Vec::new(),
+                Err(_) => return true,
+            };
+            if !public.is_empty() {
+                let Ok(public) = public.as_slice().try_into() else {
+                    return true;
+                };
+                let Ok(mldsa) = pq_signature.as_slice().try_into() else {
+                    return true;
+                };
+                let signature = crate::pq_identity::HybridSignature {
+                    ed25519: sig64,
+                    mldsa,
+                };
+                let message = hps::publish_msg(
+                    &bundle.inner.app,
+                    &bundle.inner.src,
+                    &topic_tag,
+                    epoch,
+                    &nonce12,
+                    &ciphertext,
+                );
+                if !crate::pq_identity::verify_hybrid(&service_key, &public, &message, &signature) {
+                    return true;
+                }
+            }
         }
         let Some(body) = hps::open_content(&content_key, &nonce12, &ciphertext) else {
             return true;
@@ -7159,21 +7555,13 @@ impl<S: Store> Node<S> {
 
     /// Seal a directed hps control payload to `to` (sealed + app-stamped) and deliver it.
     fn send_to_host(&mut self, to: PubKeyBytes, payload: Payload) -> Result<BundleId> {
-        let bundle = self.create_addressed(
-            to,
-            &payload,
-            BundleOpts {
-                app: self.app.id,
-                created_at: self.now_ms,
-                ..Default::default()
-            },
-        )?;
-        self.ensure_delivery_within_limits(&bundle)?;
-        let id = bundle.id();
-        self.tx.entry(id).or_default();
-        self.forwarded
-            .insert(id, (self.identity.address(), to, self.now_ms));
-        self.deliver(bundle)?;
+        let (id, bundle) = self.send_or_defer_addressed(to, &payload, self.app.id)?;
+        if let Some(bundle) = bundle {
+            self.tx.entry(id).or_default();
+            self.forwarded
+                .insert(id, (self.identity.address(), to, self.now_ms));
+            self.deliver(bundle)?;
+        }
         Ok(id)
     }
 
@@ -7701,8 +8089,7 @@ impl<S: Store> Node<S> {
     /// Persist the deferred-content queue (messages the user sent that are waiting on a prekey)
     /// so a restart before the prekey arrives doesn't silently drop them (DESIGN.md §25).
     fn persist_pending_content(&mut self, pending: &[PendingContent]) -> Result<()> {
-        let bytes = postcard::to_allocvec(&pending)
-            .map_err(|e| Error::Other(format!("deferred content serialization failed: {e}")))?;
+        let bytes = Self::encode_pending_content(pending)?;
         self.store
             .put_kv_critical("pending_content", bytes)
             .map_err(|e| Error::Other(format!("deferred content persistence failed: {e}")))
@@ -7761,6 +8148,25 @@ impl<S: Store> Node<S> {
         }
     }
 
+    /// Construct an HTTP response using the node's addressed identity policy.
+    pub fn create_http_response(
+        &mut self,
+        to: PubKeyBytes,
+        for_id: BundleId,
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+        opts: BundleOpts,
+    ) -> Result<Bundle> {
+        let payload = Payload::HttpResponse {
+            status,
+            headers,
+            body,
+            for_bundle_id: for_id,
+        };
+        self.create_addressed(to, &payload, opts)
+    }
+
     /// Seal an HTTP response back to a requester (gateway side).
     pub fn send_http_response(
         &mut self,
@@ -7770,22 +8176,16 @@ impl<S: Store> Node<S> {
         headers: Vec<(String, String)>,
         body: Vec<u8>,
     ) -> Result<BundleId> {
-        let bundle = self.create_addressed(
-            to,
-            &Payload::HttpResponse {
-                status,
-                headers,
-                body,
-                for_bundle_id: for_id,
-            },
-            BundleOpts {
-                created_at: self.now_ms,
-                ..Default::default()
-            },
-        )?;
-        self.ensure_delivery_within_limits(&bundle)?;
-        let id = bundle.id();
-        self.deliver(bundle)?;
+        let payload = Payload::HttpResponse {
+            status,
+            headers,
+            body,
+            for_bundle_id: for_id,
+        };
+        let (id, bundle) = self.send_or_defer_addressed(to, &payload, BundleOpts::default().app)?;
+        if let Some(bundle) = bundle {
+            self.deliver(bundle)?;
+        }
         Ok(id)
     }
 
@@ -7803,10 +8203,12 @@ impl<S: Store> Node<S> {
         self.relay_order.retain(|queued| *queued != request_id);
         self.forwarded.remove(&request_id);
         self.immune.insert(request_id, self.now_ms);
-        self.tx.remove(&request_id);
+        self.tx.remove(&self.display_id(&request_id));
+        self.cleanup_finished_request_aliases();
     }
 
-    fn commit_http_response(&mut self, bundle: &Bundle, item: HttpRespItem) -> Result<()> {
+    fn commit_http_response(&mut self, bundle: &Bundle, mut item: HttpRespItem) -> Result<()> {
+        let real_id = item.for_id;
         if !self.app_payload_policy.supports(AppQueueKind::HttpResponse)
             || self.http_responses.len() + self.service_responses.len() >= MAX_DURABLE_RESPONSES
         {
@@ -7826,13 +8228,14 @@ impl<S: Store> Node<S> {
             )
             .ok_or_else(|| Error::Other("http response admission limit reached".into()))?;
         let expires_at_ms = self.now_ms.saturating_add(DURABLE_HOST_DELIVERY_TTL_MS);
+        item.for_id = self.display_id(&real_id);
         let persisted = PersistedHttpResponse {
             item: item.clone(),
             received_at_ms: self.now_ms,
             expires_at_ms,
         };
         let mut candidate = self.outstanding_requests.clone();
-        candidate.remove(&item.for_id);
+        candidate.remove(&real_id);
         let mut mutations = vec![
             KvMutation::Put {
                 key: Self::http_response_key(&item.id),
@@ -7840,7 +8243,7 @@ impl<S: Store> Node<S> {
             },
             Self::outstanding_requests_mutation(&candidate)?,
             KvMutation::Remove {
-                key: Self::outgoing_carrier_key(&item.for_id),
+                key: Self::outgoing_carrier_key(&real_id),
             },
         ];
         mutations.extend(
@@ -7856,14 +8259,19 @@ impl<S: Store> Node<S> {
                 "http response persistence failed: {error}"
             )));
         }
-        self.finish_outstanding_response(item.for_id, &request);
+        self.finish_outstanding_response(real_id, &request);
         self.http_response_expires.insert(item.id, expires_at_ms);
         self.http_response_charges.insert(item.id, charge);
         self.http_responses.push(item);
         Ok(())
     }
 
-    fn commit_service_response(&mut self, bundle: &Bundle, item: ServiceRespItem) -> Result<()> {
+    fn commit_service_response(
+        &mut self,
+        bundle: &Bundle,
+        mut item: ServiceRespItem,
+    ) -> Result<()> {
+        let real_id = item.for_id;
         if !self
             .app_payload_policy
             .supports(AppQueueKind::ServiceResponse)
@@ -7885,13 +8293,14 @@ impl<S: Store> Node<S> {
             )
             .ok_or_else(|| Error::Other("service response admission limit reached".into()))?;
         let expires_at_ms = self.now_ms.saturating_add(DURABLE_HOST_DELIVERY_TTL_MS);
+        item.for_id = self.display_id(&real_id);
         let persisted = PersistedServiceResponse {
             item: item.clone(),
             received_at_ms: self.now_ms,
             expires_at_ms,
         };
         let mut candidate = self.outstanding_requests.clone();
-        candidate.remove(&item.for_id);
+        candidate.remove(&real_id);
         let mut mutations = vec![
             KvMutation::Put {
                 key: Self::service_response_key(&item.id),
@@ -7899,7 +8308,7 @@ impl<S: Store> Node<S> {
             },
             Self::outstanding_requests_mutation(&candidate)?,
             KvMutation::Remove {
-                key: Self::outgoing_carrier_key(&item.for_id),
+                key: Self::outgoing_carrier_key(&real_id),
             },
         ];
         mutations.extend(
@@ -7915,7 +8324,7 @@ impl<S: Store> Node<S> {
                 "service response persistence failed: {error}"
             )));
         }
-        self.finish_outstanding_response(item.for_id, &request);
+        self.finish_outstanding_response(real_id, &request);
         self.service_response_expires.insert(item.id, expires_at_ms);
         self.service_response_charges.insert(item.id, charge);
         self.service_responses.push(item);
@@ -8099,6 +8508,8 @@ impl<S: Store> Node<S> {
             .remove(id)
             .expect("pending app delivery still present");
         self.release_app_queue(pending.charge);
+        // Accepting a call is accepting a conversation: its caller's card may now be pinned.
+        self.pin_pending_after_acceptance(&bundle.inner.src);
         if bundle.inner.flags.request_ack {
             self.emit_ack(&bundle);
         }
@@ -8313,13 +8724,17 @@ impl<S: Store> Node<S> {
         method: String,
         args: Vec<u8>,
     ) -> Result<BundleId> {
+        let payload = Payload::ServiceRequest {
+            service,
+            method,
+            args,
+        };
+        if !self.can_send_addressed(&dst)? {
+            return self.defer_addressed_request(dst, payload, RequestKind::Service);
+        }
         let bundle = self.create_addressed(
             dst,
-            &Payload::ServiceRequest {
-                service,
-                method,
-                args,
-            },
+            &payload,
             BundleOpts {
                 created_at: self.now_ms,
                 ..Default::default()
@@ -8338,21 +8753,15 @@ impl<S: Store> Node<S> {
         status: u16,
         body: Vec<u8>,
     ) -> Result<BundleId> {
-        let bundle = self.create_addressed(
-            to,
-            &Payload::ServiceResponse {
-                for_bundle_id: for_id,
-                status,
-                body,
-            },
-            BundleOpts {
-                created_at: self.now_ms,
-                ..Default::default()
-            },
-        )?;
-        self.ensure_delivery_within_limits(&bundle)?;
-        let id = bundle.id();
-        self.deliver(bundle)?;
+        let payload = Payload::ServiceResponse {
+            for_bundle_id: for_id,
+            status,
+            body,
+        };
+        let (id, bundle) = self.send_or_defer_addressed(to, &payload, BundleOpts::default().app)?;
+        if let Some(bundle) = bundle {
+            self.deliver(bundle)?;
+        }
         Ok(id)
     }
 
@@ -8437,21 +8846,16 @@ impl<S: Store> Node<S> {
         collector: PubKeyBytes,
         batch: &TelemetryBatch,
     ) -> Result<BundleId> {
-        let bundle = self.create_addressed(
-            collector,
-            &Payload::ServiceRequest {
-                service: SERVICE_TELEMETRY.into(),
-                method: "export".into(),
-                args: batch.to_bytes(),
-            },
-            BundleOpts {
-                created_at: self.now_ms,
-                ..Default::default()
-            },
-        )?;
-        self.ensure_delivery_within_limits(&bundle)?;
-        let id = bundle.id();
-        self.deliver(bundle)?;
+        let payload = Payload::ServiceRequest {
+            service: SERVICE_TELEMETRY.into(),
+            method: "export".into(),
+            args: batch.to_bytes(),
+        };
+        let (id, bundle) =
+            self.send_or_defer_addressed(collector, &payload, BundleOpts::default().app)?;
+        if let Some(bundle) = bundle {
+            self.deliver(bundle)?;
+        }
         Ok(id)
     }
 
@@ -8606,12 +9010,26 @@ impl<S: Store> Node<S> {
         }
         let replacing_classical = pq_init.is_some()
             && self.sessions.contains_key(&peer)
-            && !self.current_session_is_pq(&peer);
+            && (!self.current_session_is_pq(&peer)
+                || (self.identity_pin(&peer)?.is_some() && !self.session_is_proven(&peer)));
         let mut mutations = vec![KvMutation::Put {
             key: Self::session_kv_key(&peer),
             value: postcard::to_allocvec(&session)?,
         }];
         let hybrid = pq_init.is_some();
+        if hybrid {
+            if let (Some(pin), Some(handshake)) =
+                (self.identity_pin(&peer)?, session.established_by)
+            {
+                if pin.mldsa_pk.is_some() {
+                    mutations.push(Self::proven_session_mutation(
+                        &peer,
+                        &pin.commit,
+                        &handshake,
+                    ));
+                }
+            }
+        }
         if self.pq_receive_link.get().is_none()
             && self.store.get_kv(&Self::pq_local_key(&peer)).is_none()
         {
@@ -9773,9 +10191,18 @@ impl<S: Store> Node<S> {
         self.carrier_owner.retain(|cid, _| self.store.contains(cid));
         // Forget deferred-content aliases once their real bundle is gone (delivered/expired). A
         // large one travels as carrier chunks and is still on its way for as long as they are.
-        let (store, pending, carriers) = (&self.store, &self.pending, &self.outgoing_carriers);
+        let (store, pending, carriers, requests) = (
+            &self.store,
+            &self.pending,
+            &self.outgoing_carriers,
+            &self.outstanding_requests,
+        );
         self.tx_alias.retain(|real, _| {
-            store.contains(real) || pending.contains_key(real) || carriers.contains_key(real)
+            store.contains(real)
+                || pending.contains_key(real)
+                || carriers.contains_key(real)
+                || requests.contains_key(real)
+                || store.get_kv(&Self::durable_alias_key(real)).is_some()
         });
         // Periodically RE-gossip adverts to every live link. Adverts (presence, and crucially
         // prekeys, §25) are otherwise offered only once per link, at link-up, so a node that
@@ -10019,10 +10446,14 @@ impl<S: Store> Node<S> {
         let Some(item) = self.durable_inbox.get(id).cloned() else {
             return Ok(false);
         };
+        let mut rows = vec![KvMutation::Remove {
+            key: Self::inbox_kv_key(id),
+        }];
+        if self.wants_acceptance_marker(&item.from) {
+            rows.push(Self::identity_acceptance_mutation(&item.from));
+        }
         self.store
-            .apply_kv_batch(&[KvMutation::Remove {
-                key: Self::inbox_kv_key(id),
-            }])
+            .apply_kv_batch(&rows)
             .map_err(|e| Error::Other(format!("inbox acceptance persistence failed: {e}")))?;
         self.durable_inbox.remove(id);
         if let Some(charge) = self.durable_inbox_charges.remove(id) {
@@ -10031,6 +10462,7 @@ impl<S: Store> Node<S> {
         self.inbox_order.retain(|queued| queued != id);
         self.inbox.retain(|bundle| bundle.id() != *id);
         self.emit_inbox_ack(&item.acknowledgement);
+        self.pin_pending_after_acceptance(&item.from);
         Ok(true)
     }
 
@@ -10745,6 +11177,10 @@ impl<S: Store> Node<S> {
                 return true;
             }
             if self.store.seen(&id) {
+                // Relayed storage does not mean an unsupported Proven payload was accepted.
+                if matches!(self.open_addressed(&bundle), Ok(Payload::Proven { .. })) {
+                    return false;
+                }
                 // A duplicate of something we already delivered. If it wanted an ACK, our
                 // ACK may have been lost; re-emit it (throttled) so the sender can stop
                 // retransmitting. Never re-deliver to the inbox.
@@ -10768,6 +11204,9 @@ impl<S: Store> Node<S> {
                 return true;
             }
             if bundle.inner.flags.is_ack {
+                if matches!(self.open_addressed(&bundle), Ok(Payload::Proven { .. })) {
+                    return false;
+                }
                 // An ACK for one of our sent bundles: stop tracking & carrying it,
                 // and mark it Delivered for the UI.
                 if let Ok(Payload::Ack {
@@ -10873,23 +11312,36 @@ impl<S: Store> Node<S> {
                 let mut ack_after_processing = true;
                 // Route by payload. User content decrypts and commits its durable inbox state here;
                 // every other addressed protocol payload keeps its existing immediate processing.
-                match self.open_addressed(&bundle) {
-                    Ok(Payload::PeerMessage { .. }) => {
-                        // PROTO-007: Device-to-device user content is always forward-secret (Double
-                        // Ratchet). A bare PeerMessage send without a session ratchet is a protocol
-                        // violation; drop it without delivering to inbox or emitting an ACK.
-                        return false;
-                    }
+                let (opened, proven, service_pq_key) = match self.admit_addressed_inner(&bundle) {
+                    Ok(admitted) => admitted,
+                    Err(_) => return false,
+                };
+                match opened {
                     Ok(payload @ Payload::SessionInit { .. })
                     | Ok(payload @ Payload::SessionInitPq { .. })
                     | Ok(payload @ Payload::SessionMessage { .. }) => {
                         if !self.app_payload_policy.supports(AppQueueKind::PeerInbox) {
                             return false;
                         }
-                        if self
-                            .stage_inbound_message(&bundle, bundle.inner.src, payload, true, false)
-                            .is_err()
-                        {
+                        let result = if proven {
+                            self.stage_inbound_message_with_proof(
+                                &bundle,
+                                bundle.inner.src,
+                                payload,
+                                true,
+                                false,
+                                true,
+                            )
+                        } else {
+                            self.stage_inbound_message(
+                                &bundle,
+                                bundle.inner.src,
+                                payload,
+                                true,
+                                false,
+                            )
+                        };
+                        if result.is_err() {
                             return false;
                         }
                         ack_after_processing = false;
@@ -11246,6 +11698,16 @@ impl<S: Store> Node<S> {
                                         key: Self::hps_sub_key(&old_path),
                                     });
                                 }
+                                let service_mutations = match self.hps_service_pq_mutations(
+                                    &old_path,
+                                    &new_path,
+                                    service_pubkey,
+                                    service_pq_key.clone(),
+                                ) {
+                                    Ok(mutations) => mutations,
+                                    Err(_) => return false,
+                                };
+                                mutations.extend(service_mutations);
                                 if self.store.apply_kv_batch(&mutations).is_ok() {
                                     if old_path != new_path {
                                         self.subscriptions.remove(&old_path);
@@ -11290,7 +11752,7 @@ impl<S: Store> Node<S> {
                             let Ok(value) = postcard::to_allocvec(&subscription) else {
                                 return false;
                             };
-                            let mutations = [
+                            let mut mutations = vec![
                                 KvMutation::Put {
                                     key: Self::hps_sub_key(&path),
                                     value,
@@ -11299,6 +11761,16 @@ impl<S: Store> Node<S> {
                                     key: Self::hps_subscribe_pending_key(&path),
                                 },
                             ];
+                            let service_mutations = match self.hps_service_pq_mutations(
+                                &path,
+                                &path,
+                                service_pubkey,
+                                service_pq_key.clone(),
+                            ) {
+                                Ok(mutations) => mutations,
+                                Err(_) => return false,
+                            };
+                            mutations.extend(service_mutations);
                             if self.store.apply_kv_batch(&mutations).is_ok() {
                                 self.directory.subscribe(path.clone());
                                 self.subscriptions.insert(path.clone(), subscription);
@@ -13094,6 +13566,7 @@ mod tests {
 
         /// Connect nodes `a` and `b` with the given link ids and run the handshake.
         fn connect(&mut self, nodes: &mut [Node], a: usize, la: LinkId, b: usize, lb: LinkId) {
+            introduce(nodes, a, b);
             self.routes.insert((a, la), (b, lb));
             self.routes.insert((b, lb), (a, la));
             nodes[a].handle(BearerEvent::Connected(la, Role::Initiator));
@@ -13137,6 +13610,14 @@ mod tests {
         }
     }
 
+    /// Each of `a` and `b` has heard the other's ML-KEM advert.
+    fn introduce<S: Store>(nodes: &mut [Node<S>], a: usize, b: usize) {
+        let (low, high) = (a.min(b), a.max(b));
+        let (left, right) = nodes.split_at_mut(high);
+        left[low].hear_kem_of(&right[0]);
+        right[0].hear_kem_of(&left[low]);
+    }
+
     fn accept_all<S: Store>(node: &mut Node<S>) {
         let ids: Vec<BundleId> = node.inbox_items().into_iter().map(|item| item.id).collect();
         for id in ids {
@@ -13166,6 +13647,25 @@ mod tests {
         .unwrap()
     }
 
+    /// An addressed bundle as a current sender seals it: hybrid to the recipient's ML-KEM key.
+    fn create_for<S: Store>(
+        from: &Identity,
+        to: &Node<S>,
+        payload: &Payload,
+        opts: BundleOpts,
+    ) -> Bundle {
+        let kem = crate::pq::KemPreKey::derive(&to.identity, 0);
+        Bundle::create_hybrid(
+            from,
+            Destination::Device(to.address()),
+            &to.address(),
+            kem.public_key(),
+            payload,
+            opts,
+        )
+        .unwrap()
+    }
+
     fn ratcheted_msg<S: Store>(
         from: &Identity,
         to: &Node<S>,
@@ -13173,35 +13673,21 @@ mod tests {
         body: &[u8],
         request_ack: bool,
     ) -> Bundle {
-        let pkb = to.prekey_bundle();
-        let spk_pub = pkb.spk_pub;
-        let (ek_pub, root) = crate::crypto::x3dh_initiate(from, &pkb, None).unwrap();
-        let mut session = crate::session::Session::init_initiator(root, spk_pub);
-        let inner = postcard::to_allocvec(&SessionInner {
-            content_type: content_type.into(),
-            body: body.to_vec(),
-        })
-        .unwrap();
-        let msg = session.encrypt(&inner).unwrap();
-        Bundle::create(
-            from,
-            Destination::Device(to.address()),
-            &to.address(),
-            &Payload::SessionInit {
-                ek_pub,
-                spk_pub,
-                opk_id: None,
-                msg,
-            },
-            BundleOpts {
-                flags: BundleFlags {
-                    request_ack,
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-        )
-        .unwrap()
+        // What a current sender puts on the wire: a hybrid first contact.
+        let mut sender = Node::new(Identity::from_secret_bytes(&from.to_secret_bytes()));
+        inject_prekey(&mut sender, &to.identity);
+        let id = sender
+            .send_message_traced(
+                to.address(),
+                content_type.into(),
+                body.to_vec(),
+                request_ack,
+            )
+            .unwrap();
+        sender
+            .store
+            .get(&id)
+            .expect("sender holds its first contact")
     }
 
     fn custom_service_request<S: Store>(
@@ -13210,10 +13696,12 @@ mod tests {
         sequence: u8,
         request_ack: bool,
     ) -> Bundle {
-        Bundle::create(
+        let kem = crate::pq::KemPreKey::derive(&to.identity, 0);
+        Bundle::create_hybrid(
             from,
             Destination::Device(to.address()),
             &to.address(),
+            kem.public_key(),
             &Payload::ServiceRequest {
                 service: "app.queue".into(),
                 method: "run".into(),
@@ -13287,6 +13775,26 @@ mod tests {
         )
         .unwrap();
         node.directory.ingest(advert, node.now_ms).unwrap();
+        // Epoch zero is always among the keys a node tries when opening.
+        let kem = crate::pq::KemPreKey::derive(who, 0);
+        let advert = Advert::publish(
+            who,
+            AdvertKind::KemPreKey {
+                ek: kem.public_key().to_vec(),
+            },
+            node.now_ms,
+            PREKEY_TTL_MS,
+            1,
+        )
+        .unwrap();
+        node.directory.ingest(advert, node.now_ms).unwrap();
+    }
+
+    /// The token only `recipient` can compute for a private bundle sealed to them.
+    fn recipient_token(recipient: &Identity, bundle: &Bundle) -> [u8; 32] {
+        Node::new(Identity::from_secret_bytes(&recipient.to_secret_bytes()))
+            .vaccine_token_for(bundle)
+            .expect("the recipient recognizes it")
     }
 
     /// Pair pump for tests whose nodes use different Store implementations.
@@ -13621,9 +14129,14 @@ mod tests {
         (alice, bob, alice_link, bob_link)
     }
 
-    fn ratchet_message(bundle: &Bundle, recipient: &Identity) -> crate::session::RatchetMessage {
-        match bundle.open(recipient).unwrap() {
-            Payload::SessionInit { msg, .. } | Payload::SessionMessage { msg } => msg,
+    fn ratchet_message<S: Store>(
+        bundle: &Bundle,
+        recipient: &Node<S>,
+    ) -> crate::session::RatchetMessage {
+        match recipient.open_addressed(bundle).unwrap() {
+            Payload::SessionInit { msg, .. }
+            | Payload::SessionInitPq { msg, .. }
+            | Payload::SessionMessage { msg } => msg,
             _ => panic!("expected ratcheted payload"),
         }
     }
@@ -13637,7 +14150,7 @@ mod tests {
             .send_message_traced(alice_addr, "t".into(), b"tamper".to_vec(), true)
             .unwrap();
         let genuine = bob.store.get(&genuine_id).unwrap();
-        let mut payload = genuine.open(&alice.identity).unwrap();
+        let mut payload = alice.open_addressed(&genuine).unwrap();
         match &mut payload {
             Payload::SessionInit { msg, .. } | Payload::SessionMessage { msg } => {
                 msg.ciphertext[0] ^= 0x80;
@@ -13884,7 +14397,7 @@ mod tests {
             .send_message_traced(bob_addr, "t".into(), b"before restart".to_vec(), false)
             .unwrap();
         let first_bundle = alice.store.get(&first_id).unwrap();
-        let first_ratchet = ratchet_message(&first_bundle, &bob.identity);
+        let first_ratchet = ratchet_message(&first_bundle, &bob);
         let first = bob
             .read_message(&first_bundle)
             .unwrap()
@@ -13903,7 +14416,7 @@ mod tests {
             .send_message_traced(bob_addr, "t".into(), b"after restart".to_vec(), false)
             .unwrap();
         let second_bundle = restarted.store.get(&second_id).unwrap();
-        let second_ratchet = ratchet_message(&second_bundle, &bob.identity);
+        let second_ratchet = ratchet_message(&second_bundle, &bob);
 
         assert_ne!(
             (first_ratchet.header.dh, first_ratchet.header.n),
@@ -13936,8 +14449,10 @@ mod tests {
 
         assert_eq!(alice.pending_content.len(), 1);
         assert_eq!(alice.pending_content[0].display_id, handle);
-        let durable: Vec<PendingContent> =
-            postcard::from_bytes(&alice.store.get_kv("pending_content").unwrap()).unwrap();
+        let durable = Node::<FaultStore>::decode_pending_content(
+            &alice.store.get_kv("pending_content").unwrap(),
+        )
+        .unwrap();
         assert_eq!(durable.len(), 1, "the durable deferred queue is unchanged");
         assert!(alice.store.have().ids.is_empty());
         assert!(alice.drain_outgoing().is_empty());
@@ -14903,6 +15418,7 @@ mod tests {
         let mut caller = Node::new(Identity::generate());
         caller.set_time(1);
         let expected = Identity::generate();
+        inject_prekey(&mut caller, &expected);
         let attacker = Identity::generate();
         let request_id = caller
             .send_service_request(
@@ -14914,25 +15430,22 @@ mod tests {
             .unwrap();
 
         // A validly signed response from the wrong identity races first.
-        let wrong_signer = Bundle::create(
+        let wrong_signer = create_for(
             &attacker,
-            Destination::Device(caller.address()),
-            &caller.address(),
+            &caller,
             &Payload::ServiceResponse {
                 for_bundle_id: request_id,
                 status: 0,
                 body: b"attacker".to_vec(),
             },
             BundleOpts::default(),
-        )
-        .unwrap();
+        );
         caller.on_bundle(1, wrong_signer);
 
         // The expected signer then races a response of the wrong protocol kind.
-        let wrong_kind = Bundle::create(
+        let wrong_kind = create_for(
             &expected,
-            Destination::Device(caller.address()),
-            &caller.address(),
+            &caller,
             &Payload::HttpResponse {
                 status: 200,
                 headers: vec![],
@@ -14940,8 +15453,7 @@ mod tests {
                 for_bundle_id: request_id,
             },
             BundleOpts::default(),
-        )
-        .unwrap();
+        );
         caller.on_bundle(2, wrong_kind);
 
         assert!(caller.store.contains(&request_id));
@@ -14951,18 +15463,16 @@ mod tests {
         assert!(caller.take_http_responses().is_empty());
 
         // The genuine response still wins after both adversarial racers were rejected.
-        let genuine = Bundle::create(
+        let genuine = create_for(
             &expected,
-            Destination::Device(caller.address()),
-            &caller.address(),
+            &caller,
             &Payload::ServiceResponse {
                 for_bundle_id: request_id,
                 status: 0,
                 body: b"genuine".to_vec(),
             },
             BundleOpts::default(),
-        )
-        .unwrap();
+        );
         caller.on_bundle(3, genuine);
 
         let responses = caller.take_service_responses();
@@ -14978,6 +15488,7 @@ mod tests {
         let endpoint = Identity::generate();
         let mut caller = Node::from_identity_secret(&caller_secret);
         caller.set_time(10_000);
+        inject_prekey(&mut caller, &endpoint);
         let request_id = caller
             .send_hops_request(
                 endpoint.address(),
@@ -15004,10 +15515,9 @@ mod tests {
         );
         caller.tick(10_000);
 
-        let genuine = Bundle::create(
+        let genuine = create_for(
             &endpoint,
-            Destination::Device(caller.address()),
-            &caller.address(),
+            &caller,
             &Payload::HttpResponse {
                 status: 200,
                 headers: vec![],
@@ -15015,8 +15525,7 @@ mod tests {
                 for_bundle_id: request_id,
             },
             BundleOpts::default(),
-        )
-        .unwrap();
+        );
         caller.on_bundle(1, genuine);
         let responses = caller.take_http_responses();
         assert_eq!(responses.len(), 1);
@@ -15039,10 +15548,9 @@ mod tests {
         assert!(!caller.outstanding_requests.contains_key(&expiring_id));
         assert!(caller.store.get_kv("outstanding_requests").is_none());
 
-        let late = Bundle::create(
+        let late = create_for(
             &endpoint,
-            Destination::Device(caller.address()),
-            &caller.address(),
+            &caller,
             &Payload::HttpResponse {
                 status: 200,
                 headers: vec![],
@@ -15050,8 +15558,7 @@ mod tests {
                 for_bundle_id: expiring_id,
             },
             BundleOpts::default(),
-        )
-        .unwrap();
+        );
         caller.on_bundle(2, late);
         assert!(caller.take_http_responses().is_empty());
     }
@@ -15109,6 +15616,7 @@ mod tests {
         let endpoint = Identity::generate();
         let mut caller = Node::with_store(Identity::generate(), FaultStore::default());
         caller.set_time(1);
+        inject_prekey(&mut caller, &endpoint);
         caller.store.fail_critical_put_prefix = Some("outstanding_requests".into());
         assert!(caller
             .send_service_request(
@@ -15151,6 +15659,7 @@ mod tests {
             FaultStore::default(),
         );
         caller.set_time(1);
+        inject_prekey(&mut caller, &endpoint);
         let request_id = caller
             .send_service_request(
                 endpoint.address(),
@@ -15159,18 +15668,16 @@ mod tests {
                 Vec::new(),
             )
             .unwrap();
-        let response = Bundle::create(
+        let response = create_for(
             &endpoint,
-            Destination::Device(caller.address()),
-            &caller.address(),
+            &caller,
             &Payload::ServiceResponse {
                 for_bundle_id: request_id,
                 status: 0,
                 body: b"durable".to_vec(),
             },
             BundleOpts::default(),
-        )
-        .unwrap();
+        );
 
         caller.store.fail_critical_remove_prefix = Some("outstanding_requests".into());
         caller.on_bundle(1, response.clone());
@@ -15216,6 +15723,7 @@ mod tests {
         let endpoint = Identity::generate();
         let mut caller = Node::from_identity_secret(&caller_secret);
         caller.set_time(1_000);
+        inject_prekey(&mut caller, &endpoint);
         let request_id = caller
             .send_service_request(
                 endpoint.address(),
@@ -15225,18 +15733,16 @@ mod tests {
             )
             .unwrap();
         let expiry = caller.outstanding_requests[&request_id].expires_at_ms;
-        let response = Bundle::create(
+        let response = create_for(
             &endpoint,
-            Destination::Device(caller.address()),
-            &caller.address(),
+            &caller,
             &Payload::ServiceResponse {
                 for_bundle_id: request_id,
                 status: 0,
                 body: b"late".to_vec(),
             },
             BundleOpts::default(),
-        )
-        .unwrap();
+        );
         let response_id = response.id();
         let store = caller.clone_store();
         let mut caller = Node::with_store(Identity::from_secret_bytes(&caller_secret), store);
@@ -15257,6 +15763,7 @@ mod tests {
         let endpoint = Identity::generate();
         let mut caller = Node::new(Identity::generate());
         caller.set_time(1);
+        inject_prekey(&mut caller, &endpoint);
         for index in 0..MAX_OUTSTANDING_REQUESTS {
             caller
                 .send_service_request(
@@ -15288,10 +15795,9 @@ mod tests {
                 Vec::new(),
             )
             .unwrap();
-        let response = Bundle::create(
+        let response = create_for(
             &endpoint,
-            Destination::Device(caller.address()),
-            &caller.address(),
+            &caller,
             &Payload::ServiceResponse {
                 for_bundle_id: request_id,
                 status: 0,
@@ -15301,8 +15807,7 @@ mod tests {
                 created_at: caller.now_ms,
                 ..Default::default()
             },
-        )
-        .unwrap();
+        );
         caller.on_bundle(1, response);
         let response_id = caller.take_service_responses()[0].id;
         caller.tick(caller.now_ms.saturating_add(DURABLE_HOST_DELIVERY_TTL_MS));
@@ -17418,13 +17923,10 @@ mod tests {
     fn carrier_metadata_expires_when_delivery_never_completes() {
         let mut node = Node::new(Identity::generate());
         node.set_time(100);
+        let caller = Identity::generate();
+        inject_prekey(&mut node, &caller);
         let original = node
-            .send_service_response(
-                Identity::generate().address(),
-                [0x66; 32],
-                200,
-                vec![0x77; 300_000],
-            )
+            .send_service_response(caller.address(), [0x66; 32], 200, vec![0x77; 300_000])
             .unwrap();
         assert!(node.outgoing_carriers.contains_key(&original));
 
@@ -19413,7 +19915,7 @@ mod tests {
         relay.set_time(1_000);
         let target = held_private_bundle(&recipient, b"real");
         let target_id = target.id();
-        let ephemeral = target.inner.private.as_ref().unwrap().ephemeral;
+        let held = target.clone();
         relay.on_bundle(1, target);
         assert!(relay.store.contains(&target_id), "relay carries the target");
 
@@ -19427,8 +19929,7 @@ mod tests {
         );
 
         // Now the real one, minted from the recipient's own recognition secret.
-        let token =
-            crypto::recognition_shared(&recipient.derive_prekey().secret_bytes(), &ephemeral);
+        let token = recipient_token(&recipient, &held);
         relay.on_bundle(
             9,
             Bundle::create_vaccine(
@@ -19519,10 +20020,8 @@ mod tests {
         let recipient = Identity::generate();
         let target = held_private_bundle(&recipient, b"evicted-from-the-queue");
         let target_id = target.id();
-        let ephemeral = target.inner.private.as_ref().unwrap().ephemeral;
         // The token only the real recipient can compute (same forgery-resistance as the live path).
-        let genuine =
-            crypto::recognition_shared(&recipient.derive_prekey().secret_bytes(), &ephemeral);
+        let genuine = recipient_token(&recipient, &target);
 
         let mut relay = Node::new(Identity::generate());
         relay.set_time(1_000);
@@ -20228,17 +20727,6 @@ mod tests {
         let delivered = |n: &Node, id: BundleId| n.tx.get(&id).is_some_and(|i| i.delivered);
         assert!(!delivered(&node, mid), "not yet delivered");
 
-        // Grab the original bundle's recognition ephemeral so we can build BOTH a forged and a genuine ACK.
-        let orig_eph = node
-            .store
-            .get(&mid)
-            .unwrap()
-            .inner
-            .private
-            .as_ref()
-            .unwrap()
-            .ephemeral;
-
         // (1) FORGED ACK: the attacker does NOT hold the recipient's SPK secret, so it cannot compute the
         // proof token. It sends a proof-less private ACK sealed to the sender's public address, stamped
         // with the recognition tag it derives from the sender's PUBLISHED SPK (that is the whole forgery).
@@ -20267,8 +20755,7 @@ mod tests {
 
         // (2) GENUINE ACK: the real recipient computes the CDH proof = recognition_shared(spk_secret, eph),
         // exactly the vaccine token, computable ONLY with the recipient's SPK secret.
-        let proof =
-            crypto::recognition_shared(&recipient.derive_prekey().secret_bytes(), &orig_eph);
+        let proof = recipient_token(&recipient, &node.store.get(&mid).unwrap());
         let genuine = make_private_ack(&sender_addr, &sender_spk, mid, Some(proof));
         node.on_bundle(79, genuine);
         assert!(
@@ -21468,18 +21955,16 @@ mod tests {
             "local origin is not relay custody"
         );
 
-        let addressed = Bundle::create(
+        let addressed = create_for(
             &foreign,
-            Destination::Device(relay.address()),
-            &relay.address(),
+            &relay,
             &Payload::ServiceRequest {
                 service: "app.local".into(),
                 method: "receive".into(),
                 args: b"ok".to_vec(),
             },
             BundleOpts::default(),
-        )
-        .unwrap();
+        );
         relay.on_bundle(7, addressed);
         let requests = relay.take_service_requests();
         assert_eq!(requests.len(), 1);
@@ -22388,7 +22873,10 @@ mod tests {
         assert!(
             matches!(
                 nodes[1].open(&inbox[0]).unwrap(),
-                Payload::SessionInit { .. } | Payload::SessionInitPq { .. }
+                Payload::SessionInit { .. }
+                    | Payload::SessionInitPq { .. }
+                    // Signed, because the sender pinned the card it was sent.
+                    | Payload::Proven { .. }
             ),
             "ratcheted, never a static PeerMessage"
         );
@@ -23270,10 +23758,9 @@ mod tests {
         subscriber.set_time(1_000);
         subscriber.expect_hps_keys(host.address(), "fresh").unwrap();
         let expiry = subscriber.hps_subscribe_pending["fresh"].expires_at_ms;
-        let keys = Bundle::create(
+        let keys = create_for(
             &host,
-            Destination::Device(subscriber.address()),
-            &subscriber.address(),
+            &subscriber,
             &Payload::HpsKeys {
                 path: "fresh".into(),
                 content_key: [7u8; 32],
@@ -23284,8 +23771,7 @@ mod tests {
                 app: app.id,
                 ..Default::default()
             },
-        )
-        .unwrap();
+        );
         let keys_id = keys.id();
         let store = subscriber.clone_store();
         let mut subscriber = Node::with_store_app(
@@ -23348,10 +23834,9 @@ mod tests {
         );
 
         let attacker = Identity::generate();
-        let forged = Bundle::create(
+        let forged = create_for(
             &attacker,
-            Destination::Device(sub.address()),
-            &sub.address(),
+            &sub,
             &Payload::HpsKeys {
                 path: "room".into(),
                 content_key: [0x44; 32],
@@ -23362,17 +23847,15 @@ mod tests {
                 app: app.id,
                 ..Default::default()
             },
-        )
-        .unwrap();
+        );
         sub.on_bundle(1, forged);
         assert!(!sub.subscriptions.contains_key("room"));
         assert_eq!(sub.hps_subscribe_pending["room"].host, host_addr);
         sub.tick(1);
 
-        let genuine = Bundle::create(
+        let genuine = create_for(
             &host.identity,
-            Destination::Device(sub.address()),
-            &sub.address(),
+            &sub,
             &Payload::HpsKeys {
                 path: "room".into(),
                 content_key: cfg.content_key,
@@ -23383,8 +23866,7 @@ mod tests {
                 app: app.id,
                 ..Default::default()
             },
-        )
-        .unwrap();
+        );
         sub.on_bundle(2, genuine);
         assert_eq!(sub.subscriptions["room"].content_key, cfg.content_key);
         assert!(!sub.hps_subscribe_pending.contains_key("room"));
@@ -23394,10 +23876,9 @@ mod tests {
             .is_none());
 
         // Even the expected host cannot replace installed keys with an unsolicited second HpsKeys.
-        let overwrite = Bundle::create(
+        let overwrite = create_for(
             &host.identity,
-            Destination::Device(sub.address()),
-            &sub.address(),
+            &sub,
             &Payload::HpsKeys {
                 path: "room".into(),
                 content_key: [0x55; 32],
@@ -23408,8 +23889,7 @@ mod tests {
                 app: app.id,
                 ..Default::default()
             },
-        )
-        .unwrap();
+        );
         sub.on_bundle(3, overwrite);
         assert_eq!(sub.subscriptions["room"].content_key, cfg.content_key);
     }
@@ -23496,10 +23976,9 @@ mod tests {
         let future_epoch = cfg.epoch + 1;
         let future_mac =
             hps::reach_ack_mac(&cfg.content_key, &app.id, &member_addr, &tag, future_epoch);
-        let future = Bundle::create(
+        let future = create_for(
             &member,
-            Destination::Device(host.address()),
-            &host.address(),
+            &host,
             &Payload::HpsReachAck {
                 topic_tag: tag,
                 epoch: future_epoch,
@@ -23509,16 +23988,14 @@ mod tests {
                 app: app.id,
                 ..Default::default()
             },
-        )
-        .unwrap();
+        );
         host.on_bundle(1, future);
         assert_eq!(host.hps_reach("room"), 0);
         assert!(host.hps_members("room").is_empty());
 
-        let bad_mac = Bundle::create(
+        let bad_mac = create_for(
             &member,
-            Destination::Device(host.address()),
-            &host.address(),
+            &host,
             &Payload::HpsReachAck {
                 topic_tag: tag,
                 epoch: cfg.epoch,
@@ -23528,16 +24005,14 @@ mod tests {
                 app: app.id,
                 ..Default::default()
             },
-        )
-        .unwrap();
+        );
         host.on_bundle(2, bad_mac);
         assert_eq!(host.hps_reach("room"), 0);
 
         let mac = hps::reach_ack_mac(&cfg.content_key, &app.id, &member_addr, &tag, cfg.epoch);
-        let valid = Bundle::create(
+        let valid = create_for(
             &member,
-            Destination::Device(host.address()),
-            &host.address(),
+            &host,
             &Payload::HpsReachAck {
                 topic_tag: tag,
                 epoch: cfg.epoch,
@@ -23547,8 +24022,7 @@ mod tests {
                 app: app.id,
                 ..Default::default()
             },
-        )
-        .unwrap();
+        );
         host.on_bundle(3, valid);
         assert_eq!(host.hps_reach("room"), 1);
         assert_eq!(host.hps_members("room"), vec![member_addr]);
@@ -23807,6 +24281,9 @@ mod tests {
         assert!(member
             .accept_hps_publication(topic_tag, 1, message, 10_000, charge)
             .unwrap());
+        // Joining sent the host something, so the member keeps the host's ML-KEM key on disk.
+        inject_prekey(&mut member, &host);
+        assert!(member.kem_key_for(&host.address()).unwrap().is_some());
         let durable = member.store.inner.clone();
 
         // Subscription, replay, inbox, and outbound custody are the four mutations in this small
@@ -23868,8 +24345,9 @@ mod tests {
         assert!(!restarted.hps_replays.contains_key(&(topic_tag, 1)));
         assert!(restarted.hps_inbox.is_empty());
         assert!(restarted.store.contains(&leave_id));
+        let host = Node::new(host);
         assert!(matches!(
-            restarted.store.get(&leave_id).and_then(|bundle| bundle.open(&host).ok()),
+            restarted.store.get(&leave_id).and_then(|bundle| host.open_addressed(&bundle).ok()),
             Some(Payload::HpsLeave { path, .. }) if path == "room"
         ));
     }
@@ -24620,10 +25098,9 @@ mod tests {
 
         // A real, authorized HpsRekey bundle from host -> sub (mirrors `send_to_host`).
         let proof = host.hps_proof(old_path, &host_addr);
-        let bundle = Bundle::create(
+        let bundle = create_for(
             &host.identity,
-            Destination::Device(sub.address()),
-            &sub.address(),
+            &sub,
             &Payload::HpsRekey {
                 old_path: old_path.to_string(),
                 new_path: new_path.to_string(),
@@ -24636,8 +25113,7 @@ mod tests {
                 app: app.id,
                 ..Default::default()
             },
-        )
-        .unwrap();
+        );
 
         let caught = catch_unwind(AssertUnwindSafe(|| sub.on_bundle(1, bundle)));
         assert!(
@@ -25833,10 +26309,12 @@ mod store_contract_tests {
         bob.now_ms = now;
 
         let batch = TelemetryBatch::new().counter("hop.test", 1, now);
-        let bundle = Bundle::create(
+        let kem = crate::pq::KemPreKey::derive(&bob.identity, 0);
+        let bundle = Bundle::create_hybrid(
             &alice,
             Destination::Device(bob_addr),
             &bob_addr,
+            kem.public_key(),
             &Payload::ServiceRequest {
                 service: SERVICE_TELEMETRY.into(),
                 method: "export".into(),

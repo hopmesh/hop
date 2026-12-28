@@ -21,7 +21,7 @@ use crate::store::HaveSet;
 
 pub const CORPUS_SCHEMA: u32 = 1;
 pub const CORPUS_FILE: &str = "vectors/bundle-v16.json";
-pub const PQ_CORPUS_FILE: &str = "vectors/pq-v1.json";
+pub const PQ_CORPUS_FILE: &str = "vectors/pq-v2.json";
 
 #[derive(Serialize)]
 pub struct PqCorpus {
@@ -51,11 +51,91 @@ pub fn pq_corpus() -> PqCorpus {
             ciphertext: vec![1, 2, 3],
         },
     };
+    let card = crate::wire_pq::IdentityCard {
+        ed_pk: bytes32(0x11),
+        mldsa_pk: vec![0x22; crate::pq_identity::MLDSA_PUBLIC_KEY_SIZE],
+        ek_hash: bytes32(0x33),
+        made_ms: 123456,
+        ttl_ms: 604800000,
+        ed_sig: vec![0x44; 64],
+        mldsa_sig: vec![0x55; crate::pq_identity::MLDSA_SIGNATURE_SIZE],
+    };
     PqCorpus {
         pq_wire_version: PQ_WIRE_VERSION,
         vectors: vec![
+            EncodingVector {
+                name: "reach-tls-commit".into(),
+                family: "identity".into(),
+                variant: "ReachTlsCommit".into(),
+                bytes_hex: hex(&ReachRecord::sign(
+                    &Identity::from_secret_bytes(&[0x17; 32]),
+                    "wss://example.test/_hop",
+                    3600,
+                    1_000,
+                )
+                .to_tls_bytes(&[0x42; 32])),
+            },
             encoded("advert-kind", "KemPreKey", &advert),
             encoded("payload", "SessionInitPq", &payload),
+            encoded("identity", "IdentityCard", &card),
+            encoded(
+                "identity",
+                "ServiceKeyExtension",
+                &Some(vec![0x33; crate::pq_identity::MLDSA_PUBLIC_KEY_SIZE]),
+            ),
+            encoded(
+                "identity",
+                "ServiceSignatureExtension",
+                &Some(vec![0x44; crate::pq_identity::MLDSA_SIGNATURE_SIZE]),
+            ),
+            EncodingVector {
+                name: "addressed-envelope-aad".into(),
+                family: "identity".into(),
+                variant: "AddressedEnvelopeAad".into(),
+                bytes_hex: hex(&crate::wire_pq::addressed_aad(
+                    &[0x55; 16],
+                    &Destination::Device(bytes32(0x66)),
+                    123456,
+                    604800000,
+                    &BundleFlags::default(),
+                    4,
+                )
+                .expect("addressed AAD encodes")),
+            },
+            EncodingVector {
+                name: "proven-signing-input".into(),
+                family: "identity".into(),
+                variant: "ProvenSigningInput".into(),
+                bytes_hex: hex(
+                    &crate::node::Node::<crate::store::MemoryStore>::proven_bytes(
+                        &bytes32(0x66),
+                        &bytes32(0x77),
+                        123456,
+                        604800000,
+                        &[1, 2, 3],
+                    ),
+                ),
+            },
+            EncodingVector {
+                name: "identity-card-signing-input".into(),
+                family: "identity".into(),
+                variant: "IdentityCardSigningInput".into(),
+                bytes_hex: hex(
+                    &crate::node::identity::card_bytes(&card).expect("card signing input encodes")
+                ),
+            },
+            encoded(
+                "payload",
+                "Proven",
+                &Payload::Proven {
+                    signer: bytes32(0x66),
+                    sig: crate::wire_pq::HybridSignature {
+                        ed25519: vec![0x77; 64],
+                        mldsa: vec![0x88; crate::pq_identity::MLDSA_SIGNATURE_SIZE],
+                    },
+                    inner: vec![1, 2, 3],
+                },
+            ),
         ],
     }
 }
@@ -526,6 +606,7 @@ pub fn payload_name(payload: &Payload) -> &'static str {
         Payload::HpsPublish { .. } => "HpsPublish",
         Payload::SessionReset => "SessionReset",
         Payload::SessionInitPq { .. } => "SessionInitPq",
+        Payload::Proven { .. } => "Proven",
     }
 }
 

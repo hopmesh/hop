@@ -333,6 +333,68 @@ class HopMeshModule(private val reactContext: ReactApplicationContext) :
   }
 
   @ReactMethod
+  fun legacyAddress(handle: Int, promise: Promise) {
+    val e = entry(handle, promise) ?: return
+    promise.resolve(HopAddress.base58(e.node.legacyAddress()))
+  }
+
+  @ReactMethod
+  fun contactCode(handle: Int, promise: Promise) {
+    val e = entry(handle, promise) ?: return
+    runCatching { e.node.contactCode() }
+      .onSuccess { promise.resolve(it) }
+      .onFailure { promise.reject("hop_error", it.message, it) }
+  }
+
+  @ReactMethod
+  fun learnContactCode(handle: Int, code: String, promise: Promise) {
+    val e = entry(handle, promise) ?: return
+    val address = e.node.learnContactCode(code)
+      ?: return promise.reject("hop_error", "invalid contact code")
+    promise.resolve(HopAddress.base58(address))
+  }
+
+  @ReactMethod
+  fun resolveAddress(handle: Int, address: String, promise: Promise) {
+    val e = entry(handle, promise) ?: return
+    val parsed = HopAddress.fromBase58(address)
+      ?: return promise.reject("hop_error", "invalid address")
+    val routing = e.node.resolveAddress(parsed)
+      ?: return promise.reject("hop_error", "unknown identity")
+    promise.resolve(HopAddress.base58(routing))
+  }
+
+  @ReactMethod
+  fun pollIdentityEvents(handle: Int, promise: Promise) {
+    val e = entry(handle, promise) ?: return
+    runCatching {
+      val result = Arguments.createArray()
+      for (event in e.node.pollIdentityEvents()) {
+        result.pushMap(Arguments.createMap().apply {
+          putString("id", enc(event.id))
+          putString("kind", event.kind)
+          putString("routingKey", HopAddress.base58(event.routingKey))
+          putString("oldAddress", event.oldAddress?.let { HopAddress.base58(it) })
+          putString("newAddress", event.newAddress?.let { HopAddress.base58(it) })
+          putString("expected", event.expected?.let { enc(it) })
+          putString("received", event.received?.let { enc(it) })
+          putString("requestId", event.requestId?.let { enc(it) })
+        })
+      }
+      result
+    }.onSuccess { promise.resolve(it) }
+      .onFailure { promise.reject("hop_error", it.message, it) }
+  }
+
+  @ReactMethod
+  fun acceptIdentityEvent(handle: Int, eventId: String, promise: Promise) {
+    val e = entry(handle, promise) ?: return
+    runCatching { e.node.acceptIdentityEvent(dec(eventId)) }
+      .onSuccess { promise.resolve(it) }
+      .onFailure { promise.reject("hop_error", it.message, it) }
+  }
+
+  @ReactMethod
   fun secret(handle: Int, promise: Promise) {
     val e = entry(handle, promise) ?: return
     promise.resolve(enc(e.node.secret()))

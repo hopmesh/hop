@@ -256,7 +256,11 @@ unsafe fn write_id(out: *mut u8, id: &[u8]) {
 ///
 /// v6 -> v7: added explicit service-request acceptance (`hop_accept_service_request`,
 /// `hop_reject_service_request`) and storage encryption inspection (`hop_node_is_encrypted`).
-pub const HOP_ABI_VERSION: u32 = 7;
+///
+/// v7 -> v8: identity codes, address resolution and durable identity events:
+/// `hop_node_legacy_address`, `hop_node_resolve_address`, `hop_node_contact_code`,
+/// `hop_learn_contact_code`, `hop_poll_identity_events`, `hop_accept_identity_event`.
+pub const HOP_ABI_VERSION: u32 = 8;
 
 /// Returns the ABI version this shared library implements (see [`HOP_ABI_VERSION`]).
 #[no_mangle]
@@ -526,8 +530,154 @@ pub unsafe extern "C" fn hop_node_address(node: *const HopNode, out: *mut u8) ->
             return false;
         };
         let addr = node.address();
-        std::ptr::copy_nonoverlapping(addr.as_ptr(), out, addr.len().min(32));
+        if addr.len() != 32 {
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(addr.as_ptr(), out, 32);
         true
+    })
+}
+
+/// Write this node's legacy routing address into a 32-byte output buffer.
+#[no_mangle]
+pub unsafe extern "C" fn hop_node_legacy_address(node: *const HopNode, out: *mut u8) -> bool {
+    catch(false, || {
+        let (Some(node), false) = (node_ref(node), out.is_null()) else {
+            return false;
+        };
+        let address = node.legacy_address();
+        std::ptr::copy_nonoverlapping(address.as_ptr(), out, 32);
+        true
+    })
+}
+
+/// Resolve a routing key or known v2 address into the 32-byte routing key.
+#[no_mangle]
+pub unsafe extern "C" fn hop_node_resolve_address(
+    node: *const HopNode,
+    address: *const u8,
+    out: *mut u8,
+) -> bool {
+    catch(false, || {
+        let Some(node) = node_ref(node) else {
+            return false;
+        };
+        if address.is_null() || out.is_null() {
+            return false;
+        }
+        let Ok(routing) = node.resolve_address(slice(address, 32).to_vec()) else {
+            return false;
+        };
+        std::ptr::copy_nonoverlapping(routing.as_ptr(), out, 32);
+        true
+    })
+}
+
+/// Copy the contact code including its NUL terminator. Returns required capacity, or 0 on error.
+#[no_mangle]
+pub unsafe extern "C" fn hop_node_contact_code(
+    node: *const HopNode,
+    out: *mut c_char,
+    capacity: usize,
+) -> usize {
+    catch(0, || {
+        let Some(node) = node_ref(node) else { return 0 };
+        let Ok(code) = node.contact_code() else {
+            return 0;
+        };
+        let bytes = code.as_bytes();
+        let required = bytes.len() + 1;
+        if !out.is_null() && capacity >= required {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), out.cast(), bytes.len());
+            *out.add(bytes.len()) = 0;
+        }
+        required
+    })
+}
+
+/// Learn a contact code and write the resulting v2 address to `out`.
+#[no_mangle]
+pub unsafe extern "C" fn hop_learn_contact_code(
+    node: *const HopNode,
+    code: *const c_char,
+    out: *mut u8,
+) -> bool {
+    catch(false, || {
+        let (Some(node), Some(code), false) = (node_ref(node), cstr(code), out.is_null()) else {
+            return false;
+        };
+        let Ok(address) = node.learn_contact_code(code.to_string()) else {
+            return false;
+        };
+        std::ptr::copy_nonoverlapping(address.as_ptr(), out, 32);
+        true
+    })
+}
+
+/// Poll identity events. Each byte field is valid only during the callback; absent fields are NULL.
+#[no_mangle]
+pub unsafe extern "C" fn hop_poll_identity_events(
+    node: *const HopNode,
+    sink: Option<
+        extern "C" fn(
+            *mut c_void,
+            *const u8,
+            *const c_char,
+            *const u8,
+            *const u8,
+            *const u8,
+            *const u8,
+            *const u8,
+            *const u8,
+        ),
+    >,
+    ctx: *mut c_void,
+) -> bool {
+    let (Some((node, _guard)), Some(sink)) = (node_guard(node), sink) else {
+        return false;
+    };
+    let Ok(events) = catch(
+        Err(crate::FfiError::Hop("identity event polling failed".into())),
+        || node.poll_identity_events(),
+    ) else {
+        return false;
+    };
+    for event in events {
+        let kind = c_string_lossy(event.kind);
+        let ptr = |value: &[u8]| {
+            if value.is_empty() {
+                std::ptr::null()
+            } else {
+                value.as_ptr()
+            }
+        };
+        sink(
+            ctx,
+            event.id.as_ptr(),
+            kind.as_ptr(),
+            ptr(&event.routing_key),
+            ptr(&event.old_address),
+            ptr(&event.new_address),
+            ptr(&event.expected),
+            ptr(&event.received),
+            ptr(&event.request_id),
+        );
+    }
+    true
+}
+
+/// Acknowledge an identity event after the host has durably acted on it.
+#[no_mangle]
+pub unsafe extern "C" fn hop_accept_identity_event(node: *const HopNode, id: *const u8) -> bool {
+    catch(false, || {
+        let Some(node) = node_ref(node) else {
+            return false;
+        };
+        if id.is_null() {
+            return false;
+        }
+        node.accept_identity_event(slice(id, 32).to_vec())
+            .unwrap_or(false)
     })
 }
 
@@ -1909,6 +2059,32 @@ pub unsafe extern "C" fn hop_sign_reach_record(
     sink(ctx, bytes.as_ptr(), bytes.len());
 }
 
+/// Sign a reach record with the identity commitment for serving over authenticated TLS only.
+#[no_mangle]
+pub unsafe extern "C" fn hop_sign_tls_reach_record(
+    node: *const HopNode,
+    endpoint: *const c_char,
+    ttl_secs: u32,
+    sink: Option<extern "C" fn(ctx: *mut c_void, bytes: *const u8, len: usize)>,
+    ctx: *mut c_void,
+) {
+    let (Some(node), Some(endpoint), Some(sink)) = (node_ref(node), cstr(endpoint), sink) else {
+        return;
+    };
+    let bytes = catch(Vec::new(), || {
+        let Ok(code) = node.contact_code() else {
+            return Vec::new();
+        };
+        let Ok(code) = hop_core::pq_identity::ContactCode::decode(&code) else {
+            return Vec::new();
+        };
+        node.node()
+            .sign_reach_record(endpoint.to_string(), ttl_secs)
+            .to_tls_bytes(&code.commitment)
+    });
+    sink(ctx, bytes.as_ptr(), bytes.len());
+}
+
 /// Verify a reachability record. `now_secs` = current Unix time to enforce expiry (0 skips the expiry
 /// check). Returns true iff valid; on a valid record invokes `sink(ctx, address32, endpoint_cstr,
 /// issued_at, ttl_secs)` once. Self-certifying: the record is checked against the address it names,
@@ -1952,6 +2128,56 @@ pub unsafe extern "C" fn hop_verify_reach_record(
     }
 }
 
+/// Extract a contact code from a verified reach record fetched over authenticated TLS.
+/// `expected_address` is the 32-byte routing address from the same TLS response.
+/// Callers must not use this with cached, gossiped, plaintext, or unverified-TLS records.
+/// Returns the required NUL-terminated buffer size, or zero when verification fails.
+#[no_mangle]
+pub unsafe extern "C" fn hop_tls_reach_contact_code(
+    bytes: *const u8,
+    len: usize,
+    expected_address: *const u8,
+    now_secs: u64,
+    out: *mut c_char,
+    capacity: usize,
+) -> usize {
+    catch(0, || {
+        if expected_address.is_null() || now_secs == 0 {
+            return 0;
+        }
+        let Some(bytes) = bounded_slice(bytes, len, MAX_C_ABI_REACH_RECORD_BYTES) else {
+            return 0;
+        };
+        let Some(record) = hop_core::reach::ReachRecord::verify(bytes, Some(now_secs)) else {
+            return 0;
+        };
+        if record.claim.address.as_slice() != slice(expected_address, 32) {
+            return 0;
+        }
+        let Ok((_, trailer)) = postcard::take_from_bytes::<hop_core::reach::ReachRecord>(bytes)
+        else {
+            return 0;
+        };
+        let Ok(commitment) = <[u8; 32]>::try_from(trailer) else {
+            return 0;
+        };
+        let code = hop_core::pq_identity::ContactCode {
+            routing_key: record.claim.address,
+            commitment,
+        };
+        if code.address().is_err() {
+            return 0;
+        }
+        let encoded = code.encode();
+        let required = encoded.len() + 1;
+        if !out.is_null() && capacity >= required {
+            std::ptr::copy_nonoverlapping(encoded.as_ptr(), out.cast(), encoded.len());
+            *out.add(encoded.len()) = 0;
+        }
+        required
+    })
+}
+
 #[cfg(test)]
 mod tests {
     //! quality-net-08: direct tests of the C ABI entry points (they had none; only the higher-level
@@ -1960,6 +2186,51 @@ mod tests {
     //! (not just the Rust core) is caught here rather than only on-device.
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn tls_reach_contact_code_requires_matching_fresh_verified_record() {
+        let identity = hop_core::crypto::Identity::generate();
+        let expected = identity.address();
+        let record = hop_core::reach::ReachRecord::sign(&identity, "wss://example.test", 60, 1000);
+        let bytes = record.to_tls_bytes(&[42; 32]);
+        let extract = |data: &[u8], address: &[u8; 32], now| unsafe {
+            hop_tls_reach_contact_code(
+                data.as_ptr(),
+                data.len(),
+                address.as_ptr(),
+                now,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        let needed = extract(&bytes, &expected, 1001);
+        assert!(needed > 1);
+        let mut out = vec![0u8; needed];
+        assert_eq!(
+            unsafe {
+                hop_tls_reach_contact_code(
+                    bytes.as_ptr(),
+                    bytes.len(),
+                    expected.as_ptr(),
+                    1001,
+                    out.as_mut_ptr().cast(),
+                    out.len(),
+                )
+            },
+            needed
+        );
+        let code = std::str::from_utf8(&out[..needed - 1]).unwrap();
+        let parsed = hop_core::pq_identity::ContactCode::decode(code).unwrap();
+        assert_eq!(parsed.routing_key, expected);
+        assert_eq!(parsed.commitment, [42; 32]);
+        assert_eq!(extract(&bytes, &[0; 32], 1001), 0);
+        assert_eq!(extract(&bytes, &expected, 1061), 0);
+        assert_eq!(extract(&bytes, &expected, 0), 0);
+        assert_eq!(extract(&record.to_bytes(), &expected, 1001), 0);
+        let mut damaged = bytes.clone();
+        damaged[0] ^= 1;
+        assert_eq!(extract(&damaged, &expected, 1001), 0);
+    }
 
     #[test]
     fn c_string_lossy_strips_interior_nuls_instead_of_emptying() {
@@ -2365,8 +2636,8 @@ mod tests {
         assert!(hop_publish_prekey(b), "B publishes its prekey");
         pump(a, LA, b, LB);
         let (mut aa, mut ba) = ([0u8; 32], [0u8; 32]);
-        assert!(hop_node_address(a, aa.as_mut_ptr()));
-        assert!(hop_node_address(b, ba.as_mut_ptr()));
+        assert!(hop_node_legacy_address(a, aa.as_mut_ptr()));
+        assert!(hop_node_legacy_address(b, ba.as_mut_ptr()));
         (aa, ba)
     }
 
@@ -2384,8 +2655,8 @@ mod tests {
         hop_link_up(b, LB, HopLinkRole::Acceptor as u32);
         pump(a, LA, b, LB);
         let (mut aa, mut ba) = ([0u8; 32], [0u8; 32]);
-        assert!(hop_node_address(a, aa.as_mut_ptr()));
-        assert!(hop_node_address(b, ba.as_mut_ptr()));
+        assert!(hop_node_legacy_address(a, aa.as_mut_ptr()));
+        assert!(hop_node_legacy_address(b, ba.as_mut_ptr()));
         (aa, ba)
     }
 
@@ -3388,6 +3659,14 @@ mod tests {
             let b = hop_node_new();
             hop_node_tick(a, 1_000);
             hop_node_tick(b, 1_000);
+            let code = node_ref(b).unwrap().contact_code().unwrap();
+            let code = std::ffi::CString::new(code).unwrap();
+            let mut learned = [0u8; 32];
+            assert!(hop_learn_contact_code(
+                a,
+                code.as_ptr(),
+                learned.as_mut_ptr()
+            ));
             // A dials (0). B accepts via a GARBAGE role int (7) -> must behave as Acceptor.
             hop_link_up(a, 11, 0);
             hop_link_up(b, 22, 7);
@@ -3458,7 +3737,7 @@ mod tests {
             let node = hop_node_new();
             hop_node_tick(node, 1_700_000_000_000); // ms clock => issued_at 1_700_000_000s
             let mut addr = [0u8; 32];
-            assert!(hop_node_address(node, addr.as_mut_ptr()));
+            assert!(hop_node_legacy_address(node, addr.as_mut_ptr()));
 
             let ep = std::ffi::CString::new("wss://myaddress.com/_hop").unwrap();
             let mut signed = BytesOut { bytes: Vec::new() };

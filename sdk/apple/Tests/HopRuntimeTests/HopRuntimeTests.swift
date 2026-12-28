@@ -3,9 +3,9 @@
 // send -> deliver(+ACK) path end to end, no radios. This exercises the exact multiplexer + node
 // wiring every iOS bearer routes through, and also covers the F-26 NULL-on-panic ctor guard.
 
-import XCTest
 import Hop
 import HopContract
+import XCTest
 
 /// A trivial in-memory bearer: it "links up" with a fixed partner on start, and `send` hands bytes
 /// straight to the partner as inbound. Exercises the Bearer/LinkSink/Manager/Runtime path minus radio.
@@ -19,14 +19,24 @@ private final class LoopbackBearer: Bearer {
     private let linkId: LinkId = 1
     private(set) var closed = 0
     private(set) var authenticatedCount = 0
-    init(isDialer: Bool, peerId: Data, preauthDeadlineMs: UInt64 = 10_000, transport: String = "LOOP") {
-        self.isDialer = isDialer; self.myPeerId = peerId; self.preauthDeadlineMs = preauthDeadlineMs
+    init(
+        isDialer: Bool, peerId: Data, preauthDeadlineMs: UInt64 = 10_000, transport: String = "LOOP"
+    ) {
+        self.isDialer = isDialer
+        self.myPeerId = peerId
+        self.preauthDeadlineMs = preauthDeadlineMs
         self.transportName = transport
     }
-    func start() { sink?.linkUp(linkId, role: isDialer ? .dialer : .acceptor, peerId: partner?.myPeerId ?? Data()) }
+    func start() {
+        sink?.linkUp(
+            linkId, role: isDialer ? .dialer : .acceptor, peerId: partner?.myPeerId ?? Data())
+    }
     func stop() { sink?.linkDown(linkId) }
     func send(_ bytes: Data, on link: LinkId) { partner?.deliver(bytes) }
-    func close(_ link: LinkId) { closed += 1; sink?.linkDown(link) }
+    func close(_ link: LinkId) {
+        closed += 1
+        sink?.linkDown(link)
+    }
     func authenticated(_ link: LinkId) { authenticatedCount += 1 }
     fileprivate func deliver(_ bytes: Data) { sink?.linkBytes(linkId, bytes) }
 }
@@ -35,9 +45,14 @@ private final class RecordingSink: LinkSink {
     let downstream: LinkSink
     var downs: [LinkId] = []
     init(_ downstream: LinkSink) { self.downstream = downstream }
-    func linkUp(_ link: LinkId, role: HopRole, peerId: Data) { downstream.linkUp(link, role: role, peerId: peerId) }
+    func linkUp(_ link: LinkId, role: HopRole, peerId: Data) {
+        downstream.linkUp(link, role: role, peerId: peerId)
+    }
     func linkBytes(_ link: LinkId, _ bytes: Data) { downstream.linkBytes(link, bytes) }
-    func linkDown(_ link: LinkId) { downs.append(link); downstream.linkDown(link) }
+    func linkDown(_ link: LinkId) {
+        downs.append(link)
+        downstream.linkDown(link)
+    }
 }
 
 /// Two nodes on ONE app fabric, wired straight to each other at the node seam, which is all the
@@ -60,7 +75,11 @@ private final class HpsPair {
     init?(app: UInt8) {
         let appSecret = Data(repeating: app, count: 32)
         guard let host = HopNode.open(dbPath: ":memory:", appSecret: appSecret),
-              let member = HopNode.open(dbPath: ":memory:", appSecret: appSecret) else { return nil }
+            let member = HopNode.open(dbPath: ":memory:", appSecret: appSecret)
+        else { return nil }
+        guard let hostCode = host.contactCode, let memberCode = member.contactCode,
+            host.learnContactCode(memberCode) != nil, member.learnContactCode(hostCode) != nil
+        else { return nil }
         self.host = host
         self.member = member
         self.hostAddress = host.address
@@ -96,23 +115,61 @@ private final class HpsPair {
 }
 
 final class HopRuntimeTests: XCTestCase {
+    func testContactCodeAndIdentityEvent() throws {
+        let alice = try XCTUnwrap(HopNode.ephemeral())
+        let bob = try XCTUnwrap(HopNode.ephemeral())
+        let code = try XCTUnwrap(alice.contactCode)
+        XCTAssertThrowsError(try bob.resolveAddressChecked(alice.address)) {
+            XCTAssertEqual($0 as? HopError, .unknownIdentity)
+        }
+        XCTAssertThrowsError(try bob.sendChecked(to: alice.address, body: Data([1]))) {
+            XCTAssertEqual($0 as? HopError, .unknownIdentity)
+        }
+        XCTAssertThrowsError(try bob.hpsSubscribeChecked(host: alice.address, path: "topic")) {
+            XCTAssertEqual($0 as? HopError, .unknownIdentity)
+        }
+        let address = try XCTUnwrap(bob.learnContactCode(code))
+        XCTAssertEqual(try bob.resolveAddressChecked(address), alice.legacyAddress)
+        XCTAssertEqual(address, alice.address)
+        XCTAssertEqual(bob.resolveAddress(address), alice.legacyAddress)
+        var events: [HopIdentityEvent] = []
+        XCTAssertTrue(bob.pollIdentityEvents { events.append($0) })
+        XCTAssertEqual(events.count, 1)
+        XCTAssertEqual(events.first?.kind, "moved")
+        XCTAssertEqual(events.first?.newAddress, address)
+        XCTAssertTrue(bob.acceptIdentityEvent(try XCTUnwrap(events.first?.id)))
+    }
+
     func testIdentifiedBearersAuthenticatePermanentAddress() throws {
         for transport in ["BLE", "LAN"] {
             guard let phone = HopNode.ephemeral(), let peer = HopNode.ephemeral() else {
                 return XCTFail("could not create nodes")
             }
-            let a = LoopbackBearer(isDialer: true, peerId: phone.address, transport: transport)
-            let b = LoopbackBearer(isDialer: false, peerId: peer.address, transport: transport)
-            a.partner = b; b.partner = a
+            _ = try XCTUnwrap(peer.learnContactCode(try XCTUnwrap(phone.contactCode)))
+            let a = LoopbackBearer(
+                isDialer: true, peerId: phone.legacyAddress, transport: transport)
+            let b = LoopbackBearer(
+                isDialer: false, peerId: peer.legacyAddress, transport: transport)
+            a.partner = b
+            b.partner = a
             let phoneRuntime = HopRuntime(node: phone)
             let peerRuntime = HopRuntime(node: peer)
-            phoneRuntime.register(a); peerRuntime.register(b)
-            phoneRuntime.start(); peerRuntime.start()
-            defer { phoneRuntime.stop(); peerRuntime.stop() }
-            for _ in 0..<20 { phoneRuntime.pump(); peerRuntime.pump() }
+            phoneRuntime.register(a)
+            peerRuntime.register(b)
+            phoneRuntime.start()
+            peerRuntime.start()
+            defer {
+                phoneRuntime.stop()
+                peerRuntime.stop()
+            }
+            for _ in 0..<20 {
+                phoneRuntime.pump()
+                peerRuntime.pump()
+            }
             XCTAssertTrue(peer.isLinkUp(1_000_000), "\(transport) must complete the handshake")
-            XCTAssertNotNil(peer.sendTo(peer: phone.address, body: Data([1])),
-                            "\(transport) must authenticate the permanent address")
+            XCTAssertNotNil(
+                peer.sendTo(peer: phone.address, body: Data([1])),
+                "\(transport) must authenticate the permanent address")
         }
     }
 
@@ -128,13 +185,18 @@ final class HopRuntimeTests: XCTestCase {
         for count in [0, 1, 31, 33] {
             let invalid = Data(count: count)
             XCTAssertNil(node.send(to: invalid, body: Data([1])), "send accepted \(count) bytes")
-            XCTAssertNil(node.sendTo(peer: invalid, body: Data([1])), "sendTo accepted \(count) bytes")
+            XCTAssertNil(
+                node.sendTo(peer: invalid, body: Data([1])), "sendTo accepted \(count) bytes")
             XCTAssertNil(
                 node.sendServiceRequest(to: invalid, service: "svc", method: "get", args: Data()),
                 "service request accepted \(count) bytes"
             )
-            XCTAssertFalse(node.sendServiceResponse(to: invalid, forRequestId: exact, status: 200, body: Data()))
-            XCTAssertFalse(node.sendServiceResponse(to: exact, forRequestId: invalid, status: 200, body: Data()))
+            XCTAssertFalse(
+                node.sendServiceResponse(
+                    to: invalid, forRequestId: exact, status: 200, body: Data()))
+            XCTAssertFalse(
+                node.sendServiceResponse(
+                    to: exact, forRequestId: invalid, status: 200, body: Data()))
             XCTAssertFalse(node.acceptInbox(invalid), "acceptInbox accepted \(count) bytes")
             XCTAssertFalse(node.isSecured(invalid), "isSecured accepted \(count) bytes")
             XCTAssertFalse(node.status(of: invalid).delivered, "status accepted \(count) bytes")
@@ -160,17 +222,29 @@ final class HopRuntimeTests: XCTestCase {
         let b = LoopbackBearer(isDialer: false, peerId: Data())
         let pending = LoopbackBearer(isDialer: true, peerId: Data())
         let slow = LoopbackBearer(isDialer: true, peerId: Data(), preauthDeadlineMs: 20_000)
-        a.partner = b; b.partner = a
+        a.partner = b
+        b.partner = a
         let rtA = HopRuntime(node: nodeA, clockMs: { now })
         let rtB = HopRuntime(node: nodeB, clockMs: { now })
         guard let downstream = rtA.bearers.sink else { return XCTFail("missing runtime sink") }
         let recorder = RecordingSink(downstream)
         rtA.bearers.sink = recorder
-        defer { rtA.stop(); rtB.stop() }
-        rtA.tick(nowMs: now); rtB.tick(nowMs: now)
-        rtA.register(a); rtA.register(pending); rtA.register(slow); rtB.register(b)
-        rtA.start(); rtB.start()
-        for _ in 0..<30 { rtA.pump(); rtB.pump() }
+        defer {
+            rtA.stop()
+            rtB.stop()
+        }
+        rtA.tick(nowMs: now)
+        rtB.tick(nowMs: now)
+        rtA.register(a)
+        rtA.register(pending)
+        rtA.register(slow)
+        rtB.register(b)
+        rtA.start()
+        rtB.start()
+        for _ in 0..<30 {
+            rtA.pump()
+            rtB.pump()
+        }
         XCTAssertTrue(nodeA.isLinkUp(1_000_000))
         XCTAssertTrue(nodeB.isLinkUp(1_000_000))
         XCTAssertFalse(nodeA.isLinkUp(1_000_001))
@@ -178,7 +252,8 @@ final class HopRuntimeTests: XCTestCase {
         XCTAssertEqual(a.authenticatedCount, 0)
 
         now += 10_000
-        rtA.tick(nowMs: now); rtB.tick(nowMs: now)
+        rtA.tick(nowMs: now)
+        rtB.tick(nowMs: now)
         XCTAssertEqual(a.closed, 0)
         XCTAssertEqual(a.authenticatedCount, 1)
         XCTAssertEqual(b.authenticatedCount, 1)
@@ -192,7 +267,8 @@ final class HopRuntimeTests: XCTestCase {
         rtA.bearers.checkPreauthDeadlines(now, deadlineMs: 12_000)
         XCTAssertEqual(slow.closed, 1)
         XCTAssertEqual(recorder.downs, [1_000_001, 1_000_002])
-        rtA.tick(nowMs: now); rtB.tick(nowMs: now)
+        rtA.tick(nowMs: now)
+        rtB.tick(nowMs: now)
         XCTAssertTrue(nodeA.isLinkUp(1_000_000))
         nodeA.linkDown(1_000_000)
         rtA.tick(nowMs: now + 1)
@@ -207,33 +283,43 @@ final class HopRuntimeTests: XCTestCase {
         guard let nodeA = HopNode.ephemeral(), let nodeB = HopNode.ephemeral() else {
             return XCTFail("ephemeral() returned nil")
         }
-        let aId = randomNodeId(), bId = randomNodeId()
+        let aId = randomNodeId()
+        let bId = randomNodeId()
         let bearerA = LoopbackBearer(isDialer: nodeIdGreater(aId, bId), peerId: aId)
         let bearerB = LoopbackBearer(isDialer: nodeIdGreater(bId, aId), peerId: bId)
-        bearerA.partner = bearerB; bearerB.partner = bearerA
+        bearerA.partner = bearerB
+        bearerB.partner = bearerA
 
         let rtA = HopRuntime(node: nodeA)
         let rtB = HopRuntime(node: nodeB)
 
         var now: UInt64 = 1_700_000_000_000
-        rtA.tick(nowMs: now); rtB.tick(nowMs: now)
-        rtA.node.publishPrekey(); rtB.node.publishPrekey()
+        rtA.tick(nowMs: now)
+        rtB.tick(nowMs: now)
+        rtA.node.publishPrekey()
+        rtB.node.publishPrekey()
         let aAddr = rtA.node.address
-        let bAddr = rtB.node.address
+        let bAddr = try XCTUnwrap(rtA.node.learnContactCode(try XCTUnwrap(rtB.node.contactCode)))
+        _ = try XCTUnwrap(rtB.node.learnContactCode(try XCTUnwrap(rtA.node.contactCode)))
 
-        rtA.register(bearerA); rtB.register(bearerB)
-        rtA.start(); rtB.start()
+        rtA.register(bearerA)
+        rtB.register(bearerB)
+        rtA.start()
+        rtB.start()
 
         func pump(_ rounds: Int, _ done: () -> Bool = { false }) -> Bool {
             for _ in 0..<rounds {
-                rtA.pump(); rtB.pump()
-                now += 100; rtA.tick(nowMs: now); rtB.tick(nowMs: now)
+                rtA.pump()
+                rtB.pump()
+                now += 100
+                rtA.tick(nowMs: now)
+                rtB.tick(nowMs: now)
                 if done() { return true }
             }
             return done()
         }
 
-        _ = pump(50)   // handshake + prekey gossip through the loopback bearers
+        _ = pump(50)  // handshake + prekey gossip through the loopback bearers
 
         let text = "hello through HopRuntime + a Bearer"
         guard let id = rtA.node.send(to: bAddr, body: Data(text.utf8), requestAck: true) else {
@@ -249,7 +335,8 @@ final class HopRuntimeTests: XCTestCase {
             return rejected != nil
         }
         XCTAssertTrue(sawRejected, "host should see the durable inbox item")
-        XCTAssertFalse(rtA.node.status(of: id).delivered, "a rejected host write must not emit the ACK")
+        XCTAssertFalse(
+            rtA.node.status(of: id).delivered, "a rejected host write must not emit the ACK")
 
         var got: HopMessage?
         var accepted = false
@@ -269,26 +356,31 @@ final class HopRuntimeTests: XCTestCase {
         XCTAssertFalse(rtB.node.acceptInbox(Data(count: 31)), "short inbox ids are rejected")
         XCTAssertFalse(rtB.node.acceptInbox(Data(count: 33)), "long inbox ids are rejected")
 
-        guard let requestId = rtA.node.sendServiceRequest(
-            to: bAddr, service: "weather", method: "get", args: Data("kar".utf8)
-        ) else { return XCTFail("service request returned nil") }
+        guard
+            let requestId = rtA.node.sendServiceRequest(
+                to: bAddr, service: "weather", method: "get", args: Data("kar".utf8)
+            )
+        else { return XCTFail("service request returned nil") }
         var request: HopServiceRequest? = nil
-        XCTAssertTrue(pump(400) {
-            rtB.node.pollServiceRequests { request = $0 }
-            return request != nil
-        })
+        XCTAssertTrue(
+            pump(400) {
+                rtB.node.pollServiceRequests { request = $0 }
+                return request != nil
+            })
         XCTAssertEqual(request?.from, aAddr)
-        XCTAssertTrue(rtB.node.sendServiceResponse(
-            to: request!.from,
-            forRequestId: request!.requestId,
-            status: 200,
-            body: Data("sunny".utf8)
-        ))
+        XCTAssertTrue(
+            rtB.node.sendServiceResponse(
+                to: request!.from,
+                forRequestId: request!.requestId,
+                status: 200,
+                body: Data("sunny".utf8)
+            ))
         var response: HopServiceResponse? = nil
-        XCTAssertTrue(pump(400) {
-            rtA.node.pollServiceResponses { response = $0 }
-            return response != nil
-        })
+        XCTAssertTrue(
+            pump(400) {
+                rtA.node.pollServiceResponses { response = $0 }
+                return response != nil
+            })
         XCTAssertEqual(response?.forRequestId, requestId)
         var redelivered: HopServiceResponse? = nil
         rtA.node.pollServiceResponses { redelivered = $0 }
@@ -305,9 +397,10 @@ final class HopRuntimeTests: XCTestCase {
         let rt = HopRuntime(node: node, baseLinkId: 1_000_000)
         let a = LoopbackBearer(isDialer: true, peerId: randomNodeId())
         let b = LoopbackBearer(isDialer: false, peerId: randomNodeId())
-        a.partner = b; b.partner = a
+        a.partner = b
+        b.partner = a
         rt.register(a)
-        rt.start()   // brings up global link 1_000_000
+        rt.start()  // brings up global link 1_000_000
         XCTAssertEqual(rt.bearers.transportName(of: 1_000_000), "LOOP")
     }
 
@@ -317,7 +410,7 @@ final class HopRuntimeTests: XCTestCase {
     /// asserted that level on first use while binding none of them, so an SDK-only integrator could
     /// not fail over: with no relay call on HopNode, the only usable RelayBearer constructor is the
     /// fixed-URL one, and one dead endpoint ended internet reach until the app restarted. The
-    /// wrapper now pins ABI 7 and binds the relay pool, and this test is what makes the binding
+    /// wrapper now pins ABI 8 and binds the relay pool, and this test is what makes the binding
     /// load-bearing rather than merely present.
     ///
     /// This drives the failover through the SAME closure shape RelayBearer's pooled constructor takes
@@ -343,7 +436,9 @@ final class HopRuntimeTests: XCTestCase {
         XCTAssertEqual(node.relayPool().total, 2)
         XCTAssertEqual(node.relayPool().available, 2)
 
-        guard let first = resolveURL() else { return XCTFail("a pooled endpoint should be dialable") }
+        guard let first = resolveURL() else {
+            return XCTFail("a pooled endpoint should be dialable")
+        }
         XCTAssertTrue(first == a || first == b, "unexpected first dial target \(first)")
 
         // A working relay is kept: no needless churn between two healthy candidates.
@@ -375,8 +470,11 @@ final class HopRuntimeTests: XCTestCase {
         guard let pair = HpsPair(app: 6) else { return XCTFail("HpsPair returned nil") }
         let path = "room"
 
-        guard let key = pair.host.hpsRegister(path: path, kind: .channel,
-                                              access: .open, visibility: .topicPrivate) else {
+        guard
+            let key = pair.host.hpsRegister(
+                path: path, kind: .channel,
+                access: .open, visibility: .topicPrivate)
+        else {
             return XCTFail("hpsRegister returned nil for a channel")
         }
         XCTAssertTrue(key.isEmpty, "a channel has no service key: its writers sign as themselves")
@@ -387,7 +485,7 @@ final class HopRuntimeTests: XCTestCase {
         }
         XCTAssertEqual(subscribeId.count, 32)
         XCTAssertNotEqual(subscribeId, Data(count: 32), "a real bundle id, not an untouched buffer")
-        pair.pumpUntilQuiet()   // open access, so the host hands the keys back unprompted
+        pair.pumpUntilQuiet()  // open access, so the host hands the keys back unprompted
 
         let body = Data("hello room".utf8)
         guard let publishId = pair.host.hpsPublish(path: path, body: body) else {
@@ -399,7 +497,7 @@ final class HopRuntimeTests: XCTestCase {
         var received: [HopHpsMessage] = []
         pair.member.pollHpsMessagesAccepting { message in
             received.append(message)
-            return true   // returning true IS the durable acceptance, no separate accept needed
+            return true  // returning true IS the durable acceptance, no separate accept needed
         }
         XCTAssertEqual(received.count, 1, "one flooded publication reaches the subscriber")
         XCTAssertEqual(received.first?.path, path)
@@ -411,7 +509,8 @@ final class HopRuntimeTests: XCTestCase {
             redelivered.append(message)
             return true
         }
-        XCTAssertTrue(redelivered.isEmpty, "an accepted publication is durably removed, not requeued")
+        XCTAssertTrue(
+            redelivered.isEmpty, "an accepted publication is durably removed, not requeued")
     }
 
     /// The invite-mode key handoff, and the revocation that ends it. An invite-only topic hands out
@@ -424,10 +523,12 @@ final class HopRuntimeTests: XCTestCase {
     func testAnInviteKeysAMemberAndARekeyRevokesThem() throws {
         guard let pair = HpsPair(app: 8) else { return XCTFail("HpsPair returned nil") }
         let path = "vip"
-        XCTAssertNotNil(pair.host.hpsRegister(path: path, kind: .channel,
-                                              access: .invite, visibility: .discoverable))
+        XCTAssertNotNil(
+            pair.host.hpsRegister(
+                path: path, kind: .channel,
+                access: .invite, visibility: .discoverable))
         pair.pumpUntilQuiet()
-        pair.pumpUntilQuiet()   // the discovery advert is a second round trip, as in the core harness
+        pair.pumpUntilQuiet()  // the discovery advert is a second round trip, as in the core harness
 
         guard let seen = pair.member.hpsBrowse().first(where: { $0.path == path }) else {
             return XCTFail("the discoverable topic never reached browse")
@@ -453,23 +554,27 @@ final class HopRuntimeTests: XCTestCase {
 
         XCTAssertNotNil(pair.member.hpsAcceptInvite(host: pair.hostAddress, path: path))
         pair.pumpUntilQuiet()
-        XCTAssertTrue(pair.host.hpsMembers(path: path).contains(pair.memberAddress),
-                      "accepting is what earns the keys, so the host now retains the member")
+        XCTAssertTrue(
+            pair.host.hpsMembers(path: path).contains(pair.memberAddress),
+            "accepting is what earns the keys, so the host now retains the member")
 
         // A mis-sized removal is DROPPED, so this is an ordinary rotation and the member is retained.
         // If the wrapper packed the short entry instead, the buffer would slide and this member would
         // be the one revoked by a call that named nobody.
-        XCTAssertFalse(try pair.host.hpsRekey(path: path, remove: [Data(count: 31)]).isEmpty,
-                       "a rotation seals the new key to the retained member")
+        XCTAssertFalse(
+            try pair.host.hpsRekey(path: path, remove: [Data(count: 31)]).isEmpty,
+            "a rotation seals the new key to the retained member")
         pair.pumpUntilQuiet()
-        XCTAssertTrue(pair.host.hpsMembers(path: path).contains(pair.memberAddress),
-                      "a 31-byte entry revoked a member it had no right to name")
+        XCTAssertTrue(
+            pair.host.hpsMembers(path: path).contains(pair.memberAddress),
+            "a 31-byte entry revoked a member it had no right to name")
 
         // Naming them properly is the revocation: they keep the dead key and nothing published after.
         _ = try pair.host.hpsRekey(path: path, remove: [pair.memberAddress])
         pair.pumpUntilQuiet()
-        XCTAssertFalse(pair.host.hpsMembers(path: path).contains(pair.memberAddress),
-                       "a rekey naming the member drops them from the retained set")
+        XCTAssertFalse(
+            pair.host.hpsMembers(path: path).contains(pair.memberAddress),
+            "a rekey naming the member drops them from the retained set")
     }
 
     /// A publication the host REFUSES stays queued, and the standalone accept clears it later. A host
@@ -478,8 +583,10 @@ final class HopRuntimeTests: XCTestCase {
     func testARefusedPublicationIsRedeliveredUntilAcceptHpsMessageSucceeds() {
         guard let pair = HpsPair(app: 7) else { return XCTFail("HpsPair returned nil") }
         let path = "feed"
-        XCTAssertNotNil(pair.host.hpsRegister(path: path, kind: .channel,
-                                              access: .open, visibility: .topicPrivate))
+        XCTAssertNotNil(
+            pair.host.hpsRegister(
+                path: path, kind: .channel,
+                access: .open, visibility: .topicPrivate))
         pair.pumpUntilQuiet()
         XCTAssertNotNil(pair.member.hpsSubscribe(host: pair.hostAddress, path: path))
         pair.pumpUntilQuiet()
@@ -487,12 +594,13 @@ final class HopRuntimeTests: XCTestCase {
         pair.pumpUntilQuiet()
 
         var first: HopHpsMessage?
-        pair.member.pollHpsMessages { first = $0 }   // the non-accepting poll refuses every row
+        pair.member.pollHpsMessages { first = $0 }  // the non-accepting poll refuses every row
         guard let queued = first else { return XCTFail("the subscriber never saw the publication") }
 
         var second: HopHpsMessage?
         pair.member.pollHpsMessages { second = $0 }
-        XCTAssertEqual(second?.id, queued.id, "a refused publication keeps its stable id and returns")
+        XCTAssertEqual(
+            second?.id, queued.id, "a refused publication keeps its stable id and returns")
 
         XCTAssertTrue(pair.member.acceptHpsMessage(queued.id))
         var afterAcceptance: HopHpsMessage?
@@ -505,12 +613,15 @@ final class HopRuntimeTests: XCTestCase {
     /// channel a host just created as a failed registration, and channels are the common case.
     func testRegisterSeparatesAServiceKeyFromAChannelsAbsentKey() {
         guard let node = HopNode.ephemeral() else { return XCTFail("ephemeral nil") }
-        let service = node.hpsRegister(path: "feed", kind: .service,
-                                       access: .requestToJoin, visibility: .discoverable)
-        XCTAssertEqual(service?.count, 32, "a service exposes the key its broadcasts are signed with")
+        let service = node.hpsRegister(
+            path: "feed", kind: .service,
+            access: .requestToJoin, visibility: .discoverable)
+        XCTAssertEqual(
+            service?.count, 32, "a service exposes the key its broadcasts are signed with")
 
-        let channel = node.hpsRegister(path: "room", kind: .channel,
-                                       access: .open, visibility: .topicPrivate)
+        let channel = node.hpsRegister(
+            path: "room", kind: .channel,
+            access: .open, visibility: .topicPrivate)
         XCTAssertNotNil(channel, "a channel registration SUCCEEDS")
         XCTAssertEqual(channel, Data(), "and carries no key, which is not a failure")
     }
@@ -520,16 +631,23 @@ final class HopRuntimeTests: XCTestCase {
     /// padded or truncated into a different valid address.
     func testHpsAddressArgumentsRejectNon32ByteBoundaries() {
         guard let node = HopNode.ephemeral() else { return XCTFail("ephemeral nil") }
-        XCTAssertNotNil(node.hpsRegister(path: "room", kind: .channel,
-                                         access: .requestToJoin, visibility: .topicPrivate))
+        XCTAssertNotNil(
+            node.hpsRegister(
+                path: "room", kind: .channel,
+                access: .requestToJoin, visibility: .topicPrivate))
         for count in [0, 1, 31, 33] {
             let invalid = Data(count: count)
-            XCTAssertNil(node.hpsSubscribe(host: invalid, path: "room"), "subscribe took \(count) bytes")
+            XCTAssertNil(
+                node.hpsSubscribe(host: invalid, path: "room"), "subscribe took \(count) bytes")
             XCTAssertNil(node.hpsInvite(path: "room", dest: invalid), "invite took \(count) bytes")
-            XCTAssertNil(node.hpsApprove(path: "room", requester: invalid), "approve took \(count) bytes")
-            XCTAssertNil(node.hpsAcceptInvite(host: invalid, path: "room"), "accept took \(count) bytes")
-            XCTAssertFalse(node.hpsDeclineInvite(host: invalid, path: "room"), "decline took \(count)")
-            XCTAssertFalse(node.hpsDeny(path: "room", requester: invalid), "deny took \(count) bytes")
+            XCTAssertNil(
+                node.hpsApprove(path: "room", requester: invalid), "approve took \(count) bytes")
+            XCTAssertNil(
+                node.hpsAcceptInvite(host: invalid, path: "room"), "accept took \(count) bytes")
+            XCTAssertFalse(
+                node.hpsDeclineInvite(host: invalid, path: "room"), "decline took \(count)")
+            XCTAssertFalse(
+                node.hpsDeny(path: "room", requester: invalid), "deny took \(count) bytes")
             XCTAssertFalse(node.acceptHpsMessage(invalid), "accept took \(count) bytes")
         }
 
@@ -545,8 +663,10 @@ final class HopRuntimeTests: XCTestCase {
     /// approve/deny controls on a topic this node cannot moderate.
     func testMyTopicsReportsAHostedTopicWithItsAccessMode() {
         guard let node = HopNode.ephemeral() else { return XCTFail("ephemeral nil") }
-        XCTAssertNotNil(node.hpsRegister(path: "lobby", kind: .channel,
-                                         access: .requestToJoin, visibility: .topicPrivate))
+        XCTAssertNotNil(
+            node.hpsRegister(
+                path: "lobby", kind: .channel,
+                access: .requestToJoin, visibility: .topicPrivate))
 
         let mine = node.hpsMyTopics()
         guard let topic = mine.first(where: { $0.path == "lobby" }) else {
@@ -572,16 +692,22 @@ final class HopRuntimeTests: XCTestCase {
 
     func testServiceRequestThrowingHandlerLeavesRequestQueued() throws {
         guard let pair = HpsPair(app: 9) else { return XCTFail("HpsPair returned nil") }
-        guard let reqId = pair.host.sendServiceRequest(to: pair.memberAddress, service: "svc", method: "m", args: Data([1, 2])) else {
+        guard
+            let reqId = pair.host.sendServiceRequest(
+                to: pair.memberAddress, service: "svc", method: "m", args: Data([1, 2]))
+        else {
             return XCTFail("sendServiceRequest failed")
         }
         pair.pumpUntilQuiet()
 
         var attempts = 0
-        XCTAssertThrowsError(try pair.member.pollServiceRequests { req in
-            attempts += 1
-            throw TestHandlerError.handlerFailed
-        })
+        var firstRequestId: Data?
+        XCTAssertThrowsError(
+            try pair.member.pollServiceRequests { req in
+                attempts += 1
+                firstRequestId = req.requestId
+                throw TestHandlerError.handlerFailed
+            })
         XCTAssertEqual(attempts, 1)
 
         var redelivered: HopServiceRequest?
@@ -589,7 +715,9 @@ final class HopRuntimeTests: XCTestCase {
             redelivered = req
         }
         XCTAssertNotNil(redelivered, "request must be redelivered after throwing handler")
-        XCTAssertEqual(redelivered?.requestId, reqId)
+        XCTAssertNotEqual(reqId, Data(count: 32))
+        XCTAssertNotNil(firstRequestId)
+        XCTAssertEqual(redelivered?.requestId, firstRequestId)
 
         var afterAccept: HopServiceRequest?
         try pair.member.pollServiceRequests { req in
@@ -604,7 +732,8 @@ final class HopRuntimeTests: XCTestCase {
     }
 
     func testOpenKeyedWithSqlcipherIsEncryptedAndWrongKeyFails() throws {
-        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("hop-swift-keyed-\(UUID().uuidString)")
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "hop-swift-keyed-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
@@ -613,8 +742,10 @@ final class HopRuntimeTests: XCTestCase {
 
         do {
             guard let node = HopNode.openKeyed(dbPath: dbPath, key: key) else {
-                XCTAssertFalse(FileManager.default.fileExists(atPath: dbPath),
-                               "plain build must not create a plaintext database when keyed open was requested")
+                XCTAssertFalse(
+                    FileManager.default.fileExists(atPath: dbPath),
+                    "plain build must not create a plaintext database when keyed open was requested"
+                )
                 return
             }
             XCTAssertTrue(node.isPersistent, "keyed node must be persistent")
@@ -624,13 +755,19 @@ final class HopRuntimeTests: XCTestCase {
         // Reopening with wrong key fails to open the encrypted database while the file stays intact
         let wrongKey = Data(repeating: 0x99, count: 32)
         let badNode = HopNode.openKeyed(dbPath: dbPath, key: wrongKey)
-        let failedToDecrypt = (badNode == nil || badNode?.isPersistent == false || badNode?.isEncrypted == false)
-        XCTAssertTrue(failedToDecrypt, "reopening with wrong key must fail (returns nil or fails closed to non-persistent/unencrypted)")
+        let failedToDecrypt =
+            (badNode == nil || badNode?.isPersistent == false || badNode?.isEncrypted == false)
+        XCTAssertTrue(
+            failedToDecrypt,
+            "reopening with wrong key must fail (returns nil or fails closed to non-persistent/unencrypted)"
+        )
         if let bad = badNode {
             XCTAssertFalse(bad.isPersistent, "wrong key must not yield a persistent store")
             XCTAssertFalse(bad.isEncrypted, "wrong key must not yield an encrypted store")
         }
-        XCTAssertTrue(FileManager.default.fileExists(atPath: dbPath), "database file must remain on disk after wrong-key open")
+        XCTAssertTrue(
+            FileManager.default.fileExists(atPath: dbPath),
+            "database file must remain on disk after wrong-key open")
         let attrs = try FileManager.default.attributesOfItem(atPath: dbPath)
         let fileSize = attrs[.size] as? UInt64 ?? 0
         XCTAssertGreaterThan(fileSize, 0, "database file must stay intact and non-empty")

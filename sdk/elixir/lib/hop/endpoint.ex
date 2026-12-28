@@ -38,6 +38,9 @@ defmodule Hop.Endpoint do
 
   @doc "This endpoint's base58 address (publish this, or its HNS name)."
   def address(pid), do: GenServer.call(pid, :address)
+  def legacy_address(pid), do: GenServer.call(pid, :legacy_address)
+  def contact_code(pid), do: GenServer.call(pid, :contact_code)
+  def learn_contact_code(pid, code), do: GenServer.call(pid, {:learn_contact_code, code})
 
   @doc "Call a service on a remote endpoint. Blocks until the response returns (delay-tolerant)."
   def request(pid, dst, service, method, args \\ "", timeout \\ 15_000) do
@@ -72,6 +75,9 @@ defmodule Hop.Endpoint do
   def sign_reach(pid, endpoint, ttl_secs \\ 3600),
     do: GenServer.call(pid, {:sign_reach, endpoint, ttl_secs})
 
+  def sign_tls_reach(pid, endpoint, ttl_secs \\ 3600),
+    do: GenServer.call(pid, {:sign_tls_reach, endpoint, ttl_secs})
+
   @doc """
   Wire this endpoint into an HTTPS server IN ONE CALL: the WSS bearer at /_hop and the /.well-known/hop
   discovery responder, on `port` with `ssl_opts` (an `:ssl` server config). `public_url` is where
@@ -86,7 +92,8 @@ defmodule Hop.Endpoint do
   (then use request/6). `insecure_tls: true` only for a dev/self-signed cert.
   """
   def dial_by_name(pid, base_url, opts \\ []) do
-    {address, wss_url} = Hop.Discovery.resolve(base_url, opts)
+    {address, wss_url, code} = Hop.Discovery.resolve_with_contact(base_url, opts)
+    address = if code, do: Hop.Native.to_b58(learn_contact_code(pid, code)), else: address
 
     ssl_opts =
       if Keyword.get(opts, :insecure_tls, false),
@@ -148,6 +155,14 @@ defmodule Hop.Endpoint do
   end
 
   def handle_call(:address, _from, st), do: {:reply, Native.to_b58(Native.address(st.node)), st}
+  def handle_call(:legacy_address, _from, st), do: {:reply, Native.legacy_address(st.node), st}
+  def handle_call(:contact_code, _from, st), do: {:reply, Native.contact_code(st.node), st}
+
+  def handle_call({:learn_contact_code, code}, _from, st),
+    do: {:reply, Native.learn_contact_code(st.node, code), st}
+
+  def handle_call({:sign_tls_reach, endpoint, ttl}, _from, st),
+    do: {:reply, Native.sign_tls_reach_record(st.node, endpoint, ttl), st}
 
   def handle_call({:sign_reach, endpoint, ttl}, _from, st),
     do: {:reply, Native.sign_reach_record(st.node, endpoint, ttl), st}

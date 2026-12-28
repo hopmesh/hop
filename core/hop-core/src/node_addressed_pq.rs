@@ -32,7 +32,7 @@ impl<S: Store> Node<S> {
         if members.is_empty()
             || members
                 .iter()
-                .any(|member| self.directory.kem_prekey(member, self.now_ms).is_none())
+                .any(|member| self.identity_kem(member).is_none())
         {
             return Ok(());
         }
@@ -97,6 +97,31 @@ impl<S: Store> Node<S> {
         payload: &Payload,
         opts: BundleOpts,
     ) -> Result<Bundle> {
+        let session_key = if self.session_is_proven(&to) {
+            self.envelope_send_key(&to)
+        } else {
+            None
+        };
+        // Sign for any peer whose card we hold, pinned or not: they may have pinned us first, and
+        // would refuse an unsigned answer.
+        let needs_proof = self.holds_identity_card(&to)?
+            && !super::session_proven::provenance_exempt(payload)
+            && (session_key.is_none() || super::session_proven::is_service_grant(payload));
+        let protected = if needs_proof {
+            Some(self.wrap_proven(&to, payload.clone(), opts.created_at, opts.lifetime_ms)?)
+        } else {
+            None
+        };
+        let payload = protected.as_ref().unwrap_or(payload);
+        if let Some(key) = session_key {
+            return Bundle::create_addressed_enveloped(
+                &self.identity,
+                Destination::Device(to),
+                &key,
+                payload,
+                opts,
+            );
+        }
         if self.pq_sessions_enabled {
             if let Some(key) = self.kem_key_for(&to)? {
                 return Bundle::create_hybrid(
@@ -110,12 +135,113 @@ impl<S: Store> Node<S> {
             }
         }
         if self.peer_supports_pq(&to) {
+            self.ask_private_prekey(to);
             return Err(Error::Other("hybrid peer key unavailable".into()));
         }
-        Bundle::create(&self.identity, Destination::Device(to), &to, payload, opts)
+        if super::session_proven::provenance_exempt(payload)
+            || self.is_old_build()
+            || (matches!(payload, Payload::SessionMessage { .. })
+                && self.sessions.contains_key(&to))
+        {
+            return Bundle::create(&self.identity, Destination::Device(to), &to, payload, opts);
+        }
+        self.ask_private_prekey(to);
+        Err(Error::Other("hybrid peer key unavailable".into()))
+    }
+
+    /// Open an addressed bundle through the same identity admission policy as normal delivery.
+    /// The returned sender is the authenticated routing key.
+    pub fn admit_addressed(&mut self, bundle: &Bundle) -> Result<(PubKeyBytes, Payload)> {
+        let (payload, _, _) = self.admit_addressed_inner(bundle)?;
+        Ok((bundle.inner.src, payload?))
+    }
+
+    pub(super) fn admit_addressed_inner(
+        &mut self,
+        bundle: &Bundle,
+    ) -> Result<(Result<Payload>, bool, Option<Vec<u8>>)> {
+        bundle.verify()?;
+        if bundle.is_private() || !is_for(bundle, &self.address()) {
+            return Err(Error::InvalidKey);
+        }
+        let session_opened = self.open_addressed_session(bundle);
+        let enveloped = session_opened.is_some();
+        let (opened, proven, service_key) = match session_opened
+            .map(Ok)
+            .unwrap_or_else(|| self.open_addressed(bundle))
+        {
+            Ok(Payload::Proven { signer, sig, inner }) => {
+                match self.open_proven(&bundle.inner.src, bundle, signer, sig, inner) {
+                    Ok((payload, service_key, proven)) => {
+                        if !proven {
+                            self.await_identity_card(bundle.inner.src);
+                        }
+                        (Ok(payload), proven, service_key)
+                    }
+                    Err(error) => {
+                        self.ask_private_prekey(bundle.inner.src);
+                        return Err(error);
+                    }
+                }
+            }
+            other => (other, false, None),
+        };
+        if proven {
+            self.note_signed_peer(&bundle.inner.src);
+        }
+        if let Ok(payload) = &opened {
+            if matches!(payload, Payload::PeerMessage { .. }) {
+                return Err(Error::Crypto("bare peer message refused"));
+            }
+            let old_ratchet = matches!(payload, Payload::SessionMessage { .. })
+                && (self.pq_fallback(&bundle.inner.src).is_some()
+                    || self.sessions.contains_key(&bundle.inner.src));
+            if !enveloped && !proven && self.refuses_classical(&bundle.inner.src, bundle, payload) {
+                self.tell_private_prekey(bundle.inner.src);
+                self.report_outdated_peer(bundle.inner.src);
+                return Err(Error::Crypto("classical peer refused"));
+            }
+            if !proven
+                && !enveloped
+                && !old_ratchet
+                && self
+                    .refuses_unsigned(&bundle.inner.src, payload)
+                    .unwrap_or(true)
+            {
+                self.tell_private_prekey(bundle.inner.src);
+                return Err(Error::Crypto("unsigned pinned peer refused"));
+            }
+        }
+        Ok((opened, proven, service_key))
+    }
+
+    /// An authenticated addressed session envelope, if this bundle is one.
+    pub(super) fn open_addressed_session(&self, bundle: &Bundle) -> Option<Payload> {
+        if bundle.is_private()
+            || !is_for(bundle, &self.address())
+            || !self.session_is_proven(&bundle.inner.src)
+        {
+            return None;
+        }
+        let key = self.envelope_current_key(&bundle.inner.src)?;
+        let aad = crate::wire_pq::addressed_aad(
+            &bundle.inner.app,
+            &bundle.inner.dst,
+            bundle.inner.created_at,
+            bundle.inner.lifetime_ms,
+            &bundle.inner.flags,
+            bundle.inner.priority,
+        )
+        .ok()?;
+        let plaintext =
+            pq::open_addressed(&key, &bundle.inner.src, &aad, &bundle.inner.payload).ok()?;
+        postcard::from_bytes(&plaintext).ok()
     }
 
     pub(super) fn open_addressed(&self, bundle: &Bundle) -> Result<Payload> {
+        if let Some(payload) = self.open_addressed_session(bundle) {
+            return Ok(payload);
+        }
         if let Some(found) = self.envelope_match(bundle) {
             return self.open_enveloped(bundle, &found);
         }

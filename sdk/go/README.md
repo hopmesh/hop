@@ -70,10 +70,17 @@ func main() {
 		reply(201, req.Args) // uint16 status + bytes body
 	})
 
-	hop.Listen(server, 9944)      // reachable by any device
-	fmt.Println(server.Address()) // publish this (or its name); senders reach you by it
+	hop.Listen(server, 9944) // reachable by any device
+	code, err := server.ContactCode()
+	if err != nil {
+		panic(err)
+	}
+	fmt.Println(code) // share with senders so they can learn the identity
 }
 ```
+
+Before sending to a new peer's v2 address, call `client.LearnContactCode(code)` with that peer's
+contact code. A routing key from `LegacyAddress()` can also be used without a pinned contact.
 
 **The DX looks like HTTP; the semantics are better.** Inbound is a store-and-forward consume; a reply
 is a new addressed message that may arrive later. By default, `hop.New()` runs an in-memory node with

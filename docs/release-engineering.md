@@ -16,7 +16,7 @@ Two versions travel independently and MUST NOT be conflated:
      A bundle layout change takes two releases: the first accepts the new version
      while still writing the old one, and the next writes the new version. Update
      wire tests deliberately and retain the previous stable release's compatibility.
-   - `HOP_ABI_VERSION` (`sdk/hop.h`, currently ABI 7): the C-ABI contract every
+   - `HOP_ABI_VERSION` (`sdk/hop.h`, currently ABI 8): the C-ABI contract every
      non-Rust client binds. Wrappers assert `hop_abi_version() == HOP_ABI_VERSION`
      at load, so a mismatch fails loudly at app launch.
 
@@ -24,8 +24,9 @@ The two-release rule has one kind of exception: a new form that is sent only to 
 announced it can read it, such as the hybrid post-quantum handshake, advert and payload
 (`PQ_WIRE_VERSION`, `core/hop-core/vectors/pq-v1.json`). Old builds never receive it, so `BUNDLE_VERSION` and
 `ADVERT_VERSION` stay put. Such a change still ships in a minor release, which the patch gate
-below does not check. In 0.2.0 builds are to stop starting new classical conversations; that
-refusal is not written yet.
+below does not check. From 0.2.0 a build starts and accepts no new classical conversation or call. A
+chat that already exists with an older peer continues. 0.1.0 must be released and pinned below as
+the interop baseline before that refusal reaches `main`, or 0.1.0 would ship it.
 
 Rule: a product-version bump does NOT imply a wire/ABI bump, and vice versa. State
 both in the release notes. The [compatibility policy](https://hopme.sh/docs/compatibility/)
@@ -57,7 +58,7 @@ ABI-version literals, fails on any that disagrees with `cabi.rs`, fails on any i
 classify (so a fourteenth copy is caught the day it lands), fails when a listed site stops
 declaring the constant, and fails when a wrapper pinned to the current level does not bind
 the `hop_*` calls that level's bump note in `sdk/hop.h` names. It also holds prose that
-states an ABI level ("asserts ABI 7") to the constant. It used to check six of twelve, and
+states an ABI level ("asserts ABI 8") to the constant. It used to check six of twelve, and
 that gap is how the v4 -> v5 bump shipped with a release validator still asserting the
 retired level (PLAT-004).
 
@@ -388,7 +389,7 @@ gh release view "$tag" --repo hopmesh/hop-sdk-go --json assets \
   --jq '.assets[] | select(.name | test("^libhop-.*\\.tar\\.gz$")) | [.name, .digest] | @tsv'
 ```
 
-Prove both before pushing. The second command prints `delivered` for all eight legs and then
+Prove both before pushing. The second command prints `delivered` for all twelve legs and then
 `Interop expectations met`:
 
 ```bash

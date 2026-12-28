@@ -8,6 +8,7 @@ import android.os.Looper
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.mutableStateMapOf
+import org.json.JSONObject
 import uniffi.hop.HopNode
 import uniffi.hop.HopNodeInterface
 import uniffi.hop.TraceHopInfo
@@ -114,6 +115,19 @@ class HopBearer internal constructor(
     /// the peer is offline / out of range / after a restart (mirrors iOS).
     private val contacts = HashMap<List<Byte>, Peer>()
     val seen = mutableStateListOf<Peer>()
+    val identityWarnings = mutableStateMapOf<List<Byte>, String>()
+    /// Addresses that changed when a contact was pinned, so an open chat follows its contact.
+    private val movedAddresses = mutableStateMapOf<List<Byte>, ByteArray>()
+    /// Moves persisted but not yet applied to the UI's rows. Core thread only.
+    private val pendingMoves = LinkedHashMap<String, String>()
+
+    /** The row a screen opened with, as it is addressed now. */
+    fun current(p: Peer): Peer = movedAddresses[p.address.toList()]?.let { p.copy(address = it) } ?: p
+
+    /** Whether a channel row is one we posted, including rows saved before the address changed. */
+    fun isMine(sender: ByteArray): Boolean =
+        sender.contentEquals(node.address()) || sender.contentEquals(node.legacyAddress())
+    private val storedIdentityWarnings = HashMap<List<Byte>, String>()
     /// Directly-linked peer address → the transport carrying it ("BT" / "Relay"); mesh peers
     /// (reached multi-hop) have no entry. Mirrors iOS's link-type indicators.
     val linkTransports = mutableStateMapOf<List<Byte>, String>()
@@ -147,8 +161,10 @@ class HopBearer internal constructor(
     data class HpsTopic(
         val host: ByteArray, val path: String, val channel: Boolean, val hosting: Boolean,
         val access: uniffi.hop.HpsAccess = uniffi.hop.HpsAccess.OPEN,
+        /** Saved threads are filed under this: the host's routing key, which pinning does not change. */
+        val key: ByteArray = host,
     ) {
-        val id: String get() = addressBase58(host) + "/" + path
+        val id: String get() = addressBase58(key) + "/" + path
         val writable: Boolean get() = channel || hosting
     }
     data class HpsMsg(
@@ -159,6 +175,7 @@ class HopBearer internal constructor(
         val inboxId: ByteArray? = null,
     )
     var myAddress = mutableStateOf("")
+    var myContactCode = mutableStateOf("")
     var myName = mutableStateOf("")
     // Core also READS our name/address/private-mode (publishPresence, LAN discovery), so those live
     // in @Volatile backing fields the core thread reads; the mutableStateOf above is the UI mirror,
@@ -372,11 +389,15 @@ class HopBearer internal constructor(
         notifier.ensureChannel()
         loadMessages()      // restore chat history from the previous run
         loadContacts()      // restore the address book so past conversations are reachable when offline
+        loadIdentityWarnings()
+        applyIdentityEvents()
         hps.loadChannels()  // restore channel (hps) message threads
         hps.loadTopics()    // restore hosted/subscribed channels (the node persists them)
         myNameVal = name; onUi { myName.value = name }
         val addr58 = addressBase58(node.address())
-        myAddressVal = addr58; onUi { myAddress.value = addr58 }
+        myAddressVal = addr58
+        val contactCode = node.contactCode()
+        onUi { myAddress.value = addr58; myContactCode.value = contactCode }
         // android-r2-05: the self-address targeting line prints our full base58 address; the harness
         // needs it, but a release build must not leak identity to logcat. Debug builds only.
         if (DriverFlags.verboseContentLogs)
@@ -735,6 +756,7 @@ class HopBearer internal constructor(
     ) == PendingAdmission.ACCEPTED
 
     private fun pump() {
+        applyIdentityEvents()
         for (pkt in node.drainOutgoing()) {
             // The shared BearerManager (BLE + LAN + Wi-Fi Direct + Relay) owns every link now, so
             // route each outgoing packet to it by link id.
@@ -1033,8 +1055,13 @@ class HopBearer internal constructor(
     /// Add a contact by base58 address (manual entry or scanned QR). Returns false if invalid.
     /// An empty name resolves via hop.identify; a provided name is kept as the local alias.
     fun addContact(name: String, base58: String): Boolean {
-        val addr = runCatching { addressFromBase58(base58.trim()) }.getOrNull() ?: return false
+        val input = base58.trim()
+        val addr = runCatching {
+            if (input.startsWith("hop2:")) node.learnContactCode(input) else addressFromBase58(input)
+        }.getOrNull() ?: return false
         if (addr.size != 32 || addr.contentEquals(node.address())) return false
+        // A bare post-quantum address the node has not learned cannot be written to.
+        if (runCatching { node.resolveAddress(addr) }.isFailure) return false
         if (!RetentionPolicy.canAddContact(contacts.size, contacts.containsKey(addr.toList()))) return false
         val alias = name.trim()
         core.post {
@@ -1052,6 +1079,97 @@ class HopBearer internal constructor(
         nameByAddr[p.address.toList()] = p.name
         saveContacts(force = true)
     }
+    private fun loadIdentityWarnings() {
+        val text = mirror.read(mirror.file("identity-warnings.json")) ?: return
+        val warnings = runCatching { JSONObject(text) }.getOrNull() ?: return
+        for (key in warnings.keys()) {
+            val address = runCatching { addressFromBase58(key) }.getOrNull() ?: continue
+            if (address.size == 32) storedIdentityWarnings[address.toList()] = warnings.optString(key)
+        }
+        val snapshot = storedIdentityWarnings.toMap()
+        onUi { identityWarnings.putAll(snapshot) }
+    }
+
+    private fun saveIdentityWarnings(): Boolean {
+        val json = JSONObject()
+        for ((address, warning) in storedIdentityWarnings) {
+            json.put(addressBase58(address.toByteArray()), warning)
+        }
+        return mirror.writeNow("identity-warnings") {
+            mirror.write(mirror.file("identity-warnings.json"), json.toString().toByteArray())
+        }
+    }
+
+    private fun applyIdentityEvents() {
+        val events = runCatching { node.pollIdentityEvents() }.getOrElse {
+            reportPersistenceFailure("identity events")
+            return
+        }
+        for (event in events) {
+            if (event.kind == "moved" && event.oldAddress.size == 32 && event.newAddress.size == 32) {
+                val oldKey = event.oldAddress.toList()
+                val newKey = event.newAddress.toList()
+                val old = contacts.remove(oldKey)
+                if (old != null && !contacts.containsKey(newKey)) {
+                    contacts[newKey] = old.copy(address = event.newAddress)
+                }
+                old?.let { nameByAddr[newKey] = contacts[newKey]?.name ?: it.name }
+                val oldText = addressBase58(event.oldAddress)
+                val newText = addressBase58(event.newAddress)
+                val current = messageSnapshot()
+                fun moved(rows: List<Message>) = ContactBook.moveMessages(rows, oldText, newText)
+                val updated = moved(current)
+                val records = contacts.values.map {
+                    ContactRecord(addressBase58(it.address), it.name, it.platform, it.app)
+                }
+                val contactsJson = ContactBook.encode(records).toByteArray()
+                if (!persistMessagesNow(updated) ||
+                    !mirror.writeNow("contacts") { mirror.write(contactsFile, contactsJson) }) {
+                    reportPersistenceFailure("contact move")
+                    continue
+                }
+                startupMessages = updated
+                pendingMoves[oldText] = newText
+                val known = current.mapTo(HashSet()) { it.localId }
+                onUi {
+                    val (oldRows, added) = messages.toList().partition { it.localId in known }
+                    messages.clear()
+                    messages.addAll(moved(oldRows) + moved(added))
+                    movedAddresses[oldKey] = event.newAddress
+                    core.post {
+                        startupMessages = emptyList()
+                        pendingMoves.remove(oldText)
+                    }
+                }
+                runCatching { node.acceptIdentityEvent(event.id) }
+            } else if (event.kind == "conflict" || event.kind == "outdated_peer" ||
+                event.kind == "request_expired") {
+                val label = when (event.kind) {
+                    "conflict" -> "Identity conflict"
+                    "outdated_peer" -> "Peer needs an update"
+                    else -> "Request expired"
+                }
+                val matches = contacts.keys.filter {
+                    runCatching { node.resolveAddress(it.toByteArray()).contentEquals(event.routingKey) }
+                        .getOrDefault(false)
+                }
+                // No contact to show it on, so nothing to persist: accept it, or unshown events
+                // fill the core's bounded event store.
+                if (matches.isEmpty()) {
+                    runCatching { node.acceptIdentityEvent(event.id) }
+                    continue
+                }
+                matches.forEach { storedIdentityWarnings[it] = label }
+                if (!saveIdentityWarnings()) {
+                    reportPersistenceFailure("identity warnings")
+                    continue
+                }
+                onUi { matches.forEach { identityWarnings[it] = label } }
+                runCatching { node.acceptIdentityEvent(event.id) }
+            }
+        }
+    }
+
     private fun saveContacts(force: Boolean = false) {
         val now = System.currentTimeMillis()
         if (!force && now - lastContactSaveMs < 4000) return   // throttle (refresh runs often)
@@ -1124,7 +1242,10 @@ class HopBearer internal constructor(
         for (message in startupMessages) byId[message.localId] = message
         for (message in messages.toList()) byId[message.localId] = message
         for (message in extra) byId[message.localId] = message
-        return byId.values.toList()
+        // A move the UI has not applied yet leaves its rows stale, so apply it here too.
+        return pendingMoves.entries.fold(byId.values.toList()) { rows, (old, new) ->
+            ContactBook.moveMessages(rows, old, new)
+        }
     }
 
     private fun appendInboxDelta(id: ByteArray, message: Message?, resulting: List<Message>): Boolean =

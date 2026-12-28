@@ -793,6 +793,11 @@ fn receipt_hops_and_latency_survive_restart_without_rescaling() {
 fn vaccine_alone_after_sender_restart_marks_delivery() {
     let mut w = acquainted();
     w.close(BOB);
+    // Unpinned, so the message stays on the session in place: a fresh signed handshake would
+    // ask for Bob's prekey, give him Alice's, and let him send a receipt as well.
+    for (key, _) in w.nodes[ALICE].store.list_kv("identity/") {
+        w.nodes[ALICE].store.remove_kv(&key);
+    }
     let id = w.send(ALICE, BOB, b"vaccine only");
     w.restart(ALICE);
     w.open(BOB);

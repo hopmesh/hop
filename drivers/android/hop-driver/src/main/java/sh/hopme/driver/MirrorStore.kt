@@ -43,7 +43,7 @@ internal class MirrorStore(
 
     /** Mirror files live under Android's no-backup directory, never the backed-up files directory. */
     fun file(name: String): File {
-        require(name in setOf("messages.json", "contacts.json", "channels.json")) { "unknown mirror file" }
+        require(name in setOf("messages.json", "contacts.json", "channels.json", "identity-warnings.json")) { "unknown mirror file" }
         migrateFile(name)
         return File(rootDir, name)
     }
@@ -327,6 +327,7 @@ internal class MirrorStore(
         "messages.json" -> RetentionPolicy.defaults.messageMirrorBytes
         "channels.json" -> RetentionPolicy.defaults.channelMirrorBytes
         "contacts.json" -> RetentionPolicy.defaults.contactMirrorBytes
+        "identity-warnings.json" -> RetentionPolicy.defaults.contactMirrorBytes
         else -> error("unknown mirror file")
     }
 

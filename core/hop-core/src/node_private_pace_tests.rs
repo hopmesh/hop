@@ -490,7 +490,9 @@ fn a_call_that_leaves_wrapped_waits_with_what_is_steered_to_its_callee() {
 fn a_call_put_off_when_it_was_due_a_wrapper_leaves_wrapped_all_the_same() {
     const DAY: u64 = 86_400_000;
     let mut nodes = two_roomy_nodes(NOW);
-    let callee = Identity::generate().address();
+    let callee_node = Node::new(Identity::generate());
+    nodes[0].hear_kem_of(&callee_node);
+    let callee = callee_node.address();
     // We last heard that the callee is reached privately a day ago, all but half a second.
     assert!(nodes[0].note_private_peer(callee));
     let mut now = NOW + DAY - 500;

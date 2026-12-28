@@ -65,7 +65,8 @@ with tempfile.TemporaryDirectory(prefix="hop-interop-") as temp:
         if not available:
             print(f"SKIP {leg}: {config.get(leg + '_skip_reason', 'not supported by previous ABI')}", flush=True)
     for direction, sender, receiver in (("previous_to_head", "previous", "head"),
-                                        ("head_to_previous", "head", "previous")):
+                                        ("head_to_previous", "head", "previous"),
+                                        ("head_to_head", "head", "head")):
         listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         listener.bind(("127.0.0.1", 0))
         listener.listen(1)

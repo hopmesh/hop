@@ -6118,6 +6118,22 @@ mod tests {
             .is_err());
     }
 
+    fn open_hybrid(bundle: &Bundle, peer: &Identity) -> Payload {
+        let prekey = hop_core::pq::KemPreKey::derive(peer, 0);
+        let plain = hop_core::pq::open(peer, &prekey, &bundle.inner.payload).unwrap();
+        postcard::from_bytes(&plain).unwrap()
+    }
+
+    /// A first contact is only sent once the peer's ML-KEM key is known.
+    fn ingest_kem<S: Store>(node: &mut Node<S>, peer: &Identity, now_ms: u64) {
+        let ek = hop_core::pq::KemPreKey::derive(peer, 0)
+            .public_key()
+            .to_vec();
+        let advert =
+            Advert::publish(peer, AdvertKind::KemPreKey { ek }, now_ms, 60_000, 1).unwrap();
+        node.directory.ingest(advert, now_ms).unwrap();
+    }
+
     #[test]
     fn commit_then_drop_response_retries_once_without_key_or_bundle_reuse_across_restart() {
         let inner = FakeMirror::default();
@@ -6153,6 +6169,7 @@ mod tests {
         )
         .unwrap();
         sender.directory.ingest(advert, 1).unwrap();
+        ingest_kem(&mut sender, &recipient, 1);
 
         let first_id = sender
             .send_message_traced(
@@ -6173,8 +6190,10 @@ mod tests {
         assert_ne!(first_id, second_id);
         let first = sender.store.get(&first_id).unwrap();
         let second = sender.store.get(&second_id).unwrap();
-        let ratchet = |bundle: &Bundle| match bundle.open(&recipient).unwrap() {
-            Payload::SessionInit { msg, .. } | Payload::SessionMessage { msg } => msg,
+        let ratchet = |bundle: &Bundle| match open_hybrid(bundle, &recipient) {
+            Payload::SessionInit { msg, .. }
+            | Payload::SessionInitPq { msg, .. }
+            | Payload::SessionMessage { msg } => msg,
             _ => panic!("expected ratcheted payload"),
         };
         let first_ratchet = ratchet(&first);
@@ -6288,6 +6307,7 @@ mod tests {
         )
         .unwrap();
         sender.directory.ingest(advert, now_ms).unwrap();
+        ingest_kem(&mut sender, &recipient, now_ms);
         sender
             .send_message_traced(
                 recipient.address(),
@@ -6327,6 +6347,7 @@ mod tests {
             .directory
             .ingest(advert, now_ms.saturating_add(1))
             .unwrap();
+        ingest_kem(&mut restarted, &recipient, now_ms.saturating_add(1));
         let second_id = restarted
             .send_message_traced(
                 recipient.address(),
@@ -6336,8 +6357,10 @@ mod tests {
             )
             .unwrap();
         let second = restarted.store.get(&second_id).unwrap();
-        let ratchet = |bundle: &Bundle| match bundle.open(&recipient).unwrap() {
-            Payload::SessionInit { msg, .. } | Payload::SessionMessage { msg } => msg,
+        let ratchet = |bundle: &Bundle| match open_hybrid(bundle, &recipient) {
+            Payload::SessionInit { msg, .. }
+            | Payload::SessionInitPq { msg, .. }
+            | Payload::SessionMessage { msg } => msg,
             _ => panic!("expected ratcheted payload"),
         };
         let first_ratchet = ratchet(&first);

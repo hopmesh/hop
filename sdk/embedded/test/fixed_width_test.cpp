@@ -100,6 +100,28 @@ bool hop_node_address(const HopNode *, uint8_t *out) {
   return true;
 }
 
+bool hop_node_legacy_address(const HopNode *, uint8_t *) { return false; }
+bool hop_node_resolve_address(const HopNode *, const uint8_t *, uint8_t *) {
+  return false;
+}
+uintptr_t hop_node_contact_code(const HopNode *, char *, uintptr_t) {
+  return 0;
+}
+bool hop_learn_contact_code(const HopNode *, const char *, uint8_t *) {
+  return false;
+}
+bool hop_poll_identity_events(const HopNode *,
+                              void (*)(void *, const uint8_t *, const char *,
+                                       const uint8_t *, const uint8_t *,
+                                       const uint8_t *, const uint8_t *,
+                                       const uint8_t *, const uint8_t *),
+                              void *) {
+  return false;
+}
+bool hop_accept_identity_event(const HopNode *, const uint8_t *) {
+  return false;
+}
+
 uintptr_t hop_node_secret(const HopNode *, uint8_t *out) {
   ++secret_calls;
   std::memset(out, 2, hop::kIdSize);
@@ -270,9 +292,10 @@ bool hop_address_from_base58(const char *text, uint8_t *out) {
   return true;
 }
 
-// §19 relay pool. A miniature stand-in for the Rust pool: enough policy (a failed endpoint yields to
-// a healthy one, everything failed means nothing to dial) to prove the WRAPPER marshals the calls,
-// which is the layer under test here. The real backoff and eviction policy is proven in hop-core.
+// §19 relay pool. A miniature stand-in for the Rust pool: enough policy (a
+// failed endpoint yields to a healthy one, everything failed means nothing to
+// dial) to prove the WRAPPER marshals the calls, which is the layer under test
+// here. The real backoff and eviction policy is proven in hop-core.
 bool hop_relay_add(const HopNode *, const char *url, bool configured) {
   ++relay_add_calls;
   if (url == nullptr || relay_pool.size() >= 4) {
@@ -588,15 +611,17 @@ void testRpcCorrelationAndCallbackCopies() {
   assert(bodyEquals(last_response_body, "copied"));
 }
 
-// PLAT-003: HOP_EMBEDDED_ABI_VERSION was bumped to 5 for the §19 relay-pool calls and this wrapper
-// bound none of them, so firmware built on it could not fail over off a dead relay. Drives all four
-// through the wrapper: the pre-begin() guards, the string out-parameter, the nullable available
+// PLAT-003: HOP_EMBEDDED_ABI_VERSION was bumped to 5 for the §19 relay-pool
+// calls and this wrapper bound none of them, so firmware built on it could not
+// fail over off a dead relay. Drives all four through the wrapper: the
+// pre-begin() guards, the string out-parameter, the nullable available
 // out-parameter, and the failover itself, on ONE node that is never restarted.
 void testRelayPoolSurface() {
   relay_pool.clear();
 
   hop::Hop before_begin;
-  // Before begin() there is no node, so every call is a safe no-op rather than a null dereference.
+  // Before begin() there is no node, so every call is a safe no-op rather than
+  // a null dereference.
   assert(!before_begin.relayAdd("wss://relay-a.example/_hop"));
   assert(before_begin.relayNext().empty());
   before_begin.relayReport("wss://relay-a.example/_hop", false);
@@ -628,12 +653,14 @@ void testRelayPoolSurface() {
   assert(last_relay_report_ok);
   assert(node.relayNext() == a);
 
-  // It goes dark. The same live node must hand back the other candidate, with no restart.
+  // It goes dark. The same live node must hand back the other candidate, with
+  // no restart.
   node.relayReport(a.c_str(), false);
   assert(!last_relay_report_ok);
   assert(node.relayNext() == b);
 
-  // Everything down is WAIT, not offline: nothing to dial, but the pool still knows where to retry.
+  // Everything down is WAIT, not offline: nothing to dial, but the pool still
+  // knows where to retry.
   node.relayReport(b.c_str(), false);
   assert(node.relayNext().empty());
   available = 99;
@@ -658,7 +685,8 @@ void testHostileReproAbi007ThrowingCallback() {
     node.tick(1100);
     assert(!message_was_accepted);
   } catch (const std::exception &) {
-    fprintf(stderr, "audit 007 PRE-FIX FAILURE: exception escaped C trampoline across extern C boundary\n");
+    fprintf(stderr, "audit 007 PRE-FIX FAILURE: exception escaped C trampoline "
+                    "across extern C boundary\n");
     assert(false && "audit 007: exception escaped C trampoline across extern C boundary");
   }
 }

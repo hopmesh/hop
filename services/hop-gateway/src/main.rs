@@ -297,7 +297,9 @@ fn main() {
 
     let identity = load_identity(&identity_file);
     if print_address {
-        println!("{}", bs58::encode(identity.address()).into_string());
+        let (address, code) = hop_gateway::public_identity(&identity)
+            .expect("gateway public identity derivation failed");
+        println!("{address}\n{code}");
         return;
     }
 

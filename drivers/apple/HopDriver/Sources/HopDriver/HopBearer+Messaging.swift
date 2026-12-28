@@ -13,8 +13,18 @@ extension HopBearer {
     /// provided name is kept as your local alias. Returns false if the address is invalid.
     @discardableResult
     public func addContact(name: String, address base58: String) -> Bool {
-        let addr = addressFromBase58(text: base58.trimmingCharacters(in: .whitespacesAndNewlines))
+        let input = base58.trimmingCharacters(in: .whitespacesAndNewlines)
+        let addr: Data
+        if input.hasPrefix("hop2:") {
+            guard let learned = core.sync(execute: { try? node.learnContactCode(code: input) })
+            else { return false }
+            addr = learned
+        } else {
+            addr = addressFromBase58(text: input)
+        }
         guard addr.count == 32, addr != myAddrCache else { return false }
+        // A bare post-quantum address the node has not learned cannot be written to.
+        guard core.sync(execute: { (try? node.resolveAddress(address: addr)) != nil }) else { return false }
         guard RetentionPolicy.canAddContact(
             currentCount: contacts.count,
             alreadyKnown: contacts[addr] != nil

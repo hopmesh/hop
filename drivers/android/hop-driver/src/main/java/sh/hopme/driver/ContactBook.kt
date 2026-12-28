@@ -20,6 +20,21 @@ internal data class ContactRecord(
 )
 
 internal object ContactBook {
+    fun moveMessages(messages: List<HopBearer.Message>, old: String, new: String): List<HopBearer.Message> {
+        val inboxIds = HashSet<List<Byte>>()
+        val outgoingIds = HashSet<List<Byte>>()
+        return messages.mapNotNull { original ->
+            val message = if (original.peer == old) original.copy(peer = new) else original
+            if (message.peer == new) {
+                if (message.incoming && message.inboxId != null &&
+                    !inboxIds.add(message.inboxId.toList())) return@mapNotNull null
+                if (!message.incoming && message.bundleId != null &&
+                    !outgoingIds.add(message.bundleId.toList())) return@mapNotNull null
+            }
+            message
+        }
+    }
+
     /// Serialize contacts to the contacts.json array form the driver writes (saveContacts).
     fun encode(contacts: Collection<ContactRecord>): String {
         val arr = JSONArray()

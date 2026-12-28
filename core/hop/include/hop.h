@@ -47,7 +47,11 @@
 //
 // v6 -> v7: added explicit service-request acceptance (`hop_accept_service_request`,
 // `hop_reject_service_request`) and storage encryption inspection (`hop_node_is_encrypted`).
-#define HOP_ABI_VERSION 7
+//
+// v7 -> v8: identity codes, address resolution and durable identity events:
+// `hop_node_legacy_address`, `hop_node_resolve_address`, `hop_node_contact_code`,
+// `hop_learn_contact_code`, `hop_poll_identity_events`, `hop_accept_identity_event`.
+#define HOP_ABI_VERSION 8
 
 // Which side opened a bearer link (the Noise role). Mirrors hop-core's internal `Role`.
 typedef enum HopLinkRole {
@@ -167,6 +171,32 @@ void hop_node_free(const struct HopNode *node);
 
 // Write this node's 32-byte address into `out` (must have room for 32 bytes). False on NULL.
 bool hop_node_address(const struct HopNode *node, uint8_t *out);
+
+// Write this node's legacy routing address into a 32-byte output buffer.
+bool hop_node_legacy_address(const struct HopNode *node, uint8_t *out);
+
+// Resolve a routing key or known v2 address into the 32-byte routing key.
+bool hop_node_resolve_address(const struct HopNode *node, const uint8_t *address, uint8_t *out);
+
+// Copy the contact code including its NUL terminator. Returns required capacity, or 0 on error.
+uintptr_t hop_node_contact_code(const struct HopNode *node, char *out, uintptr_t capacity);
+
+// Learn a contact code and write the resulting v2 address to `out`.
+bool hop_learn_contact_code(const struct HopNode *node, const char *code, uint8_t *out);
+
+// Poll identity events. Each byte field is valid only during the callback; absent fields are NULL.
+bool hop_poll_identity_events(const struct HopNode *node, void (*sink)(void*,
+                                                                       const uint8_t*,
+                                                                       const char*,
+                                                                       const uint8_t*,
+                                                                       const uint8_t*,
+                                                                       const uint8_t*,
+                                                                       const uint8_t*,
+                                                                       const uint8_t*,
+                                                                       const uint8_t*), void *ctx);
+
+// Acknowledge an identity event after the host has durably acted on it.
+bool hop_accept_identity_event(const struct HopNode *node, const uint8_t *id);
 
 // Write this node's 32-byte identity secret into `out` (room for 32 bytes) so the host can persist
 // it (e.g. in the Keychain) and restore the node later with `hop_node_with_secret`/`hop_node_open`.
@@ -573,6 +603,13 @@ void hop_sign_reach_record(const struct HopNode *node,
                            void (*sink)(void *ctx, const uint8_t *bytes, uintptr_t len),
                            void *ctx);
 
+// Sign a reach record with the identity commitment for serving over authenticated TLS only.
+void hop_sign_tls_reach_record(const struct HopNode *node,
+                               const char *endpoint,
+                               uint32_t ttl_secs,
+                               void (*sink)(void *ctx, const uint8_t *bytes, uintptr_t len),
+                               void *ctx);
+
 // Verify a reachability record. `now_secs` = current Unix time to enforce expiry (0 skips the expiry
 // check). Returns true iff valid; on a valid record invokes `sink(ctx, address32, endpoint_cstr,
 // issued_at, ttl_secs)` once. Self-certifying: the record is checked against the address it names,
@@ -586,6 +623,17 @@ bool hop_verify_reach_record(const uint8_t *bytes,
                                           uint64_t issued_at,
                                           uint32_t ttl_secs),
                              void *ctx);
+
+// Extract a contact code from a verified reach record fetched over authenticated TLS.
+// `expected_address` is the 32-byte routing address from the same TLS response.
+// Callers must not use this with cached, gossiped, plaintext, or unverified-TLS records.
+// Returns the required NUL-terminated buffer size, or zero when verification fails.
+uintptr_t hop_tls_reach_contact_code(const uint8_t *bytes,
+                                     uintptr_t len,
+                                     const uint8_t *expected_address,
+                                     uint64_t now_secs,
+                                     char *out,
+                                     uintptr_t capacity);
 
 #ifdef __cplusplus
 }  // extern "C"

@@ -16,9 +16,9 @@ WELL_KNOWN_PATH = "/.well-known/hop"
 
 def well_known_body(endpoint, public_url: str, ttl_secs: int = 3600) -> str:
     """The /.well-known/hop JSON: the endpoint's address + a signed reach record for `public_url`."""
-    record = endpoint.sign_reach(public_url, ttl_secs)
+    record = endpoint._with_node(lambda node: ffi.sign_reach(node, public_url, ttl_secs, tls=True))
     return json.dumps(
-        {"address": endpoint.address, "endpoint": public_url, "reach": base64.b64encode(record).decode()}
+        {"address": ffi.to_b58(endpoint.legacy_address_bytes), "endpoint": public_url, "reach": base64.b64encode(record).decode()}
     )
 
 
@@ -34,6 +34,8 @@ def resolve(base_url: str, insecure_tls: bool = False) -> dict:
     """Fetch + verify base_url's well-known. Returns {address, address_bytes, wss_url}. Raises on a
     missing/malformed/unverified record."""
     u = urlparse(base_url)
+    if u.scheme != "https" or not u.hostname or u.username or u.password:
+        raise ValueError("discovery base URL must be an HTTPS origin without credentials")
     conn = http.client.HTTPSConnection(u.hostname, u.port or 443, context=_ssl_context(insecure_tls), timeout=15)
     try:
         conn.request("GET", WELL_KNOWN_PATH)
@@ -43,7 +45,13 @@ def resolve(base_url: str, insecure_tls: bool = False) -> dict:
         body = json.loads(res.read())
     finally:
         conn.close()
-    info = ffi.verify_reach(base64.b64decode(body["reach"]), int(time.time()))
+    record = base64.b64decode(body["reach"], validate=True)
+    now = int(time.time())
+    info = ffi.verify_reach(record, now)
     if not info:
         raise RuntimeError("reach record failed verification (bad signature or expired)")
-    return {"address": info["address_b58"], "address_bytes": info["address"], "wss_url": info["endpoint"]}
+    expected = ffi.from_b58(body["address"])
+    if expected != info["address"]:
+        raise RuntimeError("well-known address does not match reach record")
+    code = None if insecure_tls else ffi.tls_reach_contact_code(record, expected, now)
+    return {"address": info["address_b58"], "address_bytes": info["address"], "wss_url": info["endpoint"], "contact_code": code}

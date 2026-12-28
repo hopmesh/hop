@@ -16,9 +16,9 @@ const String wellKnownPath = '/.well-known/hop';
 /// record for [publicUrl].
 String wellKnownBody(HopEndpoint endpoint, String publicUrl,
     {int ttlSecs = 3600}) {
-  final record = endpoint.signReach(publicUrl, ttlSecs: ttlSecs);
+  final record = endpoint.signTlsReach(publicUrl, ttlSecs: ttlSecs);
   return jsonEncode({
-    'address': endpoint.address,
+    'address': endpoint.addressBase58(endpoint.legacyAddressBytes),
     'endpoint': publicUrl,
     'reach': base64Encode(record),
   });
@@ -30,6 +30,7 @@ class ResolvedEndpoint {
     required this.address,
     required this.addressBytes,
     required this.wssUrl,
+    this.contactCode,
   });
 
   /// The verified address, base58.
@@ -40,6 +41,8 @@ class ResolvedEndpoint {
 
   /// The endpoint URL the reach record binds (e.g. `wss://host/_hop`).
   final String wssUrl;
+
+  final String? contactCode;
 }
 
 /// Fetch and verify [baseUrl]'s well-known record. [verifier] is any open
@@ -49,12 +52,18 @@ class ResolvedEndpoint {
 Future<ResolvedEndpoint> resolve(HopEndpoint verifier, String baseUrl,
     {bool insecureTls = false}) async {
   final base = Uri.parse(baseUrl);
+  if (base.scheme != 'https' || base.host.isEmpty || base.userInfo.isNotEmpty) {
+    throw ArgumentError(
+        'discovery base URL must be an HTTPS origin without credentials');
+  }
   final client = HttpClient();
   if (insecureTls) {
     client.badCertificateCallback = (cert, host, port) => true;
   }
   try {
-    final request = await client.getUrl(base.replace(path: wellKnownPath));
+    final request = await client
+        .getUrl(base.replace(path: wellKnownPath, query: '', fragment: ''));
+    request.followRedirects = false;
     final response = await request.close();
     if (response.statusCode != 200) {
       throw HttpException(
@@ -67,10 +76,19 @@ Future<ResolvedEndpoint> resolve(HopEndpoint verifier, String baseUrl,
       throw const HttpException(
           'reach record failed verification (bad signature or expired)');
     }
+    if (body['address'] != info.addressBase58) {
+      throw const HttpException(
+          'well-known address does not match reach record');
+    }
+    final code = insecureTls
+        ? null
+        : verifier.tlsReachContactCode(record, info.address,
+            DateTime.now().millisecondsSinceEpoch ~/ 1000);
     return ResolvedEndpoint(
       address: info.addressBase58,
       addressBytes: info.address,
       wssUrl: info.endpoint,
+      contactCode: code,
     );
   } finally {
     client.close(force: true);

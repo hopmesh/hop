@@ -40,10 +40,13 @@ fn addressed_payloads_open_with_hybrid_and_classical_seals() {
             fin: true,
         },
     ];
+    // A classical seal only comes from a build from before the cutoff, and is still read.
+    sender.predates_cutoff = true;
     let classical = sender
         .create_addressed(recipient.address(), &payloads[0], BundleOpts::default())
         .unwrap();
     assert_eq!(recipient.open(&classical).unwrap(), payloads[0]);
+    sender.predates_cutoff = false;
     sender.pq_sessions_enabled = true;
     connect_kem(&mut sender, &recipient);
     for payload in payloads {
@@ -111,12 +114,13 @@ fn admitting_legacy_member_rotates_away_from_protected_key() {
     host.maybe_rotate_pq_channel(path).unwrap();
     let protected = host.services[path].content_key;
     let id = host.admit_channel_member(path, legacy.address()).unwrap();
-    let Payload::HpsKeys { content_key, .. } = legacy.open(&host.store.get(&id).unwrap()).unwrap()
-    else {
-        panic!("expected channel keys");
-    };
-    assert_ne!(content_key, protected);
-    assert_eq!(content_key, host.services[path].content_key);
+    assert_ne!(host.services[path].content_key, protected);
+    // A member with no ML-KEM key is sent nothing: its keys wait for one.
+    assert!(host.store.get(&id).is_none());
+    assert!(host
+        .pending_content
+        .iter()
+        .any(|item| item.display_id == id));
 }
 
 #[test]
@@ -165,9 +169,15 @@ fn cached_addressed_key_expires_without_losing_the_pin() {
     sender.set_time(PREKEY_EPOCH_MS * (PREKEY_EPOCH_WINDOW + 1));
     assert!(sender.peer_supports_pq(&peer.address()));
     assert!(sender.kem_key_for(&peer.address()).unwrap().is_none());
-    assert!(sender
+    let id = sender
         .send_service_request(peer.address(), "x".into(), "y".into(), vec![])
-        .is_err());
+        .unwrap();
+    // The call waits for a current key.
+    assert!(sender.store.get(&id).is_none());
+    assert!(sender
+        .pending_content
+        .iter()
+        .any(|item| item.display_id == id));
 }
 
 #[test]

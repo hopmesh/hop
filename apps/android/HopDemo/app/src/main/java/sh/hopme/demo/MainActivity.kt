@@ -322,7 +322,7 @@ private fun SendingIndicator(sentAt: Long, peersReachable: Boolean) {
 fun HopApp(bearer: HopBearer) {
     var selected by remember { mutableStateOf<HopBearer.Peer?>(null) }
     val peer = selected
-    if (peer != null) { ChatScreen(bearer, peer) { selected = null }; return }
+    if (peer != null) { ChatScreen(bearer, bearer.current(peer)) { selected = null }; return }
     var tab by remember { mutableStateOf(0) }
     Scaffold(bottomBar = {
         NavigationBar {
@@ -423,8 +423,8 @@ fun StatusScreen(bearer: HopBearer) {
                     title = { Text("My Hop code") },
                     text = {
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            val bmp = remember(bearer.myAddress.value, bearer.myName.value) {
-                                runCatching { makeQrBitmap("${bearer.myAddress.value}|${bearer.myName.value}") }.getOrNull()
+                            val bmp = remember(bearer.myContactCode.value, bearer.myName.value) {
+                                runCatching { makeQrBitmap("${bearer.myContactCode.value}|${bearer.myName.value}") }.getOrNull()
                             }
                             bmp?.let { Image(it.asImageBitmap(), "qr", Modifier.size(240.dp)) }
                             Spacer(Modifier.height(8.dp))
@@ -582,7 +582,7 @@ fun ChannelScreen(bearer: HopBearer, topic: HopBearer.HpsTopic, onBack: () -> Un
         val msgs = bearer.hpsThreads[topic.id] ?: emptyList<HopBearer.HpsMsg>()
         LazyColumn(Modifier.weight(1f).padding(horizontal = 12.dp)) {
             items(msgs) { m ->
-                val mine = m.sender.contentEquals(bearer.node.address())
+                val mine = bearer.isMine(m.sender)
                 Column(Modifier.fillMaxWidth().padding(vertical = 4.dp),
                     horizontalAlignment = if (mine) Alignment.End else Alignment.Start) {
                     Text(bearer.displayName(m.sender), style = MaterialTheme.typography.bodySmall)
@@ -813,7 +813,8 @@ fun ChatsScreen(bearer: HopBearer, onPick: (HopBearer.Peer) -> Unit) {
 @Composable
 private fun PeerRow(bearer: HopBearer, p: HopBearer.Peer, onPick: (HopBearer.Peer) -> Unit) {
     val locked = bearer.secured.contains(p.address.toList())
-    val subline = listOf(HopBearer.shortHex(p.address), platformLabel(p.platform), p.app)
+    val subline = listOf(HopBearer.shortHex(p.address), platformLabel(p.platform), p.app,
+        bearer.identityWarnings[p.address.toList()] ?: "")
         .filter { it.isNotEmpty() }.joinToString(" · ")
     ListItem(
         leadingContent = {

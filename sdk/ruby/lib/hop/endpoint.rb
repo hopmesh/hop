@@ -58,6 +58,12 @@ module Hop
 
     def address = Hop::FFI.to_b58(address_bytes)
     def address_bytes = with_node { |n| Hop::FFI.address(n) }
+    def legacy_address_bytes = with_node { |n| Hop::FFI.legacy_address(n) }
+    def contact_code = with_node { |n| Hop::FFI.contact_code(n) }
+    def learn_contact_code(code) = with_node { |n| Hop::FFI.learn_contact_code(n, code) }
+    def resolve_address(address) = with_node { |n| Hop::FFI.resolve_address(n, address) }
+    def poll_identity_events = with_node { |n| Hop::FFI.poll_identity_events(n) }
+    def accept_identity_event(id) = with_node { |n| Hop::FFI.accept_identity_event(n, id) }
 
     # Join the endpoint cluster so sibling replicas (same identity, no shared datastore) each handle a
     # given request once. Pass a String passphrase (interops with the service's HOP_CLUSTER_SECRET) or
@@ -155,6 +161,7 @@ module Hop
 
     # Sign a self-certifying reachability record for this endpoint's address bound to `endpoint`.
     def sign_reach(endpoint, ttl_secs = 3600) = with_node { |n| Hop::FFI.sign_reach(n, endpoint, ttl_secs) }
+    def sign_tls_reach(endpoint, ttl_secs = 3600) = with_node { |n| Hop::FFI.sign_reach(n, endpoint, ttl_secs, tls: true) }
 
     # Start an HTTPS server (WSS bearer at /_hop + /.well-known/hop) IN ONE CALL. `public_url` is where
     # senders reach it, e.g. "wss://myaddress.com/_hop". Returns the server (call #shutdown to stop).
@@ -169,8 +176,9 @@ module Hop
       require "hop/discovery"
       require "hop/wss_bearer"
       info = Hop::Discovery.resolve(base_url, insecure_tls: insecure_tls)
+      address = info[:contact_code] ? Hop::FFI.to_b58(learn_contact_code(info[:contact_code])) : info[:address]
       Hop::WssBearer.dial(self, info[:wss_url], insecure_tls: insecure_tls)
-      info[:address]
+      address
     end
 
     # Register a teardown hook (e.g. a bearer's listening socket). #close runs these before freeing the

@@ -7995,7 +7995,27 @@ mod access_and_ledger_tests {
             tenant,
             Identity::from_secret_bytes(&key.to_secret_bytes()),
         )));
-        let collector = Identity::generate();
+        // The device has heard the collector's prekey, so the export leaves at once.
+        let mut collector: Node<MemoryStore> = Node::new(Identity::generate());
+        collector.set_time(now);
+        device.handle(BearerEvent::Connected(1, Role::Initiator));
+        collector.handle(BearerEvent::Connected(1, Role::Responder));
+        let pump = |a: &mut Node<MemoryStore>, b: &mut Node<MemoryStore>| loop {
+            let (out, back) = (a.drain_outgoing(), b.drain_outgoing());
+            if out.is_empty() && back.is_empty() {
+                break;
+            }
+            for (_, bytes) in out {
+                b.handle(BearerEvent::Data(1, bytes));
+            }
+            for (_, bytes) in back {
+                a.handle(BearerEvent::Data(1, bytes));
+            }
+        };
+        pump(&mut device, &mut collector);
+        collector.publish_prekey().unwrap();
+        pump(&mut device, &mut collector);
+        device.handle(BearerEvent::Disconnected(1));
         let batch = hop_core::telemetry::TelemetryBatch::new().counter("hop.x", 1, now);
         let id = device.send_telemetry(collector.address(), &batch).unwrap();
         let carried = device.store.get(&id).expect("originated");

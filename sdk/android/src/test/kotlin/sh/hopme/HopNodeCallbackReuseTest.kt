@@ -77,6 +77,7 @@ class HopNodeCallbackReuseTest {
                     loop.handshake()
                     assertNotNull(a.hpsRegister("lobby", HpsKind.CHANNEL, HpsAccess.OPEN, HpsVisibility.PRIVATE))
                     val bAddr = b.address()
+                    assertNotNull(a.learnContactCode(b.contactCode()))
 
                     // Every function of a node that takes a callback, as a host's pump calls them.
                     fun pass() {
@@ -91,6 +92,7 @@ class HopNodeCallbackReuseTest {
                         }
                         for (node in listOf(a, b)) {
                             node.pollInbox { }
+                            node.pollIdentityEvents()
                             node.pollServiceRequestsAccepting { false }
                             node.pollServiceResponses { }
                             node.pollHpsMessages { }

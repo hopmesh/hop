@@ -24,6 +24,7 @@ print(f"server listening on tcp://localhost:{PORT}  addr={server.address[:12]}")
 client = HopEndpoint()
 dial(client, "localhost", PORT)  # in production: HNS resolves name -> host/port/key
 
+client.learn_contact_code(server.contact_code)
 status, body = client.request(server.address, "acme/orders", "create", json.dumps({"item": "widget"}))
 print(f"  [client] <- {status} {body.decode()}")
 

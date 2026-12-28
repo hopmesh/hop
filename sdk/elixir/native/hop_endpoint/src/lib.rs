@@ -301,6 +301,60 @@ fn sign_reach_record<'a>(
     mkbin(env, &node.0.sign_reach_record(endpoint, ttl_secs))
 }
 
+#[rustler::nif]
+fn legacy_address<'a>(env: Env<'a>, node: ResourceArc<NodeRes>) -> Binary<'a> {
+    mkbin(env, &node.0.legacy_address())
+}
+
+#[rustler::nif]
+fn contact_code(node: ResourceArc<NodeRes>) -> String {
+    node.0.contact_code().unwrap_or_default()
+}
+
+#[rustler::nif]
+fn learn_contact_code<'a>(env: Env<'a>, node: ResourceArc<NodeRes>, code: String) -> Binary<'a> {
+    mkbin(env, &node.0.learn_contact_code(code).unwrap_or_default())
+}
+
+#[rustler::nif]
+fn sign_tls_reach_record<'a>(
+    env: Env<'a>,
+    node: ResourceArc<NodeRes>,
+    endpoint: String,
+    ttl_secs: u32,
+) -> Binary<'a> {
+    extern "C" fn sink(ctx: *mut std::ffi::c_void, bytes: *const u8, len: usize) {
+        unsafe { *ctx.cast::<Vec<u8>>() = std::slice::from_raw_parts(bytes, len).to_vec() };
+    }
+    let Ok(endpoint) = std::ffi::CString::new(endpoint) else { return mkbin(env, &[]) };
+    let mut result = Vec::new();
+    unsafe {
+        hop::cabi::hop_sign_tls_reach_record(
+            Arc::as_ptr(&node.0), endpoint.as_ptr(), ttl_secs, Some(sink),
+            (&mut result as *mut Vec<u8>).cast(),
+        );
+    }
+    mkbin(env, &result)
+}
+
+#[rustler::nif]
+fn tls_reach_contact_code(bytes: Binary, address: Binary, now_secs: u64) -> Option<String> {
+    if address.len() != 32 { return None; }
+    let bytes = bytes.as_slice();
+    let address = address.as_slice();
+    unsafe {
+        let size = hop::cabi::hop_tls_reach_contact_code(
+            bytes.as_ptr(), bytes.len(), address.as_ptr(), now_secs, std::ptr::null_mut(), 0,
+        );
+        if size == 0 { return None; }
+        let mut out = vec![0u8; size];
+        if hop::cabi::hop_tls_reach_contact_code(
+            bytes.as_ptr(), bytes.len(), address.as_ptr(), now_secs, out.as_mut_ptr().cast(), size,
+        ) != size { return None; }
+        String::from_utf8(out[..size - 1].to_vec()).ok()
+    }
+}
+
 // Returns {valid, address, endpoint, issued_at, ttl_secs}. valid=false => the record is bad/expired.
 #[rustler::nif]
 fn verify_reach_record<'a>(

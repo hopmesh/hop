@@ -154,7 +154,13 @@ fn store_healthy() -> &'static std::sync::atomic::AtomicBool {
 /// to build by hand (no embedded quotes to escape).
 fn sign_well_known<S: Store>(node: &Node<S>, public_url: &str) -> Vec<u8> {
     let rec = node.sign_reach_record(public_url.to_string(), WELL_KNOWN_TTL_SECS);
-    let reach = base64::engine::general_purpose::STANDARD.encode(rec.to_bytes());
+    let code = node
+        .contact_code()
+        .expect("collector contact code derivation failed");
+    let commitment = hop_core::pq_identity::ContactCode::decode(&code)
+        .expect("collector contact code invalid")
+        .commitment;
+    let reach = base64::engine::general_purpose::STANDARD.encode(rec.to_tls_bytes(&commitment));
     let address = bs58::encode(node.address()).into_string();
     format!("{{\"address\":\"{address}\",\"endpoint\":\"{public_url}\",\"reach\":\"{reach}\"}}")
         .into_bytes()
@@ -819,7 +825,9 @@ fn main() {
 
     if print_address {
         let identity = load_identity(&identity_file);
-        println!("{}", bs58::encode(identity.address()).into_string());
+        let (address, code) = hop_gateway::public_identity(&identity)
+            .expect("collector public identity derivation failed");
+        println!("{address}\n{code}");
         return;
     }
 
@@ -3114,6 +3122,55 @@ mod tests {
         }
     }
 
+    /// An export as a current client sends it. The collector refuses a classical first call, so
+    /// the client first learns the collector's ML-KEM key, from a twin holding the same seed to
+    /// leave the collector under test untouched.
+    fn hybrid_export(collector_seed: &[u8; 32], now: u64, batch: &TelemetryBatch) -> Bundle {
+        use hop_core::link::{BearerEvent, Role};
+        use hop_core::store::{MemoryStore, Store as _};
+
+        let mut client = Node::with_store(Identity::generate(), MemoryStore::new());
+        let mut twin = Node::with_store(
+            Identity::from_secret_bytes(collector_seed),
+            MemoryStore::new(),
+        );
+        client.set_time(now);
+        twin.set_time(now);
+        client.handle(BearerEvent::Connected(1, Role::Initiator));
+        twin.handle(BearerEvent::Connected(1, Role::Responder));
+        fn pump(client: &mut Node<MemoryStore>, twin: &mut Node<MemoryStore>) {
+            for _ in 0..100 {
+                let from_client = client.drain_outgoing();
+                let from_twin = twin.drain_outgoing();
+                if from_client.is_empty() && from_twin.is_empty() {
+                    return;
+                }
+                for (link, bytes) in from_client {
+                    twin.handle(BearerEvent::Data(link, bytes));
+                }
+                for (link, bytes) in from_twin {
+                    client.handle(BearerEvent::Data(link, bytes));
+                }
+            }
+        }
+        pump(&mut client, &mut twin);
+        client.publish_prekey().expect("client prekey publishes");
+        twin.publish_prekey().expect("collector prekey publishes");
+        pump(&mut client, &mut twin);
+        let id = client
+            .send_service_request(
+                twin.address(),
+                hop_core::node::SERVICE_TELEMETRY.into(),
+                "export".into(),
+                batch.to_bytes(),
+            )
+            .expect("export sends");
+        client
+            .store
+            .get(&id)
+            .expect("the key is known, so it is sealed at once")
+    }
+
     #[test]
     fn svc_006_two_instances_over_shared_mirror_does_not_double_meter() {
         let collector_id = Identity::generate();
@@ -3130,18 +3187,7 @@ mod tests {
         configure_collector_node(&mut instance_a, None, None);
 
         let batch = TelemetryBatch::new().counter("test.events", 5, now);
-        let bundle = Bundle::create(
-            &Identity::generate(),
-            Destination::Device(collector_id.address()),
-            &collector_id.address(),
-            &Payload::ServiceRequest {
-                service: hop_core::node::SERVICE_TELEMETRY.into(),
-                method: "export".into(),
-                args: batch.to_bytes(),
-            },
-            BundleOpts::default(),
-        )
-        .unwrap();
+        let bundle = hybrid_export(&collector_seed, now, &batch);
 
         // Instance A receives bundle and meters it
         instance_a.ingest(bundle.clone());
@@ -3194,18 +3240,7 @@ mod tests {
         configure_collector_node(&mut node, None, None);
 
         let batch = TelemetryBatch::new().counter("test.events", 10, now);
-        let bundle = Bundle::create(
-            &Identity::generate(),
-            Destination::Device(collector_id.address()),
-            &collector_id.address(),
-            &Payload::ServiceRequest {
-                service: hop_core::node::SERVICE_TELEMETRY.into(),
-                method: "export".into(),
-                args: batch.to_bytes(),
-            },
-            BundleOpts::default(),
-        )
-        .unwrap();
+        let bundle = hybrid_export(&collector_seed, now, &batch);
 
         // First delivery admitted
         node.ingest(bundle.clone());
@@ -3270,18 +3305,7 @@ mod tests {
         let now = 1_000_000u64;
 
         let batch = TelemetryBatch::new().counter("test.events", 5, now);
-        let bundle = Bundle::create(
-            &Identity::generate(),
-            Destination::Device(collector_id.address()),
-            &collector_id.address(),
-            &Payload::ServiceRequest {
-                service: hop_core::node::SERVICE_TELEMETRY.into(),
-                method: "export".into(),
-                args: batch.to_bytes(),
-            },
-            BundleOpts::default(),
-        )
-        .unwrap();
+        let bundle = hybrid_export(&collector_seed, now, &batch);
 
         // Open SQLite store on disk
         {
@@ -3476,18 +3500,7 @@ mod tests {
         configure_collector_node(&mut node_a, None, None);
 
         let batch = TelemetryBatch::new().counter("test.events", 5, now);
-        let bundle = Bundle::create(
-            &Identity::generate(),
-            Destination::Device(collector_id.address()),
-            &collector_id.address(),
-            &Payload::ServiceRequest {
-                service: hop_core::node::SERVICE_TELEMETRY.into(),
-                method: "export".into(),
-                args: batch.to_bytes(),
-            },
-            BundleOpts::default(),
-        )
-        .unwrap();
+        let bundle = hybrid_export(&collector_seed, now, &batch);
 
         node_a.ingest(bundle.clone());
         let received_a = node_a.take_telemetry();

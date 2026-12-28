@@ -18,6 +18,12 @@ lib LibHop
   fun node_free = hop_node_free(node : Void*) : Void
   fun node_is_encrypted = hop_node_is_encrypted(node : Void*) : Bool
   fun node_address = hop_node_address(node : Void*, out_addr : UInt8*) : Bool
+  fun node_legacy_address = hop_node_legacy_address(node : Void*, out_addr : UInt8*) : Bool
+  fun node_resolve_address = hop_node_resolve_address(node : Void*, address : UInt8*, out_addr : UInt8*) : Bool
+  fun node_contact_code = hop_node_contact_code(node : Void*, out_code : LibC::Char*, capacity : LibC::SizeT) : LibC::SizeT
+  fun learn_contact_code = hop_learn_contact_code(node : Void*, code : LibC::Char*, out_addr : UInt8*) : Bool
+  fun poll_identity_events = hop_poll_identity_events(node : Void*, sink : (Void*, UInt8*, LibC::Char*, UInt8*, UInt8*, UInt8*, UInt8*, UInt8*, UInt8* ->), ctx : Void*) : Bool
+  fun accept_identity_event = hop_accept_identity_event(node : Void*, id : UInt8*) : Bool
   fun node_tick = hop_node_tick(node : Void*, now_ms : UInt64) : Void
   fun link_up = hop_link_up(node : Void*, link : UInt64, role : UInt32) : Void
   fun bytes_received = hop_bytes_received(node : Void*, link : UInt64, data : UInt8*, len : LibC::SizeT) : Void
@@ -36,7 +42,9 @@ lib LibHop
   fun address_to_base58 = hop_address_to_base58(addr : UInt8*, out_buf : LibC::Char*, out_cap : LibC::SizeT) : LibC::SizeT
   fun address_from_base58 = hop_address_from_base58(text : LibC::Char*, out32 : UInt8*) : Bool
   fun sign_reach_record = hop_sign_reach_record(node : Void*, endpoint : LibC::Char*, ttl_secs : UInt32, sink : (Void*, UInt8*, LibC::SizeT ->), ctx : Void*) : Void
+  fun sign_tls_reach_record = hop_sign_tls_reach_record(node : Void*, endpoint : LibC::Char*, ttl_secs : UInt32, sink : (Void*, UInt8*, LibC::SizeT ->), ctx : Void*) : Void
   fun verify_reach_record = hop_verify_reach_record(bytes : UInt8*, len : LibC::SizeT, now_secs : UInt64, sink : (Void*, UInt8*, LibC::Char*, UInt64, UInt32 ->), ctx : Void*) : Bool
+  fun tls_reach_contact_code = hop_tls_reach_contact_code(bytes : UInt8*, len : LibC::SizeT, address : UInt8*, now_secs : UInt64, out : LibC::Char*, capacity : LibC::SizeT) : LibC::SizeT
   # §19 relay pool. PLAT-003: the four calls the v4 -> v5 ABI bump this wrapper pins was taken for,
   # which no C-ABI wrapper bound, so a host on the published SDKs could not fail over off a dead relay.
   fun relay_add = hop_relay_add(node : Void*, url : LibC::Char*, configured : Bool) : Bool
@@ -100,7 +108,13 @@ module Hop
   # Thin, one-to-one helpers over LibHop: turn raw pointers + synchronous sink callbacks into Crystal
   # Bytes/String/arrays. Everything ergonomic lives in Hop::Endpoint.
   module FFI
-    ABI_EXPECTED = 7_u32
+    ABI_EXPECTED = 8_u32
+
+    class UnknownIdentity < Exception
+    end
+
+    record IdentityEvent, id : Bytes, kind : String, routing_key : Bytes, old_address : Bytes?,
+      new_address : Bytes?, expected : Bytes?, received : Bytes?, request_id : Bytes?
 
     # Verified reach record fields (mirrors ReachInfo on the Rust side).
     record Reach, address : Bytes, endpoint : String, issued_at : UInt64, ttl_secs : UInt32
@@ -220,6 +234,51 @@ module Hop
       buf
     end
 
+    def self.legacy_address(node : Void*) : Bytes
+      buf = Bytes.new(32)
+      raise "legacy address unavailable" unless LibHop.node_legacy_address(node, buf.to_unsafe)
+      buf
+    end
+
+    def self.resolve_address(node : Void*, address : Bytes) : Bytes
+      buf = Bytes.new(32)
+      raise UnknownIdentity.new("unknown v2 identity") unless LibHop.node_resolve_address(node, require_32(address, "address").to_unsafe, buf.to_unsafe)
+      buf
+    end
+
+    def self.contact_code(node : Void*) : String
+      size = LibHop.node_contact_code(node, Pointer(LibC::Char).null, 0)
+      raise "contact code unavailable" if size == 0
+      buf = Bytes.new(size.to_i)
+      raise "contact code unavailable" unless LibHop.node_contact_code(node, buf.to_unsafe.as(LibC::Char*), size) == size
+      String.new(buf[0, buf.size - 1])
+    end
+
+    def self.learn_contact_code(node : Void*, code : String) : Bytes
+      address = Bytes.new(32)
+      raise ArgumentError.new("invalid contact code") unless LibHop.learn_contact_code(node, code.to_unsafe, address.to_unsafe)
+      address
+    end
+
+    def self.poll_identity_events(node : Void*) : Array(IdentityEvent)
+      events = [] of IdentityEvent
+      boxed = Box.box(events)
+      ok = LibHop.poll_identity_events(node, ->(ctx : Void*, id : UInt8*, kind : LibC::Char*, routing : UInt8*, old : UInt8*, new_address : UInt8*, expected : UInt8*, received : UInt8*, request_id : UInt8*) {
+        optional = ->(ptr : UInt8*) { ptr.null? ? nil : Hop::FFI.read_bytes(ptr, LibC::SizeT.new(32)) }
+        Box(Array(IdentityEvent)).unbox(ctx) << IdentityEvent.new(
+          Hop::FFI.read_bytes(id, LibC::SizeT.new(32)), Hop::FFI.read_cstr(kind),
+          Hop::FFI.read_bytes(routing, LibC::SizeT.new(32)), optional.call(old), optional.call(new_address),
+          optional.call(expected), optional.call(received), optional.call(request_id))
+        nil
+      }, boxed)
+      raise "identity event polling failed" unless ok
+      events
+    end
+
+    def self.accept_identity_event(node : Void*, id : Bytes) : Bool
+      LibHop.accept_identity_event(node, require_32(id, "event id").to_unsafe)
+    end
+
     def self.drain_outgoing(node : Void*) : Array({UInt64, Bytes})
       buf = [] of {UInt64, Bytes}
       boxed = Box.box(buf)
@@ -231,6 +290,7 @@ module Hop
     end
 
     def self.send_service_request(node : Void*, dst : Bytes, service : String, method : String, args : Bytes) : Bytes
+      resolve_address(node, dst)
       buf = Bytes.new(32)
       ok = LibHop.send_service_request(node, require_32(dst, "destination").to_unsafe, service, method, args.to_unsafe, args.size, buf.to_unsafe)
       raise "hop_send_service_request failed" unless ok
@@ -334,6 +394,26 @@ module Hop
         nil
       }, boxed)
       result
+    end
+
+    def self.sign_tls_reach(node : Void*, endpoint : String, ttl_secs : UInt32) : Bytes
+      result = Bytes.new(0)
+      boxed = Box.box(->(b : Bytes) { result = b })
+      LibHop.sign_tls_reach_record(node, endpoint, ttl_secs, ->(ctx : Void*, ptr : UInt8*, len : LibC::SizeT) {
+        Box(Proc(Bytes, Bytes)).unbox(ctx).call(Hop::FFI.read_bytes(ptr, len))
+        nil
+      }, boxed)
+      result
+    end
+
+    def self.tls_reach_contact_code(record : Bytes, address : Bytes, now_secs : UInt64) : String?
+      address = require_32(address, "address")
+      size = LibHop.tls_reach_contact_code(record.to_unsafe, record.size, address.to_unsafe, now_secs, Pointer(LibC::Char).null, 0)
+      return nil if size == 0
+      buf = Bytes.new(size)
+      written = LibHop.tls_reach_contact_code(record.to_unsafe, record.size, address.to_unsafe, now_secs, buf.to_unsafe.as(LibC::Char*), size)
+      return nil unless written == size
+      String.new(buf.to_unsafe, size - 1)
     end
 
     def self.verify_reach(record : Bytes, now_secs : UInt64) : Reach?

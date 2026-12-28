@@ -60,7 +60,9 @@ final class HeadlessPersistenceTests: XCTestCase {
 
     func testContactsRoundTripThroughDisk() {
         let a = makeHeadlessBearer()
-        XCTAssertTrue(a.addContact(name: "Persisted", address: base58(foreignAddr(0x52))))
+        // A contact must be an address the node can write to, so use a real routing key.
+        let peer = makeHeadlessBearer(seed: 0x52).myRoutingCache
+        XCTAssertTrue(a.addContact(name: "Persisted", address: base58(peer)))
         a.saveContacts(force: true)
         // saveContacts writes on a utility queue; give it a beat to land.
         RunLoop.current.run(until: Date().addingTimeInterval(0.2))

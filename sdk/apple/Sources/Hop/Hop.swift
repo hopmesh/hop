@@ -48,11 +48,17 @@ public struct HopServiceResponse {
 /// Errors produced across the C ABI wrapper boundary.
 public enum HopError: Error, LocalizedError, Equatable {
     case hpsRekeyFailed(path: String)
+    case unknownIdentity
+    case invalidAddress
 
     public var errorDescription: String? {
         switch self {
         case .hpsRekeyFailed(let path):
             return "hop_hps_rekey failed for path: \(path)"
+        case .unknownIdentity:
+            return "Unknown identity: learn the contact code first."
+        case .invalidAddress:
+            return "An address must contain 32 bytes."
         }
     }
 }
@@ -133,11 +139,23 @@ public struct HopHpsTopicInfo {
     public let access: HpsAccess
 }
 
+/// A durable identity event awaiting host acceptance.
+public struct HopIdentityEvent {
+    public let id: Data
+    public let kind: String
+    public let routingKey: Data
+    public let oldAddress: Data?
+    public let newAddress: Data?
+    public let expected: Data?
+    public let received: Data?
+    public let requestId: Data?
+}
+
 /// A running Hop node. Owns the underlying `libhop` handle; thread-safe inside (interior mutex).
 public final class HopNode {
     /// Expected libhop ABI version (mirrors HOP_ABI_VERSION in hop.h). Asserted once on first use so a
     /// wrapper built against a newer header fails loudly instead of drifting (F-28).
-    public static let expectedABIVersion: UInt32 = 7
+    public static let expectedABIVersion: UInt32 = 8
     private static let abiChecked: Bool = {
         precondition(hop_abi_version() == HopNode.expectedABIVersion,
                      "libhop ABI mismatch: wrapper expects \(HopNode.expectedABIVersion), library is \(hop_abi_version())")
@@ -211,6 +229,81 @@ public final class HopNode {
         var out = Data(count: 32)
         out.withUnsafeMutableBytes { _ = hop_node_address(raw, $0.bindMemory(to: UInt8.self).baseAddress) }
         return out
+    }
+
+    public var legacyAddress: Data {
+        var out = Data(count: 32)
+        out.withUnsafeMutableBytes {
+            _ = hop_node_legacy_address(raw, $0.bindMemory(to: UInt8.self).baseAddress)
+        }
+        return out
+    }
+
+    public var contactCode: String? {
+        let length = hop_node_contact_code(raw, nil, 0)
+        guard length > 0 else { return nil }
+        var bytes = [CChar](repeating: 0, count: Int(length))
+        guard hop_node_contact_code(raw, &bytes, length) == length else { return nil }
+        return String(cString: bytes)
+    }
+
+    public func resolveAddress(_ address: Data) -> Data? {
+        guard address.count == 32 else { return nil }
+        var out = Data(count: 32)
+        let ok = address.withUnsafeBytes { a in
+            out.withUnsafeMutableBytes { o in
+                hop_node_resolve_address(
+                    raw, a.bindMemory(to: UInt8.self).baseAddress,
+                    o.bindMemory(to: UInt8.self).baseAddress)
+            }
+        }
+        return ok ? out : nil
+    }
+
+    public func resolveAddressChecked(_ address: Data) throws -> Data {
+        guard address.count == 32 else { throw HopError.invalidAddress }
+        guard let routing = resolveAddress(address) else { throw HopError.unknownIdentity }
+        return routing
+    }
+
+    public func learnContactCode(_ code: String) -> Data? {
+        var out = Data(count: 32)
+        let ok = code.withCString { c in
+            out.withUnsafeMutableBytes { o in
+                hop_learn_contact_code(raw, c, o.bindMemory(to: UInt8.self).baseAddress)
+            }
+        }
+        return ok ? out : nil
+    }
+
+    public func pollIdentityEvents(_ sink: (HopIdentityEvent) -> Void) -> Bool {
+        withoutActuallyEscaping(sink) { escaping in
+            var local = escaping
+            return withUnsafeMutablePointer(to: &local) { ctx in
+                hop_poll_identity_events(
+                    raw,
+                    { rawCtx, id, kind, routing, old, new, expected, received, requestId in
+                        let cb = rawCtx!.assumingMemoryBound(to: ((HopIdentityEvent) -> Void).self)
+                            .pointee
+                        func bytes(_ ptr: UnsafePointer<UInt8>?) -> Data? {
+                            ptr.map { Data(bytes: $0, count: 32) }
+                        }
+                        cb(
+                            HopIdentityEvent(
+                                id: bytes(id)!, kind: String(cString: kind!),
+                                routingKey: bytes(routing)!, oldAddress: bytes(old),
+                                newAddress: bytes(new), expected: bytes(expected),
+                                received: bytes(received), requestId: bytes(requestId)))
+                    }, UnsafeMutableRawPointer(ctx))
+            }
+        }
+    }
+
+    public func acceptIdentityEvent(_ id: Data) -> Bool {
+        guard id.count == 32 else { return false }
+        return id.withUnsafeBytes {
+            hop_accept_identity_event(raw, $0.bindMemory(to: UInt8.self).baseAddress)
+        }
     }
 
     /// This node's 32-byte identity secret; persist it to restore the node later.
@@ -314,6 +407,65 @@ public final class HopNode {
     @discardableResult
     public func send(to dst: Data, contentType: String = "text/plain", body: Data, requestAck: Bool = false) -> Data? {
         send(dst: dst, contentType: contentType, body: body, requestAck: requestAck, direct: false)
+    }
+
+    @discardableResult
+    public func sendChecked(to dst: Data, contentType: String = "text/plain", body: Data, requestAck: Bool = false) throws -> Data? {
+        _ = try resolveAddressChecked(dst)
+        return send(to: dst, contentType: contentType, body: body, requestAck: requestAck)
+    }
+
+    @discardableResult
+    public func sendServiceRequestChecked(to dst: Data, service: String, method: String, args: Data) throws -> Data? {
+        _ = try resolveAddressChecked(dst)
+        return sendServiceRequest(to: dst, service: service, method: method, args: args)
+    }
+
+    @discardableResult
+    public func sendToChecked(peer dst: Data, contentType: String = "text/plain", body: Data, requestAck: Bool = false) throws -> Data? {
+        _ = try resolveAddressChecked(dst)
+        return sendTo(peer: dst, contentType: contentType, body: body, requestAck: requestAck)
+    }
+
+    @discardableResult
+    public func sendServiceResponseChecked(to: Data, forRequestId: Data, status: UInt16, body: Data) throws -> Bool {
+        _ = try resolveAddressChecked(to)
+        return sendServiceResponse(to: to, forRequestId: forRequestId, status: status, body: body)
+    }
+
+    public func hpsSubscribeChecked(host: Data, path: String) throws -> Data? {
+        _ = try resolveAddressChecked(host)
+        return hpsSubscribe(host: host, path: path)
+    }
+
+    public func hpsInviteChecked(path: String, dest: Data) throws -> Data? {
+        _ = try resolveAddressChecked(dest)
+        return hpsInvite(path: path, dest: dest)
+    }
+
+    public func hpsAcceptInviteChecked(host: Data, path: String) throws -> Data? {
+        _ = try resolveAddressChecked(host)
+        return hpsAcceptInvite(host: host, path: path)
+    }
+
+    public func hpsDeclineInviteChecked(host: Data, path: String) throws -> Bool {
+        _ = try resolveAddressChecked(host)
+        return hpsDeclineInvite(host: host, path: path)
+    }
+
+    public func hpsApproveChecked(path: String, requester: Data) throws -> Data? {
+        _ = try resolveAddressChecked(requester)
+        return hpsApprove(path: path, requester: requester)
+    }
+
+    public func hpsDenyChecked(path: String, requester: Data) throws -> Bool {
+        _ = try resolveAddressChecked(requester)
+        return hpsDeny(path: path, requester: requester)
+    }
+
+    public func hpsRekeyChecked(path: String, newPath: String = "", remove: [Data] = []) throws -> [Data] {
+        for address in remove { _ = try resolveAddressChecked(address) }
+        return try hpsRekey(path: path, newPath: newPath, remove: remove)
     }
 
     /// Send to a directly-connected peer (the directed §27 path). Returns the bundle id, or nil.

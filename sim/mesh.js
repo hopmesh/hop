@@ -33,9 +33,11 @@ export function makeMesh(WasmNode, bridgeFor) {
       node.set_observe(true);
 
       node.publish_prekey();
-      const addr = node.address;
+      const addr = node.legacy_address;
       this.nodes.set(id, { node, addr });
       this.addrToId.set(_hex(addr), id);
+      // Inbound senders carry the new-style address once a node has pinned them.
+      this.addrToId.set(_hex(node.address), id);
     },
     addrOf(id) { return this.nodes.get(id).addr; },
     // Group channel (hps://, §32): `host` registers it, every member subscribes. Called before the

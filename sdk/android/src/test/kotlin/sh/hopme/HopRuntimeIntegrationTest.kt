@@ -129,7 +129,8 @@ class HopRuntimeIntegrationTest {
             var now = 1_700_000_000_000L
             rtA.tick(now); rtB.tick(now)
             rtA.node.publishPrekey(); rtB.node.publishPrekey()
-            val bAddr = rtB.node.address()
+            val bAddr = assertNotNull(rtA.node.learnContactCode(rtB.node.contactCode()))
+            assertNotNull(rtB.node.learnContactCode(rtA.node.contactCode()))
             rtA.register(bA); rtB.register(bB)
             rtA.start(); rtB.start()
 

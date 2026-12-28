@@ -99,6 +99,12 @@ trap 'rm -rf "$work"' EXIT
 lay_down "$work/healthy"
 expect "$work/healthy" pass "healthy tree" "is consistent ($ABI)"
 
+# AAR staging is an ignored copy regenerated from sdk/hop.h, not a source declaration.
+lay_down "$work/staged-header"
+mkdir -p "$work/staged-header/sdk/android/include"
+printf '#define HOP_ABI_VERSION %s\n' "$STALE" > "$work/staged-header/sdk/android/include/hop.h"
+expect "$work/staged-header" pass "ignored AAR staging header" "is consistent ($ABI)"
+
 # (b) THE CASE THAT WOULD HAVE CAUGHT PLAT-004. A packaging assertion in tools/ pins a retired level.
 # The old guard read six fixed paths and never looked in tools/, so this drift shipped and sat there.
 lay_down "$work/tools-drift"

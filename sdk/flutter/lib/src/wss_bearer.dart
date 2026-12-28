@@ -134,7 +134,10 @@ extension HopWssDiscovery on HopEndpoint {
   /// dev/self-signed cert.
   Future<String> dialByName(String baseUrl, {bool insecureTls = false}) async {
     final info = await resolve(this, baseUrl, insecureTls: insecureTls);
+    final address = info.contactCode == null
+        ? info.address
+        : addressBase58(learnContactCode(info.contactCode!));
     await dialWss(this, info.wssUrl, insecureTls: insecureTls);
-    return info.address;
+    return address;
   }
 }

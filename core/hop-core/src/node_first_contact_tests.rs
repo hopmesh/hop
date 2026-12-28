@@ -974,6 +974,7 @@ fn what_is_kept_back_for_all_peers_together_is_bounded_and_the_oldest_goes_first
         let address = peer.address();
         let advert = prekey_advert_held(&peer, &address);
         assert!(alice.directory.ingest(advert, START_MS).unwrap());
+        alice.hear_kem_of(&peer);
         for n in 0..each {
             alice
                 .send_message(

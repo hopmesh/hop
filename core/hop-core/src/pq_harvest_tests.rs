@@ -96,6 +96,8 @@ fn harvest(bundle: &Bundle, victim: &Node) -> Read {
 fn record(hybrid: bool) -> (Node, [u8; 32], Vec<Bundle>) {
     let mut alice = Node::new(Identity::generate());
     let bob = Node::new(Identity::generate());
+    // A classical recording can only come from a build from before the cutoff.
+    alice.predates_cutoff = !hybrid;
     // A service call needs a real clock.
     alice.tick(1_000);
     publish(&bob, &mut alice, hybrid);
@@ -111,6 +113,7 @@ fn record(hybrid: bool) -> (Node, [u8; 32], Vec<Bundle>) {
     ];
     // The traced form of a first contact, from a second sender so it opens its own session.
     let mut carol = Node::new(Identity::generate());
+    carol.predates_cutoff = !hybrid;
     publish(&bob, &mut carol, hybrid);
     let traced = carol
         .send_message_traced(bob.address(), "text/plain".into(), TEXT.to_vec(), false)

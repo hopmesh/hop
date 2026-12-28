@@ -21,6 +21,13 @@ func TestInProcessRoundTrip(t *testing.T) {
 	}
 	defer client.Close()
 	ConnectInProcess(server, client)
+	code, err := server.ContactCode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = client.LearnContactCode(code); err != nil {
+		t.Fatal(err)
+	}
 
 	status, body, err := client.Request(server.Address(), "acme/orders", "create", []byte("temp=21"))
 	if err != nil {
@@ -47,6 +54,14 @@ func TestTCPRoundTrip(t *testing.T) {
 	}
 	defer client.Close()
 	if _, err := Dial(client, "localhost", 9951); err != nil {
+		t.Fatal(err)
+	}
+
+	code, err := server.ContactCode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = client.LearnContactCode(code); err != nil {
 		t.Fatal(err)
 	}
 
@@ -99,6 +114,13 @@ func TestServiceRequestThrowingHandlerLeavesRequestQueued(t *testing.T) {
 	defer client.Close()
 
 	ConnectInProcess(server, client)
+	code, err := server.ContactCode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = client.LearnContactCode(code); err != nil {
+		t.Fatal(err)
+	}
 
 	resCh := make(chan struct {
 		status uint16

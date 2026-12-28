@@ -1,5 +1,5 @@
 // A standalone, self-hostable Hop endpoint (the two-process deployment shape). Run this, then run
-// examples/client with the address it prints. In production HNS would resolve a name to this
+// examples/client with the address and contact code it prints. In production HNS would resolve a name to this
 // host/port/key, and you would persist the key so the address is stable across restarts.
 package main
 
@@ -38,7 +38,13 @@ func main() {
 	}
 	fmt.Printf("hop endpoint listening on tcp://0.0.0.0:%d\n", port)
 	fmt.Println("address:", server.Address())
-	fmt.Printf("\ntry it:\n  go run ./examples/client %s localhost %d\n", server.Address(), port)
+	code, err := server.ContactCode()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "contact code:", err)
+		os.Exit(1)
+	}
+	fmt.Println("contact code:", code)
+	fmt.Printf("\ntry it:\n  go run ./examples/client %s %s localhost %d\n", server.Address(), code, port)
 
 	select {} // keep the endpoint (and its pump goroutine) alive
 }

@@ -1,5 +1,104 @@
 use super::*;
 
+#[test]
+fn phase1_prekey_receiver_accepts_appended_identity_card() {
+    let publisher = Node::new(Identity::generate());
+    let mut receiver = Node::new(Identity::generate());
+    let advert = Advert::publish(
+        &publisher.identity,
+        AdvertKind::PreKey {
+            spk_pub: publisher.prekey.public,
+            spk_sig: publisher.prekey.sig.to_vec(),
+            opks: publisher.opk_batch.publics.clone(),
+            opk_sig: publisher.opk_batch.sig.to_vec(),
+        },
+        0,
+        60_000,
+        1,
+    )
+    .unwrap();
+    let kem = Advert::publish(
+        &publisher.identity,
+        AdvertKind::KemPreKey {
+            ek: crate::pq::KemPreKey::derive(&publisher.identity, publisher.prekey_epoch)
+                .public_key()
+                .to_vec(),
+        },
+        0,
+        60_000,
+        2,
+    )
+    .unwrap();
+    let AdvertKind::KemPreKey { ek } = &kem.body.kind else {
+        unreachable!()
+    };
+    let card = publisher.make_identity_card(ek).unwrap();
+    let args = postcard::to_allocvec(&(advert, Some(kem), card)).unwrap();
+    let _: (Advert, Option<Advert>) = postcard::from_bytes(&args).unwrap();
+    receiver
+        .learn_contact_code(&publisher.contact_code().unwrap())
+        .unwrap();
+    assert!(receiver.receive_private_prekey(publisher.address(), "ask", &args));
+    assert!(receiver
+        .identity_pin(&publisher.address())
+        .unwrap()
+        .unwrap()
+        .mldsa_pk
+        .is_some());
+    assert!(receiver.knows_prekey(&publisher.address()));
+    assert!(receiver
+        .directory
+        .kem_prekey(&publisher.address(), 0)
+        .is_some());
+}
+
+#[test]
+fn unverified_proven_is_not_accepted_or_acknowledged() {
+    let sender = Identity::generate();
+    let mut receiver = Node::new(Identity::generate());
+    let dst = receiver.address();
+    let payload = Payload::Proven {
+        signer: [7; 32],
+        sig: crate::wire_pq::HybridSignature {
+            ed25519: vec![8; 64],
+            mldsa: vec![9; crate::pq_identity::MLDSA_SIGNATURE_SIZE],
+        },
+        inner: vec![1, 2, 3],
+    };
+    let options = BundleOpts {
+        flags: BundleFlags {
+            request_ack: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let addressed =
+        Bundle::create(&sender, Destination::Device(dst), &dst, &payload, options).unwrap();
+    let private = Bundle::create_private(
+        &dst,
+        &crypto::address_to_x(&dst).unwrap(),
+        &Payload::Private {
+            sender: sender.address(),
+            inner: Box::new(payload),
+        },
+        None,
+        options,
+    )
+    .unwrap();
+    for bundle in [addressed, private] {
+        let id = bundle.id();
+        assert!(!receiver.process_bundle(LOCAL_LINK, bundle));
+        assert!(!receiver.store.seen(&id));
+        assert!(!receiver.receiver_seen.contains_key(&id));
+    }
+    assert!(receiver.store.have().ids.into_iter().all(|id| {
+        receiver
+            .store
+            .get(&id)
+            .is_some_and(|bundle| !bundle.inner.flags.is_ack)
+    }));
+}
+
 fn pump(nodes: &mut [Node; 3]) {
     for _ in 0..1000 {
         let mut packets = Vec::new();
@@ -307,10 +406,12 @@ fn spool_after_first_beacon_is_requested_without_reconnect() {
     let destination = nodes[2].address();
     let bucket = route_key(&crypto::mailbox_tag(&destination, MAILBOX_EPOCH));
     assert!(nodes[1].take_wanted_mailboxes().contains(&bucket));
-    let inner = Bundle::create(
+    let kem = crate::pq::KemPreKey::derive(&nodes[2].identity, 0);
+    let inner = Bundle::create_hybrid(
         &nodes[0].identity,
         Destination::Device(destination),
         &destination,
+        kem.public_key(),
         &Payload::ServiceRequest {
             service: "test".into(),
             method: "read".into(),

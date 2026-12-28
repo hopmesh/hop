@@ -228,6 +228,107 @@ export class Transfer {
 if (Symbol.dispose) Transfer.prototype[Symbol.dispose] = Transfer.prototype.free;
 
 /**
+ * A durable identity notification awaiting host acceptance.
+ */
+export class WasmIdentityEvent {
+    static __wrap(ptr) {
+        const obj = Object.create(WasmIdentityEvent.prototype);
+        obj.__wbg_ptr = ptr;
+        WasmIdentityEventFinalization.register(obj, obj.__wbg_ptr, obj);
+        return obj;
+    }
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        WasmIdentityEventFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_wasmidentityevent_free(ptr, 0);
+    }
+    /**
+     * @returns {Uint8Array}
+     */
+    get expected() {
+        const ret = wasm.wasmidentityevent_expected(this.__wbg_ptr);
+        var v1 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        return v1;
+    }
+    /**
+     * @returns {Uint8Array}
+     */
+    get id() {
+        const ret = wasm.wasmidentityevent_id(this.__wbg_ptr);
+        var v1 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        return v1;
+    }
+    /**
+     * @returns {string}
+     */
+    get kind() {
+        let deferred1_0;
+        let deferred1_1;
+        try {
+            const ret = wasm.wasmidentityevent_kind(this.__wbg_ptr);
+            deferred1_0 = ret[0];
+            deferred1_1 = ret[1];
+            return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+            wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+        }
+    }
+    /**
+     * @returns {Uint8Array}
+     */
+    get new_address() {
+        const ret = wasm.wasmidentityevent_new_address(this.__wbg_ptr);
+        var v1 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        return v1;
+    }
+    /**
+     * @returns {Uint8Array}
+     */
+    get old_address() {
+        const ret = wasm.wasmidentityevent_old_address(this.__wbg_ptr);
+        var v1 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        return v1;
+    }
+    /**
+     * @returns {Uint8Array}
+     */
+    get received() {
+        const ret = wasm.wasmidentityevent_received(this.__wbg_ptr);
+        var v1 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        return v1;
+    }
+    /**
+     * @returns {Uint8Array}
+     */
+    get request_id() {
+        const ret = wasm.wasmidentityevent_request_id(this.__wbg_ptr);
+        var v1 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        return v1;
+    }
+    /**
+     * @returns {Uint8Array}
+     */
+    get routing_key() {
+        const ret = wasm.wasmidentityevent_routing_key(this.__wbg_ptr);
+        var v1 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        return v1;
+    }
+}
+if (Symbol.dispose) WasmIdentityEvent.prototype[Symbol.dispose] = WasmIdentityEvent.prototype.free;
+
+/**
  * A real Hop node, one per person on the map.
  */
 export class WasmNode {
@@ -249,6 +350,19 @@ export class WasmNode {
         const ptr0 = passArray8ToWasm0(id, wasm.__wbindgen_malloc);
         const len0 = WASM_VECTOR_LEN;
         const ret = wasm.wasmnode_accept_channel(this.__wbg_ptr, ptr0, len0);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return ret[0] !== 0;
+    }
+    /**
+     * @param {Uint8Array} id
+     * @returns {boolean}
+     */
+    accept_identity_event(id) {
+        const ptr0 = passArray8ToWasm0(id, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.wasmnode_accept_identity_event(this.__wbg_ptr, ptr0, len0);
         if (ret[2]) {
             throw takeFromExternrefTable0(ret[1]);
         }
@@ -320,6 +434,27 @@ export class WasmNode {
      */
     connected(link, initiator) {
         wasm.wasmnode_connected(this.__wbg_ptr, link, initiator);
+    }
+    /**
+     * @returns {string}
+     */
+    contact_code() {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ret = wasm.wasmnode_contact_code(this.__wbg_ptr);
+            var ptr1 = ret[0];
+            var len1 = ret[1];
+            if (ret[3]) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
     }
     /**
      * A bearer link dropped.
@@ -430,6 +565,30 @@ export class WasmNode {
         return ret !== 0;
     }
     /**
+     * @param {string} code
+     * @returns {Uint8Array}
+     */
+    learn_contact_code(code) {
+        const ptr0 = passStringToWasm0(code, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.wasmnode_learn_contact_code(this.__wbg_ptr, ptr0, len0);
+        if (ret[3]) {
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        var v2 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        return v2;
+    }
+    /**
+     * @returns {Uint8Array}
+     */
+    get legacy_address() {
+        const ret = wasm.wasmnode_legacy_address(this.__wbg_ptr);
+        var v1 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        return v1;
+    }
+    /**
      * This node's current §39 mailbox-tag (16 bytes), the key a relay's gradient points toward, so
      * the sim can find the routing tree steering a private bundle to this recipient.
      * @returns {Uint8Array}
@@ -462,6 +621,18 @@ export class WasmNode {
     pending_count() {
         const ret = wasm.wasmnode_pending_count(this.__wbg_ptr);
         return ret >>> 0;
+    }
+    /**
+     * @returns {WasmIdentityEvent[]}
+     */
+    poll_identity_events() {
+        const ret = wasm.wasmnode_poll_identity_events(this.__wbg_ptr);
+        if (ret[3]) {
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        var v1 = getArrayJsValueFromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
+        return v1;
     }
     /**
      * Publish this node's prekey advert so peers can open forward-secret sessions to it.
@@ -506,6 +677,21 @@ export class WasmNode {
         const ptr0 = passStringToWasm0(path, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
         const len0 = WASM_VECTOR_LEN;
         wasm.wasmnode_register_channel(this.__wbg_ptr, ptr0, len0);
+    }
+    /**
+     * @param {Uint8Array} address
+     * @returns {Uint8Array}
+     */
+    resolve_address(address) {
+        const ptr0 = passArray8ToWasm0(address, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.wasmnode_resolve_address(this.__wbg_ptr, ptr0, len0);
+        if (ret[3]) {
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        var v2 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        return v2;
     }
     /**
      * Send a real message to a 32-byte destination address (private/untraceable path, ACK requested).
@@ -785,6 +971,10 @@ function __wbg_get_imports() {
             const ret = arg0.versions;
             return ret;
         },
+        __wbg_wasmidentityevent_new: function(arg0) {
+            const ret = WasmIdentityEvent.__wrap(arg0);
+            return ret;
+        },
         __wbindgen_cast_0000000000000001: function(arg0, arg1) {
             // Cast intrinsic for `Ref(Slice(U8)) -> NamedExternref("Uint8Array")`.
             const ret = getArrayU8FromWasm0(arg0, arg1);
@@ -823,6 +1013,9 @@ const OutPacketFinalization = (typeof FinalizationRegistry === 'undefined')
 const TransferFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_transfer_free(ptr, 1));
+const WasmIdentityEventFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_wasmidentityevent_free(ptr, 1));
 const WasmNodeFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_wasmnode_free(ptr, 1));

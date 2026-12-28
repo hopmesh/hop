@@ -12,7 +12,11 @@ from ctypes import CFUNCTYPE, POINTER, c_char_p, c_size_t, c_ssize_t, c_uint8, c
 from pathlib import Path
 
 _EXT = {"darwin": "dylib", "win32": "dll"}.get(sys.platform, "so")
-_ABI_EXPECTED = 7
+_ABI_EXPECTED = 8
+
+
+class UnknownIdentity(ValueError):
+    """A v2 address has not been learned from a contact code."""
 
 
 def _resolve_lib() -> str:
@@ -34,6 +38,7 @@ _lib = C.CDLL(_resolve_lib())
 
 # ---- callback prototypes (invoked synchronously during the poll/drain call) ----
 DRAIN_SINK = CFUNCTYPE(None, c_void_p, c_uint64, POINTER(c_uint8), c_size_t)
+IDENTITY_SINK = CFUNCTYPE(None, c_void_p, POINTER(c_uint8), c_char_p, POINTER(c_uint8), POINTER(c_uint8), POINTER(c_uint8), POINTER(c_uint8), POINTER(c_uint8), POINTER(c_uint8))
 SVCREQ_SINK = CFUNCTYPE(c_bool, c_void_p, POINTER(c_uint8), POINTER(c_uint8), c_char_p, c_char_p, POINTER(c_uint8), c_size_t)
 SVCRESP_SINK = CFUNCTYPE(c_bool, c_void_p, POINTER(c_uint8), POINTER(c_uint8), c_uint16, POINTER(c_uint8), c_size_t)
 REACH_SIGN_SINK = CFUNCTYPE(None, c_void_p, POINTER(c_uint8), c_size_t)
@@ -62,6 +67,18 @@ _lib.hop_node_is_encrypted.restype = c_bool
 _lib.hop_node_free.argtypes = [c_void_p]
 _lib.hop_node_address.argtypes = [c_void_p, c_char_p]
 _lib.hop_node_address.restype = c_bool
+_lib.hop_node_legacy_address.argtypes = [c_void_p, c_char_p]
+_lib.hop_node_legacy_address.restype = c_bool
+_lib.hop_node_resolve_address.argtypes = [c_void_p, c_char_p, c_char_p]
+_lib.hop_node_resolve_address.restype = c_bool
+_lib.hop_node_contact_code.argtypes = [c_void_p, c_char_p, c_size_t]
+_lib.hop_node_contact_code.restype = c_size_t
+_lib.hop_learn_contact_code.argtypes = [c_void_p, c_char_p, c_char_p]
+_lib.hop_learn_contact_code.restype = c_bool
+_lib.hop_poll_identity_events.argtypes = [c_void_p, IDENTITY_SINK, c_void_p]
+_lib.hop_poll_identity_events.restype = c_bool
+_lib.hop_accept_identity_event.argtypes = [c_void_p, c_char_p]
+_lib.hop_accept_identity_event.restype = c_bool
 _lib.hop_node_tick.argtypes = [c_void_p, c_uint64]
 _lib.hop_link_up.argtypes = [c_void_p, c_uint64, c_uint32]
 _lib.hop_bytes_received.argtypes = [c_void_p, c_uint64, c_char_p, c_size_t]
@@ -89,8 +106,11 @@ _lib.hop_address_to_base58.restype = c_size_t
 _lib.hop_address_from_base58.argtypes = [c_char_p, c_char_p]
 _lib.hop_address_from_base58.restype = c_bool
 _lib.hop_sign_reach_record.argtypes = [c_void_p, c_char_p, c_uint32, REACH_SIGN_SINK, c_void_p]
+_lib.hop_sign_tls_reach_record.argtypes = [c_void_p, c_char_p, c_uint32, REACH_SIGN_SINK, c_void_p]
 _lib.hop_verify_reach_record.argtypes = [c_char_p, c_size_t, c_uint64, REACH_VERIFY_SINK, c_void_p]
 _lib.hop_verify_reach_record.restype = c_bool
+_lib.hop_tls_reach_contact_code.argtypes = [c_char_p, c_size_t, c_char_p, c_uint64, c_char_p, c_size_t]
+_lib.hop_tls_reach_contact_code.restype = c_size_t
 # §19 relay pool. PLAT-003: the four calls the v4 -> v5 ABI bump this wrapper pins was taken for,
 # which no C-ABI wrapper bound, so a host on the published SDKs could not fail over off a dead relay.
 _lib.hop_relay_add.argtypes = [c_void_p, c_char_p, c_bool]
@@ -244,6 +264,57 @@ def address(node) -> bytes:
     return out.raw[:32]
 
 
+def legacy_address(node) -> bytes:
+    out = C.create_string_buffer(32)
+    if not _lib.hop_node_legacy_address(node, out):
+        raise RuntimeError("failed to obtain legacy address")
+    return out.raw
+
+
+def resolve_address(node, value: bytes) -> bytes:
+    out = C.create_string_buffer(32)
+    if not _lib.hop_node_resolve_address(node, _require32(value, "address"), out):
+        raise UnknownIdentity("unknown v2 identity")
+    return out.raw
+
+
+def contact_code(node) -> str:
+    size = _lib.hop_node_contact_code(node, None, 0)
+    if not size:
+        raise RuntimeError("failed to obtain contact code")
+    out = C.create_string_buffer(size)
+    if _lib.hop_node_contact_code(node, out, size) != size:
+        raise RuntimeError("failed to obtain contact code")
+    return out.value.decode("utf-8")
+
+
+def learn_contact_code(node, code: str) -> bytes:
+    out = C.create_string_buffer(32)
+    if not _lib.hop_learn_contact_code(node, code.encode("utf-8"), out):
+        raise ValueError("invalid contact code")
+    return out.raw
+
+
+def poll_identity_events(node) -> list[dict]:
+    events = []
+    def copy(value):
+        return C.string_at(value, 32) if value else None
+
+    @IDENTITY_SINK
+    def sink(_, event_id, kind, routing, old, new, expected, received, request_id):
+        events.append(dict(id=copy(event_id), kind=kind.decode("utf-8"), routing_key=copy(routing),
+                           old_address=copy(old), new_address=copy(new), expected=copy(expected),
+                           received=copy(received), request_id=copy(request_id)))
+
+    if not _lib.hop_poll_identity_events(node, sink, None):
+        raise RuntimeError("failed to poll identity events")
+    return events
+
+
+def accept_identity_event(node, event_id: bytes) -> bool:
+    return bool(_lib.hop_accept_identity_event(node, _require32(event_id, "event id")))
+
+
 def tick(node, now_ms: int) -> None:
     _lib.hop_node_tick(node, now_ms)
 
@@ -284,6 +355,7 @@ def drain_outgoing(node) -> list[tuple[int, bytes]]:
 
 
 def send_service_request(node, dst: bytes, service: str, method: str, args: bytes) -> bytes:
+    resolve_address(node, dst)
     out = C.create_string_buffer(32)
     ok = _lib.hop_send_service_request(
         node, _require32(dst, "destination"), service.encode(), method.encode(), args, len(args), out
@@ -294,6 +366,8 @@ def send_service_request(node, dst: bytes, service: str, method: str, args: byte
 
 
 def send_service_response(node, to: bytes, for_request_id: bytes, status: int, body: bytes) -> bool:
+    _require32(for_request_id, "request ID")
+    resolve_address(node, to)
     return bool(
         _lib.hop_send_service_response(
             node,
@@ -366,7 +440,7 @@ def from_b58(text: str) -> bytes:
     return out.raw[:32]
 
 
-def sign_reach(node, endpoint: str, ttl_secs: int) -> bytes:
+def sign_reach(node, endpoint: str, ttl_secs: int, *, tls: bool = False) -> bytes:
     """Sign a self-certifying reachability record for this node's address -> record bytes."""
     out: list[bytes] = []
 
@@ -374,8 +448,20 @@ def sign_reach(node, endpoint: str, ttl_secs: int) -> bytes:
     def sink(_ctx, ptr, length):
         out.append(C.string_at(ptr, length) if length else b"")
 
-    _lib.hop_sign_reach_record(node, endpoint.encode(), ttl_secs, sink, None)
+    sign = _lib.hop_sign_tls_reach_record if tls else _lib.hop_sign_reach_record
+    sign(node, endpoint.encode(), ttl_secs, sink, None)
     return out[0] if out else b""
+
+
+def tls_reach_contact_code(record: bytes, address: bytes, now_secs: int) -> str | None:
+    address = _require32(address, "address")
+    needed = _lib.hop_tls_reach_contact_code(record, len(record), address, now_secs, None, 0)
+    if not needed:
+        return None
+    out = C.create_string_buffer(needed)
+    if _lib.hop_tls_reach_contact_code(record, len(record), address, now_secs, out, needed) != needed:
+        return None
+    return out.value.decode()
 
 
 def verify_reach(record: bytes, now_secs: int) -> dict | None:

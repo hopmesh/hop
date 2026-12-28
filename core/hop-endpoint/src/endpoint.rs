@@ -889,6 +889,10 @@ mod tests {
             eps[a].handle(BearerEvent::Connected(la, Role::Initiator));
             eps[b].handle(BearerEvent::Connected(lb, Role::Responder));
             self.pump(eps);
+            // A node makes no call without the peer's ML-KEM key, so trade prekeys first.
+            eps[a].publish_prekey().expect("prekey publishes");
+            eps[b].publish_prekey().expect("prekey publishes");
+            self.pump(eps);
         }
         fn pump<S: Store>(&mut self, eps: &mut [Endpoint<S>]) {
             for _ in 0..1000 {

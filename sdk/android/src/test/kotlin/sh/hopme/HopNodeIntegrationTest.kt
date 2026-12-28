@@ -20,6 +20,28 @@ import kotlin.test.assertTrue
 class HopNodeIntegrationTest {
 
     @Test
+    fun contactCodeAndIdentityEvent() {
+        assumeLibhop()
+        HopNode.ephemeral().use { alice ->
+            HopNode.ephemeral().use { bob ->
+                assertFailsWith<UnknownIdentity> { bob.resolveAddressChecked(alice.address()) }
+                assertFailsWith<UnknownIdentity> { bob.sendChecked(alice.address(), body = byteArrayOf(1)) }
+                assertFailsWith<UnknownIdentity> { bob.sendServiceRequestChecked(alice.address(), "svc", "get", byteArrayOf()) }
+                assertFailsWith<UnknownIdentity> { bob.hpsSubscribeChecked(alice.address(), "topic") }
+                val address = assertNotNull(bob.learnContactCode(alice.contactCode()))
+                assertTrue(bob.resolveAddressChecked(address).contentEquals(alice.legacyAddress()))
+                assertTrue(address.contentEquals(alice.address()))
+                assertTrue(assertNotNull(bob.resolveAddress(address)).contentEquals(alice.legacyAddress()))
+                val event = bob.pollIdentityEvents().single()
+                assertEquals("moved", event.kind)
+                assertTrue(assertNotNull(event.newAddress).contentEquals(address))
+                assertTrue(bob.acceptIdentityEvent(event.id))
+                assertTrue(bob.pollIdentityEvents().isEmpty())
+            }
+        }
+    }
+
+    @Test
     fun ephemeralExposesA32ByteAddress() {
         assumeLibhop()
         HopNode.ephemeral().use { n ->
@@ -114,9 +136,10 @@ class HopNodeIntegrationTest {
         assumeLibhop()
         HopNode.ephemeral().use { a ->
             HopNode.ephemeral().use { b ->
+                val bAddr = assertNotNull(a.learnContactCode(b.contactCode()))
+                assertNotNull(b.learnContactCode(a.contactCode()))
                 val loop = DirectLoopback(a, b)
                 loop.handshake()
-                val bAddr = b.address()
 
                 val text = "hello over the C ABI from a Kotlin integration test"
                 val id = a.send(bAddr, body = text.toByteArray(), requestAck = true)
@@ -190,10 +213,10 @@ class HopNodeIntegrationTest {
         assumeLibhop()
         HopNode.ephemeral().use { a ->
             HopNode.ephemeral().use { b ->
+                val aAddr = assertNotNull(b.learnContactCode(a.contactCode()))
+                val bAddr = assertNotNull(a.learnContactCode(b.contactCode()))
                 val loop = DirectLoopback(a, b)
                 loop.handshake()
-                val aAddr = a.address()
-                val bAddr = b.address()
 
                 val reqId = a.sendServiceRequest(bAddr, "weather", "get", "kar".toByteArray())
                 assertNotNull(reqId)
@@ -282,7 +305,7 @@ class HopNodeIntegrationTest {
 
     /**
      * sdk/hop.h justified the v4 -> v5 ABI bump with the §19 relay-pool calls, and the wrapper that
-     * now pins ABI 7 asserted its level at load while binding none of them, so a host built on the
+     * now pins ABI 8 asserted its level at load while binding none of them, so a host built on the
      * published SDK could not fail over: the only reachable behavior was retrying one configured URL
      * forever. Drives the failover the header describes on ONE node that is never recreated.
      */
@@ -343,7 +366,9 @@ class HopNodeIntegrationTest {
         val b = HopNode.open(":memory:", appSecret = appSecret)
         assertNotNull(a, "node A must open")
         assertNotNull(b, "node B must open")
-        return Pair(a!!, b!!)
+        assertNotNull(a!!.learnContactCode(b!!.contactCode()))
+        assertNotNull(b.learnContactCode(a.contactCode()))
+        return Pair(a, b)
     }
 
     /** [hpsPair] plus the loopback handshake, closing both nodes afterwards. */
@@ -775,13 +800,19 @@ class HopNodeIntegrationTest {
                     }
                 }
                 pump()
+                assertNotNull(host.learnContactCode(member.contactCode()))
+                host.publishPrekey()
+                member.publishPrekey()
+                pump()
                 val reqId = host.sendServiceRequest(member.address(), "svc", "m", byteArrayOf(1, 2))
                 assertNotNull(reqId)
                 pump()
 
                 var attempts = 0
+                var firstRequestId: ByteArray? = null
                 assertFailsWith<IllegalStateException> {
                     member.pollServiceRequests {
+                        firstRequestId = it.requestId
                         attempts++
                         error("handler failed")
                     }
@@ -793,7 +824,7 @@ class HopNodeIntegrationTest {
                     redelivered = req
                 }
                 assertNotNull(redelivered, "request must be redelivered after throwing handler")
-                assertTrue(redelivered!!.requestId.contentEquals(reqId))
+                assertTrue(redelivered!!.requestId.contentEquals(firstRequestId))
 
                 var afterAccept: HopServiceRequest? = null
                 member.pollServiceRequests { req ->

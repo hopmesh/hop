@@ -98,6 +98,8 @@ data class HopMessage(val from: ByteArray, val contentType: String, val body: By
 
 /** Delivery status of a message we sent. Mirrors Swift `HopStatus` (hop_message_status out-params).
  *  All fields are immutable primitives (no mutable ByteArray), so there is no shared-state hazard here. */
+class UnknownIdentity : IllegalArgumentException("Unknown identity: learn the contact code first.")
+
 data class HopStatus(
     /** Distinct peers handed a copy. */
     val relayed: Int,
@@ -138,6 +140,12 @@ internal interface CHop : Library {
     fun hop_node_with_secret(secret: ByteArray?, secretLen: NativeLong): Pointer?
     fun hop_node_free(node: Pointer?)
     fun hop_node_address(node: Pointer?, out: ByteArray): Byte
+    fun hop_node_legacy_address(node: Pointer?, out: ByteArray): Byte
+    fun hop_node_resolve_address(node: Pointer?, address: ByteArray, out: ByteArray): Byte
+    fun hop_node_contact_code(node: Pointer?, out: ByteArray?, capacity: NativeLong): NativeLong
+    fun hop_learn_contact_code(node: Pointer?, code: String, out: ByteArray): Byte
+    fun hop_poll_identity_events(node: Pointer?, sink: IdentitySink, ctx: Pointer?): Byte
+    fun hop_accept_identity_event(node: Pointer?, id: ByteArray): Byte
     fun hop_node_tick(node: Pointer?, nowMs: Long)
     fun hop_publish_prekey(node: Pointer?): Byte
     fun hop_link_up(node: Pointer?, link: Long, role: Int)
@@ -230,7 +238,18 @@ private fun require32(bytes: ByteArray, name: String): ByteArray {
 
 /// Expected libhop ABI version (mirrors HOP_ABI_VERSION in hop.h). Asserted at load so a wrapper
 /// built against a newer header fails loudly instead of drifting (F-28).
-const val HOP_ABI_VERSION = 7
+const val HOP_ABI_VERSION = 8
+
+data class HopIdentityEvent(
+    val id: ByteArray, val kind: String, val routingKey: ByteArray,
+    val oldAddress: ByteArray?, val newAddress: ByteArray?,
+    val expected: ByteArray?, val received: ByteArray?, val requestId: ByteArray?
+)
+
+internal fun interface IdentitySink : Callback {
+    fun invoke(ctx: Pointer?, id: Pointer?, kind: String?, routing: Pointer?, old: Pointer?, new: Pointer?,
+               expected: Pointer?, received: Pointer?, requestId: Pointer?)
+}
 
 /** hops:// request callback (D-wrappers), one per queued inbound request during pollServiceRequests. */
 internal fun interface ServiceReqSink : Callback {
@@ -503,6 +522,12 @@ internal abstract class StandingSink<S : Any> {
 // A call that arrives with no sink being served has nowhere to go: it is dropped, and where the C
 // side asks whether the item was accepted the answer is no, which leaves the item queued.
 
+internal class StandingIdentitySink : StandingSink<IdentitySink>(), IdentitySink {
+    override fun invoke(ctx: Pointer?, id: Pointer?, kind: String?, routing: Pointer?, old: Pointer?, new: Pointer?, expected: Pointer?, received: Pointer?, requestId: Pointer?) {
+        current?.invoke(ctx, id, kind, routing, old, new, expected, received, requestId)
+    }
+}
+
 internal class StandingDrainSink : StandingSink<DrainSink>(), DrainSink {
     override fun invoke(ctx: Pointer?, link: Long, bytes: Pointer?, len: NativeLong) {
         current?.invoke(ctx, link, bytes, len)
@@ -562,6 +587,7 @@ internal class StandingHpsTopicInfoSink : StandingSink<HpsTopicInfoSink>(), HpsT
 /** The only callback objects libhop is ever handed: one per callback type, for every node. */
 internal object StandingSinks {
     val drain = StandingDrainSink()
+    val identity = StandingIdentitySink()
     val inbox = StandingInboxSink()
     val serviceReq = StandingServiceReqSink()
     val serviceResp = StandingServiceRespSink()
@@ -573,7 +599,7 @@ internal object StandingSinks {
     val hpsTopicInfo = StandingHpsTopicInfoSink()
 
     val all: List<Callback> =
-        listOf(drain, inbox, serviceReq, serviceResp, hpsMessage, hpsInvite, hpsAddr, hpsId, hpsTopic, hpsTopicInfo)
+        listOf(drain, identity, inbox, serviceReq, serviceResp, hpsMessage, hpsInvite, hpsAddr, hpsId, hpsTopic, hpsTopicInfo)
 }
 
 /** One owner for native handle acquisition, calls, reentrant callbacks, and destruction. */
@@ -682,6 +708,50 @@ class HopNode private constructor(rawPtr: Pointer) : AutoCloseable {
     }
 
     fun address(): ByteArray = native { handle -> ByteArray(32).also { C.hop_node_address(handle, it) } }
+    fun legacyAddress(): ByteArray = native { handle ->
+        ByteArray(32).also { check(C.hop_node_legacy_address(handle, it).toBool()) }
+    }
+
+    fun resolveAddress(address: ByteArray): ByteArray? = native { handle ->
+        val out = ByteArray(32)
+        if (C.hop_node_resolve_address(handle, require32(address, "address"), out).toBool()) out else null
+    }
+
+    fun resolveAddressChecked(address: ByteArray): ByteArray =
+        resolveAddress(address) ?: throw UnknownIdentity()
+
+    fun contactCode(): String = native { handle ->
+        val size = C.hop_node_contact_code(handle, null, NativeLong(0)).toInt()
+        check(size > 0)
+        val out = ByteArray(size)
+        check(C.hop_node_contact_code(handle, out, NativeLong(size.toLong())).toInt() == size)
+        out.copyOf(size - 1).toString(Charsets.UTF_8)
+    }
+
+    fun learnContactCode(code: String): ByteArray? = native { handle ->
+        val out = ByteArray(32)
+        if (C.hop_learn_contact_code(handle, code, out).toBool()) out else null
+    }
+
+    fun pollIdentityEvents(): List<HopIdentityEvent> = native { handle ->
+        val events = mutableListOf<HopIdentityEvent>()
+        val sink = IdentitySink { _, id, kind, routing, old, new, expected, received, requestId ->
+            events.add(HopIdentityEvent(
+                requireNotNull(id).getByteArray(0, 32), requireNotNull(kind),
+                requireNotNull(routing).getByteArray(0, 32), old?.getByteArray(0, 32),
+                new?.getByteArray(0, 32), expected?.getByteArray(0, 32),
+                received?.getByteArray(0, 32), requestId?.getByteArray(0, 32)
+            ))
+        }
+        StandingSinks.identity.serving(sink) {
+            check(C.hop_poll_identity_events(handle, StandingSinks.identity, null).toBool())
+        }
+        events
+    }
+
+    fun acceptIdentityEvent(id: ByteArray): Boolean = native { handle ->
+        C.hop_accept_identity_event(handle, require32(id, "event id")).toBool()
+    }
     fun tick(nowMs: Long) = native { handle -> C.hop_node_tick(handle, nowMs) }
     fun publishPrekey(): Boolean = native { handle -> C.hop_publish_prekey(handle).toBool() }
 
@@ -746,6 +816,61 @@ class HopNode private constructor(rawPtr: Pointer) : AutoCloseable {
         return native { handle ->
             if (C.hop_send_message(handle, dst, contentType, body, NativeLong(body.size.toLong()), requestAck.toCBool(), id).toBool()) id else null
         }
+    }
+
+    fun sendChecked(dst: ByteArray, contentType: String = "text/plain", body: ByteArray, requestAck: Boolean = false): ByteArray? {
+        resolveAddressChecked(dst)
+        return send(dst, contentType, body, requestAck)
+    }
+
+    fun sendServiceRequestChecked(dst: ByteArray, service: String, method: String, args: ByteArray): ByteArray? {
+        resolveAddressChecked(dst)
+        return sendServiceRequest(dst, service, method, args)
+    }
+
+    fun sendToChecked(dst: ByteArray, contentType: String = "text/plain", body: ByteArray, requestAck: Boolean = false): ByteArray? {
+        resolveAddressChecked(dst)
+        return sendTo(dst, contentType, body, requestAck)
+    }
+
+    fun sendServiceResponseChecked(to: ByteArray, forRequestId: ByteArray, status: Int, body: ByteArray): Boolean {
+        resolveAddressChecked(to)
+        return sendServiceResponse(to, forRequestId, status, body)
+    }
+
+    fun hpsSubscribeChecked(host: ByteArray, path: String): ByteArray? {
+        resolveAddressChecked(host)
+        return hpsSubscribe(host, path)
+    }
+
+    fun hpsInviteChecked(path: String, dest: ByteArray): ByteArray? {
+        resolveAddressChecked(dest)
+        return hpsInvite(path, dest)
+    }
+
+    fun hpsAcceptInviteChecked(host: ByteArray, path: String): ByteArray? {
+        resolveAddressChecked(host)
+        return hpsAcceptInvite(host, path)
+    }
+
+    fun hpsDeclineInviteChecked(host: ByteArray, path: String): Boolean {
+        resolveAddressChecked(host)
+        return hpsDeclineInvite(host, path)
+    }
+
+    fun hpsApproveChecked(path: String, requester: ByteArray): ByteArray? {
+        resolveAddressChecked(requester)
+        return hpsApprove(path, requester)
+    }
+
+    fun hpsDenyChecked(path: String, requester: ByteArray): Boolean {
+        resolveAddressChecked(requester)
+        return hpsDeny(path, requester)
+    }
+
+    fun hpsRekeyChecked(path: String, newPath: String = "", remove: List<ByteArray> = emptyList()): List<ByteArray> {
+        remove.forEach { resolveAddressChecked(it) }
+        return hpsRekey(path, newPath, remove)
     }
 
     /** Poll durable messages without accepting them. Items repeat until [acceptInbox] succeeds. */

@@ -449,12 +449,27 @@ pub struct QueueItem {
     pub hops: u8,
 }
 
+/// A durable identity notification. Empty fields do not apply to its kind.
+#[cfg_attr(feature = "full", derive(uniffi::Record))]
+pub struct IdentityEvent {
+    pub id: Vec<u8>,
+    pub kind: String,
+    pub routing_key: Vec<u8>,
+    pub old_address: Vec<u8>,
+    pub new_address: Vec<u8>,
+    pub expected: Vec<u8>,
+    pub received: Vec<u8>,
+    pub request_id: Vec<u8>,
+}
+
 /// Errors crossing the FFI boundary.
 #[derive(Debug, thiserror::Error)]
 #[cfg_attr(feature = "full", derive(uniffi::Error))]
 pub enum FfiError {
     #[error("invalid key length (want 32 bytes)")]
     BadKey,
+    #[error("unknown identity")]
+    UnknownIdentity,
     #[error("hop error: {0}")]
     Hop(String),
 }
@@ -686,6 +701,41 @@ impl HopNode {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    fn resolve_peer(&self, address: &[u8]) -> std::result::Result<[u8; 32], FfiError> {
+        let address = to32(address)?;
+        let node = self.node();
+        if let Some(routing) = node.routing_for_address(&address) {
+            return Ok(routing);
+        }
+        if hop_core::crypto::address_to_x(&address).is_some() {
+            return Ok(address);
+        }
+        Err(FfiError::UnknownIdentity)
+    }
+
+    fn public_peer_address(&self, routing: &[u8; 32]) -> Vec<u8> {
+        let node = self.node();
+        if node.address() == *routing {
+            return hop_core::pq_identity::ContactCode::decode(
+                &node
+                    .contact_code()
+                    .expect("node contact code derivation failed"),
+            )
+            .and_then(|code| code.address())
+            .expect("node address derivation failed")
+            .to_vec();
+        }
+        match node
+            .identity_pin(routing)
+            .expect("identity pin could not be read")
+        {
+            Some(pin) => hop_core::pq_identity::address(routing, &pin.commit)
+                .expect("peer address derivation failed")
+                .to_vec(),
+            None => routing.to_vec(),
+        }
+    }
+
     // Endpoint cluster coordination (DESIGN.md §40). Kept OUT of the `uniffi::export` block (fixed
     // arrays are not a UniFFI type; the mobile client SDKs do not cluster), reachable via the C ABI.
     // These delegate to the `Endpoint` wrapper; `tick` / service polling already cluster through it.
@@ -705,12 +755,17 @@ impl HopNode {
 
     /// Explicit completion for a fire-and-forget handler: mark `(from, id)` handled + gossip it.
     pub fn cluster_mark_done(&self, from: [u8; 32], id: [u8; 32]) {
-        self.node().cluster_mark_done(&from, &id);
+        if let Ok(from) = self.resolve_peer(&from) {
+            self.node().cluster_mark_done(&from, &id);
+        }
     }
 
     /// Whether request `(from, id)` would be dropped as already handled by a sibling replica.
     pub fn cluster_would_drop(&self, from: [u8; 32], id: [u8; 32]) -> bool {
-        self.node().cluster_would_drop(&from, &id)
+        match self.resolve_peer(&from) {
+            Ok(from) => self.node().cluster_would_drop(&from, &id),
+            Err(_) => true,
+        }
     }
 
     /// Live replica count (self + peers within the membership TTL); 1 if not clustered.
@@ -961,9 +1016,107 @@ impl HopNode {
         self.node().identity_secret().to_vec()
     }
 
-    /// This node's hop address (Ed25519 public key).
+    /// This node's v2 address.
     pub fn address(&self) -> Vec<u8> {
+        let code = self
+            .contact_code()
+            .expect("node contact code derivation failed");
+        hop_core::pq_identity::ContactCode::decode(&code)
+            .and_then(|code| code.address())
+            .expect("node address derivation failed")
+            .to_vec()
+    }
+
+    /// This node's legacy routing address.
+    pub fn legacy_address(&self) -> Vec<u8> {
         self.node().address().to_vec()
+    }
+
+    /// Resolve a known v2 address or pass through a legacy routing key.
+    pub fn resolve_address(&self, address: Vec<u8>) -> std::result::Result<Vec<u8>, FfiError> {
+        Ok(self.resolve_peer(&address)?.to_vec())
+    }
+
+    /// Contact code carrying this node's routing key and identity commitment.
+    pub fn contact_code(&self) -> std::result::Result<String, FfiError> {
+        self.node()
+            .contact_code()
+            .map_err(|e| FfiError::Hop(e.to_string()))
+    }
+
+    /// Learn a contact code and return its v2 address.
+    pub fn learn_contact_code(&self, code: String) -> std::result::Result<Vec<u8>, FfiError> {
+        let parsed = hop_core::pq_identity::ContactCode::decode(&code)
+            .map_err(|e| FfiError::Hop(e.to_string()))?;
+        let address = parsed.address().map_err(|e| FfiError::Hop(e.to_string()))?;
+        self.node()
+            .learn_contact_code(&code)
+            .map_err(|e| FfiError::Hop(e.to_string()))?;
+        Ok(address.to_vec())
+    }
+
+    /// Poll durable identity events without acknowledging them.
+    pub fn poll_identity_events(&self) -> std::result::Result<Vec<IdentityEvent>, FfiError> {
+        use hop_core::node::identity::IdentityEvent as CoreEvent;
+        let items = self
+            .node()
+            .poll_identity_events()
+            .map_err(|e| FfiError::Hop(e.to_string()))?;
+        Ok(items
+            .into_iter()
+            .map(|item| {
+                let mut event = IdentityEvent {
+                    id: item.id.to_vec(),
+                    kind: String::new(),
+                    routing_key: Vec::new(),
+                    old_address: Vec::new(),
+                    new_address: Vec::new(),
+                    expected: Vec::new(),
+                    received: Vec::new(),
+                    request_id: Vec::new(),
+                };
+                match item.event {
+                    CoreEvent::Moved {
+                        routing_key,
+                        old_address,
+                        new_address,
+                    } => {
+                        event.kind = "moved".into();
+                        event.routing_key = routing_key.to_vec();
+                        event.old_address = old_address.to_vec();
+                        event.new_address = new_address.to_vec();
+                    }
+                    CoreEvent::Conflict {
+                        routing_key,
+                        expected,
+                        received,
+                    } => {
+                        event.kind = "conflict".into();
+                        event.routing_key = routing_key.to_vec();
+                        event.expected = expected.to_vec();
+                        event.received = received.to_vec();
+                    }
+                    CoreEvent::OutdatedPeer { routing_key } => {
+                        event.kind = "outdated_peer".into();
+                        event.routing_key = routing_key.to_vec();
+                    }
+                    CoreEvent::RequestExpired { routing_key, id } => {
+                        event.kind = "request_expired".into();
+                        event.routing_key = routing_key.to_vec();
+                        event.request_id = id.to_vec();
+                    }
+                }
+                event
+            })
+            .collect())
+    }
+
+    /// Acknowledge an event only after its effects have been persisted by the host.
+    pub fn accept_identity_event(&self, id: Vec<u8>) -> std::result::Result<bool, FfiError> {
+        let id = to32(&id)?;
+        self.node()
+            .accept_identity_event(&id)
+            .map_err(|e| FfiError::Hop(e.to_string()))
     }
 
     /// A bearer connection came up; `initiator` = we dialed it (BLE central).
@@ -1023,7 +1176,7 @@ impl HopNode {
         body: Vec<u8>,
         request_ack: bool,
     ) -> std::result::Result<Vec<u8>, FfiError> {
-        let dst = to32(&dst)?;
+        let dst = self.resolve_peer(&dst)?;
         let id = self
             .node()
             .send_message(dst, content_type, body, request_ack)
@@ -1041,7 +1194,7 @@ impl HopNode {
         body: Vec<u8>,
         request_ack: bool,
     ) -> std::result::Result<Vec<u8>, FfiError> {
-        let dst = to32(&dst)?;
+        let dst = self.resolve_peer(&dst)?;
         let id = self
             .node()
             .send_message_traced(dst, content_type, body, request_ack)
@@ -1072,9 +1225,8 @@ impl HopNode {
     /// across the mesh, with hop distance. Pass an empty `tag` for no filter.
     pub fn browse(&self, service: String, tag: String) -> Vec<ServiceHit> {
         let tag = if tag.is_empty() { None } else { Some(tag) };
-        self.node()
-            .browse(&service, tag.as_deref())
-            .into_iter()
+        let hits = self.node().browse(&service, tag.as_deref());
+        hits.into_iter()
             .filter_map(|a| match a.body.kind {
                 AdvertKind::Service {
                     service,
@@ -1082,7 +1234,7 @@ impl HopNode {
                     summary,
                     tags,
                 } => Some(ServiceHit {
-                    publisher: a.body.publisher.to_vec(),
+                    publisher: self.public_peer_address(&a.body.publisher),
                     service,
                     title,
                     summary,
@@ -1126,13 +1278,16 @@ impl HopNode {
 
     /// The relay queue: our messages awaiting send (pinned) + peers' awaiting relay.
     pub fn queue(&self) -> Vec<QueueItem> {
-        self.node()
-            .queue()
+        let items = self.node().queue();
+        items
             .into_iter()
             .map(|q| QueueItem {
                 id: q.id.to_vec(),
                 own: q.own,
-                to: q.to.map(|a| a.to_vec()).unwrap_or_default(),
+                to: q
+                    .to
+                    .map(|a| self.public_peer_address(&a))
+                    .unwrap_or_default(),
                 priority: q.priority,
                 hops: q.hops,
             })
@@ -1142,7 +1297,7 @@ impl HopNode {
     /// Whether messaging `address` is forward-secret (a ratchet session exists)
     /// rather than static-sealed (DESIGN.md §25). Drives a lock indicator in the UI.
     pub fn is_secured(&self, address: Vec<u8>) -> bool {
-        match to32(&address) {
+        match self.resolve_peer(&address) {
             Ok(a) => self.node().has_session(&a),
             Err(_) => false,
         }
@@ -1150,13 +1305,14 @@ impl HopNode {
 
     /// Addresses of currently-connected, authenticated peers.
     pub fn peers(&self) -> Vec<Vec<u8>> {
-        self.node().peers().iter().map(|a| a.to_vec()).collect()
+        let peers = self.node().peers();
+        peers.iter().map(|a| self.public_peer_address(a)).collect()
     }
 
     /// Whether this node has learned a live route toward `address` from observed
     /// deliveries (DESIGN.md §27). Drives a "known route" indicator in the UI.
     pub fn knows_route(&self, address: Vec<u8>) -> bool {
-        match to32(&address) {
+        match self.resolve_peer(&address) {
             Ok(a) => self.node().knows_route(&a),
             Err(_) => false,
         }
@@ -1165,11 +1321,11 @@ impl HopNode {
     /// Live links `(address, link id)`: the host maps link ids to transports to show
     /// the route to each direct neighbour.
     pub fn peer_links(&self) -> Vec<PeerLink> {
-        self.node()
-            .peer_links()
+        let links = self.node().peer_links();
+        links
             .into_iter()
             .map(|(address, link)| PeerLink {
-                address: address.to_vec(),
+                address: self.public_peer_address(&address),
                 link,
             })
             .collect()
@@ -1184,7 +1340,7 @@ impl HopNode {
         body: Vec<u8>,
         request_ack: bool,
     ) -> std::result::Result<Vec<u8>, FfiError> {
-        let address = to32(&address)?;
+        let address = self.resolve_peer(&address)?;
         match self
             .node()
             .send_to(&address, content_type, body, request_ack)
@@ -1198,12 +1354,12 @@ impl HopNode {
     /// Poll decrypted messages awaiting host acceptance. This is non-destructive: the same stable
     /// ids are returned after a crash or repeated call until [`Self::accept_inbox`] succeeds.
     pub fn take_inbox(&self) -> Vec<InboxMessage> {
-        self.node()
-            .inbox_items()
+        let items = self.node().inbox_items();
+        items
             .into_iter()
             .map(|item| InboxMessage {
                 id: item.id.to_vec(),
-                from: item.from.to_vec(),
+                from: self.public_peer_address(&item.from),
                 content_type: item.content_type,
                 body: item.body,
                 hops: item.hops,
@@ -1258,7 +1414,7 @@ impl HopNode {
         body: Vec<u8>,
         max_resp: u32,
     ) -> std::result::Result<Vec<u8>, FfiError> {
-        let ep = to32(&endpoint)?;
+        let ep = self.resolve_peer(&endpoint)?;
         let id = self
             .node()
             .send_hops_request(ep, host, method, url, vec![], body, max_resp)
@@ -1282,9 +1438,10 @@ impl HopNode {
 
     /// Resolve `domain` to its hops endpoint address (DESIGN.md §30). See [`HnsLookupResult`].
     pub fn resolve_hns(&self, domain: String) -> HnsLookupResult {
-        match self.node().resolve_hns(&domain) {
+        let result = self.node().resolve_hns(&domain);
+        match result {
             HnsLookup::Cached(Some(addr)) => HnsLookupResult::Cached {
-                address: addr.to_vec(),
+                address: self.public_peer_address(&addr),
             },
             HnsLookup::Cached(None) => HnsLookupResult::Cached { address: vec![] },
             HnsLookup::Pending => HnsLookupResult::Pending,
@@ -1309,12 +1466,14 @@ impl HopNode {
     /// A snapshot of the live HNS cache (for the debug view): each cached domain, its address
     /// (empty = negative), and the remaining TTL in seconds (ticks down to expiry).
     pub fn hns_cache(&self) -> Vec<HnsCacheEntry> {
-        self.node()
-            .hns_cache_snapshot()
+        let entries = self.node().hns_cache_snapshot();
+        entries
             .into_iter()
             .map(|(domain, addr, remaining_ms)| HnsCacheEntry {
                 domain,
-                address: addr.map(|a| a.to_vec()).unwrap_or_default(),
+                address: addr
+                    .map(|a| self.public_peer_address(&a))
+                    .unwrap_or_default(),
                 ttl_secs: (remaining_ms / 1000) as u32,
             })
             .collect()
@@ -1322,12 +1481,15 @@ impl HopNode {
 
     /// Finished HNS resolutions (positive or negative), clearing the queue.
     pub fn take_hns_results(&self) -> Vec<HnsRecord> {
-        self.node()
-            .take_hns_results()
+        let results = self.node().take_hns_results();
+        results
             .into_iter()
             .map(|r| HnsRecord {
                 domain: r.domain,
-                address: r.address.map(|a| a.to_vec()).unwrap_or_default(),
+                address: r
+                    .address
+                    .map(|a| self.public_peer_address(&a))
+                    .unwrap_or_default(),
             })
             .collect()
     }
@@ -1363,7 +1525,7 @@ impl HopNode {
         path: String,
         dest: Vec<u8>,
     ) -> std::result::Result<Vec<u8>, FfiError> {
-        let dest = to32(&dest)?;
+        let dest = self.resolve_peer(&dest)?;
         let id = self
             .node()
             .hps_invite(&path, dest)
@@ -1377,7 +1539,7 @@ impl HopNode {
         host: Vec<u8>,
         path: String,
     ) -> std::result::Result<Vec<u8>, FfiError> {
-        let host = to32(&host)?;
+        let host = self.resolve_peer(&host)?;
         let id = self
             .node()
             .hps_accept_invite(host, &path)
@@ -1391,19 +1553,19 @@ impl HopNode {
         host: Vec<u8>,
         path: String,
     ) -> std::result::Result<(), FfiError> {
-        let host = to32(&host)?;
+        let host = self.resolve_peer(&host)?;
         self.node().hps_decline_invite(host, &path);
         Ok(())
     }
 
     /// Drain invites we've received (DESIGN.md §32 Invite mode), clearing them.
     pub fn take_hps_invites(&self) -> Vec<HpsInvite> {
-        self.node()
-            .take_hps_invites()
+        let invites = self.node().take_hps_invites();
+        invites
             .into_iter()
             .map(|i| HpsInvite {
                 path: i.path,
-                host: i.host.to_vec(),
+                host: self.public_peer_address(&i.host),
                 kind: kind_from_core(i.kind),
             })
             .collect()
@@ -1420,10 +1582,10 @@ impl HopNode {
 
     /// Host: pending join requests for a RequestToJoin topic (each is a requester address).
     pub fn hps_pending(&self, path: String) -> Vec<Vec<u8>> {
-        self.node()
-            .hps_pending(&path)
+        let pending = self.node().hps_pending(&path);
+        pending
             .into_iter()
-            .map(|a| a.to_vec())
+            .map(|a| self.public_peer_address(&a))
             .collect()
     }
 
@@ -1433,7 +1595,7 @@ impl HopNode {
         path: String,
         requester: Vec<u8>,
     ) -> std::result::Result<Vec<u8>, FfiError> {
-        let requester = to32(&requester)?;
+        let requester = self.resolve_peer(&requester)?;
         let id = self
             .node()
             .hps_approve(&path, requester)
@@ -1443,7 +1605,7 @@ impl HopNode {
 
     /// Host: deny/drop a pending requester (no keys).
     pub fn hps_deny(&self, path: String, requester: Vec<u8>) -> std::result::Result<(), FfiError> {
-        let requester = to32(&requester)?;
+        let requester = self.resolve_peer(&requester)?;
         self.node()
             .hps_deny(&path, requester)
             .map_err(|e| FfiError::Hop(e.to_string()))?;
@@ -1461,7 +1623,7 @@ impl HopNode {
     ) -> std::result::Result<Vec<Vec<u8>>, FfiError> {
         let mut removed = Vec::with_capacity(remove.len());
         for r in &remove {
-            removed.push(to32(r)?);
+            removed.push(self.resolve_peer(r)?);
         }
         let np = if new_path.trim().is_empty() {
             None
@@ -1482,21 +1644,21 @@ impl HopNode {
 
     /// Host: the retained-member set (addresses) for a topic.
     pub fn hps_members(&self, path: String) -> Vec<Vec<u8>> {
-        self.node()
-            .hps_members(&path)
+        let members = self.node().hps_members(&path);
+        members
             .into_iter()
-            .map(|a| a.to_vec())
+            .map(|a| self.public_peer_address(&a))
             .collect()
     }
 
     /// Topics this node hosts or follows; the app calls this at startup to rebuild its channel
     /// list, since the node persists topics but the app's in-memory list doesn't.
     pub fn hps_my_topics(&self) -> Vec<HpsMyTopic> {
-        self.node()
-            .hps_my_topics()
+        let topics = self.node().hps_my_topics();
+        topics
             .into_iter()
             .map(|t| HpsMyTopic {
-                host: t.host.to_vec(),
+                host: self.public_peer_address(&t.host),
                 path: t.path,
                 kind: kind_from_core(t.kind),
                 hosting: t.hosting,
@@ -1507,11 +1669,11 @@ impl HopNode {
 
     /// Same-app discoverable topics visible on the mesh (decrypted descriptors + host address).
     pub fn browse_discoverable(&self) -> Vec<HpsTopicInfo> {
-        self.node()
-            .browse_discoverable(None)
+        let topics = self.node().browse_discoverable(None);
+        topics
             .into_iter()
             .map(|(host, m)| HpsTopicInfo {
-                host: host.to_vec(),
+                host: self.public_peer_address(&host),
                 path: m.path,
                 kind: kind_from_core(m.kind),
                 title: m.title,
@@ -1529,7 +1691,7 @@ impl HopNode {
         host: Vec<u8>,
         path: String,
     ) -> std::result::Result<Vec<u8>, FfiError> {
-        let host = to32(&host)?;
+        let host = self.resolve_peer(&host)?;
         let id = self
             .node()
             .hps_subscribe(host, &path)
@@ -1553,13 +1715,13 @@ impl HopNode {
 
     /// Poll received `hps://` messages. Rows repeat until `accept_hps_message` succeeds.
     pub fn take_hps_messages(&self) -> Vec<HpsMessage> {
-        self.node()
-            .take_hps_messages()
+        let messages = self.node().take_hps_messages();
+        messages
             .into_iter()
             .map(|m| HpsMessage {
                 id: m.id.to_vec(),
                 path: m.path,
-                sender: m.sender.to_vec(),
+                sender: self.public_peer_address(&m.sender),
                 body: m.body,
             })
             .collect()
@@ -1580,7 +1742,7 @@ impl HopNode {
         status: u16,
         body: Vec<u8>,
     ) -> std::result::Result<(), FfiError> {
-        let to = to32(&to)?;
+        let to = self.resolve_peer(&to)?;
         let for_id = to32(&for_request_id)?;
         self.node()
             .send_http_response(to, for_id, status, vec![], body)
@@ -1590,11 +1752,11 @@ impl HopNode {
 
     /// Drain egress HTTP requests addressed to this node as a gateway.
     pub fn take_http_requests(&self) -> Vec<HttpReq> {
-        self.node()
-            .take_http_requests()
+        let requests = self.node().take_http_requests();
+        requests
             .into_iter()
             .map(|r| HttpReq {
-                from: r.from.to_vec(),
+                from: self.public_peer_address(&r.from),
                 request_id: r.id.to_vec(),
                 host: r.host,
                 method: r.method,
@@ -1607,12 +1769,12 @@ impl HopNode {
 
     /// Drain HTTP responses sealed back to this node as a requester.
     pub fn take_http_responses(&self) -> Vec<HttpResp> {
-        self.node()
-            .take_http_responses()
+        let responses = self.node().take_http_responses();
+        responses
             .into_iter()
             .map(|r| HttpResp {
                 id: r.id.to_vec(),
-                from: r.from.to_vec(),
+                from: self.public_peer_address(&r.from),
                 for_request_id: r.for_id.to_vec(),
                 status: r.status,
                 content_type: r
@@ -1694,7 +1856,7 @@ impl HopNode {
         method: String,
         args: Vec<u8>,
     ) -> std::result::Result<Vec<u8>, FfiError> {
-        let dst = to32(&dst)?;
+        let dst = self.resolve_peer(&dst)?;
         let id = self
             .node()
             .send_service_request(dst, service, method, args)
@@ -1711,7 +1873,7 @@ impl HopNode {
         status: u16,
         body: Vec<u8>,
     ) -> std::result::Result<Vec<u8>, FfiError> {
-        let to = to32(&to)?;
+        let to = self.resolve_peer(&to)?;
         let for_id = to32(&for_request_id)?;
         let id = self
             .node()
@@ -1723,11 +1885,11 @@ impl HopNode {
     /// Drain custom service requests addressed to this node (built-in `hop.` services
     /// are answered by the node and never appear here).
     pub fn take_service_requests(&self) -> Vec<ServiceReq> {
-        self.node()
-            .take_service_requests()
+        let requests = self.node().take_service_requests();
+        requests
             .into_iter()
             .map(|r| ServiceReq {
-                from: r.from.to_vec(),
+                from: self.public_peer_address(&r.from),
                 request_id: r.id.to_vec(),
                 service: r.service,
                 method: r.method,
@@ -1738,12 +1900,12 @@ impl HopNode {
 
     /// Drain service responses sealed back to this node as a caller.
     pub fn take_service_responses(&self) -> Vec<ServiceResp> {
-        self.node()
-            .take_service_responses()
+        let responses = self.node().take_service_responses();
+        responses
             .into_iter()
             .map(|r| ServiceResp {
                 id: r.id.to_vec(),
-                from: r.from.to_vec(),
+                from: self.public_peer_address(&r.from),
                 for_request_id: r.for_id.to_vec(),
                 status: r.status,
                 body: r.body,
@@ -1772,6 +1934,30 @@ impl HopNode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn contact_code_resolves_and_events_are_durably_acknowledged() {
+        let alice = HopNode::new();
+        let bob = HopNode::new();
+        let code = alice.contact_code().unwrap();
+        assert!(matches!(
+            bob.resolve_address(alice.address()),
+            Err(FfiError::UnknownIdentity)
+        ));
+        let learned = bob.learn_contact_code(code).unwrap();
+        assert_eq!(learned, alice.address());
+        assert_eq!(
+            bob.resolve_address(learned).unwrap(),
+            alice.legacy_address()
+        );
+        let events = bob.poll_identity_events().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, "moved");
+        assert_eq!(events[0].old_address, alice.legacy_address());
+        assert_eq!(events[0].new_address, alice.address());
+        assert!(bob.accept_identity_event(events[0].id.clone()).unwrap());
+        assert!(bob.poll_identity_events().unwrap().is_empty());
+    }
 
     /// Pump both nodes over a single symmetric link (id 1) until quiescent.
     fn pump(a: &HopNode, b: &HopNode) {
@@ -2120,6 +2306,8 @@ mod tests {
     fn two_nodes_handshake_and_message_over_ffi() {
         let a = HopNode::new();
         let b = HopNode::new();
+        a.learn_contact_code(b.contact_code().unwrap()).unwrap();
+        b.learn_contact_code(a.contact_code().unwrap()).unwrap();
 
         // Publish prekeys (as a real device does at startup) so a forward-secret session can
         // form; content is never static-sealed, and it defers until a prekey is known (DESIGN.md §25).
@@ -2165,8 +2353,14 @@ mod tests {
     fn link(a: &HopNode, b: &HopNode) {
         a.tick(1_000);
         b.tick(1_000);
+        a.learn_contact_code(b.contact_code().unwrap()).unwrap();
+        b.learn_contact_code(a.contact_code().unwrap()).unwrap();
         a.connected(1, true);
         b.connected(1, false);
+        pump(a, b);
+        // Apps publish a prekey when they start, so linked nodes hold each other's ML-KEM key.
+        a.publish_prekey().unwrap();
+        b.publish_prekey().unwrap();
         pump(a, b);
     }
 
@@ -2260,7 +2454,8 @@ mod tests {
         // One app-scoped node drives the whole scalar/host-side surface. `peer` is a real 32-byte
         // address for the "good key" arms so seals to it never fail on an invalid curve point.
         let node = HopNode::open(":memory:".into(), Vec::new(), vec![7u8; 32]);
-        let peer = HopNode::new().address();
+        let peer_node = HopNode::new();
+        let peer = peer_node.legacy_address();
         node.tick(1);
 
         // send_message_traced: wrong-length dst -> BadKey; good dst -> Ok(id) (defers, no prekey).
@@ -2318,6 +2513,8 @@ mod tests {
             ),
             Err(FfiError::BadKey)
         ));
+        // The request leaves only once we hold the peer's ML-KEM key.
+        link(&node, &peer_node);
         node.send_hops_request(
             peer.clone(),
             "example.com".into(),
@@ -2510,6 +2707,8 @@ mod tests {
         let b = HopNode::open(":memory:".into(), Vec::new(), vec![6u8; 32]); // member
         link(&a, &b);
         let b_addr = b.address();
+        assert!(a.peers().contains(&b_addr));
+        assert!(a.peer_links().iter().any(|link| link.address == b_addr));
 
         // Host a Discoverable Invite channel; discoverable so browse_discoverable has something.
         a.register_service(
@@ -2521,7 +2720,9 @@ mod tests {
         pump(&a, &b);
         pump(&a, &b);
         assert!(
-            b.browse_discoverable().iter().any(|t| t.path == "vip"),
+            b.browse_discoverable()
+                .iter()
+                .any(|t| t.path == "vip" && t.host == a.address()),
             "the member sees the discoverable topic (browse_discoverable mapper)"
         );
 
@@ -2531,6 +2732,7 @@ mod tests {
         let invites = b.take_hps_invites();
         assert_eq!(invites.len(), 1);
         assert_eq!(invites[0].path, "vip");
+        assert_eq!(invites[0].host, a.address());
 
         // Member accepts; the host seals keys and records the member.
         b.hps_accept_invite(a.address(), "vip".into()).unwrap();
@@ -2546,9 +2748,17 @@ mod tests {
         let msgs = b.take_hps_messages();
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0].body, b"hello vip");
+        assert_eq!(msgs[0].sender, a.address());
 
         // The member's own topic list now includes the followed topic (member-side mapper).
-        assert!(b.hps_my_topics().iter().any(|t| t.path == "vip"));
+        assert!(b
+            .hps_my_topics()
+            .iter()
+            .any(|t| t.path == "vip" && t.host == a.address()));
+        assert!(a
+            .hps_my_topics()
+            .iter()
+            .any(|t| t.path == "vip" && t.host == a.address()));
         let _ = a.hps_reach("vip".into());
     }
 
@@ -2648,8 +2858,8 @@ mod tests {
         assert_eq!(resps.len(), 1);
         let info = decode_identity(resps[0].body.clone()).expect("a valid identity record decodes");
         assert_eq!(info.name, "Bob's Phone");
+        assert_eq!(info.address, b.legacy_address());
         assert_eq!(info.kind, "device");
-        assert_eq!(info.address, b.address());
     }
 
     #[test]

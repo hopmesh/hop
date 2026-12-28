@@ -1,7 +1,6 @@
-// Calls a self-hosted Hop endpoint over TCP. The address would normally come from an HNS lookup; here
-// you paste the one examples/server printed.
+// Calls a self-hosted Hop endpoint over TCP using the address and contact code printed by the server.
 //
-//	go run ./examples/client <server-address> [host] [port]
+//	go run ./examples/client <server-address> <contact-code> [host] [port]
 package main
 
 import (
@@ -13,18 +12,18 @@ import (
 )
 
 func main() {
-	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: go run ./examples/client <server-address> [host] [port]")
+	if len(os.Args) < 3 {
+		fmt.Fprintln(os.Stderr, "usage: go run ./examples/client <server-address> <contact-code> [host] [port]")
 		os.Exit(2)
 	}
 	address := os.Args[1]
 	host := "localhost"
-	if len(os.Args) > 2 {
-		host = os.Args[2]
+	if len(os.Args) > 3 {
+		host = os.Args[3]
 	}
 	port := 9944
-	if len(os.Args) > 3 {
-		port, _ = strconv.Atoi(os.Args[3])
+	if len(os.Args) > 4 {
+		port, _ = strconv.Atoi(os.Args[4])
 	}
 
 	client, err := hop.New()
@@ -33,6 +32,10 @@ func main() {
 		os.Exit(1)
 	}
 	defer client.Close()
+	if _, err := client.LearnContactCode(os.Args[2]); err != nil {
+		fmt.Fprintln(os.Stderr, "contact code:", err)
+		os.Exit(1)
+	}
 	if _, err := hop.Dial(client, host, port); err != nil {
 		fmt.Println("dial:", err)
 		os.Exit(1)

@@ -16,8 +16,9 @@ console.log(`server listening on tcp://localhost:${PORT}  addr=${server.address.
 
 const client = new HopEndpoint({ name: 'client' })
 dial(client, 'localhost', PORT) // in production: HNS resolves name -> host/port/key
+client.learnContactCode(server.contactCode)
 
-// send the request by the server's ADDRESS (a client would resolve this from HNS, not share a process)
+// Send to the address after learning the server's contact code.
 const res = await client.request(server.address, 'acme/orders', 'create', { item: 'widget' })
 console.log(`  [client] <- ${res.status}`, res.body.toString())
 

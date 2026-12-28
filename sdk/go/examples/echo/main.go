@@ -38,6 +38,15 @@ func main() {
 	fmt.Println("client address:", client.Address())
 
 	// --- client calls the service, like an HTTP request, but forward-secret + delay-tolerant ---
+	code, err := server.ContactCode()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	if _, err = client.LearnContactCode(code); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
 	status, body, err := client.Request(server.Address(), "acme/orders", "create", []byte(`{"item":"widget"}`))
 	if err != nil {
 		fmt.Println("request:", err)

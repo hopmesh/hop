@@ -77,6 +77,30 @@ module Hop
       with_node { |n| Hop::FFI.address(n) } || raise "endpoint is closed"
     end
 
+    def legacy_address_bytes : Bytes
+      with_node { |n| Hop::FFI.legacy_address(n) } || raise "endpoint is closed"
+    end
+
+    def contact_code : String
+      with_node { |n| Hop::FFI.contact_code(n) } || raise "endpoint is closed"
+    end
+
+    def learn_contact_code(code : String) : Bytes
+      with_node { |n| Hop::FFI.learn_contact_code(n, code) } || raise "endpoint is closed"
+    end
+
+    def resolve_address(address : Bytes) : Bytes
+      with_node { |n| Hop::FFI.resolve_address(n, address) } || raise "endpoint is closed"
+    end
+
+    def poll_identity_events : Array(Hop::FFI::IdentityEvent)
+      with_node { |n| Hop::FFI.poll_identity_events(n) } || raise "endpoint is closed"
+    end
+
+    def accept_identity_event(id : Bytes) : Bool
+      with_node { |n| Hop::FFI.accept_identity_event(n, id) } || false
+    end
+
     def persistent? : Bool
       with_node { |n| Hop::FFI.node_is_persistent(n) } || false
     end
@@ -220,6 +244,10 @@ module Hop
       with_node { |n| Hop::FFI.sign_reach(n, endpoint, ttl_secs) } || raise "endpoint is closed"
     end
 
+    def sign_tls_reach(endpoint : String, ttl_secs : UInt32 = 3600_u32) : Bytes
+      with_node { |n| Hop::FFI.sign_tls_reach(n, endpoint, ttl_secs) } || raise "endpoint is closed"
+    end
+
     # Start an HTTPS server (WSS bearer at /_hop + /.well-known/hop) IN ONE CALL. `public_url` is where
     # senders reach it, e.g. "wss://myaddress.com/_hop". Returns the HTTP::Server (already listening).
     def attach(port : Int32, tls : OpenSSL::SSL::Context::Server, public_url : String,
@@ -231,8 +259,9 @@ module Hop
     # (then use #request). Set insecure_tls: true only for a dev/self-signed cert.
     def dial_by_name(base_url : String, insecure_tls : Bool = false) : String
       info = Hop::Discovery.resolve(base_url, insecure_tls)
+      address = (code = info[:contact_code]) ? Hop::FFI.to_b58(learn_contact_code(code)) : info[:address]
       Hop::WssBearer.dial(self, info[:wss_url], insecure_tls)
-      info[:address]
+      address
     end
 
     # Register a teardown hook (e.g. a bearer's listening socket). #close runs these before freeing the

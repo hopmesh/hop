@@ -9,10 +9,36 @@ require "hop/wss_bearer"
 require "stringio"
 
 class TestHop < Minitest::Test
+  def test_tls_discovery_only_exposes_contact_code_when_verified
+    server = Hop::Endpoint.new
+    body = Hop::Discovery.well_known_body(server, "wss://example.com/_hop")
+    record = Base64.strict_decode64(JSON.parse(body).fetch("reach"))
+    assert_equal server.contact_code, Hop::FFI.tls_reach_contact_code(record, server.legacy_address_bytes, Time.now.to_i)
+    assert_raises(RuntimeError) { Hop::Discovery.resolve("http://example.com") }
+  ensure
+    server&.close
+  end
+
+  def test_contact_code_and_identity_event
+    alice = Hop::FFI.node_new
+    bob = Hop::FFI.node_new
+    address = Hop::FFI.learn_contact_code(bob, Hop::FFI.contact_code(alice))
+    assert_equal Hop::FFI.address(alice), address
+    assert_equal Hop::FFI.legacy_address(alice), Hop::FFI.resolve_address(bob, address)
+    event = Hop::FFI.poll_identity_events(bob).first
+    assert_equal "moved", event[:kind]
+    assert_equal address, event[:new_address]
+    assert Hop::FFI.accept_identity_event(bob, event[:id])
+    assert_empty Hop::FFI.poll_identity_events(bob)
+  ensure
+    Hop::FFI.node_free(alice) if alice
+    Hop::FFI.node_free(bob) if bob
+  end
+
   def test_every_fixed_width_argument_requires_exactly_32_bytes
     node = Hop::FFI.node_new
     Hop::FFI.tick(node, 1)
-    exact = Hop::FFI.address(node)
+    exact = Hop::FFI.legacy_address(node)
     [0, 1, 31, 33].each do |size|
       invalid = "x".b * size
       calls = [
@@ -101,7 +127,7 @@ class TestHop < Minitest::Test
     info = Hop::FFI.verify_reach(rec, Time.now.to_i)
     refute_nil info
     assert_equal "wss://myaddress.com/_hop", info[:endpoint]
-    assert_equal e.address, Hop::FFI.to_b58(info[:address])
+    assert_equal Hop::FFI.to_b58(e.legacy_address_bytes), Hop::FFI.to_b58(info[:address])
 
     bad = rec.dup
     bad.setbyte(bad.bytesize - 1, bad.getbyte(bad.bytesize - 1) ^ 0xFF)
@@ -115,6 +141,7 @@ class TestHop < Minitest::Test
     server.on("acme/orders") { |req, reply| reply.call(200, "got:#{req.args}") }
     client = Hop::Endpoint.new
     Hop.connect_in_process(server, client)
+    client.learn_contact_code(server.contact_code)
     status, body = client.request(server.address_bytes, "acme/orders", "create", "temp=21")
     assert_equal 200, status
     assert_equal "got:temp=21", body
@@ -145,7 +172,7 @@ class TestHop < Minitest::Test
 
     client = Hop::Endpoint.new
     address = client.dial_by_name("https://localhost:#{port}", insecure_tls: true)
-    assert_equal server.address, address
+    assert_equal Hop::FFI.to_b58(server.legacy_address_bytes), address
     status, body = client.request(address, "acme/orders", "create", "widget")
     assert_equal 201, status
     assert_equal "widget", body
@@ -168,7 +195,7 @@ class TestHop < Minitest::Test
 
   # PLAT-003: sdk/hop.h justified the v4 -> v5 relay-pool bump with the §19 calls, and this SDK asserted
   # that level at load while binding none of them, so an SDK-only host could not fail over: the only
-  # reachable behavior was retrying one configured URL forever. The wrapper now asserts ABI 7 and binds
+  # reachable behavior was retrying one configured URL forever. The wrapper now asserts ABI 8 and binds
   # them, and this drives the failover the header describes through the published Endpoint surface, on
   # ONE endpoint that is never restarted.
   def test_relay_pool_fails_over_without_restarting_the_endpoint
@@ -221,6 +248,7 @@ class TestHop < Minitest::Test
     end
 
     Hop.connect_in_process(server, client)
+    client.learn_contact_code(server.contact_code)
     res = nil
     req_thread = Thread.new do
       res = client.request(server.address_bytes, "flaky", "call", "test", timeout: 3)

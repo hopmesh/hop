@@ -47,6 +47,31 @@ final class ModelTests: XCTestCase {
         XCTAssertEqual(set.count, 2, "one entry per distinct address")
     }
 
+    func testIdentityMoveRetainsHistoryAfterPartialReplay() {
+        let old = addr(1)
+        let new = addr(2)
+        let peer = HopBearer.Peer(address: old, name: "Alice", hops: 1)
+        let first = HopBearer.Message(
+            peer: "Alice", text: "first", incoming: true,
+            peerAddr: old, inboxId: addr(3))
+        let second = HopBearer.Message(
+            peer: "Alice", text: "second", incoming: false,
+            peerAddr: old, bundleId: addr(4))
+        let moved = HopBearer.moveIdentity(
+            old: old, new: new, contacts: [old: peer],
+            messages: [first, second])
+        XCTAssertNil(moved.0[old])
+        XCTAssertEqual(moved.0[new]?.name, "Alice")
+        XCTAssertEqual(moved.1.map(\.text), ["first", "second"])
+        XCTAssertTrue(moved.1.allSatisfy { $0.peerAddr == new })
+        let replay = HopBearer.moveIdentity(
+            old: old, new: new, contacts: [old: peer],
+            messages: moved.1)
+        XCTAssertEqual(replay.0.count, 1)
+        XCTAssertEqual(replay.1.map(\.text), ["first", "second"])
+        XCTAssertTrue(replay.1.allSatisfy { $0.peerAddr == new })
+    }
+
     // MARK: HpsTopic.writable. Channel OR a service we host.
 
     func testChannelIsAlwaysWritable() {
