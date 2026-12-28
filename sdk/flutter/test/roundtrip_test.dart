@@ -31,10 +31,12 @@ void main() {
       final node = ffi.nodeNew();
       try {
         ffi.tick(node, DateTime.now().millisecondsSinceEpoch);
-        final record = ffi.signReach(node, 'wss://example.test/_hop', 3600, tls: true);
+        final record =
+            ffi.signReach(node, 'wss://example.test/_hop', 3600, tls: true);
         final address = ffi.legacyAddress(node);
         final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
-        expect(ffi.tlsReachContactCode(record, address, now), ffi.contactCode(node));
+        expect(ffi.tlsReachContactCode(record, address, now),
+            ffi.contactCode(node));
         expect(ffi.tlsReachContactCode(record, Uint8List(32), now), isNull);
       } finally {
         ffi.nodeFree(node);
@@ -64,23 +66,21 @@ void main() {
       try {
         ffi.tick(node, 1);
         final exact = ffi.address(node);
+        final routingKey = ffi.legacyAddress(node);
         for (final size in [0, 1, 31, 33]) {
           final bad = Uint8List(size);
           expect(() => ffi.acceptInbox(node, bad), throwsArgumentError);
           expect(() => ffi.clusterJoin(node, bad), throwsArgumentError);
           expect(
-              () =>
-                  ffi.sendServiceRequest(node, bad, 'svc', 'get', Uint8List(0)),
+            () => ffi.sendServiceRequest(node, bad, 'svc', 'get', Uint8List(0)),
             throwsArgumentError,
           );
           expect(
-              () =>
-                  ffi.sendServiceResponse(node, bad, exact, 200, Uint8List(0)),
+            () => ffi.sendServiceResponse(node, bad, exact, 200, Uint8List(0)),
             throwsArgumentError,
           );
           expect(
-              () =>
-                  ffi.sendServiceResponse(node, exact, bad, 200, Uint8List(0)),
+            () => ffi.sendServiceResponse(node, exact, bad, 200, Uint8List(0)),
             throwsArgumentError,
           );
           expect(() => ffi.toBase58(bad), throwsArgumentError);
@@ -88,12 +88,13 @@ void main() {
         expect(ffi.acceptInbox(node, exact), isFalse);
         ffi.clusterJoin(node, exact);
         expect(
-            ffi
-                .sendServiceRequest(node, exact, 'svc', 'get', Uint8List(0))
-                .length,
+          ffi
+              .sendServiceRequest(node, routingKey, 'svc', 'get', Uint8List(0))
+              .length,
           32,
         );
-        expect(ffi.sendServiceResponse(node, exact, exact, 200, Uint8List(0)),
+        expect(
+          ffi.sendServiceResponse(node, routingKey, exact, 200, Uint8List(0)),
           isTrue,
         );
         expect(ffi.toBase58(exact), isNotEmpty);
@@ -142,10 +143,14 @@ void main() {
       final server = HopEndpoint(tick: _fastTick);
       final client = HopEndpoint(tick: _fastTick);
       server.on('acme/orders', (req, reply) => reply(200, 'got:${req.text}'));
+      client.learnContactCode(server.contactCode);
+      server.learnContactCode(client.contactCode);
       connectInProcess(server, client);
       try {
         final resp = await client.request(
-            server.addressBytes, 'acme/orders', 'create',
+          server.addressBytes,
+          'acme/orders',
+          'create',
           args: 'temp=21',
           timeout: const Duration(seconds: 20),
         );
@@ -163,10 +168,14 @@ void main() {
       final listener = await listen(server, 0);
       final port = listener.port;
       final client = HopEndpoint(tick: _fastTick);
+      client.learnContactCode(server.contactCode);
+      server.learnContactCode(client.contactCode);
       await dial(client, '127.0.0.1', port);
       try {
         final resp = await client.request(
-            server.address, 'acme/orders', 'create',
+          server.address,
+          'acme/orders',
+          'create',
           args: 'widget',
           timeout: const Duration(seconds: 20),
         );
@@ -187,16 +196,24 @@ void main() {
       server.on('svc/bad', (req, reply) => throw StateError('boom'));
       server.on('svc/good', (req, reply) => reply(200, 'ok'));
       final client = HopEndpoint(tick: _fastTick);
+      client.learnContactCode(server.contactCode);
+      server.learnContactCode(client.contactCode);
       connectInProcess(server, client);
       try {
         await expectLater(
-          client.request(server.addressBytes, 'svc/bad', 'go',
+          client.request(
+            server.addressBytes,
+            'svc/bad',
+            'go',
             timeout: const Duration(seconds: 3),
           ),
           throwsA(isA<TimeoutException>()),
         );
         // The pump survived the throw: a later request still completes.
-        final resp = await client.request(server.addressBytes, 'svc/good', 'go',
+        final resp = await client.request(
+          server.addressBytes,
+          'svc/good',
+          'go',
           timeout: const Duration(seconds: 20),
         );
         expect(resp.status, 200);
@@ -209,77 +226,86 @@ void main() {
     });
 
     test(
-        'service request throwing handler leaves request queued for redelivery (ABI-002)',
-        () async {
-      final errors = <Object>[];
+      'service request throwing handler leaves request queued for redelivery (ABI-002)',
+      () async {
+        final errors = <Object>[];
         final server = HopEndpoint(
           tick: _fastTick,
           onError: (e, _) => errors.add(e),
         );
-      var attempts = 0;
-      final firstAttemptDone = Completer<void>();
+        var attempts = 0;
+        final firstAttemptDone = Completer<void>();
 
-      server.on('flaky', (req, reply) {
-        attempts++;
-        if (attempts == 1) {
-          if (!firstAttemptDone.isCompleted) firstAttemptDone.complete();
-          throw StateError('handler failed on attempt 1');
-        }
-        reply(200, 'recovered');
-      });
+        server.on('flaky', (req, reply) {
+          attempts++;
+          if (attempts == 1) {
+            if (!firstAttemptDone.isCompleted) firstAttemptDone.complete();
+            throw StateError('handler failed on attempt 1');
+          }
+          reply(200, 'recovered');
+        });
 
-      final client = HopEndpoint(tick: _fastTick);
-      connectInProcess(server, client);
+        final client = HopEndpoint(tick: _fastTick);
+        client.learnContactCode(server.contactCode);
+        server.learnContactCode(client.contactCode);
+        connectInProcess(server, client);
 
-      try {
-        final reqFuture = client.request(server.addressBytes, 'flaky', 'call',
+        try {
+          final reqFuture = client.request(
+            server.addressBytes,
+            'flaky',
+            'call',
             args: 'test',
             timeout: const Duration(seconds: 3),
           );
 
-        await firstAttemptDone.future;
-        expect(attempts, 1);
+          await firstAttemptDone.future;
+          expect(attempts, 1);
 
-        final resp = await reqFuture;
-        expect(attempts, 2,
+          final resp = await reqFuture;
+          expect(
+            attempts,
+            2,
             reason: 'request was redelivered after throwing handler',
           );
-        expect(resp.status, 200);
-        expect(resp.text, 'recovered');
-      } finally {
-        server.close();
-        client.close();
-      }
+          expect(resp.status, 200);
+          expect(resp.text, 'recovered');
+        } finally {
+          server.close();
+          client.close();
+        }
       },
     );
     test(
-        'a request with an async handler taking 200ms is not redispatched during 50ms pump intervals (ABI-017)',
-        () async {
-      var dispatchCount = 0;
-      final server = HopEndpoint(tick: const Duration(milliseconds: 50));
-      server.on('acme/slow', (req, reply) async {
-        dispatchCount++;
-        await Future<void>.delayed(const Duration(milliseconds: 200));
-        reply(200, 'done');
-      });
+      'a request with an async handler taking 200ms is not redispatched during 50ms pump intervals (ABI-017)',
+      () async {
+        var dispatchCount = 0;
+        final server = HopEndpoint(tick: const Duration(milliseconds: 50));
+        server.on('acme/slow', (req, reply) async {
+          dispatchCount++;
+          await Future<void>.delayed(const Duration(milliseconds: 200));
+          reply(200, 'done');
+        });
 
-      final client = HopEndpoint(tick: const Duration(milliseconds: 50));
-      connectInProcess(server, client);
+        final client = HopEndpoint(tick: const Duration(milliseconds: 50));
+        client.learnContactCode(server.contactCode);
+        server.learnContactCode(client.contactCode);
+        connectInProcess(server, client);
 
-      try {
-        final resp = await client.request(
-          server.addressBytes,
-          'acme/slow',
-          'action',
-          timeout: const Duration(seconds: 5),
-        );
-        expect(resp.status, 200);
-        expect(resp.text, 'done');
-        expect(dispatchCount, 1);
-      } finally {
-        server.close();
-        client.close();
-      }
+        try {
+          final resp = await client.request(
+            server.addressBytes,
+            'acme/slow',
+            'action',
+            timeout: const Duration(seconds: 5),
+          );
+          expect(resp.status, 200);
+          expect(resp.text, 'done');
+          expect(dispatchCount, 1);
+        } finally {
+          server.close();
+          client.close();
+        }
       },
     );
 
@@ -307,7 +333,10 @@ void main() {
       expect(() => e.clusterMembers, throwsStateError);
       expect(() => e.signReach('wss://x.test/_hop'), throwsStateError);
       expect(
-          () => e.request(addr, 'svc', 'get',
+        () => e.request(
+          addr,
+          'svc',
+          'get',
           timeout: const Duration(milliseconds: 10),
         ),
         throwsStateError,
@@ -350,7 +379,9 @@ void main() {
       );
       try {
         expect(e2.isPersistent, isTrue);
-        expect(e2.clusterWouldDrop(from, reqId), isTrue,
+        expect(
+          e2.clusterWouldDrop(from, reqId),
+          isTrue,
           reason: 'persisted handled claim was not recovered after restart',
         );
       } finally {
@@ -370,7 +401,8 @@ void main() {
         return;
       }
       final server = HopEndpoint(tick: _fastTick);
-      server.on('acme/orders',
+      server.on(
+        'acme/orders',
         (req, reply) => reply(200, jsonEncode({'echo': req.text})),
       );
       final http = await server.attach(
@@ -389,10 +421,13 @@ void main() {
           'https://localhost:$port',
           insecureTls: true,
         );
-        expect(resolved.address, server.addressBase58(server.legacyAddressBytes));
+        expect(
+            resolved.address, server.addressBase58(server.legacyAddressBytes));
         await dialWss(client, 'wss://localhost:$port/_hop', insecureTls: true);
         final resp = await client.request(
-            resolved.address, 'acme/orders', 'create',
+          resolved.address,
+          'acme/orders',
+          'create',
           args: 'hi',
           timeout: const Duration(seconds: 20),
         );

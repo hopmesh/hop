@@ -77,6 +77,9 @@ private final class HpsPair {
         guard let host = HopNode.open(dbPath: ":memory:", appSecret: appSecret),
             let member = HopNode.open(dbPath: ":memory:", appSecret: appSecret)
         else { return nil }
+        guard let hostCode = host.contactCode, let memberCode = member.contactCode,
+            host.learnContactCode(memberCode) != nil, member.learnContactCode(hostCode) != nil
+        else { return nil }
         self.host = host
         self.member = member
         self.hostAddress = host.address
@@ -142,8 +145,11 @@ final class HopRuntimeTests: XCTestCase {
             guard let phone = HopNode.ephemeral(), let peer = HopNode.ephemeral() else {
                 return XCTFail("could not create nodes")
             }
-            let a = LoopbackBearer(isDialer: true, peerId: phone.address, transport: transport)
-            let b = LoopbackBearer(isDialer: false, peerId: peer.address, transport: transport)
+            _ = try XCTUnwrap(peer.learnContactCode(try XCTUnwrap(phone.contactCode)))
+            let a = LoopbackBearer(
+                isDialer: true, peerId: phone.legacyAddress, transport: transport)
+            let b = LoopbackBearer(
+                isDialer: false, peerId: peer.legacyAddress, transport: transport)
             a.partner = b
             b.partner = a
             let phoneRuntime = HopRuntime(node: phone)
@@ -695,9 +701,11 @@ final class HopRuntimeTests: XCTestCase {
         pair.pumpUntilQuiet()
 
         var attempts = 0
+        var firstRequestId: Data?
         XCTAssertThrowsError(
             try pair.member.pollServiceRequests { req in
                 attempts += 1
+                firstRequestId = req.requestId
                 throw TestHandlerError.handlerFailed
             })
         XCTAssertEqual(attempts, 1)
@@ -707,7 +715,9 @@ final class HopRuntimeTests: XCTestCase {
             redelivered = req
         }
         XCTAssertNotNil(redelivered, "request must be redelivered after throwing handler")
-        XCTAssertEqual(redelivered?.requestId, reqId)
+        XCTAssertNotEqual(reqId, Data(count: 32))
+        XCTAssertNotNil(firstRequestId)
+        XCTAssertEqual(redelivered?.requestId, firstRequestId)
 
         var afterAccept: HopServiceRequest?
         try pair.member.pollServiceRequests { req in

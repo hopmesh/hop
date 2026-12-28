@@ -4,12 +4,15 @@ defmodule Hop.DiscoveryTest do
 
   test "tls reach returns the contact code for the matching address" do
     {:ok, endpoint} = Hop.Endpoint.start_link([])
+
     try do
       body = Hop.Discovery.well_known_body(endpoint, "wss://example.test/_hop") |> Jason.decode!()
       record = Base.decode64!(body["reach"])
       address = Hop.Endpoint.legacy_address(endpoint)
+
       assert Hop.Native.tls_reach_contact_code(record, address, System.system_time(:second)) ==
                Hop.Endpoint.contact_code(endpoint)
+
       assert_raise RuntimeError, fn -> Hop.Discovery.resolve("http://example.test") end
     after
       Hop.Endpoint.close(endpoint)

@@ -27,8 +27,10 @@ defmodule Hop.Discovery do
 
   def resolve_with_contact(base_url, opts \\ []) do
     %URI{scheme: scheme, host: host, port: port, userinfo: userinfo} = URI.parse(base_url)
+
     unless scheme == "https" and is_binary(host) and host != "" and is_nil(userinfo),
       do: raise("discovery base URL must be an HTTPS origin without credentials")
+
     insecure = Keyword.get(opts, :insecure_tls, false)
     body = https_get(host, port || 443, @well_known_path, insecure)
     j = Jason.decode!(body)
@@ -38,7 +40,10 @@ defmodule Hop.Discovery do
     {valid, address, endpoint, _issued, _ttl} = Hop.Native.verify_reach_record(rec, now)
 
     unless valid, do: raise("reach record failed verification (bad signature or expired)")
-    unless j["address"] == Hop.Native.to_b58(address), do: raise("well-known address does not match reach record")
+
+    unless j["address"] == Hop.Native.to_b58(address),
+      do: raise("well-known address does not match reach record")
+
     code = if insecure, do: nil, else: Hop.Native.tls_reach_contact_code(rec, address, now)
     {Hop.Native.to_b58(address), endpoint, code}
   end
@@ -51,7 +56,9 @@ defmodule Hop.Discovery do
           verify: :verify_peer,
           cacerts: :public_key.cacerts_get(),
           server_name_indication: String.to_charlist(host),
-          customize_hostname_check: [match_fun: :public_key.pkix_verify_hostname_match_fun(:https)]
+          customize_hostname_check: [
+            match_fun: :public_key.pkix_verify_hostname_match_fun(:https)
+          ]
         ]
 
     {:ok, sock} =

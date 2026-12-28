@@ -74,6 +74,7 @@ defmodule Hop.Endpoint do
   @doc "Sign a self-certifying reachability record for this endpoint's address bound to `endpoint`."
   def sign_reach(pid, endpoint, ttl_secs \\ 3600),
     do: GenServer.call(pid, {:sign_reach, endpoint, ttl_secs})
+
   def sign_tls_reach(pid, endpoint, ttl_secs \\ 3600),
     do: GenServer.call(pid, {:sign_tls_reach, endpoint, ttl_secs})
 
@@ -156,7 +157,10 @@ defmodule Hop.Endpoint do
   def handle_call(:address, _from, st), do: {:reply, Native.to_b58(Native.address(st.node)), st}
   def handle_call(:legacy_address, _from, st), do: {:reply, Native.legacy_address(st.node), st}
   def handle_call(:contact_code, _from, st), do: {:reply, Native.contact_code(st.node), st}
-  def handle_call({:learn_contact_code, code}, _from, st), do: {:reply, Native.learn_contact_code(st.node, code), st}
+
+  def handle_call({:learn_contact_code, code}, _from, st),
+    do: {:reply, Native.learn_contact_code(st.node, code), st}
+
   def handle_call({:sign_tls_reach, endpoint, ttl}, _from, st),
     do: {:reply, Native.sign_tls_reach_record(st.node, endpoint, ttl), st}
 

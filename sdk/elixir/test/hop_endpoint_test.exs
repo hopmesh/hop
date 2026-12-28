@@ -10,6 +10,12 @@ defmodule Hop.EndpointTest do
     assert is_binary(addr) and byte_size(addr) > 30
 
     {:ok, client} = Hop.Endpoint.start_link([])
+
+    assert Hop.Native.to_b58(
+             Hop.Endpoint.learn_contact_code(client, Hop.Endpoint.contact_code(server))
+           ) ==
+             Hop.Endpoint.address(server)
+
     {:ok, _} = Hop.TcpBearer.dial(client, "localhost", port)
 
     assert {:ok, 201, "got:temp=21"} =
@@ -22,6 +28,12 @@ defmodule Hop.EndpointTest do
     Hop.Endpoint.on(server, "svc", fn _req, reply -> reply.(200, "ok") end)
     {:ok, _} = Hop.TcpBearer.listen(server, port)
     {:ok, client} = Hop.Endpoint.start_link([])
+
+    assert Hop.Native.to_b58(
+             Hop.Endpoint.learn_contact_code(client, Hop.Endpoint.contact_code(server))
+           ) ==
+             Hop.Endpoint.address(server)
+
     {:ok, _} = Hop.TcpBearer.dial(client, "localhost", port)
 
     assert {:ok, 200, "ok"} =
@@ -67,6 +79,12 @@ defmodule Hop.EndpointTest do
     addr = Hop.Endpoint.address(server)
 
     {:ok, client} = Hop.Endpoint.start_link([])
+
+    assert Hop.Native.to_b58(
+             Hop.Endpoint.learn_contact_code(client, Hop.Endpoint.contact_code(server))
+           ) ==
+             Hop.Endpoint.address(server)
+
     {:ok, _} = Hop.TcpBearer.dial(client, "localhost", port)
 
     task =
