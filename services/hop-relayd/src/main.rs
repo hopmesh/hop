@@ -1536,6 +1536,118 @@ fn serve_livez(mut stream: TcpStream) {
     let _ = stream.flush();
 }
 
+/// Why the WS front door turns a request away. Every one of these gets a complete HTTP answer.
+///
+/// The front door used to drop such a connection with nothing written. Behind Cloud Run that is
+/// worse than a refusal: the platform records a 503 for the request that got no answer, sends this
+/// instance nothing more, and with one instance per region answers every later request (the
+/// outside check and every new client) with 429 until the instance's last open request ends, which
+/// is a link held for up to an hour. That happened on 2026-12-26 for 40 minutes and on 2026-12-27
+/// for 8, each time after an internet scan had filled the log viewer pool and the next request was
+/// dropped. A relay that says "no" in HTTP stays in service.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum HttpRefusal {
+    /// Not a path or method this door serves (a scanner's probe, a browser's favicon).
+    NotFound,
+    /// All [`MAX_LOG_CONNS`] log viewer slots are taken.
+    LogViewersFull,
+    /// All [`MAX_CONNS`] mesh slots are taken.
+    MeshFull,
+    /// The driver has not finished starting, so no link can be opened yet.
+    NotReady,
+    /// Too many connections are still being classified.
+    Busy,
+    /// The request asked for a WebSocket and the handshake was not a valid one.
+    BadUpgrade,
+}
+
+impl HttpRefusal {
+    fn status(self) -> &'static str {
+        match self {
+            Self::NotFound => "404 Not Found",
+            Self::BadUpgrade => "400 Bad Request",
+            Self::LogViewersFull | Self::MeshFull | Self::NotReady | Self::Busy => {
+                "503 Service Unavailable"
+            }
+        }
+    }
+
+    fn body(self) -> &'static str {
+        match self {
+            Self::NotFound => "not found\n",
+            Self::BadUpgrade => "not a valid websocket upgrade\n",
+            Self::LogViewersFull => "log viewers are at their limit\n",
+            Self::MeshFull => "the relay is at its connection limit\n",
+            Self::NotReady => "the relay is starting\n",
+            Self::Busy => "the relay is busy\n",
+        }
+    }
+
+    /// Seconds a client should wait before it asks again, where waiting helps.
+    fn retry_after_secs(self) -> Option<u32> {
+        match self {
+            Self::NotFound | Self::BadUpgrade => None,
+            Self::LogViewersFull => Some(60),
+            Self::MeshFull => Some(30),
+            Self::NotReady | Self::Busy => Some(5),
+        }
+    }
+}
+
+fn refusal_response(refusal: HttpRefusal) -> String {
+    let body = refusal.body();
+    let retry = refusal
+        .retry_after_secs()
+        .map(|secs| format!("Retry-After: {secs}\r\n"))
+        .unwrap_or_default();
+    format!(
+        "HTTP/1.1 {}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nCache-Control: no-store\r\n{retry}Connection: close\r\n\r\n{body}",
+        refusal.status(),
+        body.len()
+    )
+}
+
+/// How long a refused client gets to take the answer and close, and how much of its request is
+/// read and thrown away meanwhile. Closing a socket that still holds unread request bytes resets
+/// the connection, and a reset can reach the peer before the answer does.
+const REFUSAL_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const REFUSAL_LINGER: Duration = Duration::from_millis(500);
+const REFUSAL_LINGER_READ: Duration = Duration::from_millis(250);
+const REFUSAL_LINGER_MAX_BYTES: usize = 64 * 1024;
+
+/// Turn a request away with a complete HTTP answer, then close without resetting: write the answer,
+/// close the sending side, and read what the client already sent until it closes its side or the
+/// linger runs out. Runs on a worker thread, never on an accept loop. Holds no connection slot.
+fn refuse_http(mut stream: TcpStream, refusal: HttpRefusal) {
+    let _ = stream.set_write_timeout(Some(REFUSAL_WRITE_TIMEOUT));
+    if stream
+        .write_all(refusal_response(refusal).as_bytes())
+        .and_then(|()| stream.flush())
+        .is_err()
+    {
+        return;
+    }
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let _ = stream.set_read_timeout(Some(REFUSAL_LINGER_READ));
+    let deadline = Instant::now() + REFUSAL_LINGER;
+    let mut scratch = [0u8; 4096];
+    let mut read = 0usize;
+    while read < REFUSAL_LINGER_MAX_BYTES && Instant::now() < deadline {
+        match stream.read(&mut scratch) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => read += n,
+        }
+    }
+}
+
+/// The same answer from an accept loop, which may not wait on a client: one write that cannot
+/// block, then close. Only the pending budget's shed uses it, when the relay is already flooded.
+fn refuse_http_nowait(mut stream: TcpStream, refusal: HttpRefusal) {
+    if stream.set_nonblocking(true).is_ok() {
+        let _ = stream.write(refusal_response(refusal).as_bytes());
+    }
+}
+
 /// services-r7-01: a NON-BLOCKING check for a `GET /healthz` request already buffered on a freshly
 /// accepted socket. Used by the WS accept loop to fast-path the Cloud Run liveness probe PAST the
 /// pending-peek budget, so a slowloris that fills `MAX_WS_PENDING` cannot starve the probe and force a
@@ -2139,6 +2251,22 @@ fn bound_outbound_writes(stream: &TcpStream) {
 #[path = "main_outbound_tests.rs"]
 mod outbound_tests;
 
+#[cfg(test)]
+#[path = "main_frontdoor_tests.rs"]
+mod frontdoor_tests;
+
+/// Tests that read or change the process-wide connection counters must not run at the same time
+/// as each other. Rust runs test functions in parallel, so they all take this one lock.
+#[cfg(test)]
+static CONN_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+fn lock_conn_tests() -> std::sync::MutexGuard<'static, ()> {
+    CONN_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Log authenticated peer joins/leaves (by address) privately and return the new peer set.
 /// services-03: a per-peer address join/leave is correlatable traffic metadata, so it goes only to
 /// Cloud Logging; the public stream sees just the aggregate peers=N counter (via [`maybe_emit_stats`]).
@@ -2352,7 +2480,8 @@ fn dispatch_ws_accept(stream: TcpStream, ev_tx: &EventTx) {
         return;
     }
     let Some(pending) = admit_ws_pending() else {
-        drop(stream); // too many connections mid-classification: shed (bounded spawn)
+        // Too many connections mid-classification: shed (bounded spawn), but say so in HTTP.
+        refuse_http_nowait(stream, HttpRefusal::Busy);
         return;
     };
     let ev_tx = ev_tx.clone();
@@ -2654,16 +2783,33 @@ fn serve_tcp(stream: TcpStream, role: Role, ev_tx: &EventTx) {
 /// Drive one WebSocket connection: one thread both reads binary frames and, on a
 /// short read timeout, drains the outgoing channel. The LB terminates TLS, so this
 /// is plain `ws://`; each link packet is one binary frame (no extra framing).
-/// The three request shapes the WS front door serves, decided by a non-consuming peek so each can
-/// charge the correct connection budget (services-r3-01). `Empty` = no data / a probe with no
-/// payload (nothing to serve).
+/// The request shapes the WS front door tells apart, decided by a non-consuming peek so each can
+/// charge the correct connection budget (services-r3-01). `NotFound` = a request for anything this
+/// door does not serve; it is answered at once and charges nothing. `Empty` = no data / a probe
+/// with no payload (nothing to serve, and no request to answer).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum WsKind {
     Healthz,
     Livez,
     LogStream,
     Upgrade,
+    NotFound,
     Empty,
+}
+
+/// The method and path of the request line at the top of a peeked, lowercased head. The path stops
+/// at the query string. `None` when the head does not start with a request line.
+fn request_line(head: &str) -> Option<(&str, &str)> {
+    let mut parts = head.lines().next()?.split_ascii_whitespace();
+    let method = parts.next()?;
+    let target = parts.next()?;
+    let path = target.split(['?', '#']).next().unwrap_or(target);
+    Some((method, path))
+}
+
+/// The two paths that show the live log to a plain-HTTP visitor: the bare name and `/status`.
+fn is_log_stream_request(head: &str) -> bool {
+    matches!(request_line(head), Some(("get", "/" | "/status")))
 }
 
 /// Classify an inbound $PORT request without consuming any bytes, so the accept loop can pick the
@@ -2687,8 +2833,13 @@ fn classify_ws_peek(stream: &TcpStream) -> WsKind {
                 WsKind::Healthz
             } else if req.contains("upgrade: websocket") {
                 WsKind::Upgrade
-            } else {
+            } else if is_log_stream_request(&req) {
                 WsKind::LogStream
+            } else {
+                // Anything else is not ours: a scanner trying router and admin paths, a browser's
+                // favicon, a POST. It used to get the log stream and hold a viewer slot for ten
+                // minutes, so sixty-four stray requests emptied the pool.
+                WsKind::NotFound
             }
         }
         _ => WsKind::Empty, // no data / probe with no payload, nothing to serve
@@ -2712,9 +2863,13 @@ fn classify_ws_peek(stream: &TcpStream) -> WsKind {
 /// the actual budget, so the mesh cap is only ever charged by a real mesh link (not by healthz, a log
 /// viewer, or an unclassified slowloris):
 ///   * `Healthz`  : exempt from every budget. Serve immediately (never shed at any cap).
-///   * `LogStream`: charges the SMALL log budget only; if the log pool is full, shed.
-///   * `Upgrade`  : a real mesh link. Charge the mesh budget now; if the mesh cap is full, shed.
-///   * `Empty`    : nothing to serve. Drop.
+///   * `LogStream`: charges the SMALL log budget only; if the log pool is full, refuse with 503.
+///   * `Upgrade`  : a real mesh link. Charge the mesh budget now; if the mesh cap is full or the
+///     driver is not ready, refuse with 503.
+///   * `NotFound` : not ours. Answer 404 and charge nothing.
+///   * `Empty`    : no request arrived, so there is nothing to answer. Drop.
+///
+/// A refusal is always a complete HTTP answer ([`refuse_http`]), never a bare close.
 fn admit_and_serve_ws(stream: TcpStream, pending: ConnGuard, ev_tx: &EventTx) {
     let kind = classify_ws_peek(&stream);
     // Classification done: release the transient pending-peek slot and charge the durable pool.
@@ -2728,21 +2883,26 @@ fn admit_and_serve_ws(stream: TcpStream, pending: ConnGuard, ev_tx: &EventTx) {
         }
         WsKind::LogStream => {
             let Some(_log_guard) = admit_log_conn() else {
-                drop(stream); // log pool full: shed on the log budget
+                // Log pool full: shed on the log budget.
+                refuse_http(stream, HttpRefusal::LogViewersFull);
                 return;
             };
             serve_ws(stream, kind, ev_tx);
         }
         WsKind::Upgrade => {
             if !ev_tx.protocol_ready() {
-                drop(stream);
+                refuse_http(stream, HttpRefusal::NotReady);
                 return;
             }
             let Some(_guard) = admit_conn() else {
-                drop(stream); // mesh cap full: a real mesh link sheds on the mesh budget
+                // Mesh cap full: a real mesh link sheds on the mesh budget.
+                refuse_http(stream, HttpRefusal::MeshFull);
                 return;
             };
             serve_ws(stream, kind, ev_tx);
+        }
+        WsKind::NotFound => {
+            refuse_http(stream, HttpRefusal::NotFound);
         }
         WsKind::Empty => {
             drop(stream); // no data / probe with no payload: nothing to serve
@@ -2760,8 +2920,9 @@ fn ws_bearer_config() -> tungstenite::protocol::WebSocketConfig {
 fn serve_ws(stream: TcpStream, kind: WsKind, ev_tx: &EventTx) {
     // The accept loop already peek-classified this connection and charged the right budget
     // (services-r3-01). Dispatch non-mesh shapes to their handlers; only a real upgrade continues
-    // into the WS driver below. If we just closed non-WS GETs, Cloud Run would see a malformed/empty
-    // response and recycle the instance in a loop, so a plain GET gets the live log stream instead.
+    // into the WS driver below. A request must never be closed with nothing written: Cloud Run
+    // would see a malformed/empty response and take the instance out of service. So a plain GET of
+    // the bare name gets the live log stream, and anything else gets an HTTP answer.
     match kind {
         WsKind::Livez => {
             serve_livez(stream);
@@ -2775,15 +2936,29 @@ fn serve_ws(stream: TcpStream, kind: WsKind, ev_tx: &EventTx) {
             serve_log_stream(stream);
             return;
         }
+        WsKind::NotFound => {
+            refuse_http(stream, HttpRefusal::NotFound);
+            return;
+        }
         WsKind::Empty => return,
         WsKind::Upgrade => {}
     }
+    // tungstenite writes nothing when the handshake is not a valid one, so keep a second handle to
+    // the socket to answer on.
+    let answer_on = stream.try_clone().ok();
     // services-05: cap the WS message/frame size to match the raw-TCP bearer path, instead of
     // tungstenite's 64 MiB default, so neither transport accepts an oversized message.
     let mut ws = match tungstenite::accept_with_config(stream, Some(ws_bearer_config())) {
         Ok(w) => w,
-        Err(_) => return, // malformed upgrade
+        Err(_) => {
+            // Malformed upgrade, or a client that went quiet mid-handshake.
+            if let Some(stream) = answer_on {
+                refuse_http(stream, HttpRefusal::BadUpgrade);
+            }
+            return;
+        }
     };
+    drop(answer_on);
     // A read timeout lets the single owner thread interleave writes with reads.
     let _ = ws
         .get_ref()
@@ -4253,21 +4428,13 @@ mod control_path_tests {
     // services-r2-02: the newly-added robustness controls (frame cap + connection shedding) are the
     // exact surface that keeps a degraded/attacked relay from exhausting threads or memory, yet had
     // no direct tests. These exercise them so a regression fails a test, not CI.
-    use super::{
-        admit_conn, admit_log_conn, event_channel, frame_len_ok, peek_is_healthz, MAX_CONNS,
-        MAX_FRAME_BYTES, MAX_LOG_CONNS,
-    };
-    use std::sync::Mutex;
-
     // These tests all mutate the process-global connection counters, so they must not run
-    // concurrently with each other. Serialize them on one lock (Rust runs test fns in parallel).
-    static CONN_TEST_LOCK: Mutex<()> = Mutex::new(());
-
-    fn lock_conn_tests() -> std::sync::MutexGuard<'static, ()> {
-        CONN_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
+    // concurrently with each other or with the front door tests. They share one lock, kept beside
+    // the counters' other test module declaration (Rust runs test fns in parallel).
+    use super::{
+        admit_conn, admit_log_conn, event_channel, frame_len_ok, lock_conn_tests, peek_is_healthz,
+        MAX_CONNS, MAX_FRAME_BYTES, MAX_LOG_CONNS,
+    };
 
     #[test]
     fn peek_is_healthz_fast_paths_a_probe_and_never_blocks_on_a_slowloris() {

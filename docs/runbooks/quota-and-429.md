@@ -66,6 +66,27 @@ instance has capacity for 1,000 links. Do not add instances: that causes
 split-brain. Escalate sustained capacity pressure to the cross-instance
 directory/store sharing project.
 
+## 429 on every path at once, after one 503
+
+Seen on 2026-12-26 for 40 minutes and on 2026-12-27 for 8. The request log shows one answer 503
+("the HTTP response was malformed or connection to the instance had an error"), and from then on
+429 for every request, `/readyz` included, while the relay's own `stats:` lines keep coming and its
+open links stay up. The relay had closed one request with nothing written. Cloud Run then sent that
+instance nothing more, and with one instance per region nothing else could take the requests until
+the instance's last open request ended (the platform cuts a link at 3,600 seconds) or a deploy
+replaced it. What the platform does after an unanswered request is read from the logs of those two
+days, not from its documentation.
+
+Both times the unanswered request was the 65th plain HTTP request in ten minutes. An internet scan
+had taken all 64 log viewer slots, because every request that was not a probe or an upgrade got the
+log stream and held a slot for ten minutes. The relay now answers a request it does not serve with
+404, and every refusal with a complete HTTP answer (`services/hop-relayd/README.md`), so this should
+not recur on a build that has that change.
+
+If it does recur, another path is closing a request unanswered. Find the 503 in the request log,
+read its method and path, and send the same request to a relay on loopback. To get the relay back at
+once, deploy: a new revision replaces the instance. Do not raise `max_instances_per_region`.
+
 ## Alerting
 
 "Relay refused connections (429)" emails when Cloud Run answers a relay service's requests with 429

@@ -77,6 +77,12 @@ Every byte on the wire is attacker-controlled, so the relay assumes hostility:
 - **Bounded before allocation.** Frame length is capped at 1 MiB on both bearer paths before any
   allocation; total inbound connections are capped, with a separate small budget for public log-stream
   viewers so idle observers can never camp the slots a mesh peer needs.
+- **Every refusal is an HTTP answer.** On the WebSocket port, a request that is not a health probe,
+  an upgrade, or a `GET` of the bare name or of `/status` gets `404` at once and takes no slot, so a
+  scan of router and admin paths cannot fill the log viewer pool. A full log pool, a full mesh cap
+  and a relay that is still starting answer `503` with `Retry-After`, and a handshake that is not a
+  valid upgrade answers `400`. No request is closed with nothing written: behind Cloud Run a request
+  that gets no answer takes the instance out of service until its last open link ends.
 - **Bounded on the way out.** A peer that connects is owed every bundle the relay holds, which is
   more frames than a link's hand-off queue of 32 takes. The driver keeps the rest in order and hands
   them over as the writer drains, so the link stays up. What waits there is capped before it is
