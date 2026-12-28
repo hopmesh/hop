@@ -1549,11 +1549,17 @@ fn serve_livez(mut stream: TcpStream) {
 enum HttpRefusal {
     /// Not a path or method this door serves (a scanner's probe, a browser's favicon).
     NotFound,
+    /// The first line is not an HTTP request line.
+    BadRequest,
+    /// Bytes arrived, and the end of the request head did not, within [`WS_HEAD_DEADLINE`].
+    HeadTimeout,
+    /// The request head is longer than [`WS_HEAD_MAX_BYTES`].
+    HeadTooLarge,
     /// All [`MAX_LOG_CONNS`] log viewer slots are taken.
     LogViewersFull,
     /// All [`MAX_CONNS`] mesh slots are taken.
     MeshFull,
-    /// The driver has not finished starting, so no link can be opened yet.
+    /// The relay cannot take custody right now: it is starting, or its store is in trouble.
     NotReady,
     /// Too many connections are still being classified.
     Busy,
@@ -1565,7 +1571,9 @@ impl HttpRefusal {
     fn status(self) -> &'static str {
         match self {
             Self::NotFound => "404 Not Found",
-            Self::BadUpgrade => "400 Bad Request",
+            Self::BadRequest | Self::BadUpgrade => "400 Bad Request",
+            Self::HeadTimeout => "408 Request Timeout",
+            Self::HeadTooLarge => "431 Request Header Fields Too Large",
             Self::LogViewersFull | Self::MeshFull | Self::NotReady | Self::Busy => {
                 "503 Service Unavailable"
             }
@@ -1575,10 +1583,13 @@ impl HttpRefusal {
     fn body(self) -> &'static str {
         match self {
             Self::NotFound => "not found\n",
+            Self::BadRequest => "not an http request\n",
+            Self::HeadTimeout => "the request head did not arrive in time\n",
+            Self::HeadTooLarge => "the request head is too large\n",
             Self::BadUpgrade => "not a valid websocket upgrade\n",
             Self::LogViewersFull => "log viewers are at their limit\n",
             Self::MeshFull => "the relay is at its connection limit\n",
-            Self::NotReady => "the relay is starting\n",
+            Self::NotReady => "the relay is not ready\n",
             Self::Busy => "the relay is busy\n",
         }
     }
@@ -1586,7 +1597,11 @@ impl HttpRefusal {
     /// Seconds a client should wait before it asks again, where waiting helps.
     fn retry_after_secs(self) -> Option<u32> {
         match self {
-            Self::NotFound | Self::BadUpgrade => None,
+            Self::NotFound
+            | Self::BadRequest
+            | Self::HeadTimeout
+            | Self::HeadTooLarge
+            | Self::BadUpgrade => None,
             Self::LogViewersFull => Some(60),
             Self::MeshFull => Some(30),
             Self::NotReady | Self::Busy => Some(5),
@@ -1594,8 +1609,9 @@ impl HttpRefusal {
     }
 }
 
-fn refusal_response(refusal: HttpRefusal) -> String {
-    let body = refusal.body();
+/// The answer for `refusal`. The answer to a HEAD request ends at its headers.
+fn refusal_response(refusal: HttpRefusal, head_only: bool) -> String {
+    let body = if head_only { "" } else { refusal.body() };
     let retry = refusal
         .retry_after_secs()
         .map(|secs| format!("Retry-After: {secs}\r\n"))
@@ -1609,43 +1625,64 @@ fn refusal_response(refusal: HttpRefusal) -> String {
 
 /// How long a refused client gets to take the answer and close, and how much of its request is
 /// read and thrown away meanwhile. Closing a socket that still holds unread request bytes resets
-/// the connection, and a reset can reach the peer before the answer does.
+/// the connection, and a reset can reach the peer before the answer does. This is best effort: a
+/// client that is still sending when the linger runs out is closed on anyway.
 const REFUSAL_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const REFUSAL_LINGER: Duration = Duration::from_millis(500);
-const REFUSAL_LINGER_READ: Duration = Duration::from_millis(250);
 const REFUSAL_LINGER_MAX_BYTES: usize = 64 * 1024;
 
 /// Turn a request away with a complete HTTP answer, then close without resetting: write the answer,
 /// close the sending side, and read what the client already sent until it closes its side or the
-/// linger runs out. Runs on a worker thread, never on an accept loop. Holds no connection slot.
-fn refuse_http(mut stream: TcpStream, refusal: HttpRefusal) {
+/// linger runs out. Runs on a worker thread, never on an accept loop. The caller keeps whatever
+/// budget it was admitted on until this returns, so refusals in progress stay counted.
+fn refuse_http(mut stream: TcpStream, refusal: HttpRefusal, head_only: bool) {
     let _ = stream.set_write_timeout(Some(REFUSAL_WRITE_TIMEOUT));
     if stream
-        .write_all(refusal_response(refusal).as_bytes())
+        .write_all(refusal_response(refusal, head_only).as_bytes())
         .and_then(|()| stream.flush())
         .is_err()
     {
         return;
     }
     let _ = stream.shutdown(std::net::Shutdown::Write);
-    let _ = stream.set_read_timeout(Some(REFUSAL_LINGER_READ));
     let deadline = Instant::now() + REFUSAL_LINGER;
     let mut scratch = [0u8; 4096];
-    let mut read = 0usize;
-    while read < REFUSAL_LINGER_MAX_BYTES && Instant::now() < deadline {
-        match stream.read(&mut scratch) {
+    let mut left = REFUSAL_LINGER_MAX_BYTES;
+    while left > 0 {
+        let wait = deadline.saturating_duration_since(Instant::now());
+        if wait.is_zero() || stream.set_read_timeout(Some(wait)).is_err() {
+            break;
+        }
+        let want = left.min(scratch.len());
+        match stream.read(&mut scratch[..want]) {
             Ok(0) | Err(_) => break,
-            Ok(n) => read += n,
+            Ok(n) => left -= n,
         }
     }
 }
 
-/// The same answer from an accept loop, which may not wait on a client: one write that cannot
-/// block, then close. Only the pending budget's shed uses it, when the relay is already flooded.
+/// The same answer with no worker to give it: one write that cannot block, then close. The last
+/// resort of the pending budget's shed, when even the [`MAX_SHED_ANSWERS`] workers are busy.
 fn refuse_http_nowait(mut stream: TcpStream, refusal: HttpRefusal) {
     if stream.set_nonblocking(true).is_ok() {
-        let _ = stream.write(refusal_response(refusal).as_bytes());
+        let _ = stream.write(refusal_response(refusal, false).as_bytes());
     }
+}
+
+/// Workers that answer a connection shed at the pending budget. That shed happens on the accept
+/// loop, which may not wait on a client, so the answer is written by one of these. A small pool:
+/// past it the relay is flooded and falls back to [`refuse_http_nowait`].
+const MAX_SHED_ANSWERS: usize = 64;
+static ACTIVE_SHED_ANSWERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn admit_shed_answer() -> Option<ConnGuard> {
+    admit_against(&ACTIVE_SHED_ANSWERS, MAX_SHED_ANSWERS)
+}
+
+/// Start a connection worker. When the process cannot start another thread, that one connection is
+/// closed; the accept loop that called this keeps running.
+fn spawn_conn_worker(work: impl FnOnce() + Send + 'static) {
+    let _ = std::thread::Builder::new().spawn(work);
 }
 
 /// services-r7-01: a NON-BLOCKING check for a `GET /healthz` request already buffered on a freshly
@@ -2457,7 +2494,7 @@ fn spawn_tcp_conn(stream: TcpStream, ev_tx: &EventTx) {
         return;
     };
     let ev_tx = ev_tx.clone();
-    std::thread::spawn(move || {
+    spawn_conn_worker(move || {
         let _guard = guard; // releases the slot on drop (incl. panic unwind)
         serve_tcp(stream, Role::Responder, &ev_tx)
     });
@@ -2472,20 +2509,27 @@ fn spawn_tcp_conn(stream: TcpStream, ev_tx: &EventTx) {
 /// the kind is known. Extracted so the fast-path/admit decision is unit-testable.
 fn dispatch_ws_accept(stream: TcpStream, ev_tx: &EventTx) {
     if peek_is_livez(&stream) {
-        std::thread::spawn(move || serve_livez(stream));
+        spawn_conn_worker(move || serve_livez(stream));
         return;
     }
     if peek_is_healthz(&stream) {
-        std::thread::spawn(move || serve_healthz(stream));
+        spawn_conn_worker(move || serve_healthz(stream));
         return;
     }
     let Some(pending) = admit_ws_pending() else {
-        // Too many connections mid-classification: shed (bounded spawn), but say so in HTTP.
-        refuse_http_nowait(stream, HttpRefusal::Busy);
+        // Too many connections mid-classification: shed (bounded spawn), but say so in HTTP. This
+        // loop may not wait on the client, so a worker from a small pool writes the answer.
+        match admit_shed_answer() {
+            Some(answering) => spawn_conn_worker(move || {
+                let _answering = answering;
+                refuse_http(stream, HttpRefusal::Busy, false);
+            }),
+            None => refuse_http_nowait(stream, HttpRefusal::Busy),
+        }
         return;
     };
     let ev_tx = ev_tx.clone();
-    std::thread::spawn(move || admit_and_serve_ws(stream, pending, &ev_tx));
+    spawn_conn_worker(move || admit_and_serve_ws(stream, pending, &ev_tx));
 }
 
 fn main() {
@@ -2783,33 +2827,159 @@ fn serve_tcp(stream: TcpStream, role: Role, ev_tx: &EventTx) {
 /// Drive one WebSocket connection: one thread both reads binary frames and, on a
 /// short read timeout, drains the outgoing channel. The LB terminates TLS, so this
 /// is plain `ws://`; each link packet is one binary frame (no extra framing).
-/// The request shapes the WS front door tells apart, decided by a non-consuming peek so each can
-/// charge the correct connection budget (services-r3-01). `NotFound` = a request for anything this
-/// door does not serve; it is answered at once and charges nothing. `Empty` = no data / a probe
-/// with no payload (nothing to serve, and no request to answer).
+/// The request shapes the WS front door tells apart, decided by a non-consuming look at the whole
+/// request head so each can charge the correct connection budget (services-r3-01). `Refuse` = a
+/// request this door answers and does not serve: a path or method that is not ours, or a head it
+/// cannot read. It takes no log or mesh slot, and keeps its pending slot until its answer is
+/// written. `Empty` = no data / a probe with no payload (nothing to serve, and no request to
+/// answer).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum WsKind {
     Healthz,
     Livez,
     LogStream,
     Upgrade,
-    NotFound,
+    /// A request this door answers and does not serve. `head_only`: it was a HEAD request.
+    Refuse {
+        why: HttpRefusal,
+        head_only: bool,
+    },
     Empty,
 }
 
-/// The method and path of the request line at the top of a peeked, lowercased head. The path stops
-/// at the query string. `None` when the head does not start with a request line.
-fn request_line(head: &str) -> Option<(&str, &str)> {
-    let mut parts = head.lines().next()?.split_ascii_whitespace();
-    let method = parts.next()?;
-    let target = parts.next()?;
-    let path = target.split(['?', '#']).next().unwrap_or(target);
-    Some((method, path))
+/// The longest request head the WS front door looks at, and how long a client gets to send one.
+const WS_HEAD_MAX_BYTES: usize = 16 * 1024;
+const WS_HEAD_DEADLINE: Duration = Duration::from_secs(5);
+/// The pause between two looks at a head that is not whole yet. It doubles from the first value to
+/// the second: a head split across two packets is seen within milliseconds, and a client that
+/// trickles one costs ten looks a second, each a copy of what it has sent so far.
+const WS_HEAD_POLL: Duration = Duration::from_millis(5);
+const WS_HEAD_POLL_MAX: Duration = Duration::from_millis(100);
+
+/// What a non-consuming look at a new connection found.
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum PeekedHead {
+    /// No bytes arrived before the deadline, or the peer closed or failed first.
+    Nothing,
+    /// Bytes arrived, and the blank line that ends a request head did not, before the deadline.
+    Partial,
+    /// No blank line within [`WS_HEAD_MAX_BYTES`].
+    TooLarge,
+    /// A whole head, up to and including its blank line.
+    Complete(String),
 }
 
-/// The two paths that show the live log to a plain-HTTP visitor: the bare name and `/status`.
-fn is_log_stream_request(head: &str) -> bool {
-    matches!(request_line(head), Some(("get", "/" | "/status")))
+/// Look at a new connection until a whole request head is there, without consuming a byte, so the
+/// handler that serves it (or tungstenite) reads it again from the start. A head can arrive in
+/// more than one packet, and routing on half a request line sends a request to the wrong place.
+fn peek_head(stream: &TcpStream) -> PeekedHead {
+    peek_head_within(stream, WS_HEAD_DEADLINE)
+}
+
+fn peek_head_within(stream: &TcpStream, patience: Duration) -> PeekedHead {
+    let deadline = Instant::now() + patience;
+    let mut buf = vec![0u8; WS_HEAD_MAX_BYTES];
+    let mut seen = 0usize;
+    let mut pause = WS_HEAD_POLL;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() || stream.set_read_timeout(Some(left)).is_err() {
+            break;
+        }
+        match stream.peek(&mut buf) {
+            // Closed, failed, or nothing arrived before the deadline.
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if let Some(end) = buf[..n].windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&buf[..end + 4]).into_owned();
+                    return PeekedHead::Complete(head);
+                }
+                if n == buf.len() {
+                    return PeekedHead::TooLarge;
+                }
+                seen = n;
+                // `peek` returns at once while bytes are waiting, so pause before looking again.
+                std::thread::sleep(pause.min(left));
+                pause = (pause * 2).min(WS_HEAD_POLL_MAX);
+            }
+        }
+    }
+    if seen == 0 {
+        PeekedHead::Nothing
+    } else {
+        PeekedHead::Partial
+    }
+}
+
+/// The kind of connection a look at its head makes it.
+fn kind_of(peeked: PeekedHead) -> WsKind {
+    match peeked {
+        PeekedHead::Complete(head) => classify_head(&head),
+        PeekedHead::Partial => WsKind::Refuse {
+            why: HttpRefusal::HeadTimeout,
+            head_only: false,
+        },
+        PeekedHead::TooLarge => WsKind::Refuse {
+            why: HttpRefusal::HeadTooLarge,
+            head_only: false,
+        },
+        // No data / probe with no payload: no request to answer.
+        PeekedHead::Nothing => WsKind::Empty,
+    }
+}
+
+/// Route a whole request head. Methods and paths are matched as written: `GET`, not `get`, and
+/// `/status`, not `/STATUS`. A target may carry a scheme and host, as a proxy may send it, and a
+/// query string. Header names are matched in any case, as HTTP requires.
+fn classify_head(head: &str) -> WsKind {
+    let mut lines = head.split("\r\n");
+    let mut request_line = lines.next().unwrap_or_default().split(' ');
+    let (Some(method), Some(target), Some(version), None) = (
+        request_line.next(),
+        request_line.next(),
+        request_line.next(),
+        request_line.next(),
+    ) else {
+        return WsKind::Refuse {
+            why: HttpRefusal::BadRequest,
+            head_only: false,
+        };
+    };
+    if method.is_empty() || !version.starts_with("HTTP/") {
+        return WsKind::Refuse {
+            why: HttpRefusal::BadRequest,
+            head_only: false,
+        };
+    }
+    let upgrade = lines
+        .take_while(|line| !line.is_empty())
+        .filter_map(|line| line.split_once(':'))
+        .any(|(name, value)| {
+            name.trim().eq_ignore_ascii_case("upgrade")
+                && value.trim().eq_ignore_ascii_case("websocket")
+        });
+    if upgrade {
+        // A link may be opened on any path. tungstenite checks the rest of the handshake.
+        return WsKind::Upgrade;
+    }
+    let after_host = match target.split_once("://") {
+        Some((_scheme, rest)) => rest.find('/').map_or("/", |at| &rest[at..]),
+        None => target,
+    };
+    let path = after_host.split(['?', '#']).next().unwrap_or(after_host);
+    match (method, path) {
+        ("GET", "/livez") => WsKind::Livez,
+        ("GET", "/healthz" | "/readyz") => WsKind::Healthz,
+        // The two paths that show the live log to a plain-HTTP visitor.
+        ("GET", "/" | "/status") => WsKind::LogStream,
+        // Anything else is not ours: a scanner trying router and admin paths, a browser's
+        // favicon, a POST. It used to get the log stream and keep a viewer slot for ten minutes,
+        // so sixty-four stray requests emptied the pool.
+        _ => WsKind::Refuse {
+            why: HttpRefusal::NotFound,
+            head_only: method == "HEAD",
+        },
+    }
 }
 
 /// Classify an inbound $PORT request without consuming any bytes, so the accept loop can pick the
@@ -2818,38 +2988,14 @@ fn is_log_stream_request(head: &str) -> bool {
 /// the bytes in the socket buffer for `serve_healthz` / `serve_log_stream` / tungstenite to re-read.
 fn classify_ws_peek(stream: &TcpStream) -> WsKind {
     let _ = stream.set_nodelay(true);
-    // A short read timeout bounds how long a stalled/slowloris client can hold the accept thread on
-    // the peek; on timeout the peek returns an error and we treat it as Empty (shed, no slot).
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let mut head = [0u8; 1024];
-    let kind = match stream.peek(&mut head) {
-        Ok(n) if n > 0 => {
-            let req = String::from_utf8_lossy(&head[..n]).to_ascii_lowercase();
-            // F-17: a real health probe, tied to the driver loop's heartbeat, distinct from the log
-            // stream, which stays up even if the driver deadlocks and so is NOT a health signal.
-            if req.contains("get /livez") {
-                WsKind::Livez
-            } else if req.contains("get /healthz") || req.contains("get /readyz") {
-                WsKind::Healthz
-            } else if req.contains("upgrade: websocket") {
-                WsKind::Upgrade
-            } else if is_log_stream_request(&req) {
-                WsKind::LogStream
-            } else {
-                // Anything else is not ours: a scanner trying router and admin paths, a browser's
-                // favicon, a POST. It used to get the log stream and hold a viewer slot for ten
-                // minutes, so sixty-four stray requests emptied the pool.
-                WsKind::NotFound
-            }
-        }
-        _ => WsKind::Empty, // no data / probe with no payload, nothing to serve
-    };
+    // The look is bounded in time and size, so a stalled/slowloris client cannot keep this worker
+    // (and its pending slot) past the deadline.
+    let kind = kind_of(peek_head(stream));
     // services-r18-05 (ADV18-05): an Upgrade is about to be charged a durable mesh slot and then run
-    // through tungstenite's `accept_with_config`, which reads the rest of the HTTP upgrade. Do NOT
-    // hand it a blocking, deadline-less socket: a client that passes this peek with an
-    // `Upgrade: websocket` header and then dribbles the rest of the handshake would pin a mesh slot
-    // for the whole handshake. Keep a bounded idle read timeout across the handshake; the steady-state
-    // WS loop resets its own short read timeout (100ms) right after `accept_with_config` succeeds.
+    // through tungstenite's `accept_with_config`, which reads the HTTP upgrade again. Do NOT hand it
+    // a blocking, deadline-less socket. Keep a bounded idle read timeout across the handshake; the
+    // steady-state WS loop resets its own short read timeout (100ms) right after
+    // `accept_with_config` succeeds.
     if kind == WsKind::Upgrade {
         let _ = stream.set_read_timeout(Some(conn_idle_read_timeout()));
     }
@@ -2866,43 +3012,49 @@ fn classify_ws_peek(stream: &TcpStream) -> WsKind {
 ///   * `LogStream`: charges the SMALL log budget only; if the log pool is full, refuse with 503.
 ///   * `Upgrade`  : a real mesh link. Charge the mesh budget now; if the mesh cap is full or the
 ///     driver is not ready, refuse with 503.
-///   * `NotFound` : not ours. Answer 404 and charge nothing.
+///   * `Refuse`   : not ours, or not a request this door can read. Answer it and charge no pool.
 ///   * `Empty`    : no request arrived, so there is nothing to answer. Drop.
 ///
-/// A refusal is always a complete HTTP answer ([`refuse_http`]), never a bare close.
+/// A request that arrived is refused with a complete HTTP answer ([`refuse_http`]), never with a
+/// bare close, and the pending slot is kept until that answer is done, so refusals in progress
+/// count against the pending budget.
 fn admit_and_serve_ws(stream: TcpStream, pending: ConnGuard, ev_tx: &EventTx) {
     let kind = classify_ws_peek(&stream);
-    // Classification done: release the transient pending-peek slot and charge the durable pool.
-    drop(pending);
+    // Classification done. An admitted connection releases the transient pending-peek slot once it
+    // holds its durable one. A refused connection keeps it until its answer is written.
     match kind {
         WsKind::Livez => {
+            drop(pending);
             serve_livez(stream);
         }
         WsKind::Healthz => {
+            drop(pending);
             serve_healthz(stream); // liveness probe: exempt from every budget
         }
         WsKind::LogStream => {
             let Some(_log_guard) = admit_log_conn() else {
                 // Log pool full: shed on the log budget.
-                refuse_http(stream, HttpRefusal::LogViewersFull);
+                refuse_http(stream, HttpRefusal::LogViewersFull, false);
                 return;
             };
+            drop(pending);
             serve_ws(stream, kind, ev_tx);
         }
         WsKind::Upgrade => {
             if !ev_tx.protocol_ready() {
-                refuse_http(stream, HttpRefusal::NotReady);
+                refuse_http(stream, HttpRefusal::NotReady, false);
                 return;
             }
             let Some(_guard) = admit_conn() else {
                 // Mesh cap full: a real mesh link sheds on the mesh budget.
-                refuse_http(stream, HttpRefusal::MeshFull);
+                refuse_http(stream, HttpRefusal::MeshFull, false);
                 return;
             };
+            drop(pending);
             serve_ws(stream, kind, ev_tx);
         }
-        WsKind::NotFound => {
-            refuse_http(stream, HttpRefusal::NotFound);
+        WsKind::Refuse { why, head_only } => {
+            refuse_http(stream, why, head_only);
         }
         WsKind::Empty => {
             drop(stream); // no data / probe with no payload: nothing to serve
@@ -2920,9 +3072,9 @@ fn ws_bearer_config() -> tungstenite::protocol::WebSocketConfig {
 fn serve_ws(stream: TcpStream, kind: WsKind, ev_tx: &EventTx) {
     // The accept loop already peek-classified this connection and charged the right budget
     // (services-r3-01). Dispatch non-mesh shapes to their handlers; only a real upgrade continues
-    // into the WS driver below. A request must never be closed with nothing written: Cloud Run
-    // would see a malformed/empty response and take the instance out of service. So a plain GET of
-    // the bare name gets the live log stream, and anything else gets an HTTP answer.
+    // into the WS driver below. A request that arrived must not be closed with nothing written:
+    // behind Cloud Run that took the instance out of service (see [`HttpRefusal`]). So a plain GET
+    // of the bare name gets the live log stream, and anything else gets an HTTP answer.
     match kind {
         WsKind::Livez => {
             serve_livez(stream);
@@ -2936,29 +3088,43 @@ fn serve_ws(stream: TcpStream, kind: WsKind, ev_tx: &EventTx) {
             serve_log_stream(stream);
             return;
         }
-        WsKind::NotFound => {
-            refuse_http(stream, HttpRefusal::NotFound);
+        WsKind::Refuse { why, head_only } => {
+            refuse_http(stream, why, head_only);
             return;
         }
         WsKind::Empty => return,
         WsKind::Upgrade => {}
     }
-    // tungstenite writes nothing when the handshake is not a valid one, so keep a second handle to
-    // the socket to answer on.
-    let answer_on = stream.try_clone().ok();
+    // tungstenite borrows the socket, so a handshake it turns down before it has written anything
+    // can still be answered here. It writes nothing until the whole request has passed its checks,
+    // and with no callback every failure but an I/O one comes before that point: a request it
+    // cannot parse, one with more headers than it reads, one that fails a check.
     // services-05: cap the WS message/frame size to match the raw-TCP bearer path, instead of
     // tungstenite's 64 MiB default, so neither transport accepts an oversized message.
-    let mut ws = match tungstenite::accept_with_config(stream, Some(ws_bearer_config())) {
+    let handshake = tungstenite::accept_with_config(&stream, Some(ws_bearer_config()));
+    let mut ws = match handshake {
         Ok(w) => w,
-        Err(_) => {
-            // Malformed upgrade, or a client that went quiet mid-handshake.
-            if let Some(stream) = answer_on {
-                refuse_http(stream, HttpRefusal::BadUpgrade);
+        Err(error) => {
+            let nothing_written = matches!(
+                error,
+                tungstenite::HandshakeError::Failure(
+                    tungstenite::Error::Protocol(_)
+                        | tungstenite::Error::HttpFormat(_)
+                        | tungstenite::Error::Capacity(_)
+                        | tungstenite::Error::Utf8(_)
+                        | tungstenite::Error::AttackAttempt
+                )
+            );
+            drop(error);
+            // An I/O failure can come while the answer is being written, and so can a handshake
+            // that stops partway. Those are left alone: a second answer after half of the first
+            // would be worse than none, and a peer that went away reads neither.
+            if nothing_written {
+                refuse_http(stream, HttpRefusal::BadUpgrade, false);
             }
             return;
         }
     };
-    drop(answer_on);
     // A read timeout lets the single owner thread interleave writes with reads.
     let _ = ws
         .get_ref()

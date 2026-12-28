@@ -74,18 +74,26 @@ Seen on 2026-12-26 for 40 minutes and on 2026-12-27 for 8. The request log shows
 open links stay up. The relay had closed one request with nothing written. Cloud Run then sent that
 instance nothing more, and with one instance per region nothing else could take the requests until
 the instance's last open request ended (the platform cuts a link at 3,600 seconds) or a deploy
-replaced it. What the platform does after an unanswered request is read from the logs of those two
-days, not from its documentation.
+replaced it. That is what the logs of those two days show, twice. It is not in the platform's
+documentation, so read it as what was seen and not as a rule.
 
 Both times the unanswered request was the 65th plain HTTP request in ten minutes. An internet scan
 had taken all 64 log viewer slots, because every request that was not a probe or an upgrade got the
-log stream and held a slot for ten minutes. The relay now answers a request it does not serve with
-404, and every refusal with a complete HTTP answer (`services/hop-relayd/README.md`), so this should
-not recur on a build that has that change.
+log stream and held a slot for ten minutes. A relay with the fix (hopmesh/hop#592) answers a request
+it does not serve with 404 and gives it no log viewer slot. It answers a full log pool, a full mesh
+cap, a relay that cannot take custody and a failed upgrade in HTTP as well;
+`services/hop-relayd/README.md` lists the answers.
 
-If it does recur, another path is closing a request unanswered. Find the 503 in the request log,
-read its method and path, and send the same request to a relay on loopback. To get the relay back at
-once, deploy: a new revision replaces the instance. Do not raise `max_instances_per_region`.
+Some closes are still silent: a connection that sends no byte in 5 seconds, a peer that has gone
+away, an answer whose write fails, and a connection accepted when the relay cannot start a thread.
+So this can recur. If it does, find the 503 in the request log, read its method and path, and send
+the same request to a relay on loopback. To get the relay back at once, deploy: a new revision
+replaces the instance. Do not raise `max_instances_per_region`.
+
+The relay's own 503 answers count toward "Relay Cloud Run 5xx", which emails at more than 20 in
+five minutes for one service, so a flood of plain `GET /` at a full log pool can raise it. They do
+not count toward "Relay refused connections (429)", which counts the platform's 429 only. The
+relay's 400, 404, 408 and 431 answers count toward neither.
 
 ## Alerting
 
