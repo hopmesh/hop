@@ -110,7 +110,7 @@ dependencies {
     // core-ktx 1.19.0's AAR metadata hard-requires AGP >= 9.1.0 and compileSdk >= 37 from every
     // consumer; both Gradle builds that compile :hop-driver (bearers/android and apps/android/HopDemo)
     // are on AGP 9.3 / compileSdk 37 now, so the long-held bump is finally satisfied on both sides.
-    implementation("androidx.core:core-ktx:1.19.0")
+    implementation("androidx.core:core-ktx:1.20.0")
 
     // Shared cross-platform transport layer (ble-lab modules, wired in settings.gradle.kts). The
     // driver forms BLE (pure-L2CAP) + LAN links through these via one BearerManager; the legacy
