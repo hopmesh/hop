@@ -64,7 +64,7 @@ describe Hop do
     node = Hop::FFI.node_new
     begin
       Hop::FFI.tick(node, 1_u64)
-      exact = Hop::FFI.address(node)
+      exact = Hop::FFI.legacy_address(node)
       [0, 1, 31, 33].each do |size|
         invalid = Bytes.new(size)
         expect_raises(ArgumentError, "exactly 32 bytes") { Hop::FFI.accept_inbox(node, invalid) }
@@ -220,6 +220,7 @@ describe Hop do
     client = Hop::Endpoint.new
     begin
       Hop.connect_in_process(server, client)
+      client.learn_contact_code(server.contact_code)
       status, body = client.request(server.address_bytes, "acme/orders", "create", "temp=21")
       status.should eq 200
       String.new(body).should eq "got:temp=21"
@@ -343,6 +344,7 @@ describe Hop do
 
     Hop.connect_in_process(server, client)
     begin
+      client.learn_contact_code(server.contact_code)
       ch = Channel({UInt16, Bytes}).new
       spawn do
         res = client.request(server.address_bytes, "flaky", "call", "test", timeout: 3.seconds)

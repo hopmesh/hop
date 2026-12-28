@@ -809,8 +809,10 @@ class HopNodeIntegrationTest {
                 pump()
 
                 var attempts = 0
+                var firstRequestId: ByteArray? = null
                 assertFailsWith<IllegalStateException> {
                     member.pollServiceRequests {
+                        firstRequestId = it.requestId
                         attempts++
                         error("handler failed")
                     }
@@ -822,7 +824,7 @@ class HopNodeIntegrationTest {
                     redelivered = req
                 }
                 assertNotNull(redelivered, "request must be redelivered after throwing handler")
-                assertTrue(redelivered!!.requestId.contentEquals(reqId))
+                assertTrue(redelivered!!.requestId.contentEquals(firstRequestId))
 
                 var afterAccept: HopServiceRequest? = null
                 member.pollServiceRequests { req ->

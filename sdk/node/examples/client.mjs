@@ -1,16 +1,16 @@
-// Calls a self-hosted Hop endpoint over TCP. The address would normally come from an HNS lookup;
-// here you paste the one server.mjs printed.
-//   node examples/client.mjs <server-address> [host] [port]
+// Calls a self-hosted Hop endpoint over TCP using the contact code printed by server.mjs.
+//   node examples/client.mjs <contact-code> [host] [port]
 import { HopEndpoint } from '../lib/endpoint.mjs'
 import { dial } from '../lib/tcp-bearer.mjs'
 
-const [address, host = 'localhost', port = '9944'] = process.argv.slice(2)
-if (!address) {
-  console.error('usage: node examples/client.mjs <server-address> [host] [port]')
+const [contactCode, host = 'localhost', port = '9944'] = process.argv.slice(2)
+if (!contactCode) {
+  console.error('usage: node examples/client.mjs <contact-code> [host] [port]')
   process.exit(2)
 }
 
 const client = new HopEndpoint({ name: 'client' })
+const address = client.learnContactCode(contactCode)
 dial(client, host, Number(port))
 
 try {

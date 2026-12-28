@@ -38,7 +38,7 @@ class TestHop < Minitest::Test
   def test_every_fixed_width_argument_requires_exactly_32_bytes
     node = Hop::FFI.node_new
     Hop::FFI.tick(node, 1)
-    exact = Hop::FFI.address(node)
+    exact = Hop::FFI.legacy_address(node)
     [0, 1, 31, 33].each do |size|
       invalid = "x".b * size
       calls = [
@@ -127,7 +127,7 @@ class TestHop < Minitest::Test
     info = Hop::FFI.verify_reach(rec, Time.now.to_i)
     refute_nil info
     assert_equal "wss://myaddress.com/_hop", info[:endpoint]
-    assert_equal e.address, Hop::FFI.to_b58(info[:address])
+    assert_equal Hop::FFI.to_b58(e.legacy_address_bytes), Hop::FFI.to_b58(info[:address])
 
     bad = rec.dup
     bad.setbyte(bad.bytesize - 1, bad.getbyte(bad.bytesize - 1) ^ 0xFF)
@@ -141,6 +141,7 @@ class TestHop < Minitest::Test
     server.on("acme/orders") { |req, reply| reply.call(200, "got:#{req.args}") }
     client = Hop::Endpoint.new
     Hop.connect_in_process(server, client)
+    client.learn_contact_code(server.contact_code)
     status, body = client.request(server.address_bytes, "acme/orders", "create", "temp=21")
     assert_equal 200, status
     assert_equal "got:temp=21", body
@@ -247,6 +248,7 @@ class TestHop < Minitest::Test
     end
 
     Hop.connect_in_process(server, client)
+    client.learn_contact_code(server.contact_code)
     res = nil
     req_thread = Thread.new do
       res = client.request(server.address_bytes, "flaky", "call", "test", timeout: 3)

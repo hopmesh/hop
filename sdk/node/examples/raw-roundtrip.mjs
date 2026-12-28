@@ -36,12 +36,14 @@ pump(a, b)
 hop.publish_prekey(a); hop.publish_prekey(b)
 pump(a, b)
 const aAddr = address(a), bAddr = address(b)
+const bRoutingKey = Buffer.alloc(32)
+hop.node_legacy_address(b, bRoutingKey)
 console.log('A =', b58(aAddr).slice(0, 12), ' B =', b58(bAddr).slice(0, 12))
 
 // A fires a hops:// service request at B.
 const reqId = Buffer.alloc(32)
 const args = Buffer.from('temp=21')
-const ok = hop.send_service_request(a, bAddr, 'weather', 'report', args, args.length, reqId)
+const ok = hop.send_service_request(a, bRoutingKey, 'weather', 'report', args, args.length, reqId)
 console.log('request fired:', ok, ' reqId:', reqId.toString('hex').slice(0, 12))
 pump(a, b)
 

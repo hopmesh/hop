@@ -429,6 +429,7 @@ test('close from a synchronous native poll callback defers free until poll retur
   const server = new HopEndpoint({ tickMs: 1 })
   const client = new HopEndpoint({ tickMs: 1 })
   connectInProcess(server, client)
+  client.learnContactCode(server.contactCode)
   let handled
   const handlerRan = new Promise((resolve) => { handled = resolve })
   server.on('close-during-poll', () => {
@@ -521,6 +522,7 @@ test('service request throwing handler leaves request queued for redelivery (ABI
   const server = new HopEndpoint({ tickMs: 1 })
   const client = new HopEndpoint({ tickMs: 1 })
   connectInProcess(server, client)
+  client.learnContactCode(server.contactCode)
 
   let attempts = 0
   let finishFirstAttempt

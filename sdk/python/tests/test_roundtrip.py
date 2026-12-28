@@ -373,7 +373,7 @@ class Cluster(unittest.TestCase):
 
     def test_reply_holds_node_ownership_until_native_return(self):
         endpoint = HopEndpoint(tick_ms=1000)
-        address = endpoint.address_bytes
+        address = endpoint.legacy_address_bytes
         reply = _Reply(endpoint, address, b"r" * 32)
         entered = threading.Event()
         release = threading.Event()

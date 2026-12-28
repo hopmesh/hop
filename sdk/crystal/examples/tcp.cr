@@ -18,6 +18,7 @@ client = Hop::Endpoint.new
 Hop::TcpBearer.dial(client, "localhost", PORT) # in production: HNS resolves name -> host/port/key
 
 # send the request by the server's ADDRESS (a client would resolve this from HNS, not share a process)
+client.learn_contact_code(server.contact_code)
 status, body = client.request(server.address, "acme/orders", "create", {item: "widget"}.to_json)
 puts "  [client] <- #{status} #{String.new(body)}"
 

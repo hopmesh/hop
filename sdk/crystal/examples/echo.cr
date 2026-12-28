@@ -20,6 +20,7 @@ puts "server address: #{server.address}"
 puts "client address: #{client.address}"
 
 # --- client calls the service, like an HTTP request, but forward-secret + delay-tolerant ---
+client.learn_contact_code(server.contact_code)
 status, body = client.request(server.address, "acme/orders", "create", {item: "widget"}.to_json)
 puts "  [client] <- #{status} #{String.new(body)}"
 

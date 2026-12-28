@@ -35,6 +35,15 @@ func main() {
 		os.Exit(1)
 	}
 
+	code, err := server.ContactCode()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	if _, err = client.LearnContactCode(code); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
 	status, body, err := client.Request(server.Address(), "acme/orders", "create", []byte(`{"item":"widget"}`))
 	if err != nil {
 		fmt.Println("request:", err)
