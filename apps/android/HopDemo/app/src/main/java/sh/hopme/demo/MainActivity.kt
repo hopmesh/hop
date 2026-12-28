@@ -322,7 +322,7 @@ private fun SendingIndicator(sentAt: Long, peersReachable: Boolean) {
 fun HopApp(bearer: HopBearer) {
     var selected by remember { mutableStateOf<HopBearer.Peer?>(null) }
     val peer = selected
-    if (peer != null) { ChatScreen(bearer, peer) { selected = null }; return }
+    if (peer != null) { ChatScreen(bearer, bearer.current(peer)) { selected = null }; return }
     var tab by remember { mutableStateOf(0) }
     Scaffold(bottomBar = {
         NavigationBar {
@@ -582,7 +582,7 @@ fun ChannelScreen(bearer: HopBearer, topic: HopBearer.HpsTopic, onBack: () -> Un
         val msgs = bearer.hpsThreads[topic.id] ?: emptyList<HopBearer.HpsMsg>()
         LazyColumn(Modifier.weight(1f).padding(horizontal = 12.dp)) {
             items(msgs) { m ->
-                val mine = m.sender.contentEquals(bearer.node.address())
+                val mine = bearer.isMine(m.sender)
                 Column(Modifier.fillMaxWidth().padding(vertical = 4.dp),
                     horizontalAlignment = if (mine) Alignment.End else Alignment.Start) {
                     Text(bearer.displayName(m.sender), style = MaterialTheme.typography.bodySmall)

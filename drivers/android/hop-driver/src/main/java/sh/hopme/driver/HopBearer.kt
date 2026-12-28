@@ -116,6 +116,17 @@ class HopBearer internal constructor(
     private val contacts = HashMap<List<Byte>, Peer>()
     val seen = mutableStateListOf<Peer>()
     val identityWarnings = mutableStateMapOf<List<Byte>, String>()
+    /// Addresses that changed when a contact was pinned, so an open chat follows its contact.
+    private val movedAddresses = mutableStateMapOf<List<Byte>, ByteArray>()
+    /// Moves persisted but not yet applied to the UI's rows. Core thread only.
+    private val pendingMoves = LinkedHashMap<String, String>()
+
+    /** The row a screen opened with, as it is addressed now. */
+    fun current(p: Peer): Peer = movedAddresses[p.address.toList()]?.let { p.copy(address = it) } ?: p
+
+    /** Whether a channel row is one we posted, including rows saved before the address changed. */
+    fun isMine(sender: ByteArray): Boolean =
+        sender.contentEquals(node.address()) || sender.contentEquals(node.legacyAddress())
     private val storedIdentityWarnings = HashMap<List<Byte>, String>()
     /// Directly-linked peer address → the transport carrying it ("BT" / "Relay"); mesh peers
     /// (reached multi-hop) have no entry. Mirrors iOS's link-type indicators.
@@ -150,8 +161,10 @@ class HopBearer internal constructor(
     data class HpsTopic(
         val host: ByteArray, val path: String, val channel: Boolean, val hosting: Boolean,
         val access: uniffi.hop.HpsAccess = uniffi.hop.HpsAccess.OPEN,
+        /** Saved threads are filed under this: the host's routing key, which pinning does not change. */
+        val key: ByteArray = host,
     ) {
-        val id: String get() = addressBase58(host) + "/" + path
+        val id: String get() = addressBase58(key) + "/" + path
         val writable: Boolean get() = channel || hosting
     }
     data class HpsMsg(
@@ -1047,6 +1060,8 @@ class HopBearer internal constructor(
             if (input.startsWith("hop2:")) node.learnContactCode(input) else addressFromBase58(input)
         }.getOrNull() ?: return false
         if (addr.size != 32 || addr.contentEquals(node.address())) return false
+        // A bare post-quantum address the node has not learned cannot be written to.
+        if (runCatching { node.resolveAddress(addr) }.isFailure) return false
         if (!RetentionPolicy.canAddContact(contacts.size, contacts.containsKey(addr.toList()))) return false
         val alias = name.trim()
         core.post {
@@ -1114,12 +1129,17 @@ class HopBearer internal constructor(
                     continue
                 }
                 startupMessages = updated
+                pendingMoves[oldText] = newText
                 val known = current.mapTo(HashSet()) { it.localId }
                 onUi {
                     val (oldRows, added) = messages.toList().partition { it.localId in known }
                     messages.clear()
                     messages.addAll(moved(oldRows) + moved(added))
-                    core.post { startupMessages = emptyList() }
+                    movedAddresses[oldKey] = event.newAddress
+                    core.post {
+                        startupMessages = emptyList()
+                        pendingMoves.remove(oldText)
+                    }
                 }
                 runCatching { node.acceptIdentityEvent(event.id) }
             } else if (event.kind == "conflict" || event.kind == "outdated_peer" ||
@@ -1222,7 +1242,10 @@ class HopBearer internal constructor(
         for (message in startupMessages) byId[message.localId] = message
         for (message in messages.toList()) byId[message.localId] = message
         for (message in extra) byId[message.localId] = message
-        return byId.values.toList()
+        // A move the UI has not applied yet leaves its rows stale, so apply it here too.
+        return pendingMoves.entries.fold(byId.values.toList()) { rows, (old, new) ->
+            ContactBook.moveMessages(rows, old, new)
+        }
     }
 
     private fun appendInboxDelta(id: ByteArray, message: Message?, resulting: List<Message>): Boolean =

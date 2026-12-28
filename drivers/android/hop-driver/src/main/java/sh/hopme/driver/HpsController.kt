@@ -50,8 +50,9 @@ internal class HpsController(
             node.registerService(p, if (channel) HpsKind.CHANNEL else HpsKind.SERVICE, access,
                 if (discoverable) uniffi.hop.HpsVisibility.DISCOVERABLE else uniffi.hop.HpsVisibility.PRIVATE)
         }
-        val topic = HopBearer.HpsTopic(node.address(), p, channel, hosting = true, access = access)
-        onUi { if (hpsTopics.none { it.host.contentEquals(topic.host) && it.path == p }) hpsTopics.add(0, topic) }
+        val topic = HopBearer.HpsTopic(node.address(), p, channel, hosting = true, access = access,
+            key = node.legacyAddress())
+        onUi { if (hpsTopics.none { it.id == topic.id }) hpsTopics.add(0, topic) }
     }
 
     fun hpsSubscribe(hostB58: String, path: String) = core.post {
@@ -62,8 +63,8 @@ internal class HpsController(
 
     private fun hpsSubscribeTo(host: ByteArray, path: String, channel: Boolean) {
         runCatching { node.hpsSubscribe(host, path) }
-        val topic = HopBearer.HpsTopic(host, path, channel = channel, hosting = false)
-        onUi { if (hpsTopics.none { it.host.contentEquals(host) && it.path == path }) hpsTopics.add(0, topic) }
+        val topic = HopBearer.HpsTopic(host, path, channel = channel, hosting = false, key = routing(host))
+        onUi { if (hpsTopics.none { it.id == topic.id }) hpsTopics.add(0, topic) }
         pump()
     }
 
@@ -85,10 +86,11 @@ internal class HpsController(
 
     fun hpsAcceptInvite(inv: HpsInvite) = core.post {
         runCatching { node.hpsAcceptInvite(inv.host, inv.path) }
-        val topic = HopBearer.HpsTopic(inv.host, inv.path, inv.kind == HpsKind.CHANNEL, hosting = false)
+        val topic = HopBearer.HpsTopic(inv.host, inv.path, inv.kind == HpsKind.CHANNEL, hosting = false,
+            key = routing(inv.host))
         onUi {
             hpsInvites.removeAll { it.path == inv.path && it.host.contentEquals(inv.host) }
-            if (hpsTopics.none { it.host.contentEquals(inv.host) && it.path == inv.path }) hpsTopics.add(0, topic)
+            if (hpsTopics.none { it.id == topic.id }) hpsTopics.add(0, topic)
         }
         pump()
     }
@@ -106,10 +108,14 @@ internal class HpsController(
     fun hpsRekey(topic: HopBearer.HpsTopic, remove: List<ByteArray>) = core.post { runCatching { node.hpsRekey(topic.path, "", remove) }; pump() }
     fun hpsBrowse(): List<HpsTopicInfo> = runCatching { node.browseDiscoverable() }.getOrDefault(emptyList())
 
+    /// The key that stays the same across the address change, which saved threads are filed under.
+    private fun routing(address: ByteArray): ByteArray =
+        runCatching { node.resolveAddress(address) }.getOrDefault(address)
+
     /// Rebuild the channel list from the node's persisted topics (hosted + subscribed) at startup.
     fun loadTopics() {
         val topics = runCatching { node.hpsMyTopics() }.getOrDefault(emptyList()).map { t ->
-            HopBearer.HpsTopic(t.host, t.path, t.kind == HpsKind.CHANNEL, t.hosting, t.access)
+            HopBearer.HpsTopic(t.host, t.path, t.kind == HpsKind.CHANNEL, t.hosting, t.access, routing(t.host))
         }
         onUi { topics.forEach { topic -> if (hpsTopics.none { it.id == topic.id }) hpsTopics.add(topic) } }
     }
