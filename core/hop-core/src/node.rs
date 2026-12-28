@@ -3166,7 +3166,7 @@ impl<S: Store> Node<S> {
         let rows = [
             KvMutation::Put {
                 key: "pending_content".into(),
-                value: postcard::to_allocvec(&candidate)?,
+                value: Self::encode_pending_content(&candidate)?,
             },
             KvMutation::Put {
                 key: "pending_seq".into(),
@@ -3430,17 +3430,12 @@ impl<S: Store> Node<S> {
                     continue;
                 }
                 if self.now_ms >= expires_at_ms {
-                    if self
-                        .push_identity_event(identity::IdentityEvent::RequestExpired {
-                            routing_key: pc.dst,
-                            id: pc.display_id,
-                        })
-                        .is_err()
-                    {
-                        still.push(pc);
-                    } else {
-                        expired.push(pc.display_id);
-                    }
+                    // A full event inbox must not keep a dead body in the queue.
+                    let _ = self.push_identity_event(identity::IdentityEvent::RequestExpired {
+                        routing_key: pc.dst,
+                        id: pc.display_id,
+                    });
+                    expired.push(pc.display_id);
                     continue;
                 }
                 if !self.can_send_addressed(&pc.dst).unwrap_or(false) {
@@ -3476,15 +3471,11 @@ impl<S: Store> Node<S> {
             }
             if let PendingContentKind::Control { app, expires_at_ms } = pc.kind {
                 if self.now_ms >= expires_at_ms {
-                    let event = identity::IdentityEvent::RequestExpired {
+                    let _ = self.push_identity_event(identity::IdentityEvent::RequestExpired {
                         routing_key: pc.dst,
                         id: pc.display_id,
-                    };
-                    if self.push_identity_event(event).is_err() {
-                        still.push(pc);
-                    } else {
-                        expired.push(pc.display_id);
-                    }
+                    });
+                    expired.push(pc.display_id);
                     continue;
                 }
                 if !self.can_send_addressed(&pc.dst).unwrap_or(false) {
@@ -4475,6 +4466,9 @@ impl<S: Store> Node<S> {
             });
         }
         removals.extend(self.pq_forget_mutation(peer)?);
+        removals.push(KvMutation::Remove {
+            key: Self::identity_session_key(peer),
+        });
         removals.extend(
             self.held_copies
                 .iter()
@@ -5210,7 +5204,9 @@ impl<S: Store> Node<S> {
         for id in expired {
             self.unanchored_outstanding_requests.remove(&id);
             self.outgoing_carriers.remove(&id);
-            self.tx.remove(&id);
+            // The status is filed under the handle the caller holds, not the wire id.
+            let display = self.display_id(&id);
+            self.tx.remove(&display);
         }
         for id in custody {
             self.pending.remove(&id);
@@ -10427,13 +10423,14 @@ impl<S: Store> Node<S> {
         let Some(item) = self.durable_inbox.get(id).cloned() else {
             return Ok(false);
         };
+        let mut rows = vec![KvMutation::Remove {
+            key: Self::inbox_kv_key(id),
+        }];
+        if self.wants_acceptance_marker(&item.from) {
+            rows.push(Self::identity_acceptance_mutation(&item.from));
+        }
         self.store
-            .apply_kv_batch(&[
-                KvMutation::Remove {
-                    key: Self::inbox_kv_key(id),
-                },
-                Self::identity_acceptance_mutation(&item.from),
-            ])
+            .apply_kv_batch(&rows)
             .map_err(|e| Error::Other(format!("inbox acceptance persistence failed: {e}")))?;
         self.durable_inbox.remove(id);
         if let Some(charge) = self.durable_inbox_charges.remove(id) {

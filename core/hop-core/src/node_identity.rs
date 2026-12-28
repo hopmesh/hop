@@ -9,6 +9,17 @@ mod tests;
 const MAX_REMOTE_PINS: usize = 1024;
 const MAX_PENDING_CARDS: usize = 1024;
 const MAX_IDENTITY_EVENTS: usize = 1024;
+const MAX_ACCEPTED_SENDERS: usize = 4096;
+
+/// Drop one entry when a full tracker is about to take a new peer, so abandoned waits cannot
+/// hold every slot.
+fn make_room(set: &mut HashSet<PubKeyBytes>, peer: &PubKeyBytes, cap: usize) {
+    if set.len() >= cap && !set.contains(peer) {
+        if let Some(old) = set.iter().next().copied() {
+            set.remove(&old);
+        }
+    }
+}
 const CARD_DOMAIN: &[u8] = b"hop identity card v1";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,7 +98,7 @@ impl<S: Store> Node<S> {
         format!("identity-accepted/{}", bs58::encode(peer).into_string())
     }
 
-    fn identity_session_key(peer: &PubKeyBytes) -> String {
+    pub(super) fn identity_session_key(peer: &PubKeyBytes) -> String {
         format!("identity-session/{}", bs58::encode(peer).into_string())
     }
 
@@ -99,7 +110,9 @@ impl<S: Store> Node<S> {
         let value = postcard::to_allocvec(event)?;
         let id = *blake3::hash(&value).as_bytes();
         let key = Self::identity_event_key(&id);
-        if self.store.get_kv(&key).is_none()
+        // A move is one per pin, so the pins already bound it, and a full inbox must not stop one.
+        if !matches!(event, IdentityEvent::Moved { .. })
+            && self.store.get_kv(&key).is_none()
             && self.store.list_kv("identity-event/").len() >= MAX_IDENTITY_EVENTS
         {
             return Err(Error::Other("identity event capacity reached".into()));
@@ -281,9 +294,8 @@ impl<S: Store> Node<S> {
     }
 
     pub(super) fn note_identity_user_send(&mut self, peer: PubKeyBytes) {
-        if self.private_reach.identity.user_sends.len() < 4096 {
-            self.private_reach.identity.user_sends.insert(peer);
-        }
+        make_room(&mut self.private_reach.identity.user_sends, &peer, 4096);
+        self.private_reach.identity.user_sends.insert(peer);
     }
 
     /// The card a peer sent that nothing has yet given us reason to pin.
@@ -353,14 +365,24 @@ impl<S: Store> Node<S> {
     }
 
     pub(super) fn await_identity_card(&mut self, peer: PubKeyBytes) {
-        if self.private_reach.identity.awaiting_card.len() < MAX_PENDING_CARDS {
-            self.private_reach.identity.awaiting_card.insert(peer);
-        }
+        make_room(
+            &mut self.private_reach.identity.awaiting_card,
+            &peer,
+            MAX_PENDING_CARDS,
+        );
+        self.private_reach.identity.awaiting_card.insert(peer);
         self.ask_private_prekey(peer);
     }
 
     pub(super) fn awaits_identity_card(&self, peer: &PubKeyBytes) -> bool {
         self.private_reach.identity.awaiting_card.contains(peer)
+    }
+
+    /// Whether accepting an inbox item should record that we want this sender's card. A pinned
+    /// peer needs no marker, and the table is bounded so strangers cannot grow it.
+    pub(super) fn wants_acceptance_marker(&self, peer: &PubKeyBytes) -> bool {
+        matches!(self.identity_pin(peer), Ok(None))
+            && self.store.list_kv("identity-accepted/").len() < MAX_ACCEPTED_SENDERS
     }
 
     pub(super) fn identity_acceptance_mutation(peer: &PubKeyBytes) -> KvMutation {
@@ -530,8 +552,15 @@ impl<S: Store> Node<S> {
             self.persist_identity_card(&card, !user_send)?;
             self.private_reach.identity.user_sends.remove(&peer);
             self.private_reach.identity.pending.remove(&peer);
-        } else if self.private_reach.identity.pending.len() < MAX_PENDING_CARDS {
-            self.private_reach.identity.pending.insert(peer, card);
+        } else {
+            let now = self.now_ms;
+            let pending = &mut self.private_reach.identity.pending;
+            if pending.len() >= MAX_PENDING_CARDS {
+                pending.retain(|_, held| held.made_ms.saturating_add(held.ttl_ms) >= now);
+            }
+            if pending.len() < MAX_PENDING_CARDS || pending.contains_key(&peer) {
+                pending.insert(peer, card);
+            }
         }
         Ok(())
     }

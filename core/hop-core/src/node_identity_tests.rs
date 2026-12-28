@@ -809,7 +809,7 @@ fn unsolicited_card_waits_for_accepted_conversation() {
 }
 
 #[test]
-fn full_event_queue_refuses_pin_without_losing_move() {
+fn a_full_event_queue_still_pins_and_keeps_the_move() {
     let sender = Node::new(Identity::generate());
     let mut receiver = Node::new(Identity::generate());
     for i in 0..MAX_IDENTITY_EVENTS {
@@ -818,10 +818,14 @@ fn full_event_queue_refuses_pin_without_losing_move() {
             .put_kv_critical(&format!("identity-event/test-{i}"), vec![1])
             .unwrap();
     }
-    assert!(receiver
+    receiver
         .learn_contact_code(&sender.contact_code().unwrap())
-        .is_err());
-    assert!(receiver.identity_pin(&sender.address()).unwrap().is_none());
+        .unwrap();
+    assert!(receiver.identity_pin(&sender.address()).unwrap().is_some());
+    assert_eq!(
+        receiver.store.list_kv("identity-event/").len(),
+        MAX_IDENTITY_EVENTS + 1
+    );
 }
 
 #[test]

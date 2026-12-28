@@ -1,5 +1,38 @@
 use super::*;
 
+/// Messages and calls share one queued row, so whichever writes last must use the same format.
+#[test]
+fn a_queued_call_survives_a_chat_queued_after_it() {
+    let seed = Identity::generate().to_secret_bytes();
+    let mut sender = Node::from_identity_secret(&seed);
+    let receiver = Node::new(Identity::generate());
+    sender.tick(1000);
+    let call = sender
+        .send_service_request(receiver.address(), "echo".into(), "call".into(), vec![])
+        .unwrap();
+    let chat = sender
+        .send_message(
+            receiver.address(),
+            "text/plain".into(),
+            b"hi".to_vec(),
+            true,
+        )
+        .unwrap();
+    let store = sender.clone_store();
+    sender = Node::with_store(Identity::from_secret_bytes(&seed), store);
+    let queued: Vec<_> = sender
+        .pending_content
+        .iter()
+        .map(|pc| {
+            (
+                pc.display_id,
+                matches!(pc.kind, PendingContentKind::Message),
+            )
+        })
+        .collect();
+    assert_eq!(queued, vec![(call, false), (chat, true)]);
+}
+
 #[test]
 fn deferred_service_request_survives_restart_and_correlates_reply() {
     let seed = Identity::generate().to_secret_bytes();
