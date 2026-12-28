@@ -4,8 +4,27 @@ Notable changes, generated from [conventional commits](https://www.conventionalc
 git-cliff. Do not edit by hand.
 ## Unreleased
 
+### Bug Fixes
+- update SDK tests for post-quantum identities (8fef2ea)
+
 ### Chore
+- pin the v0.1.0 archive (54b17e1)
+## 0.1.0 (2026-12-28)
+
+### Chore
+- 0.1.0 (eddf69a)
 - pin CHop to the published v0.0.7 archive (3aea98f)
+
+### Documentation
+- regenerate from conventional commits (d42d84f)
+
+### Features
+- expose identity in WASM and remaining SDKs (a28180b)
+- expose contact identity in SDK wrappers (52a29ab)
+- authenticate relay links with a throwaway identity (f9fe8cd)
+
+### Other
+- keep Hop.swift formatting, add only linkUpPrivate (4d3a814)
 ## 0.0.7 (2026-12-27)
 
 ### Chore
