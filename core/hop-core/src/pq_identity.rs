@@ -51,11 +51,18 @@ fn key_pair(identity: &Identity) -> (WipedSigningKey, MldsaPublicKey) {
 }
 
 // libcrux signing uses more stack than common mobile worker threads provide.
+#[cfg(all(not(target_arch = "wasm32"), not(target_os = "espidf")))]
+const SIGNING_STACK: usize = 1024 * 1024;
+// An ESP32 allocates thread stacks from its heap. Signing used 136 KiB on a Mac; the figure on a
+// real chip is not measured.
+#[cfg(target_os = "espidf")]
+const SIGNING_STACK: usize = 160 * 1024;
+
 #[cfg(not(target_arch = "wasm32"))]
 fn with_signing_stack<T: Send>(f: impl FnOnce() -> T + Send) -> Result<T> {
     std::thread::scope(|scope| {
         let handle = std::thread::Builder::new()
-            .stack_size(1024 * 1024)
+            .stack_size(SIGNING_STACK)
             .spawn_scoped(scope, f)
             .map_err(|_| Error::Crypto("unable to start ML-DSA worker"))?;
         handle

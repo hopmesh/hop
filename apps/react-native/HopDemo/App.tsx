@@ -308,6 +308,12 @@ export default function App(): React.JSX.Element {
       } else if (await HopAddress.fromBase58(typed) == null) {
         setPeerNote('not a Hop code or address');
         return;
+      } else if (
+        // A bare post-quantum address the node has not learned cannot be written to.
+        !(await self.current?.resolveAddress(typed).catch(() => null))
+      ) {
+        setPeerNote('paste their hop2: contact code instead');
+        return;
       }
       if (peerAddress === address || peers.some(p => p.address === peerAddress)) {
         setPeerNote('already in the list or this device');
