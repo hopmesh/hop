@@ -84,11 +84,17 @@ it does not serve with 404 and gives it no log viewer slot. It answers a full lo
 cap, a relay that cannot take custody and a failed upgrade in HTTP as well;
 `services/hop-relayd/README.md` lists the answers.
 
+The request counts show the same shape a third time, at about 14:00 UTC on 2026-12-23: one 503, two
+requests refused, and 64 answers of 200 ending in the twenty minutes after. The log of that day was
+gone before anyone looked for the request, so that one is read from counts alone.
+
 Some closes are still silent: a connection that sends no byte in 5 seconds, a peer that has gone
 away, an answer whose write fails, and a connection accepted when the relay cannot start a thread.
 So this can recur. If it does, find the 503 in the request log, read its method and path, and send
-the same request to a relay on loopback. To get the relay back at once, deploy: a new revision
-replaces the instance. Do not raise `max_instances_per_region`.
+the same request to a relay on loopback. Do that within three days: the relay's logs are kept for 3
+days, and after that only the counts are left (`docs/runbooks/incident-response.md` says what
+reaches how far back). To get the relay back at once, deploy: a new revision replaces the instance.
+Do not raise `max_instances_per_region`.
 
 The relay's own 503 answers count toward "Relay Cloud Run 5xx", which emails at more than 20 in
 five minutes for one service, so a flood of plain `GET /` at a full log pool can raise it. They do
@@ -99,7 +105,9 @@ relay's 400, 404, 408 and 431 answers count toward neither.
 
 "Relay refused connections (429)" emails when Cloud Run answers a relay service's requests with 429
 more than 3 times in ten minutes. The number is low on purpose: in each of the eight outages of
-2026-12-22 and 23 nearly every client was refused, and the count was 5 to 12. "Relay fails the
+2026-12-22 and 23 nearly every client was refused, and the count was 5 to 12. Those eight were a
+different fault from the one above: the store reused a Google token past its life, and each instance
+failed about 30 minutes after it started (hopmesh/hop#462). "Relay fails the
 outside check" emails when two or more of the six places that ask `https://relay.hopme.sh/readyz` get
 no ready answer. It says nothing if the six places stop reporting at all. To silence it without
 removing it, set `enabled = false` on the policy in `infra/observability.tf`; the deploy accepts that

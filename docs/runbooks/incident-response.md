@@ -42,6 +42,13 @@ and stop lines. Per-event lines, which carry traffic metadata, appear only when 
 with `HOP_PUBLIC_LOG_STREAM=1`; the deploy does not set it. If someone has set it, treat the
 output as sensitive and do not paste it into public tickets.
 
+Note on how far back each record reaches: the relay's Cloud Run logs, request lines included, go to
+a bucket that keeps them for 3 days (`relay_short` in `infra/observability.tf`). A read of an older
+day returns nothing, and that is not the same as nothing having happened. The request counts (Cloud
+Run's `request_count` metric, by response code, with no path) and the alert record are kept longer:
+on 2026-12-28 both still reached back to the relay's first day, 2026-12-22. Use them for anything
+older than three days.
+
 ## Common incidents
 
 ### A region crash-loops on cold start
