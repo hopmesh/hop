@@ -146,8 +146,15 @@ static int replay(const char *path, int fd, int is_a, const char *address_path,
   const uint8_t *secret = is_a ? (wrong ? wrong_secret : secret_a) : secret_b;
   const struct HopNode *node = hop_node_open(path, secret, 32, NULL, 0);
   uint8_t address[32], expected[32];
+  // From ABI 8 hop_node_address is the post-quantum address. What an upgrade
+  // must keep is the routing key the previous release called the address.
+#if HOP_ABI_VERSION >= 8
+  if (!node || !hop_node_is_persistent(node) ||
+      !hop_node_legacy_address(node, address))
+#else
   if (!node || !hop_node_is_persistent(node) ||
       !hop_node_address(node, address))
+#endif
     return 2;
   int same = 1;
   if (is_a) {
