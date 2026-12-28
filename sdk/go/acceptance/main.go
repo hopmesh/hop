@@ -23,7 +23,27 @@ import (
 
 type ready struct {
 	Address string
+	Code    string
+	Routing []byte
 	URL     string
+}
+
+// base58 writes a 32-byte address the way the SDK prints it.
+func base58(addr []byte) string {
+	const alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+	n, radix, digit := new(big.Int).SetBytes(addr), big.NewInt(58), new(big.Int)
+	var out []byte
+	for n.Sign() > 0 {
+		n.DivMod(n, radix, digit)
+		out = append([]byte{alphabet[digit.Int64()]}, out...)
+	}
+	for _, b := range addr {
+		if b != 0 {
+			break
+		}
+		out = append([]byte{alphabet[0]}, out...)
+	}
+	return string(out)
 }
 
 func main() {
@@ -77,7 +97,11 @@ func serve(work, relay, mode string) error {
 	}
 	defer e.Close()
 	e.On("acceptance", func(req *hop.Request, reply hop.Reply) { reply(200, req.Args) })
-	state := ready{Address: e.Address()}
+	code, err := e.ContactCode()
+	if err != nil {
+		return err
+	}
+	state := ready{Address: e.Address(), Code: code, Routing: e.LegacyAddress()}
 	if mode == "relay" {
 		if err := hop.DialRelay(e, relay); err != nil {
 			return err
@@ -129,10 +153,16 @@ func client(work, relay, mode string) error {
 	defer e.Close()
 	address := state.Address
 	if mode == "relay" {
+		// Over a relay the client knows the server only by the code it shared.
+		if _, err = e.LearnContactCode(state.Code); err != nil {
+			return err
+		}
 		err = hop.DialRelay(e, relay)
 	} else {
 		address, err = e.DialByName(state.URL, true)
-		if err == nil && address != state.Address {
+		// The certificate here is self-signed, so discovery yields the routing key: the
+		// post-quantum address is trusted only from verified TLS.
+		if err == nil && address != base58(state.Routing) {
 			return fmt.Errorf("discovery returned a different address")
 		}
 	}
