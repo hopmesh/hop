@@ -9,6 +9,9 @@ git-cliff. Do not edit by hand.
 
 ### Chore
 - pin the v0.1.0 archive (54b17e1)
+
+### Documentation
+- regenerate from conventional commits (9a7b43c)
 ## 0.1.0 (2026-12-28)
 
 ### Chore

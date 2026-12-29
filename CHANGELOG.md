@@ -5,6 +5,8 @@ git-cliff. Do not edit by hand.
 ## Unreleased
 
 ### Bug Fixes
+- route on the whole request head, keep refusals counted (5d87af5)
+- answer every request the WebSocket port turns away (469538a)
 - use contact codes in standalone SDK examples (30e7166)
 - update SDK examples for peer identity (d38e5d3)
 - update SDK tests for post-quantum identities (8fef2ea)
@@ -12,6 +14,10 @@ git-cliff. Do not edit by hand.
 ### Chore
 - move the wire baseline to v0.1.0 (8774532)
 - pin the v0.1.0 archive (54b17e1)
+
+### Documentation
+- say how far back the relay's logs reach, and what the counts show (3713f25)
+- regenerate from conventional commits (9a7b43c)
 
 ### Testing
 - learn the server by contact code in the acceptance run (0fb39c8)

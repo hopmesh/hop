@@ -10,6 +10,7 @@ git-cliff. Do not edit by hand.
 - use fallible critical KV writes and prevent telemetry replay across restart (STORE-005, SVC-006) (63cbcf0)
 
 ### Documentation
+- regenerate from conventional commits (9a7b43c)
 - regenerate from conventional commits (d42d84f)
 - regenerate from conventional commits (c13f54d)
 - regenerate from conventional commits (fab215f)
