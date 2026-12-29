@@ -7,6 +7,9 @@ git-cliff. Do not edit by hand.
 ### Bug Fixes
 - use contact codes in standalone SDK examples (30e7166)
 - update SDK examples for peer identity (d38e5d3)
+
+### Documentation
+- regenerate from conventional commits (9a7b43c)
 ## 0.1.0 (2026-12-28)
 
 ### Chore
