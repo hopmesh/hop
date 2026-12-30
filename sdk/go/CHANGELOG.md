@@ -26,6 +26,7 @@ git-cliff. Do not edit by hand.
 - drop the root license, license per-component (FSL-1.1-ALv2) (#146) (570c680)
 
 ### Documentation
+- regenerate from conventional commits (6d434fc)
 - regenerate from conventional commits (9a7b43c)
 - regenerate from conventional commits (d42d84f)
 - regenerate from conventional commits (c13f54d)
@@ -76,6 +77,7 @@ git-cliff. Do not edit by hand.
 - regenerate from conventional commits (7eb4bed)
 
 ### Features
+- mirror sdk/iyi as hop-sdk-iyi and check it on release (b468d79)
 - expose identity in WASM and remaining SDKs (a28180b)
 - expose contact identity in SDK wrappers (52a29ab)
 - publish verified mirror releases from main (d20b4ac)
