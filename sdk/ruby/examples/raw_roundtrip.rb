@@ -33,7 +33,7 @@ F.publish_prekey(a)
 F.publish_prekey(b)
 pump(a, b)
 
-b_addr = F.address(b)
+b_addr = F.learn_contact_code(a, F.contact_code(b)) # the identity must be learned before sealing to it
 req_id = F.send_service_request(a, b_addr, "weather", "report", "temp=21")
 puts "request fired, reqId: #{req_id.unpack1("H*")[0, 12]}"
 pump(a, b)

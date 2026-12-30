@@ -8,14 +8,15 @@ contract. **Zero gems** (Fiddle, OpenSSL, Socket, Net::HTTP, JSON are all stdlib
 ```
 lib/hop/ffi.rb          raw Fiddle bindings to libhop (one-to-one with hop_*, incl. sign/verify_reach);
                         resolves the lib via HOP_LIBDIR or target/{debug,release}
-lib/hop/endpoint.rb     Hop::Endpoint (pump THREAD + handler dispatch) + Request + the reply callable
+lib/hop/endpoint.rb     Hop::Endpoint (pump THREAD + handler WORKERS) + Request + Response + replies
 lib/hop/wss_bearer.rb   the WSS bearer + HTTPS server in PURE STDLIB (no gems): a minimal RFC 6455
                         WebSocket (handshake + binary framing) + a threaded server that also answers
                         GET /.well-known/hop on the same port
 lib/hop/discovery.rb    well_known_body (signed reach record) + resolve (HTTPS fetch + verify)
 lib/hop/tcp_bearer.rb   the Internet bearer: length-prefixed frames over a socket (core does Noise)
 lib/hop.rb              top-level requires + connect_in_process
-examples/ test/         raw_roundtrip (proves the ABI) + a minitest of in-process, reach, WSS discovery
+examples/ test/         raw_roundtrip (proves the ABI), the orders_server/orders_client pair (also in
+                        README.md, keep them identical) + minitests of bearers, reach and replies
 ```
 
 ## Non-obvious things (Fiddle footguns)
@@ -34,7 +35,12 @@ examples/ test/         raw_roundtrip (proves the ABI) + a minitest of in-proces
   threads unblock, (3) joins the pump, (4) frees the node under the same lock. Every libhop call on the
   node goes through `with_node`, which no-ops once `@closed` is set, so a bearer thread firing
   `link_down` as its socket EOFs after teardown short-circuits instead of dereferencing a freed node.
-  The `Monitor` is reentrant on purpose: a `reply` issued from inside `pump` re-enters cleanly.
+  The `Monitor` is reentrant on purpose: a call made while it is already held re-enters cleanly.
+- **libhop shows a queued request on every poll** until it is accepted, so the pump tracks the ones in
+  hand (`@inflight`) under `@node_lock`, and a worker accepts and forgets one in a single critical
+  section. Splitting either lets a handler run twice. Sending a response accepts its request.
+- **Responses stay queued until accepted.** Only the caller waiting for one, or the pump for an id this
+  process timed out on, accepts it. An id it does not know is left alone.
 - **Bearer seam:** a bearer calls `endpoint.register_link(link, role, send_fn)` and feeds inbound frames
   via `deliver`; a bearer with a socket registers a teardown hook via `register_closer`. `tcp_bearer`
   reassembles the 4-byte length prefix; `connect_in_process` wires two endpoints directly.
