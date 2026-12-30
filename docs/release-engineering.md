@@ -105,7 +105,7 @@ the manifest, signature, and every native archive. If the signing key is unprovi
 skips cleanly with a notice while the matrix build verification succeeds.
 The local Sigstore bundle is part of the immutable release artifact and is verified against the exact
 canonical workflow, source SHA, ref, run attempt, GitHub-hosted runner, certificate invocation, and
-complete 15-target subject set before a mirror publishes. GitHub's attestation API is an additional
+complete 15-target subject set before a mirror publishes (releases up to v0.1.0 predate the wasm32 target and carry 14). GitHub's attestation API is an additional
 storage mirror when the repository plan supports it, not the sole copy of provenance.
 
 #### Repository authority and the monorepo archive invariant

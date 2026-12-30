@@ -340,7 +340,8 @@ with tempfile.TemporaryDirectory(prefix="hop-package-export-test-") as temporary
     assert "native-artifacts.py authorize-ci" in native_workflow
     assert "needs: [authorize, host-linux, apple, android, embedded, wasm, authorize-ci]" in native_workflow
     native_schema = json.loads((root / "tools/native-artifacts.schema.json").read_text())
-    assert native_schema["properties"]["artifacts"]["minItems"] == len(native.NATIVE_TARGET_FILENAMES)
+    # One fewer is a bundle signed before the wasm32 target (native-artifacts.py release_inventories).
+    assert native_schema["properties"]["artifacts"]["minItems"] == len(native.NATIVE_TARGET_FILENAMES) - 1
     assert native_schema["properties"]["artifacts"]["maxItems"] == len(native.NATIVE_TARGET_FILENAMES)
 
     source_sha = "1" * 40

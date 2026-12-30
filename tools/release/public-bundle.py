@@ -46,13 +46,13 @@ def release_metadata(tag, attempts=12, delay=5):
     raise PublicBundleError(f"canonical release {tag} is not public after {attempts} checks")
 
 
-def expected_names():
+def signed_name_sets(tag):
+    """The signed file names this tag's release may carry, one set per native target table."""
     spec = importlib.util.spec_from_file_location("native_artifacts", ROOT / "tools/native-artifacts.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return set(module.NATIVE_TARGET_FILENAMES.values()) | {
-        "native-artifacts.json", "native-artifacts.json.sig", "native-artifacts.provenance.sigstore.json"
-    }
+    signed = {"native-artifacts.json", "native-artifacts.json.sig", "native-artifacts.provenance.sigstore.json"}
+    return [set(table.values()) | signed for table in module.release_inventories(tag[1:])]
 
 
 def react_native_name(tag):
@@ -60,15 +60,19 @@ def react_native_name(tag):
 
 
 def validate_assets(release):
+    """Check the public asset list and return the signed file names in it."""
     assets = release.get("assets")
     if not isinstance(assets, list):
         raise PublicBundleError("canonical release asset list is malformed")
     names = [asset.get("name") for asset in assets if isinstance(asset, dict)]
-    expected = expected_names() | {react_native_name(release["tag_name"])}
-    if len(names) != len(assets) or len(set(names)) != len(names) or set(names) != expected:
+    package = react_native_name(release["tag_name"])
+    signed = set(names) - {package}
+    if (len(names) != len(assets) or len(set(names)) != len(names) or package not in names
+            or signed not in signed_name_sets(release["tag_name"])):
         raise PublicBundleError("canonical release assets differ from the signed bundle plus the React Native package")
     if any(asset.get("state") != "uploaded" for asset in assets):
         raise PublicBundleError("canonical release contains an incomplete asset")
+    return sorted(signed)
 
 
 def verify_react_native(tag, source, destination=None):
@@ -102,7 +106,7 @@ def download(tag, source, output, react_native_output=None):
         if react_native_output.resolve().is_relative_to(output.resolve()):
             raise PublicBundleError("React Native output path is inside the signed bundle")
     release = release_metadata(tag)
-    validate_assets(release)
+    signed = validate_assets(release)
     if output.exists():
         raise PublicBundleError("output path already exists")
     output.mkdir(parents=True)
@@ -110,7 +114,7 @@ def download(tag, source, output, react_native_output=None):
     react_native_created = False
     try:
         # Only the signed files: verify-provenance rejects a directory holding anything else.
-        patterns = [part for name in sorted(expected_names()) for part in ("--pattern", name)]
+        patterns = [part for name in signed for part in ("--pattern", name)]
         command("gh", "release", "download", tag, "--repo", "hopmesh/hop", "--dir", str(output), *patterns)
         manifest = json.loads((output / "native-artifacts.json").read_text(encoding="utf-8"))
         run_id = manifest["builder"]["run_id"]

@@ -13,7 +13,7 @@ mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
 sha = "a" * 40
 tag = "v0.0.4"
-signed = sorted(mod.expected_names())
+signed = sorted(mod.signed_name_sets(tag)[0])
 package = "hop-mesh-react-native-0.0.4.tgz"
 assets = [{"name": name, "state": "uploaded"} for name in (*signed, package)]
 release = {"tag_name": tag, "draft": False, "prerelease": False, "assets": assets}
@@ -27,6 +27,17 @@ for bad in (assets[:-1], assets[1:], assets + [assets[0]], [dict(assets[0], stat
         pass
     else:
         raise AssertionError("invalid public inventory accepted")
+
+# v0.1.0 was published before the wasm32 target existed; a later release without it is incomplete.
+for version, accepted in (("0.1.0", True), ("0.2.0", False)):
+    names = [name for name in signed if "wasm32" not in name] + [f"hop-mesh-react-native-{version}.tgz"]
+    older = {"tag_name": f"v{version}", "assets": [{"name": name, "state": "uploaded"} for name in names]}
+    try:
+        mod.validate_assets(older)
+    except mod.PublicBundleError:
+        assert not accepted, f"v{version} without wasm32 was refused"
+    else:
+        assert accepted, f"v{version} without wasm32 was accepted"
 
 class Response:
     def __init__(self, code, stdout=b"", stderr=b""):

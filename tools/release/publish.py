@@ -385,19 +385,18 @@ def sha256_file(path):
         return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
-def expected_bundle_names():
+def bundle_name_sets(version):
+    """The file names a signed bundle of this version may consist of, one set per target table."""
     spec = importlib.util.spec_from_file_location("native_artifacts", ROOT / "tools/native-artifacts.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return set(module.NATIVE_TARGET_FILENAMES.values()) | {
-        "native-artifacts.json", "native-artifacts.json.sig", "native-artifacts.provenance.sigstore.json"
-    }
+    signed = {"native-artifacts.json", "native-artifacts.json.sig", "native-artifacts.provenance.sigstore.json"}
+    return [set(table.values()) | signed for table in module.release_inventories(version)]
 
 
-def bundle_inventory(bundle):
-    names = expected_bundle_names()
+def bundle_inventory(bundle, version):
     actual = list(bundle.iterdir())
-    if {path.name for path in actual} != names or any(not path.is_file() or path.is_symlink() for path in actual):
+    if {path.name for path in actual} not in bundle_name_sets(version) or any(not path.is_file() or path.is_symlink() for path in actual):
         raise ReleaseError("signed bundle inventory is incomplete or unsafe")
     return {path.name: sha256_file(path) for path in sorted(actual)}
 
@@ -415,7 +414,7 @@ def make_record(version, chosen, source, mirrors, bundle, apple_text):
         targets[component] = {"commit": mirrors[component], "tree": tree_id(tree)}
     return {"schema": 1, "version": version, "source_sha": chosen["head_sha"],
             "native_run_id": chosen["id"], "native_run_attempt": chosen["run_attempt"],
-            "mirrors": targets, "assets": bundle_inventory(bundle)}
+            "mirrors": targets, "assets": bundle_inventory(bundle, version)}
 
 
 def record_body(record):
@@ -457,7 +456,7 @@ def read_record(release, version, bot):
             or not SHA.fullmatch(target["commit"]) or not SHA.fullmatch(target["tree"])):
             raise ReleaseError("release record mirror target is invalid")
     assets = record["assets"]
-    if (not isinstance(assets, dict) or set(assets) != expected_bundle_names()
+    if (not isinstance(assets, dict) or set(assets) not in bundle_name_sets(version)
         or any(not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name)
                or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
                for name, digest in assets.items())):
@@ -495,7 +494,7 @@ def validate_record_contents(record, source, bundle, apple_text):
 
 
 def verify_recorded_bundle(bundle, record, token):
-    if bundle_inventory(bundle) != record["assets"]:
+    if bundle_inventory(bundle, record["version"]) != record["assets"]:
         raise ReleaseError("recovered bundle differs from its release record")
     source, version = record["source_sha"], record["version"]
     env = os.environ.copy()

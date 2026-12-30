@@ -32,6 +32,19 @@ expected_go = {
     "libhop-x86_64-apple-darwin.tar.gz", "libhop-aarch64-apple-darwin.tar.gz",
 }
 assert set(pub.GO_RELEASE_ASSETS) == expected_go
+
+# The v0.1.0 journal records a bundle from before the wasm32 target. Later versions must list it.
+for recorded, accepted in (("0.1.0", True), ("0.2.0", False)):
+    assets = {name: "0" * 64 for name in pub.bundle_name_sets(recorded)[0] if "wasm32" not in name}
+    record = {"schema": 1, "version": recorded, "source_sha": sha, "native_run_id": 1, "native_run_attempt": 1,
+              "mirrors": {"hop-sdk-go": {"commit": sha, "tree": sha}}, "assets": assets}
+    release = {"body": pub.record_body(record), "target_commitish": sha, "author": {"login": bot}}
+    try:
+        pub.read_record(release, recorded, bot)
+    except pub.ReleaseError:
+        assert not accepted, f"the v{recorded} release record without wasm32 was refused"
+    else:
+        assert accepted, f"the v{recorded} release record without wasm32 was accepted"
 with tempfile.TemporaryDirectory() as temp:
     t = Path(temp)
     paths = ["sdk/apple", "sdk/go", "sdk/crystal", "sdk/iyi", "sdk/hop.h", "THIRD-PARTY-NOTICES.md",
@@ -51,7 +64,7 @@ with tempfile.TemporaryDirectory() as temp:
     trees = {name: pub.tree_id(helper.expected_export_tree(source, name, components)) for name in components}
     bundle = t / "fake-bundle"
     bundle.mkdir()
-    for name in pub.expected_bundle_names():
+    for name in pub.bundle_name_sets(version)[0]:
         (bundle / name).write_bytes(("fixture:" + name).encode())
     saved_run = pub.run
     pub.run = lambda *args, **kwargs: b""
@@ -64,7 +77,7 @@ with tempfile.TemporaryDirectory() as temp:
     apple_tree = pub.tree_id(apple_export)
     native_archive = io.BytesIO()
     with zipfile.ZipFile(native_archive, "w") as artifact_zip:
-        for name in sorted(pub.expected_bundle_names()):
+        for name in sorted(pub.bundle_name_sets(version)[0]):
             payload = json.dumps({"source_sha": sha, "tag": "v0.0.4"}).encode() if name == "native-artifacts.json" else ("fixture:" + name).encode()
             artifact_zip.writestr(name, payload)
     state = {"main": sha, "source": sha, "version": version, "commits": commits, "trees": trees,
@@ -212,7 +225,7 @@ else: raise RuntimeError(a)
 ''')
     git.chmod(0o755)
     fake_python = t / "python3"
-    names = sorted(pub.expected_bundle_names())
+    names = sorted(pub.bundle_name_sets(version)[0])
     fake_python.write_text(f'''#!{sys.executable}
 import os, sys
 from pathlib import Path

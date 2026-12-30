@@ -220,6 +220,48 @@ expect_fail "incomplete_target_inventory" "manifest does not contain the canonic
     --run-attempt 1 \
     "${create_args[@]:0:10}"
 
+# 8b. A signed bundle from before the wasm32 target (v0.1.0 has 14) still verifies; a later version
+# without it does not, and `create` never signs one, whatever the version.
+for legacy_version in 0.1.0 0.2.0; do
+  legacy_dir="$work/legacy-$legacy_version"
+  cp -R "$dist" "$legacy_dir"
+  rm "$legacy_dir/libhop-wasm32-unknown-unknown.tar.gz"
+  python3 - "$legacy_dir/native-artifacts.json" "$legacy_version" <<'PY'
+import json
+import sys
+
+path, version = sys.argv[1], sys.argv[2]
+with open(path, encoding="utf-8") as handle:
+    value = json.load(handle)
+value["version"], value["tag"] = version, "v" + version
+value["artifacts"] = [a for a in value["artifacts"] if a["target"] != "wasm32-unknown-unknown"]
+assert len(value["artifacts"]) == 14
+with open(path, "w", encoding="utf-8") as handle:
+    handle.write(json.dumps(value, indent=2, sort_keys=True) + "\n")
+PY
+  openssl dgst -sha256 -sign "$priv" -out "$legacy_dir/native-artifacts.json.sig" "$legacy_dir/native-artifacts.json"
+done
+python3 "$helper" verify \
+  --manifest "$work/legacy-0.1.0/native-artifacts.json" \
+  --signature "$work/legacy-0.1.0/native-artifacts.json.sig" \
+  --public-key "$pub" \
+  --directory "$work/legacy-0.1.0" --strict >/dev/null
+expect_fail "later_release_without_wasm" "canonical native target inventory" \
+  python3 "$helper" verify \
+    --manifest "$work/legacy-0.2.0/native-artifacts.json" \
+    --signature "$work/legacy-0.2.0/native-artifacts.json.sig" \
+    --public-key "$pub" \
+    --directory "$work/legacy-0.2.0"
+expect_fail "create_without_wasm" "a new bundle must carry every canonical native target" \
+  python3 "$helper" create \
+    --output "$work/without-wasm.json" \
+    --version "0.1.0" \
+    --tag "v0.1.0" \
+    --source-sha "$sha" \
+    --run-id 12345 \
+    --run-attempt 1 \
+    "${create_args[@]:0:28}"
+
 # 9. Tag does not match version in create
 expect_fail "tag_version_mismatch" "tag does not match version" \
   python3 "$helper" create \

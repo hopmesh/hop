@@ -21,7 +21,9 @@ include = ["HopLinkRole", "HopHpsKind", "HopHpsAccess", "HopHpsVisibility"]
 # `CBool` is how cabi.rs READS a C bool that crosses into libhop (any non-zero byte is true). The
 # header keeps saying `bool`: a C caller passes a bool, and the type itself is never emitted.
 # cbindgen prints "Can't find CBool" once per use; that is this exclusion working, not an error.
-exclude = ["CBool"]
+# `libhop_wasm_set_random` exists only in the wasm32 archive (src/wasm_random.rs). cbindgen reads the
+# module whatever its `cfg`, so the setter is named here to keep it out of the native header.
+exclude = ["CBool", "libhop_wasm_set_random"]
 
 [export.rename]
 "CBool" = "bool"
