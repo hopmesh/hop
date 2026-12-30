@@ -19,7 +19,7 @@ expected = {entry["reference"] for entry in lock["packages"]}
 assert offline.config_uri(Path("archive+build.tar.gz")).endswith("archive+build.tar.gz")
 assert offline.local_reference(lock["packages"][0], Path("platform.tar.gz")).startswith("file://")
 assert " @ file://" in offline.local_reference(lock["packages"][1], Path("tool.tar.gz"))
-for name in ("blink_send", "service_rpc"):
+for name in ("blink_send", "orders_client", "orders_server"):
     config = root / "sdk/embedded/examples" / name / "platformio.ini"
     assert set(offline.config_references(config.read_text())) == expected
 

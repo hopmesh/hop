@@ -4,6 +4,15 @@ Notable changes, generated from [conventional commits](https://www.conventionalc
 git-cliff. Do not edit by hand.
 ## Unreleased
 
+### Features
+- serve with `on(service, handler)` by returning the reply, call with `request(contactCode, ...)`, and answer a message with `reply`
+- the string destinations of `sendMessage` and `sendServiceRequest` accept a contact code
+- the parts desk examples `orders_server` and `orders_client` replace `service_rpc`, which did not compile
+
+### Behaviour changes
+- an `onServiceRequest` handler that throws gets three attempts and then the caller gets 500, instead of running on every tick
+- a `tick` called from inside a callback sends outgoing frames but delivers nothing
+
 ### Bug Fixes
 - stop the native bundle tag check from blocking patch-drifted SDKs (9e2428c)
 - the examples outgrew the board default partition table (8ad9d65)

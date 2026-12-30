@@ -11,7 +11,7 @@
 #include <time.h>
 
 static const int kButtonPin = 0;
-static const char *kPeerAddress = "PASTE_A_PEER_ADDRESS_HERE";
+static const char *kPeerCode = "PASTE_A_PEER_CONTACT_CODE_HERE";
 
 static hop::Hop node;
 static int lastButton = HIGH;
@@ -53,8 +53,10 @@ void setup() {
     Serial.print("message from address byte ");
     Serial.print(message.from[0], HEX);
     Serial.print(": ");
-    Serial.write(message.body.data(), message.body.size());
-    Serial.println();
+    Serial.println(message.text().c_str());
+    if (message.text() == "ping") {
+      node.reply(message, "pong"); // a new one-way message back to the sender
+    }
     return true; // accepted; libhop may remove it and emit its delivery acknowledgement
   });
 
@@ -65,8 +67,8 @@ void setup() {
     // TODO(bearer): transmit these `len` opaque bytes over BLE, LoRa, or Wi-Fi for `link`.
   });
 
-  Serial.print("Hop address: ");
-  Serial.println(node.address().c_str());
+  Serial.print("Hop contact code: ");
+  Serial.println(node.contactCode().c_str());
 
   // After node.ready() becomes true, report links and frames through the bearer seam:
   //   node.linkUp(linkId, hop::LinkRole::Dialer);
@@ -90,7 +92,7 @@ void loop() {
   int button = digitalRead(kButtonPin);
   if (lastButton == HIGH && button == LOW) {
     hop::SendResult result =
-        node.sendMessage(kPeerAddress, "hello from blink_send", true, "text/plain");
+        node.sendMessage(kPeerCode, "hello from blink_send", true, "text/plain");
     if (result.status == hop::OperationStatus::Ok) {
       Serial.println("message sent with Double Ratchet protection");
     } else if (result.status == hop::OperationStatus::Deferred) {
@@ -98,7 +100,7 @@ void loop() {
     } else if (result.status == hop::OperationStatus::ClockNotReady) {
       Serial.println("message blocked: waiting for trusted Unix time");
     } else {
-      Serial.println("message failed: set a valid peer address and check node status");
+      Serial.println("message failed: set a valid peer contact code and check node status");
     }
     delay(50);
   }

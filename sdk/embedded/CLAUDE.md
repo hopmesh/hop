@@ -11,13 +11,15 @@ prebuilt distribution is not wired yet.
 library.json          the PlatformIO manifest (name "Hop", Apache-2.0, framework arduino/espidf,
                       platform espressif32) + how the prebuilt libhop archive is linked per arch
 src/Hop.h, Hop.cpp     the C++ wrapper: begin / synchronized Unix clock gate / monotonic tick,
-                      forward-secret sendMessage/onMessage, explicit service RPC, the bearer seam,
-                      and address/secret persistence. It declares the extern "C" libhop functions it
-                      uses and calls them; the core owns crypto
+                      forward-secret sendMessage/onMessage, service RPC (on/request plus the by-hand
+                      calls), the bearer seam, and address/secret persistence. It declares the
+                      extern "C" libhop functions it uses and calls them; the core owns crypto
 include/               release contract notes for exact-target hop.h + libhop.a archives
 link-libhop.py         verifies the signed manifest and extracts only the board's exact target archive
 examples/blink_send/   forward-secret messaging with explicit SNTP/RTC readiness gating
-examples/service_rpc/ complete addressed request/response example, separate from user messaging
+examples/orders_server/ the shared parts desk, serving over Wi-Fi TCP
+examples/orders_client/ the shared parts desk caller
+test/stub/             a declarations-only Arduino core so the host suite can type-check the sketches
 ```
 
 ## Non-obvious things
@@ -32,8 +34,11 @@ examples/service_rpc/ complete addressed request/response example, separate from
   after the clock gate opens. Inbound message and RPC models copy C callback bytes before invoking the
   application handler; only `onOutgoing` retains the explicit borrowed-pointer contract.
 - **Messaging versus RPC.** User content is `sendMessage` -> `hop_send_message` and is always Double
-  Ratchet protected or deferred. Addressed service calls use the separate `sendServiceRequest` /
-  `sendServiceResponse` surface and complete request/response polling.
+  Ratchet protected or deferred. Addressed service calls use the separate `on` / `request` surface
+  (and the by-hand `sendServiceRequest` / `sendServiceResponse`).
+- **Every response goes through `responseTrampoline`.** It claims ids that `request` is waiting on and
+  leaves unknown ones queued for `onServiceResponse`. A nested `tick` from inside a callback only
+  drains outgoing frames, so a handler is never re-entered.
 - **No radio.** The library moves opaque bytes across a bearer seam (`linkUp`/`bytesReceived`/`linkDown`
   + the `onOutgoing` handler). BLE, LoRa, and Wi-Fi are the integrator's to wire; that is deliberate, an
   MCU has many possible radios.
