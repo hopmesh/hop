@@ -1,4 +1,4 @@
-import discovery::{Discovery}
+import discovery
 import endpoint::{Endpoint, Response, HopError}
 import std/file::{File}
 import std/http::{HTTP}
@@ -8,7 +8,7 @@ import std/socket::{IyiSocket}
 import std/time::{Time}
 import std/tls::{TlsConfig, TlsServerConfig}
 import std/x509::{Certificate}
-import ws::{WsBearer}
+import ws
 
 def openssl(args : Array(String)) : Bool
   ran = Process.run("openssl", args)
@@ -41,14 +41,14 @@ def free_port : Int32
   port
 end
 
-def discovered(server_tls : TlsServerConfig) : {Bool, Int32, String} | HopError
+def discovered(server_tls : TlsServerConfig) : {Bool, Int32, String} | Error
   Endpoint.open do |server|
-    server.on("acme/orders") { |request| Response.new(201, Bytes.of("ok " + request.text)) }
+    server.on("acme/orders") { |request| Response.new(201, "ok " + request.text) }
     port = free_port
-    WsBearer.listen(server, "127.0.0.1", port, server_tls, "wss://localhost:#{port}/_hop")
+    server.listen_ws("127.0.0.1", port, server_tls, "wss://localhost:#{port}/_hop")
     Endpoint.open do |client|
-      to = Discovery.dial(client, "https://localhost:#{port}")!
-      answer = client.request(to, "acme/orders", "create", Bytes.of("widget"), 5_000)!
+      to = client.dial_name("https://localhost:#{port}")!
+      answer = client.request(to, "acme/orders", "create", "widget", 5_000)!
       {to == server.address, answer.status, answer.text}
     end
   end
@@ -57,9 +57,9 @@ end
 def dialed(url : String, server_tls : TlsServerConfig?) : Bytes | HopError
   Endpoint.open do |server|
     port = free_port
-    WsBearer.listen(server, "127.0.0.1", port, server_tls, "wss://localhost:#{port}/_hop") if server_tls
+    server.listen_ws("127.0.0.1", port, server_tls, "wss://localhost:#{port}/_hop") if server_tls
     Endpoint.open do |client|
-      Discovery.dial(client, url.sub("PORT", port.to_s))
+      client.dial_name(url.sub("PORT", port.to_s))
     end
   end
 end

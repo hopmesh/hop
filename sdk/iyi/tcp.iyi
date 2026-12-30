@@ -1,4 +1,5 @@
 # The raw TCP bearer: each packet is prefixed with its length, 4 bytes big-endian. core encrypts.
+# `import hop/tcp` gives every `Endpoint` `listen_tcp` and `dial_tcp`.
 module tcp
 
 import endpoint::{Endpoint, HopError, ESTABLISH_TIMEOUT_MS}
@@ -30,11 +31,8 @@ class Slots
   end
 end
 
-pub class TcpBearer
-  # Accepts Hop links. Answers the port it listens on. A connection past *max_connections* is
-  # closed at once, one with no handshake after *establish_ms* or a frame unfinished after
-  # *frame_ms* is dropped.
-  def self.listen(hop : Endpoint, host : String, port : Int32, max_connections : Int32 = MAX_CONNECTIONS, establish_ms : Int32 = ESTABLISH_TIMEOUT_MS, frame_ms : Int32 = FRAME_TIMEOUT_MS) : Int32
+class TcpBearer
+  def self.listen(hop : Endpoint, host : String, port : Int32, max_connections : Int32, establish_ms : Int32, frame_ms : Int32) : Int32
     listener = IyiSocket.listen(host, port)
     bound = listener.local_port
     hop.on_close do
@@ -149,4 +147,20 @@ pub class TcpBearer
     end
     true
   end
+end
+
+pub trait TcpLinks
+  # Accepts Hop links over TCP. Answers the port it listens on. A connection past *max_connections*
+  # is closed at once, one with no handshake after *establish_ms* or a frame unfinished after
+  # *frame_ms* is dropped.
+  def listen_tcp(host : String, port : Int32, max_connections : Int32 = MAX_CONNECTIONS, establish_ms : Int32 = ESTABLISH_TIMEOUT_MS, frame_ms : Int32 = FRAME_TIMEOUT_MS) : Int32
+    TcpBearer.listen(self, host, port, max_connections, establish_ms, frame_ms)
+  end
+
+  def dial_tcp(host : String, port : Int32) : Nil | HopError
+    TcpBearer.dial(self, host, port)
+  end
+end
+
+impl TcpLinks for Endpoint
 end

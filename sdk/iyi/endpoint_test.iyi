@@ -1,8 +1,10 @@
-import endpoint::{Endpoint, Request, Response, HopError, Message}
+import abi::{Node}
+import endpoint::{Endpoint, Request, Response, HopError, TimeoutError, Message}
+import std/file::{File}
 import std/slice::{Bytes}
 import std/socket::{IyiSocket}
 import std/time::{Time}
-import tcp::{TcpBearer}
+import tcp
 
 # Waits for *condition*, up to two seconds.
 def eventually(&condition : -> Bool) : Bool
@@ -16,7 +18,7 @@ end
 def closed_port : {Int32, Bool} | HopError
   port = 0
   opened = Endpoint.open do |hop|
-    port = TcpBearer.listen(hop, "127.0.0.1", 0)
+    port = hop.listen_tcp("127.0.0.1", 0)
     true
   end
   return opened if opened.is_a?(HopError)
@@ -52,23 +54,22 @@ test "a saved identity keeps its address" do
   assert second == first
 end
 
-def calls_out : {Int32, String} | HopError
+def calls_out : {Int32, String} | Error
   Endpoint.open do |upstream|
-    upstream.on("acme/stock") { |request| Response.new(200, Bytes.of("in stock: " + request.text)) }
-    stock_port = TcpBearer.listen(upstream, "127.0.0.1", 0)
+    upstream.on("acme/stock") { |request| "in stock: " + request.text }
+    stock_port = upstream.listen_tcp("127.0.0.1", 0)
     stock_code = upstream.contact_code
     Endpoint.open do |front|
-      TcpBearer.dial(front, "127.0.0.1", stock_port)!
-      stock = front.learn(stock_code)!
+      front.dial_tcp("127.0.0.1", stock_port)!
       front.on("acme/orders") do |request|
-        got = front.request(stock, "acme/stock", "check", request.body)
-        got.is_a?(Response) ? Response.new(201, got.body) : Response.new(502, Bytes.of("no stock service"))
+        got = front.request(stock_code, "acme/stock", "check", request.body)
+        got.is_a?(Response) ? Response.new(201, got.body) : Response.new(502, "no stock service")
       end
-      order_port = TcpBearer.listen(front, "127.0.0.1", 0)
+      order_port = front.listen_tcp("127.0.0.1", 0)
       order_code = front.contact_code
       Endpoint.open do |client|
-        TcpBearer.dial(client, "127.0.0.1", order_port)!
-        answer = client.request(client.learn(order_code)!, "acme/orders", "create", Bytes.of("widget"))!
+        client.dial_tcp("127.0.0.1", order_port)!
+        answer = client.request(order_code, "acme/orders", "create", "widget")!
         {answer.status, answer.text}
       end
     end
@@ -84,41 +85,205 @@ test "a handler that itself calls request is answered" do
   end
 end
 
-def panicking : {Int32, Int32} | HopError
+def panicking : {Int32, String, Int32, Int32} | Error
   Endpoint.open do |server|
     calls = 0
     server.on("acme/broken") do |request|
       calls += 1
       raise "handler bug" if calls == 1
-      Response.new(200, Bytes.of("fine"))
+      "fine"
     end
-    port = TcpBearer.listen(server, "127.0.0.1", 0)
+    port = server.listen_tcp("127.0.0.1", 0)
     code = server.contact_code
     Endpoint.open do |client|
-      TcpBearer.dial(client, "127.0.0.1", port)!
-      to = client.learn(code)!
-      first = client.request(to, "acme/broken", "go", Bytes.of("1"))!
-      second = client.request(to, "acme/broken", "go", Bytes.of("2"))!
-      {first.status, second.status}
+      client.dial_tcp("127.0.0.1", port)!
+      first = client.request(code, "acme/broken", "go", "1")!
+      second = client.request(code, "acme/broken", "go", "2")!
+      {first.status, first.text, second.status, calls}
     end
   end
 end
 
-test "a handler that panics answers 500 and the endpoint keeps serving" do
+test "a handler that panics is tried once, answers 500 and the endpoint keeps serving" do
   got = panicking
-  assert got.is_a?({Int32, Int32}), got.inspect
-  assert_eq({500, 200}, got) if got.is_a?({Int32, Int32})
+  assert got.is_a?({Int32, String, Int32, Int32}), got.inspect
+  assert_eq({500, "the handler failed", 200, 2}, got) if got.is_a?({Int32, String, Int32, Int32})
 end
 
-def delivered : {String, String, Bool, Int32} | HopError
+# The answers to one request of each kind of reply, then one by base58 and one by raw address.
+def replies : Array({Int32, String}) | Error
+  Endpoint.open do |server|
+    server.on("acme/text") { |request| "ok " + request.text }
+    server.on("acme/bytes") { |request| request.body }
+    server.on("acme/nothing") { |request| nil }
+    server.on("acme/status") { |request| Response.new(409, "taken") }
+    port = server.listen_tcp("127.0.0.1", 0)
+    Endpoint.open do |client|
+      client.dial_tcp("127.0.0.1", port)!
+      code = server.contact_code
+      answers = [] of {Int32, String}
+      ["acme/text", "acme/bytes", "acme/nothing", "acme/status"].each do |service|
+        answer = client.request(code, service, "go", "x")!
+        answers << {answer.status, answer.text}
+      end
+      [client.request(server.address_text, "acme/text", "go", "b58")!, client.request(server.address, "acme/text", "go", Bytes.of("raw"))!].each do |answer|
+        answers << {answer.status, answer.text}
+      end
+      answers
+    end
+  end
+end
+
+test "what a handler returns is the reply, and a request takes a code or an address" do
+  got = replies
+  assert got.is_a?(Array({Int32, String})), got.inspect
+  if got.is_a?(Array({Int32, String}))
+    assert_eq([{200, "ok x"}, {200, "x"}, {204, ""}, {409, "taken"}, {200, "ok b58"}, {200, "ok raw"}], got)
+  end
+end
+
+test "a request to something that is no code or address is an error at once" do
+  got = Endpoint.open do |hop|
+    [hop.request("nonsense", "acme/a", "go"), hop.request("hop2:nonsense", "acme/a", "go"), hop.request(Bytes.new(31), "acme/a", "go")].map { |answer| answer.is_a?(HopError) }
+  end
+  assert got.is_a?(Array(Bool)), got.inspect
+  assert_eq([true, true, true], got) if got.is_a?(Array(Bool))
+end
+
+# A request for a service with no handler, and one whose handler is added after it arrives.
+def unhandled : {Int32, String, Int32, String} | Error
+  Endpoint.open do |server|
+    server.on("acme/known") { |request| "known" }
+    port = server.listen_tcp("127.0.0.1", 0)
+    code = server.contact_code
+    Endpoint.open do |client|
+      client.dial_tcp("127.0.0.1", port)!
+      waited = Channel(Response).new(1)
+      client.spawn do
+        got = client.request(code, "acme/late", "go")
+        waited.send(got) if got.is_a?(Response)
+      end
+      sleep(500)
+      server.on("acme/late") { |request| "late" }
+      late = waited.receive
+      return HopError.new("the late handler never answered") unless late.is_a?(Response)
+      unknown = client.request(code, "acme/unknown", "go")!
+      {unknown.status, unknown.text, late.status, late.text}
+    end
+  end
+end
+
+test "a service with no handler answers 404, unless one is added in time" do
+  got = unhandled
+  assert got.is_a?({Int32, String, Int32, String}), got.inspect
+  assert_eq({404, "no such service", 200, "late"}, got) if got.is_a?({Int32, String, Int32, String})
+end
+
+def slow : {String, Int32} | Error
+  Endpoint.open do |server|
+    calls = 0
+    server.on("acme/slow") do |request|
+      calls += 1
+      sleep(600)
+      "done"
+    end
+    port = server.listen_tcp("127.0.0.1", 0)
+    Endpoint.open do |client|
+      client.dial_tcp("127.0.0.1", port)!
+      answer = client.request(server.contact_code, "acme/slow", "go")!
+      sleep(100)
+      {answer.text, calls}
+    end
+  end
+end
+
+test "a slow handler runs once" do
+  got = slow
+  assert got.is_a?({String, Int32}), got.inspect
+  assert_eq({"done", 1}, got) if got.is_a?({String, Int32})
+end
+
+# The ids of the answers libhop still holds for the endpoint saved at *path*.
+def queued(secret : Bytes, path : String) : Array(Bytes)?
+  node = Node.open(secret, path, nil, nil)
+  return nil unless node
+  every = ->(key : String, service : String) { true }
+  ids = node.responses(every).map { |answer| answer.id }
+  node.close
+  ids
+end
+
+# Two calls that time out. The first's late answer arrives while the client is still open; the
+# second's arrives after the client is opened again, which did not send it.
+def timed_out(path : String) : {Bool, Bool} | Error
+  secret = Bytes.new(32)
+  secret.fill(9_u8)
+  Endpoint.open do |server|
+    calls = 0
+    server.on("acme/slow") do |request|
+      calls += 1
+      sleep(300)
+      "late"
+    end
+    port = server.listen_tcp("127.0.0.1", 0)
+    code = server.contact_code
+    second = Endpoint.open(secret: secret, db_path: path) do |client|
+      client.dial_tcp("127.0.0.1", port)!
+      first = client.request(code, "acme/slow", "go", "1", 100)
+      return HopError.new("the first call did not time out") unless first.is_a?(TimeoutError) && first.request_id.size == 32
+      sleep(600)
+      client.request(code, "acme/slow", "go", "2", 100)
+    end
+    return HopError.new("the second call did not time out") unless second.is_a?(TimeoutError)
+    Endpoint.open(secret: secret, db_path: path) do |client|
+      client.dial_tcp("127.0.0.1", port)!
+      sleep(1_000)
+    end
+    held = queued(secret, path)
+    return HopError.new("the client's state did not open") unless held
+    {calls == 2, held.size == 1 && held[0] == second.request_id}
+  end
+end
+
+test "a timeout names the request, which still runs; only an answer it did not wait for stays queued" do
+  path = "#{ENV["TMPDIR"]? || "/tmp"}/hop-iyi-late-#{Time.utc.to_unix_ms}.db"
+  got = timed_out(path)
+  [path, path + ".lock"].each { |file| File.delete(file) if File.exists?(file) }
+  assert got.is_a?({Bool, Bool}), got.inspect
+  assert_eq({true, true}, got) if got.is_a?({Bool, Bool})
+end
+
+def answered_message : {String, String, Bool} | Error
+  Endpoint.open do |receiver|
+    receiver.on_message { |message| message.reply("re: " + message.text) }
+    port = receiver.listen_tcp("127.0.0.1", 0)
+    Endpoint.open do |sender|
+      inbox = [] of Message
+      sender.on_message { |message| inbox << message }
+      sender.dial_tcp("127.0.0.1", port)!
+      sender.send(receiver.contact_code, "hello")!
+      return HopError.new("no reply arrived") unless eventually { !inbox.empty? }
+      message = inbox[0]
+      {message.content_type, message.text, message.from == receiver.address}
+    end
+  end
+end
+
+test "a message's reply is a new message to its sender" do
+  got = answered_message
+  assert got.is_a?({String, String, Bool}), got.inspect
+  assert_eq({"text/plain", "re: hello", true}, got) if got.is_a?({String, String, Bool})
+end
+
+def delivered : {String, String, Bool, Int32} | Error
   Endpoint.open do |receiver|
     inbox = [] of Message
     receiver.on_message { |message| inbox << message }
-    port = TcpBearer.listen(receiver, "127.0.0.1", 0)
+    port = receiver.listen_tcp("127.0.0.1", 0)
     code = receiver.contact_code
     Endpoint.open do |sender|
-      TcpBearer.dial(sender, "127.0.0.1", port)!
-      id = sender.send(sender.learn(code)!, "text/plain", Bytes.of("hello"))!
+      sender.dial_tcp("127.0.0.1", port)!
+      id = sender.send(code, "hello")!
       return HopError.new("the message never arrived") unless eventually { !inbox.empty? }
       # A second tick or more: an accepted message is not handed over again.
       sleep(200)
@@ -141,20 +306,20 @@ end
 
 # A link whose far side takes nothing: its send never returns. A second link's request must still be
 # answered promptly.
-def stalled_beside_live : {Int32, Int64} | HopError
+def stalled_beside_live : {Int32, Int64} | Error
   Endpoint.open do |server|
-    server.on("acme/ping") { |request| Response.new(200, Bytes.of("pong")) }
+    server.on("acme/ping") { |request| "pong" }
     # As the dialer core writes its handshake at once, and that write never returns.
     server.link_up(true) do |data|
       sleep(600_000)
       nil
     end
-    port = TcpBearer.listen(server, "127.0.0.1", 0)
+    port = server.listen_tcp("127.0.0.1", 0)
     code = server.contact_code
     Endpoint.open do |client|
-      TcpBearer.dial(client, "127.0.0.1", port)!
+      client.dial_tcp("127.0.0.1", port)!
       started = Time.monotonic_nanoseconds
-      answer = client.request(client.learn(code)!, "acme/ping", "get", Bytes.new(0), 5_000)!
+      answer = client.request(code, "acme/ping", "get", "", 5_000)!
       {answer.status, (Time.monotonic_nanoseconds - started).to_i64 // 1_000_000_i64}
     end
   end
@@ -194,11 +359,11 @@ def overflowing : Bool | HopError
       to = server.learn(code)!
       inbox = [] of Message
       client.on_message { |message| inbox << message }
-      server.send(to, "text/plain", Bytes.of("first"))!
+      server.send(to, "first")!
       return HopError.new("the in-memory link carried nothing") unless eventually { !inbox.empty? }
       stalled = true
       body = Bytes.new(65_536)
-      200.times { server.send(to, "text/plain", body)! }
+      200.times { server.send(to, body)! }
       eventually { dropped }
     end
   end
@@ -211,27 +376,27 @@ end
 
 # A request still waiting when `close` runs, and calls made after it: each answers, none reaches the
 # freed node.
-def closed_midway : {String, Bool, Bool} | HopError
+def closed_midway : {String, Bool, Bool} | Error
   Endpoint.open do |server|
     server.on("acme/slow") do |request|
       sleep(600_000)
-      Response.new(200, Bytes.new(0))
+      nil
     end
-    port = TcpBearer.listen(server, "127.0.0.1", 0)
+    port = server.listen_tcp("127.0.0.1", 0)
     code = server.contact_code
     Endpoint.open do |client|
-      TcpBearer.dial(client, "127.0.0.1", port)!
+      client.dial_tcp("127.0.0.1", port)!
       to = client.learn(code)!
       waited = Channel(String).new(1)
       client.spawn do
-        got = client.request(to, "acme/slow", "go", Bytes.new(0), 60_000)
+        got = client.request(to, "acme/slow", "go", "", 60_000)
         waited.send(got.is_a?(HopError) ? got.text : "answered")
       end
       sleep(100)
       client.close
       waiting = waited.receive
       return HopError.new("the waiting task stopped") unless waiting.is_a?(String)
-      {waiting, client.request(to, "acme/slow", "go", Bytes.new(0)).is_a?(HopError), client.send(to, "text/plain", Bytes.new(0)).is_a?(HopError)}
+      {waiting, client.request(to, "acme/slow", "go").is_a?(HopError), client.send(to, "").is_a?(HopError)}
     end
   end
 end
@@ -245,7 +410,7 @@ end
 # How often a persistent server's handler was offered one request whose answer libhop refused (over
 # its 16 MiB input limit): once, then once more after the server is opened again, because the request
 # was never acknowledged and its sender sends it again.
-def unanswered(path : String) : {Int32, Int32} | HopError
+def unanswered(path : String) : {Int32, Int32} | Error
   secret = Bytes.new(32)
   secret.fill(5_u8)
   calls = 0
@@ -256,9 +421,9 @@ def unanswered(path : String) : {Int32, Int32} | HopError
         calls += 1
         Response.new(200, Bytes.new(17 * 1024 * 1024))
       end
-      port = TcpBearer.listen(server, "127.0.0.1", 0)
-      TcpBearer.dial(client, "127.0.0.1", port)!
-      client.request(client.learn(server.contact_code)!, "acme/big", "get", Bytes.new(0), 1_000).is_a?(HopError)
+      port = server.listen_tcp("127.0.0.1", 0)
+      client.dial_tcp("127.0.0.1", port)!
+      client.request(server.contact_code, "acme/big", "get", "", 1_000).is_a?(TimeoutError)
     end
     return first if first.is_a?(HopError)
     offered = calls
@@ -267,8 +432,8 @@ def unanswered(path : String) : {Int32, Int32} | HopError
         calls += 1
         Response.new(200, Bytes.of("ok"))
       end
-      port = TcpBearer.listen(server, "127.0.0.1", 0)
-      TcpBearer.dial(client, "127.0.0.1", port)!
+      port = server.listen_tcp("127.0.0.1", 0)
+      client.dial_tcp("127.0.0.1", port)!
       eventually { calls > offered }
     end
     return second if second.is_a?(HopError)

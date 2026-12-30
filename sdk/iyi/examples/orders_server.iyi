@@ -1,0 +1,43 @@
+# A parts desk: serves hops://parts/orders, where a technician reserves parts from a van's stock list.
+#
+#   iyi run examples/orders_server.iyi        # listens on PORT, 9944 by default
+#   iyi run examples/orders_client.iyi -- <contact code>
+module examples/orders_server
+
+import endpoint::{Endpoint, Request, Response}
+import std/json::{JSON}
+import tcp
+
+# An order is `{"id":"van-7-1","part":"belt-a42","qty":2}`. Delivery is at least once, so a repeated
+# id gets the first answer and reserves nothing more.
+def reserve(request : Request, stock : Hash(String, Int32), placed : Hash(String, String)) : Response
+  order = request.json
+  return Response.new(400, "not a JSON order") unless order
+  id = order["id"].as_s
+  if answer = placed[id]?
+    return Response.new(201, answer)
+  end
+  part = order["part"].as_s
+  qty = order["qty"].as_i
+  left = stock[part]? || 0
+  return Response.new(409, JSON.to_json({"error" => "only #{left} left"})) if qty > left
+  stock[part] = left - qty
+  answer = JSON.to_json({"part" => part, "qty" => qty, "left" => left - qty})
+  placed[id] = answer
+  Response.new(201, answer)
+end
+
+def serve : Nil | Error
+  stock = {"belt-a42" => 5}
+  placed = {} of String => String
+  Endpoint.open do |server|
+    server.on("parts/orders") { |request| reserve(request, stock, placed) }
+    server.listen_tcp("127.0.0.1", (ENV["PORT"]? || "9944").to_i)
+    puts "contact code: #{server.contact_code}"
+    STDOUT.flush
+    Channel(Nil).new.receive
+    nil
+  end
+end
+
+serve.or_panic

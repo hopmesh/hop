@@ -9,11 +9,11 @@ The iyi endpoint pack, exported to `hopmesh/hop-sdk-iyi` (module
 abi.iyi        the only @[Unsafe] module: `lib LibHop` (every ABI function but the verifier's exclusion
                list), the Node wrapper, and the raw-memory helpers
 endpoint.iyi   Endpoint: the pump, handler and writer tasks, request/send, the bearer seam
-tcp.iyi        TcpBearer: 4-byte big-endian length, 1 MiB
-ws.iyi         WsBearer: /_hop, one binary message per packet, 1 MiB, /.well-known/hop
-discovery.iyi  Discovery.dial over HTTPS
+tcp.iyi        listen_tcp, dial_tcp: 4-byte big-endian length, 1 MiB
+ws.iyi         listen_ws, dial_ws: /_hop, one binary message per packet, 1 MiB, /.well-known/hop
+discovery.iyi  dial_name over HTTPS
 *_test.iyi     each is a program; `iyi test` runs them all
-examples/      loopback, server, client
+examples/      loopback, orders_server, orders_client (the parts desk every SDK ships)
 ```
 
 ## Rules that keep it correct
@@ -26,7 +26,14 @@ examples/      loopback, server, client
   closing its raw socket (`IyiSocket#close`, `TlsStream#abort`), which is why the dialer does the
   handshake itself and the acceptor wraps std/websocket's takeover to keep the socket.
 - **Each handler runs in its own task**, inside a nested group so a panic is caught: a request handler
-  that panics answers 500; a message handler that panics leaves the message queued for the next open.
+  that panics answers 500 (one attempt); a message handler that panics leaves the message queued for the
+  next open.
+- **A bearer's methods are a trait's default methods** (`pub trait WsLinks` plus `impl WsLinks for
+  Endpoint`), over a private class. Their bodies resolve in the module that declares the trait; the body
+  of an `impl` method resolves in `endpoint`, which cannot import the bearers.
+- **A response is taken only for an id this process sent** (`settle`): one it waits on, or one it
+  stopped waiting on. Any other stays queued in libhop.
+- **A request with no handler is answered 404** after `UNMATCHED_NS`, once the endpoint has a handler.
 - **Each link has a writer task and a 64-packet channel.** The pump never writes, so a stalled peer
   cannot block it; a full channel drops the link.
 - **Accepted links have a handshake deadline** (`link_up`'s `establish_ms`), checked by the pump with
@@ -52,6 +59,8 @@ examples/      loopback, server, client
 iyi fmt --check *.iyi examples
 iyi test
 iyi run examples/loopback.iyi      # last line: 201
+PORT=19944 iyi run examples/orders_server.iyi                 # terminal 1
+iyi run examples/orders_client.iyi -- <code> localhost 19944  # terminal 2: two exact lines
 ```
 
 The ABI guards in `tools/codegen/` read `abi.iyi` as they read the Crystal bindings. Full-line `#`

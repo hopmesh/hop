@@ -1,7 +1,8 @@
 # A Hop endpoint: it answers hops:// services, takes messages and calls other endpoints.
 module endpoint
 
-import abi::{Node, Inbound, Mail, IdentityEvent, ABI_EXPECTED, base58}
+import abi::{Node, Inbound, Mail, Answer, IdentityEvent, ABI_EXPECTED, base58, from_base58}
+import std/json::{JSON, Any}
 import std/slice::{Bytes}
 import std/time::{Time}
 
@@ -11,6 +12,9 @@ pub LINK_QUEUE = 64
 # How long a bearer gives an accepted connection to finish its handshake.
 pub ESTABLISH_TIMEOUT_MS = 10_000
 
+# How long a request for a service with no handler waits for one before it is answered 404.
+UNMATCHED_NS = 2_000_000_000_i64
+
 pub struct HopError
   getter text : String
 
@@ -19,6 +23,22 @@ pub struct HopError
 end
 
 impl Error for HopError
+  def message : String
+    text
+  end
+end
+
+# A call that had no answer in time. The request is not cancelled: the endpoint it was sent to may
+# still run it. *request_id* names it.
+pub struct TimeoutError
+  getter request_id : Bytes
+  getter text : String
+
+  def initialize(@request_id : Bytes, @text : String)
+  end
+end
+
+impl Error for TimeoutError
   def message : String
     text
   end
@@ -38,17 +58,28 @@ pub struct Request
   def text : String
     String.new(body)
   end
+
+  # The body as JSON, or nil when it is not JSON.
+  def json : Any?
+    JSON.parse?(text)
+  end
 end
 
 pub struct Response
   getter status : Int32
   getter body : Bytes
 
-  def initialize(@status : Int32, @body : Bytes)
+  def initialize(@status : Int32, body : String | Bytes = "")
+    @body = body.is_a?(String) ? Bytes.of(body) : body
   end
 
   def text : String
     String.new(body)
+  end
+
+  # The body as JSON, or nil when it is not JSON.
+  def json : Any?
+    JSON.parse?(text)
   end
 end
 
@@ -60,11 +91,16 @@ pub struct Message
   getter body : Bytes
   getter created_at : UInt64
 
-  def initialize(@id : Bytes, @from : Bytes, @content_type : String, @body : Bytes, @created_at : UInt64)
+  def initialize(@endpoint : Endpoint, @id : Bytes, @from : Bytes, @content_type : String, @body : Bytes, @created_at : UInt64)
   end
 
   def text : String
     String.new(body)
+  end
+
+  # Sends a new one-way message back to the sender. Nothing on the wire links it to this one.
+  def reply(body : String | Bytes, content_type : String? = nil) : Bytes | HopError
+    @endpoint.send(from, body, content_type: content_type)
   end
 end
 
@@ -86,10 +122,14 @@ end
 pub class Endpoint
   @node : Node
   @group : IyiGroup
-  @handlers = {} of String => Proc(Request, Response)
+  @handlers = {} of String => Proc(Request, Response | String | Bytes | Nil)
   @on_message : Proc(Message, Nil)? = nil
   @links = {} of UInt64 => Link
+  # Ids of requests this endpoint is waiting on, and of those it stopped waiting on.
   @waiting = {} of String => Channel(Response)
+  @expired = Set(String).new
+  # Requests for a service with no handler, and when (monotonic nanoseconds) each is answered 404.
+  @unmatched = {} of String => Int64
   # Ids of requests and messages whose handler has not finished, so a redelivery is skipped.
   @serving = Set(String).new
   @closers = [] of Proc(Nil)
@@ -163,8 +203,10 @@ pub class Endpoint
     @node.learn(code) || HopError.new("not a contact code this libhop can read")
   end
 
-  # Answers requests for *service*. The block's answer is sealed back to the caller.
-  def on(service : String, &block : Request -> Response) : Nil
+  # Answers requests for *service*. What the block returns is sealed back to the caller: a String or
+  # Bytes is a 200, a `Response` carries another status, and nil is a 204 with no body. A block that
+  # panics answers 500.
+  def on(service : String, &block : Request -> Response | String | Bytes | Nil) : Nil
     @node.subscribe(service)
     @handlers[service] = block
   end
@@ -173,30 +215,62 @@ pub class Endpoint
     @on_message = block
   end
 
-  # Calls a service on the endpoint at *to* and waits for its answer.
-  def request(to : Bytes, service : String, method : String, body : Bytes, timeout_ms : Int32 = 15_000) : Response | HopError
+  # Calls a service and waits for its answer. *to* is the other endpoint's contact code, its base58
+  # address or its 32-byte address. Any answer is a `Response`, whatever its status.
+  def request(to : String | Bytes, service : String, method : String, body : String | Bytes = "", timeout_ms : Int32 = 15_000) : Response | HopError | TimeoutError
+    id = post(to, service, method, body)!
+    wait_for(id, "hops://#{service}/#{method}", timeout_ms)
+  end
+
+  # Sends a one-way message and answers its id. *to* is what `request` takes. The content type is
+  # text/plain for a String and application/octet-stream for Bytes unless given.
+  def send(to : String | Bytes, body : String | Bytes, *, content_type : String? = nil) : Bytes | HopError
+    address = resolve(to)!
+    type = content_type || (body.is_a?(String) ? "text/plain" : "application/octet-stream")
+    bytes = body.is_a?(String) ? Bytes.of(body) : body
+    @node.send_message(address, type, bytes) || HopError.new("libhop refused the message: send to the contact code first")
+  end
+
+  private def resolve(to : String | Bytes) : Bytes | HopError
     return HopError.new("the endpoint closed") if @closed
-    return HopError.new("an address is exactly 32 bytes, not #{to.size}") if to.size != 32
-    id = @node.send_request(to, service, method, body)
-    return HopError.new("no route key for that address: learn its contact code first") unless id
+    if to.is_a?(String)
+      return learn(to) if to.includes?(":")
+      from_base58(to) || HopError.new("not a contact code or a base58 address")
+    else
+      return HopError.new("an address is exactly 32 bytes, not #{to.size}") if to.size != 32
+      to
+    end
+  end
+
+  # Sends a request, keeps a place for its answer and returns its id.
+  private def post(to : String | Bytes, service : String, method : String, body : String | Bytes) : Bytes | HopError
+    address = resolve(to)!
+    bytes = body.is_a?(String) ? Bytes.of(body) : body
+    id = @node.send_request(address, service, method, bytes)
+    return HopError.new("no route key for that address: send to the contact code first") unless id
+    @waiting[String.new(id)] = Channel(Response).new(1)
+    id
+  end
+
+  # Waits for the answer to the request *id*, which `post` sent.
+  private def wait_for(id : Bytes, what : String, timeout_ms : Int32) : Response | HopError | TimeoutError
     key = String.new(id)
-    channel = Channel(Response).new(1)
-    @waiting[key] = channel
-    answer : Response | HopError = HopError.new("hops://#{service}/#{method} had no answer in #{timeout_ms} ms")
+    channel = @waiting[key]
+    answer : Response | HopError | TimeoutError = TimeoutError.new(id, "#{what} had no answer in #{timeout_ms} ms")
     select
     when got = channel.receive
       answer = got.is_a?(Response) ? got : HopError.new("the endpoint closed")
     when timeout(timeout_ms)
+      if @waiting.has_key?(key)
+        @expired.add(key)
+      else
+        # The answer arrived as the time ran out, and is already in the channel.
+        got = channel.receive
+        answer = got.is_a?(Response) ? got : HopError.new("the endpoint closed")
+      end
     end
     @waiting.delete(key)
     answer
-  end
-
-  # Sends a one-way message and answers its id.
-  def send(to : Bytes, content_type : String, body : Bytes) : Bytes | HopError
-    return HopError.new("the endpoint closed") if @closed
-    return HopError.new("an address is exactly 32 bytes, not #{to.size}") if to.size != 32
-    @node.send_message(to, content_type, body) || HopError.new("libhop refused the message: learn the address's contact code first")
   end
 
   def persistent? : Bool
@@ -364,47 +438,75 @@ pub class Endpoint
       end
     end
     unless @handlers.empty?
-      wanted = ->(key : String, service : String) { @handlers.has_key?(service) && !@serving.includes?(key) }
+      now = Time.monotonic_nanoseconds.to_i64
+      wanted = ->(key : String, service : String) { wanted_request?(key, service, now) }
       @node.requests(wanted).each { |inbound| serve(inbound) }
     end
     if handler = @on_message
       wanted = ->(key : String, _service : String) { !@serving.includes?(key) }
       @node.messages(wanted).each { |mail| deliver(mail, handler) }
     end
-    @node.responses.each do |answer|
-      key = String.new(answer.id)
-      if channel = @waiting[key]?
-        @waiting.delete(key)
-        channel.send(Response.new(answer.status, answer.body))
-      end
-      @node.accept_response(answer.id)
+    wanted = ->(key : String, _service : String) { @waiting.has_key?(key) || @expired.includes?(key) }
+    @node.responses(wanted).each { |answer| settle(answer) }
+  end
+
+  # The only place a response is taken. One for an id this endpoint did not send, or stopped waiting
+  # on before a restart, is not asked for and stays queued in libhop.
+  private def settle(answer : Answer) : Nil
+    key = String.new(answer.id)
+    if channel = @waiting[key]?
+      @waiting.delete(key)
+      channel.send(Response.new(answer.status, answer.body))
+    else
+      @expired.delete(key)
+    end
+    @node.accept_response(answer.id)
+  end
+
+  # Whether to take a queued request now: it has a handler, or it has had none for long enough.
+  private def wanted_request?(key : String, service : String, now : Int64) : Bool
+    return false if @serving.includes?(key)
+    return true if @handlers.has_key?(service)
+    if due = @unmatched[key]?
+      now >= due
+    else
+      @unmatched[key] = now + UNMATCHED_NS
+      false
     end
   end
 
   # Runs the request's handler in its own task, so it may call out. A handler that panics answers 500.
   private def serve(inbound : Inbound) : Nil
     key = String.new(inbound.id)
-    handler = @handlers[inbound.service]?
-    return unless handler
+    @unmatched.delete(key)
     @serving.add(key)
     request = Request.new(inbound.from, inbound.id, inbound.service, inbound.method, inbound.args)
+    handler = @handlers[inbound.service]?
+    return respond(request, Response.new(404, "no such service")) unless handler
     spawn do
-      answer = group do |g|
+      result = group do |g|
         g.spawn(unit: :same) { handler.call(request) }.value
       end
-      if answer.is_a?(Panicked)
-        answer = Response.new(500, Bytes.of("the handler failed"))
-      end
-      status = answer.status
-      status = 500 if status < 0 || status > 65535
-      if @node.respond(request.from, request.id, status.to_u16, answer.body)
-        # libhop accepted the request along with its answer.
-        @serving.delete(key)
-      else
-        # Left pending in libhop, and in @serving so the pump does not run the handler again every
-        # tick. A persistent endpoint is offered it again when it next opens.
-        STDERR.puts "hop: the answer to hops://#{request.service}/#{request.method} was not sent" unless @closed
-      end
+      response = case result
+                 when Response      then result
+                 when String, Bytes then Response.new(200, result)
+                 when Nil           then Response.new(204)
+                 else                    Response.new(500, "the handler failed")
+                 end
+      respond(request, response)
+    end
+  end
+
+  private def respond(request : Request, response : Response) : Nil
+    status = response.status
+    status = 500 if status < 0 || status > 65535
+    if @node.respond(request.from, request.id, status.to_u16, response.body)
+      # libhop accepted the request along with its answer.
+      @serving.delete(String.new(request.id))
+    else
+      # Left pending in libhop, and in @serving so the pump does not run the handler again every
+      # tick. A persistent endpoint is offered it again when it next opens.
+      STDERR.puts "hop: the answer to hops://#{request.service}/#{request.method} was not sent" unless @closed
     end
   end
 
@@ -413,7 +515,7 @@ pub class Endpoint
   private def deliver(mail : Mail, handler : Proc(Message, Nil)) : Nil
     key = String.new(mail.id)
     @serving.add(key)
-    message = Message.new(mail.id, mail.from, mail.content_type, mail.body, mail.created_at)
+    message = Message.new(self, mail.id, mail.from, mail.content_type, mail.body, mail.created_at)
     spawn do
       outcome = group do |g|
         g.spawn(unit: :same) do
