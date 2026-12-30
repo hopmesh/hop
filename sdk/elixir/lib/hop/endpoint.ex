@@ -36,8 +36,9 @@ defmodule Hop.Endpoint do
   # Delay before the attempt that follows the n-th failure: next pump tick, then one second.
   @retry_delay_ms %{1 => 0, 2 => 1_000}
   @unmatched_grace_ms 2_000
-  # Core's default lifetime for a request: no reply can arrive for one older than this.
-  @request_lifetime_ms 86_400_000
+  # Core can hold a request 24 hours waiting for the peer's key and then 24 hours on the wire: no
+  # reply can arrive for one older than this.
+  @request_lifetime_ms 172_800_000
   # The longest delay an Erlang timer takes.
   @max_timeout_ms 4_294_967_295
   @handler_failed "the handler failed"

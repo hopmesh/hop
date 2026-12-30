@@ -128,7 +128,7 @@ defmodule Hop.ReplyContractTest do
     assert {:error, {:timeout, id}} = call(client, server, "silent", "", 200)
 
     %{late: %{^id => timer}} = :sys.get_state(client)
-    assert Process.read_timer(timer) in 86_000_000..86_400_000
+    assert Process.read_timer(timer) in 172_400_000..172_800_000
     send(client, {:forget_late, id})
     assert :sys.get_state(client).late == %{}
   end
