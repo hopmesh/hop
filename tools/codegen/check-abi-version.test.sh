@@ -28,7 +28,7 @@ lay_down() {
            "$d/sdk/apple/Sources/Hop" "$d/sdk/android/src/main/kotlin/sh/hopme" \
            "$d/sdk/embedded/src" "$d/sdk/go/cmd/hop-install" "$d/sdk/node/lib" \
            "$d/sdk/python/hop_endpoint" "$d/sdk/ruby/lib/hop" "$d/sdk/crystal/src/hop" \
-           "$d/sdk/flutter/lib/src"
+           "$d/sdk/flutter/lib/src" "$d/sdk/iyi"
   cp "$GUARD" "$d/tools/codegen/check-abi-version.sh"
   cp "$HERE/generate-abi-manifest.py" "$d/tools/codegen/generate-abi-manifest.py"
   cp "$HERE/verify-abi-signatures.py" "$d/tools/codegen/verify-abi-signatures.py"
@@ -68,6 +68,8 @@ EOF
     > "$d/sdk/ruby/lib/hop/ffi.rb"
   printf 'ABI_EXPECTED = %s_u32\nfun relay_next = hop_relay_next(node : Void*, out : LibC::Char*, out_cap : LibC::SizeT)\n' "$ABI" \
     > "$d/sdk/crystal/src/hop/ffi.cr"
+  printf 'pub ABI_EXPECTED = %s\nfun relay_next = hop_relay_next(node : Void*, buf : UInt8*, capacity : Sz) : Sz\n' "$ABI" \
+    > "$d/sdk/iyi/abi.iyi"
   printf 'if !strings.Contains(string(header), "#define HOP_ABI_VERSION %s") {\n' "$ABI" \
     > "$d/sdk/go/cmd/hop-install/main.go"
   printf 'os.WriteFile("hop.h", []byte("#define HOP_ABI_VERSION %s\\n"), 0644)\n' "$ABI" \

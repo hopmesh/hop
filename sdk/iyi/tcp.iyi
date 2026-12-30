@@ -1,0 +1,102 @@
+# The raw TCP bearer: each packet is prefixed with its length, 4 bytes big-endian. core encrypts.
+module tcp
+
+import endpoint::{Endpoint, HopError}
+import std/slice::{Bytes}
+import std/socket::{IyiSocket, SocketError}
+
+pub MAX_FRAME = 1048576
+
+CONNECT_TIMEOUT_MS = 10_000
+
+pub class TcpBearer
+  # Accepts Hop links. Answers the port it listens on.
+  def self.listen(hop : Endpoint, host : String, port : Int32) : Int32
+    listener = IyiSocket.listen(host, port)
+    bound = listener.local_port
+    hop.on_close do
+      listener.close
+      nil
+    end
+    hop.spawn do
+      until listener.closed?
+        client = listener.accept
+        case client
+        when IyiSocket
+          attach(hop, client, false)
+        when Cancelled
+          break
+        else
+          sleep(100)
+        end
+      end
+    end
+    bound
+  end
+
+  def self.dial(hop : Endpoint, host : String, port : Int32) : Nil | HopError
+    socket = IyiSocket.connect(host, port, CONNECT_TIMEOUT_MS)
+    case socket
+    when IyiSocket
+      attach(hop, socket, true)
+      nil
+    when SocketError
+      HopError.new("#{host}:#{port}: #{socket.message}")
+    else
+      HopError.new("#{host}:#{port}: cancelled")
+    end
+  end
+
+  private def self.attach(hop : Endpoint, socket : IyiSocket, dialer : Bool) : Nil
+    drop = -> do
+      socket.close
+      nil
+    end
+    link = hop.link_up(dialer, drop) do |data|
+      write_frame(socket, data)
+    end
+    return socket.close if link == 0
+    hop.spawn do
+      read_loop(hop, socket, link)
+      hop.link_down(link)
+      socket.close
+    end
+  end
+
+  private def self.write_frame(socket : IyiSocket, data : Bytes) : Nil
+    return if socket.closed?
+    size = data.size
+    frame = Bytes.new(4 + size)
+    frame[0] = ((size >> 24) & 0xff).to_u8
+    frame[1] = ((size >> 16) & 0xff).to_u8
+    frame[2] = ((size >> 8) & 0xff).to_u8
+    frame[3] = (size & 0xff).to_u8
+    data.copy_to(frame[4, size])
+    # A failed write ends the connection, which ends the read loop and the link.
+    socket.close unless socket.write(frame).is_a?(Int32)
+  end
+
+  private def self.read_loop(hop : Endpoint, socket : IyiSocket, link : UInt64) : Nil
+    header = Bytes.new(4)
+    loop do
+      break unless read_exact(socket, header)
+      size = (header[0].to_u32 << 24) | (header[1].to_u32 << 16) | (header[2].to_u32 << 8) | header[3].to_u32
+      # Refused before the frame's buffer is allocated.
+      break if size > MAX_FRAME
+      data = Bytes.new(size.to_i)
+      break unless read_exact(socket, data)
+      hop.receive(link, data)
+    end
+  end
+
+  private def self.read_exact(socket : IyiSocket, into : Bytes) : Bool
+    got = 0
+    while got < into.size
+      return false if socket.closed?
+      n = socket.read(into[got, into.size - got])
+      return false unless n.is_a?(Int32) && n > 0
+      got += n
+    end
+    true
+  end
+end

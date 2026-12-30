@@ -10,7 +10,7 @@
 # 7. A deleted or missing declaration fails closed with an error.
 # 8. A Kotlin Boolean on a JNA surface (argument, return value, callback) is rejected: JNA passes
 #    it as a 32-bit int whose true is -1, which is not a C bool.
-# 9. All 9 wrappers in the repository pass verification.
+# 9. All 10 wrappers in the repository pass verification.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -19,7 +19,7 @@ ROOT="$(cd "$HERE/../.." && pwd)"
 # Run internal unit tests on mock wrappers
 python3 "$HERE/verify-abi-signatures.py" --self-test "$ROOT/tools/codegen/abi-manifest.json"
 
-# Run end-to-end verification on all 9 wrapper surfaces
+# Run end-to-end verification on all 10 wrapper surfaces
 SURFACES=(
   "sdk/apple/Sources"
   "sdk/android/src/main"
@@ -29,6 +29,7 @@ SURFACES=(
   "sdk/python/hop_endpoint"
   "sdk/ruby/lib"
   "sdk/crystal/src"
+  "sdk/iyi"
   "sdk/flutter/lib"
 )
 
@@ -77,4 +78,4 @@ case "$out" in
     ;;
 esac
 
-echo "verify-abi-signatures.test.sh: OK (all rejection cases, multi-line, fail-closed, Kotlin JNA Boolean, and 9 wrapper surfaces pass)"
+echo "verify-abi-signatures.test.sh: OK (all rejection cases, multi-line, fail-closed, Kotlin JNA Boolean, and 10 wrapper surfaces pass)"

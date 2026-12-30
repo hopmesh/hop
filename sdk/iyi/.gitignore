@@ -1,0 +1,4 @@
+# libhop fetched for local runs, and node stores made by db_path.
+/hop-native/
+*.db
+*.db.lock

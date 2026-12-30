@@ -1,0 +1,24 @@
+# Calls hops://acme/orders on a running examples/server.iyi.
+#
+#   iyi run examples/client.iyi -- ws://127.0.0.1:9944/_hop <contact code>
+module examples/client
+
+import endpoint::{Endpoint, HopError}
+import std/slice::{Bytes}
+import ws::{WsBearer}
+
+def call(url : String, code : String) : String | HopError
+  Endpoint.open do |hop|
+    WsBearer.dial(hop, url)!
+    to = hop.learn(code)!
+    answer = hop.request(to, "acme/orders", "create", Bytes.of("widget"))!
+    "client got #{answer.status} #{answer.text}"
+  end
+end
+
+args = Program.args
+if args.size != 2
+  STDERR.puts "usage: client <ws url> <contact code>"
+  exit(1)
+end
+puts call(args[0], args[1]).or_panic

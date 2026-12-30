@@ -82,6 +82,7 @@ jobs:
       sdk_go: ${{ steps.f.outputs.sdk_go }}
       sdk_ruby: ${{ steps.f.outputs.sdk_ruby }}
       sdk_crystal: ${{ steps.f.outputs.sdk_crystal }}
+      sdk_iyi: ${{ steps.f.outputs.sdk_iyi }}
       sdk_elixir: ${{ steps.f.outputs.sdk_elixir }}
       sdk_flutter: ${{ steps.f.outputs.sdk_flutter }}
       sdk_react_native: ${{ steps.f.outputs.sdk_react_native }}
@@ -204,6 +205,8 @@ jobs:
               - 'sdk/ruby/**'
             sdk_crystal:
               - 'sdk/crystal/**'
+            sdk_iyi:
+              - 'sdk/iyi/**'
             sdk_elixir:
               - 'sdk/elixir/**'
               # sdk/elixir/build-hex-package.sh copies these two into the Hex archive as the native
@@ -1847,6 +1850,66 @@ jobs:
           crystal tool format --check
           crystal spec
 
+  iyi-sdk:
+    name: iyi endpoint SDK (tests)
+    runs-on: ubuntu-24.04
+    needs: changes
+    if: needs.changes.outputs.full == 'true' || needs.changes.outputs.sdk_iyi == 'true'
+    permissions:
+      contents: read
+      # hop-mesh service account bindings restrict WIF to named workflows on main.
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: jwaldrip/stoop@v0 # moving major tag
+        with:
+          scope: iyi-sdk
+      - name: Install iyi
+        env:
+          IYI_SHA256: a6e5710e276b2b63b93591e1a6c6012d6df2a091898fc34ff3fdb99bb13d2038
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/iyi.tar.gz" https://github.com/iyilang/iyi/releases/download/v0.22.0/iyi-0.22.0-linux-x86_64.tar.gz
+          echo "$IYI_SHA256  $RUNNER_TEMP/iyi.tar.gz" | sha256sum -c -
+          mkdir -p "$HOME/.iyi"
+          tar -xzf "$RUNNER_TEMP/iyi.tar.gz" -C "$HOME/.iyi"
+          echo "$HOME/.iyi/bin" >> "$GITHUB_PATH"
+      - name: Install Rust toolchain
+        run: |
+          for attempt in 1 2 3; do
+            if rustup toolchain install 1.97.0 --profile minimal; then
+              break
+            fi
+            if [ "$attempt" -ge 3 ]; then
+              exit 1
+            fi
+            sleep 2
+          done
+      - name: Cache cargo
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-iyi-release-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: cargo-iyi-release-${{ runner.os }}-
+      - name: Build libhop
+        # The SDK tests link and load this shared library from target/release.
+        shell: stoop sh --restore target/release/libhop.so {0}
+        run: cargo build -p hop --release --locked
+      - name: Format check + tests + loopback example
+        working-directory: sdk/iyi
+        env:
+          IYI_LIBRARY_PATH: ${{ github.workspace }}/target/release
+          LD_LIBRARY_PATH: ${{ github.workspace }}/target/release
+        shell: stoop sh {0}
+        run: |
+          iyi fmt --check *.iyi examples
+          iyi test
+          out=$(iyi run examples/loopback.iyi)
+          echo "$out"
+          test "$(echo "$out" | tail -n1)" = 201
+
   elixir-sdk:
     name: Elixir endpoint SDK (mix test)
     runs-on: ubuntu-latest
@@ -2320,6 +2383,7 @@ jobs:
       - go-sdk
       - ruby-sdk
       - crystal-sdk
+      - iyi-sdk
       - elixir-sdk
       - flutter-sdk
       - lowest-supported-bounds

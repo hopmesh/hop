@@ -137,6 +137,7 @@ CI_COVERAGE=(
   "go-sdk|none|the endpoint SDK suites are not run here"
   "ruby-sdk|none|the endpoint SDK suites are not run here"
   "crystal-sdk|none|the endpoint SDK suites are not run here, including the crystal tool format check that has broken CI repeatedly"
+  "iyi-sdk|none|the iyi pack's format check, tests and loopback example are not run here; they need an iyi 0.22.0 toolchain"
   "elixir-sdk|none|the endpoint SDK suites are not run here, including the mix format check that has broken CI repeatedly"
   "flutter-sdk|none|the endpoint SDK suites are not run here, including the dart analyze and dart format checks that need the Dart SDK"
   "react-native-sdk|none|the React Native SDK typecheck and JS bridge tests are not run here; unlike the other SDKs it has no mirror CI, so ci.yml is its only gate"

@@ -1,0 +1,78 @@
+import endpoint::{Endpoint, Response, HopError}
+import std/slice::{Bytes}
+import std/websocket::{WebSocket}
+import ws::{WsBearer}
+
+def round_trip(port : Int32, code : String) : {Int32, String} | HopError
+  Endpoint.open do |client|
+    WsBearer.dial(client, "ws://127.0.0.1:#{port}/_hop")!
+    answer = client.request(client.learn(code)!, "acme/orders", "create", Bytes.of("widget"), 5_000)!
+    {answer.status, answer.text}
+  end
+end
+
+def crossed : {Int32, String} | HopError
+  Endpoint.open do |server|
+    server.on("acme/orders") { |request| Response.new(201, Bytes.of("ok " + request.text)) }
+    port = WsBearer.listen(server, "127.0.0.1", 0)
+    round_trip(port, server.contact_code)
+  end
+end
+
+test "a request crosses a WebSocket link and its answer comes back" do
+  got = crossed
+  assert got.is_a?({Int32, String}), got.inspect
+  assert_eq({201, "ok widget"}, got) if got.is_a?({Int32, String})
+end
+
+# True once the server ends the connection after one message of two megabytes.
+def closed_after_oversize(port : Int32) : Bool
+  socket = WebSocket.connect("ws://127.0.0.1:#{port}/_hop", max_message: 4_194_304, deflate: false)
+  return false unless socket.is_a?(WebSocket)
+  socket.send_binary("x" * 2_097_152)
+  loop do
+    got = socket.receive
+    case got
+    when Std::Websocket::Message
+      next
+    else
+      return true
+    end
+  end
+  false
+end
+
+def oversized : {Bool, Int32} | HopError
+  Endpoint.open do |server|
+    server.on("acme/orders") { |request| Response.new(201, Bytes.of("ok")) }
+    port = WsBearer.listen(server, "127.0.0.1", 0)
+    dropped = closed_after_oversize(port)
+    answer = round_trip(port, server.contact_code)!
+    {dropped, answer[0]}
+  end
+end
+
+test "an oversized message drops its link and leaves the listener serving" do
+  got = oversized
+  assert got.is_a?({Bool, Int32}), got.inspect
+  assert_eq({true, 201}, got) if got.is_a?({Bool, Int32})
+end
+
+def refused(path : String) : Nil | HopError
+  Endpoint.open do |server|
+    port = WsBearer.listen(server, "127.0.0.1", 0)
+    Endpoint.open do |client|
+      WsBearer.dial(client, "ws://127.0.0.1:#{port}#{path}")
+    end
+  end
+end
+
+test "a path that is not /_hop is refused" do
+  got = refused("/elsewhere")
+  assert got.is_a?(HopError)
+end
+
+test "a URL that is not ws:// or wss:// is refused" do
+  got = Endpoint.open { |hop| WsBearer.dial(hop, "http://127.0.0.1:1/_hop") }
+  assert got.is_a?(HopError)
+end

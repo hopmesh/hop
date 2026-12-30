@@ -963,6 +963,12 @@ def extract_wrapper_bindings(surface_dir: str) -> dict:
             elif f.endswith(".cr"):
                 clean_text = strip_comments_and_strings(content, strip_strings=True)
                 merge_bindings(combined, extract_crystal_lib_bindings(clean_text))
+            elif f.endswith(".iyi"):
+                # iyi declares C functions in the same `lib` form as Crystal. Its `#` comment lines go
+                # first: the stripper does not know them, and an apostrophe in one would open a string.
+                without_comments = re.sub(r"(?m)^[ \t]*#.*$", "", content)
+                clean_text = strip_comments_and_strings(without_comments, strip_strings=True)
+                merge_bindings(combined, extract_crystal_lib_bindings(clean_text))
             elif f.endswith(".go"):
                 clean_text = strip_comments_and_strings(content, strip_strings=True)
                 merge_bindings(combined, extract_go_cgo_bindings(clean_text))
@@ -1118,6 +1124,17 @@ WRAPPER_EXCLUSIONS = {
         "hop_node_set_name",
         "hop_poll_inbox",
         "hop_send_message",
+        "hop_send_to",
+        "hop_validate_wire_bundle",
+    },
+    "iyi": {
+        "hop_link_is_up",
+        "hop_link_up_private",
+        "hop_is_secured",
+        "hop_message_status",
+        "hop_node_rehydrate_dropped",
+        "hop_node_secret",
+        "hop_node_set_name",
         "hop_send_to",
         "hop_validate_wire_bundle",
     },

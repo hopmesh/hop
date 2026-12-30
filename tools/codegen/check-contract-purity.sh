@@ -28,6 +28,7 @@ CLASSIFIED_SDKS=(
   "embedded"
   "flutter"
   "go"
+  "iyi"
   "node"
   "python"
   "react-native"

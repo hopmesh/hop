@@ -1,0 +1,30 @@
+# Serves hops://acme/orders on a loopback WebSocket until one request has been answered.
+#
+#   iyi run examples/server.iyi
+#   iyi run examples/client.iyi -- ws://127.0.0.1:9944/_hop <contact code>
+module examples/server
+
+import endpoint::{Endpoint, Response, HopError}
+import std/slice::{Bytes}
+import ws::{WsBearer}
+
+def serve : Nil | HopError
+  done = Channel(Nil).new(1)
+  Endpoint.open do |hop|
+    hop.on("acme/orders") do |request|
+      puts "server got #{request.method}: #{request.text}"
+      done.send(nil)
+      Response.new(201, Bytes.of("ok"))
+    end
+    port = WsBearer.listen(hop, "127.0.0.1", 9944)
+    puts "listening ws://127.0.0.1:#{port}/_hop"
+    puts "contact #{hop.contact_code}"
+    STDOUT.flush
+    done.receive
+    # Long enough for the answer to leave before the endpoint closes.
+    sleep(500)
+    nil
+  end
+end
+
+serve.or_panic

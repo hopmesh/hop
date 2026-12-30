@@ -18,6 +18,7 @@
     "Go endpoint SDK (race)",
     "Ruby endpoint SDK (proofs)",
     "Crystal endpoint SDK (spec)",
+    "iyi endpoint SDK (tests)",
     "Elixir endpoint SDK (mix test)",
     "Flutter endpoint SDK (proofs)",
     "Release build rehearsal (npm)",
