@@ -9,7 +9,8 @@ shared files spliced into its export, not the subtree alone.
 
 Env in (workflow):
   REPOSITORY, EVENT_REPOSITORY, EVENT_NAME, REF, DEFAULT_BRANCH, REF_PROTECTED, SHA, BEFORE, GH_TOKEN
-Outputs (GITHUB_OUTPUT): components (space list), repos (comma list), any (true|false)
+Outputs (GITHUB_OUTPUT): components (space list), repos (comma list), seed (space list of components
+whose mirror has no commits yet and needs init_history), any (true|false)
 """
 
 import json
@@ -230,11 +231,20 @@ def main():
     if sys.argv[1:] not in ([], ["--dry-run"]):
         raise SystemExit("usage: auto-export-plan.py [--dry-run]")
     dry_run = sys.argv[1:] == ["--dry-run"]
-    changed = []
+    changed, seed = [], []
     if preflight(env):
         token = env.get("GITHUB_TOKEN") or env.get("GH_TOKEN")
         for name in filter_existing_mirrors(components, token=token):
-            base = last_export(name, env["GH_TOKEN"])
+            try:
+                base = last_export(name, env["GH_TOKEN"])
+            except urllib.error.HTTPError as error:
+                # GitHub answers 409 for a repository with no commits: a mirror that was just created.
+                if error.code != 409:
+                    raise
+                print(f"::notice::auto-export: seeding empty mirror hopmesh/{name}")
+                seed.append(name)
+                changed.append(name)
+                continue
             files = _changed_files(env, base) if base else None
             if files is None or name in changed_components(files, components, paths_by_component):
                 changed.append(name)
@@ -243,6 +253,7 @@ def main():
         with open(out, "a", encoding="utf-8") as handle:
             handle.write("components=" + " ".join(changed) + "\n")
             handle.write("repos=" + ",".join(changed) + "\n")
+            handle.write("seed=" + " ".join(seed) + "\n")
             handle.write("any=" + ("true" if changed else "false") + "\n")
     print("auto-export: changed components =", changed or "(none)", file=sys.stderr)
 
