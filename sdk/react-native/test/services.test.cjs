@@ -17,7 +17,10 @@ const settle = () => new Promise((done) => setImmediate(done));
 function setup(t, overrides = {}) {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const errors = [];
-  t.mock.method(console, "error", (...parts) => errors.push(parts));
+  // Node 22 reports its own MockTimers warning through console.error: keep only the SDK's lines.
+  t.mock.method(console, "error", (...parts) => {
+    if (String(parts[0]).startsWith("hop:")) errors.push(parts);
+  });
 
   const listeners = new Map();
   const emit = (event, payload) => {

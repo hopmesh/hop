@@ -17,6 +17,8 @@ die() {
 repo="$tmp/repo"
 mkdir -p "$repo/sdk/x/examples"
 git -C "$repo" init -q
+git -C "$repo" config maintenance.auto false
+git -C "$repo" config gc.auto 0
 printf 'print("desk")\n\nprint("open")\n' >"$repo/sdk/x/examples/desk.py"
 printf 'module examples/desk\n\nimport endpoint::{Endpoint}\nimport tcp\n' >"$repo/sdk/x/examples/desk.iyi"
 
