@@ -29,7 +29,7 @@ public struct HopStatus {
 }
 
 /// An hops:// request delivered to this node acting as a service.
-public struct HopServiceRequest {
+public struct HopServiceRequest: Sendable {
     public let from: Data
     public let requestId: Data
     public let service: String

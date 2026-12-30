@@ -9,7 +9,7 @@ import XCTest
 
 /// A trivial in-memory bearer: it "links up" with a fixed partner on start, and `send` hands bytes
 /// straight to the partner as inbound. Exercises the Bearer/LinkSink/Manager/Runtime path minus radio.
-private final class LoopbackBearer: Bearer {
+final class LoopbackBearer: Bearer {
     weak var sink: LinkSink?
     let transportName: String
     weak var partner: LoopbackBearer?

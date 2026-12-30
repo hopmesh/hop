@@ -68,7 +68,10 @@ let package = Package(
         // core-ffi-09: pure-Swift multiplexer tests (no libhop), the LinkId-mint/route/dedup logic
         // every iOS bearer routes through. Runs in a macOS CI job without the xcframework.
         .testTarget(name: "HopContractTests", dependencies: ["HopContract"]),
+        // The shared parts desk example, built so the runtime tests can run it. Not a product.
+        .target(name: "PartsDeskExample", dependencies: ["Hop"], path: "Examples"),
         // Full-stack HopRuntime + BearerManager + node (needs libhop via the xcframework in-tree).
-        .testTarget(name: "HopRuntimeTests", dependencies: ["Hop", "HopContract"]),
+        .testTarget(
+            name: "HopRuntimeTests", dependencies: ["Hop", "HopContract", "PartsDeskExample"]),
     ]
 )

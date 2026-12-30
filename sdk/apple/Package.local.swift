@@ -17,6 +17,8 @@ let package = Package(
         .executableTarget(name: "HopSmoke", dependencies: ["Hop"]),
         .executableTarget(name: "RuntimeSmoke", dependencies: ["Hop", "HopContract"]),
         .testTarget(name: "HopContractTests", dependencies: ["HopContract"]),
-        .testTarget(name: "HopRuntimeTests", dependencies: ["Hop", "HopContract"]),
+        .target(name: "PartsDeskExample", dependencies: ["Hop"], path: "Examples"),
+        .testTarget(
+            name: "HopRuntimeTests", dependencies: ["Hop", "HopContract", "PartsDeskExample"]),
     ]
 )
