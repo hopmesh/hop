@@ -10,6 +10,8 @@ src/base64.ts   dependency-free base64 <-> bytes + utf8 helpers (the single JS e
 src/types.ts    the public value types (HopMessage/HopStatus/service req+resp/open+send options)
 src/native.ts   the bridge contract (HopNativeModule) + lazy react-native accessors + a test seam
 src/node.ts     HopNode: one method per bridge call; takes native+emitter by injection (unit-testable)
+src/services.ts node.on / node.request: the reply contract, in JavaScript over the pump's events
+examples/       orders.ts, the README's shared example; npm test compiles and runs it
 src/index.tsx   the Hop factory (ephemeral/withSecret/open) + HopAddress; wires the real native module
 ios/            HopMesh.swift (RCTEventEmitter wrapping the Swift HopNode) + HopMesh.m (RCT_EXTERN)
 android/        HopMeshModule.kt (wraps the Kotlin HopNode) + HopMeshPackage.kt + build.gradle
@@ -54,7 +56,7 @@ layer runs under plain Node. See `test/*.test.cjs`.
 
 ## Verify
 
-`npm install` then `npm test` (runs `tsc` to `lib/` and the `node --test` suite). `npm run typecheck`
+`npm install` then `npm test` (runs `tsc` to `lib/`, compiles `examples/` and runs the `node --test` suite). `npm run typecheck`
 for types only. CI runs the package action and compiles the native halves through HopDemo. Keep the
 surface in sync with `sdk/apple`
 `Sources/Hop/Hop.swift` and `sdk/android` `src/main/kotlin/sh/hopme/Hop.kt`.

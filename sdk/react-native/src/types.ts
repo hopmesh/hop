@@ -46,6 +46,42 @@ export interface HopServiceResponse {
   readonly body: Uint8Array;
 }
 
+/** The request a `node.on` handler receives. */
+export interface HopRequest extends HopServiceRequest {
+  /** `args` decoded as UTF-8. */
+  text(): string;
+  /** `args` parsed as JSON. Throws if it is not JSON. */
+  json<T = any>(): T;
+}
+
+/** What `node.request` resolves with. Any status is a normal response, including 404 and 500. */
+export interface HopResponse extends HopServiceResponse {
+  /** `body` decoded as UTF-8. */
+  text(): string;
+  /** `body` parsed as JSON. Throws if it is not JSON. */
+  json<T = any>(): T;
+}
+
+/** A `node.on` handler. What it returns (or resolves) is the reply:
+ *
+ *  - text, bytes or a JSON value: status 200
+ *  - `reply(status, body)`: that status
+ *  - nothing: status 204
+ */
+export type HopHandler = (request: HopRequest) => unknown;
+
+/** Options for `node.request`. */
+export interface HopRequestOptions {
+  /** A contact code, a base58 address, or a raw 32-byte address. */
+  to: string | Uint8Array;
+  service: string;
+  method: string;
+  /** Text, bytes or a JSON value. Omit for an empty body. */
+  body?: unknown;
+  /** How long to wait for the reply before rejecting with `HopTimeoutError`. Defaults to 15000. */
+  timeoutMs?: number;
+}
+
 /** An opaque outbound packet the core wants a bearer to transmit on `link`. */
 export interface HopOutgoing {
   readonly link: number;

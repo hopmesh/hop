@@ -56,6 +56,7 @@ export const HopAddress = {
 };
 
 export { HopNode } from "./node";
+export { reply, HopReply, HopTimeoutError } from "./services";
 export { HOP_BEARERS, HOP_BEARER_TAGS } from "./types";
 export { HpsBatcher, encodeHpsEnvelopes, decodeHpsEnvelopes, HPS_DEFAULT_BATCH_BYTES, HPS_MAX_BATCH_BYTES } from "./envelope";
 export type { HpsEnvelope, HpsEnvelopeEvent, HpsEnvelopeOptions, HpsBatchOptions } from "./envelope";
@@ -72,6 +73,10 @@ export type {
   HopStatus,
   HopServiceRequest,
   HopServiceResponse,
+  HopRequest,
+  HopResponse,
+  HopHandler,
+  HopRequestOptions,
   HopOutgoing,
   HopRole,
   HopBearer,
