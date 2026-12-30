@@ -41,6 +41,9 @@ const EMPTY = Buffer.alloc(0)
 const MAX_ATTEMPTS = 3 // at once, next tick, then RETRY_DELAY_MS later
 const RETRY_DELAY_MS = 1000
 const NOT_FOUND_AFTER_MS = 2000 // covers handlers registered just after a restart
+// A response can only arrive while core holds the request: up to 24 h waiting for the peer's key,
+// then 24 h on the wire.
+const RESPONSE_POSSIBLE_MS = 48 * 60 * 60 * 1000
 const FAILED = Buffer.from('the handler failed')
 const NOT_FOUND = Buffer.from('no such service')
 
@@ -75,7 +78,7 @@ export class HopEndpoint extends EventEmitter {
   #handlers = new Map() // service -> handler(req, reply)
   #links = new Map() // linkId -> sendFn(buf)
   #pending = new Map() // reqId(hex) -> {resolve, reject, timer}
-  #timedOut = new Set() // reqId(hex) this process gave up on; its late response is accepted and dropped
+  #finished = new Map() // reqId(hex) delivered or timed out -> until when its response is accepted and dropped
   #requests = new Map() // reqId(hex) -> what this process has done with a still-queued inbound request
   #announced = new Set() // inbox id(hex) already emitted as 'message' and not yet accepted
   #timer = null
@@ -339,7 +342,7 @@ export class HopEndpoint extends EventEmitter {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.#pending.delete(key)
-        this.#timedOut.add(key)
+        this.#finish(key)
         reject(new HopTimeoutError(`${what} timed out after ${timeoutMs}ms`, requestId))
       }, timeoutMs)
       timer.unref()
@@ -347,15 +350,21 @@ export class HopEndpoint extends EventEmitter {
     })
   }
 
-  // Every response comes through here. True accepts (removes) it; an id this process never waited
-  // on stays queued.
+  #finish(key) {
+    this.#finished.set(key, performance.now() + RESPONSE_POSSIBLE_MS)
+  }
+
+  // Every response comes through here. True means it is to be accepted (removed) once the poll
+  // returns; an id this process never waited on stays queued.
   #onResponse(key, read) {
     const waiter = this.#pending.get(key)
-    if (!waiter) return this.#timedOut.delete(key)
-    clearTimeout(waiter.timer)
-    this.#pending.delete(key)
-    waiter.resolve(read())
-    return true
+    if (waiter) {
+      clearTimeout(waiter.timer)
+      this.#pending.delete(key)
+      this.#finish(key)
+      waiter.resolve(read())
+    }
+    return this.#finished.has(key)
   }
 
   // Sign a self-certifying reachability record for this endpoint's address bound to `endpoint`
@@ -515,13 +524,13 @@ export class HopEndpoint extends EventEmitter {
       const requestId = addr(rid)
       const key = requestId.toString('hex')
       let state = this.#requests.get(key)
-      if (state?.running || now < state?.retryAt) return false
+      // Once offered to the 'unhandled' listener it is that listener's, whatever is registered later.
+      if (state?.running || state?.offered || now < state?.retryAt) return false
       const handler = this.#handlers.get(service)
-      if (!handler && state?.offered) return false // the 'unhandled' listener has it
       const unhandled = !handler && this.listenerCount('unhandled') > 0
       if (!handler && !unhandled && this.#handlers.size === 0) return false
       if (!state) {
-        state = { attempts: 0, retryAt: 0, running: false, replied: false, released: false, offered: false, unmatchedAt: 0 }
+        state = { attempts: 0, retryAt: 0, running: false, replied: false, released: false, rejected: false, offered: false, unmatchedAt: 0 }
         this.#requests.set(key, state)
       }
       if (!handler && !unhandled) {
@@ -537,13 +546,27 @@ export class HopEndpoint extends EventEmitter {
       this.#dispatch(request)
     }
     if (this.#closed) return
-    // inbound service responses -> resolve pending client requests
+    // inbound service responses -> resolve pending client requests. Acceptance can fail, so the id
+    // is forgotten only once it succeeds; until then the response comes back on the next poll.
+    const clock = performance.now()
+    for (const [key, until] of this.#finished) {
+      if (until > clock) break // oldest first
+      this.#finished.delete(key)
+    }
+    const done = []
     this.#native((node) => hop.poll_service_responses(node, (_ctx, from, forId, status, bodyPtr, bodyLen) => {
       if (this.#closed) return false
-      return this.#onResponse(addr(forId).toString('hex'), () =>
+      const requestId = addr(forId)
+      const accept = this.#onResponse(requestId.toString('hex'), () =>
         new HopResponse(status, bytes(bodyPtr, Number(bodyLen)), addr(from)),
       )
+      if (accept) done.push(requestId)
+      return false
     }, null))
+    for (const requestId of done) {
+      if (this.#closed) return
+      if (this.acceptServiceResponse(requestId)) this.#finished.delete(requestId.toString('hex'))
+    }
     if (this.#closed) return
     // plain untraceable messages -> 'message' events
     const messages = []
@@ -585,6 +608,7 @@ export class HopEndpoint extends EventEmitter {
     req.reject = () => {
       const rejected = this.rejectServiceRequest(req._rid)
       state.released ||= rejected
+      state.rejected ||= rejected
       if (rejected && !state.running) this.#requests.delete(key)
       return rejected
     }
@@ -616,7 +640,7 @@ export class HopEndpoint extends EventEmitter {
     Promise.resolve()
       .then(() => handler(req, reply))
       .then((value) => {
-        if (!state.replied) {
+        if (!state.replied && !state.rejected) {
           if (returnsReply) {
             state.replied = true
             const nothing = value === undefined || value === null
@@ -635,7 +659,7 @@ export class HopEndpoint extends EventEmitter {
           return
         }
         this.#requests.delete(key)
-        if (state.replied) return
+        if (state.replied || state.rejected) return // a rejected request is left for redelivery
         state.replied = true
         this.#respond(req, 500, FAILED) // never the exception text
       })
@@ -679,14 +703,21 @@ export class HopEndpoint extends EventEmitter {
     )
   }
 
-  // Report a local failure without letting it take the process down.
+  // Report a local failure without letting it take the process down, or stop the request it came
+  // from being retried or answered.
   #report(error) {
-    if (this.listenerCount('error') > 0) this.emit('error', error)
-    else console.error('hop endpoint:', error)
+    if (this.listenerCount('error') === 0) return console.error('hop endpoint:', error)
+    try {
+      this.emit('error', error)
+    } catch (e) {
+      console.error('hop endpoint: the error listener threw:', e, 'while reporting:', error)
+    }
   }
 
-  [EventEmitter.captureRejectionSymbol](error) {
-    this.#report(error)
+  [EventEmitter.captureRejectionSymbol](error, event) {
+    // Never hand an 'error' listener its own rejection: it would reject again, forever.
+    if (event === 'error') console.error('hop endpoint: the error listener rejected:', error)
+    else this.#report(error)
   }
 
   #native(fn) {
@@ -722,7 +753,7 @@ export class HopEndpoint extends EventEmitter {
       }
     }
     this.#pending.clear()
-    this.#timedOut.clear()
+    this.#finished.clear()
     this.#requests.clear()
     this.#announced.clear()
     for (const c of this.#closers) {

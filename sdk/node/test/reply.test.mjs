@@ -96,6 +96,48 @@ test('a throwing handler with no error listener does not kill the process', asyn
   assert.equal(reported.mock.callCount(), 3)
 })
 
+test('a broken error listener neither kills the process nor stops the retries', async (t) => {
+  const { server, call } = pair(t)
+  t.mock.method(console, 'error', () => {})
+  let runs = 0
+  server.on('boom', () => {
+    runs += 1
+    throw new Error('x')
+  })
+
+  server.removeAllListeners('error')
+  server.on('error', () => {
+    throw new Error('listener threw')
+  })
+  const threw = await call('boom', '', { timeoutMs: 3000 })
+  assert.deepEqual([threw.status, runs], [500, 3])
+
+  let reports = 0
+  server.removeAllListeners('error')
+  server.on('error', async () => {
+    reports += 1
+    if (reports < 20) throw new Error('listener rejected') // bounded, so a feedback loop fails
+  })
+  const rejected = await call('boom', '', { timeoutMs: 3000 })
+  await sleep(50)
+  assert.deepEqual([rejected.status, runs, reports], [500, 6, 3])
+})
+
+test('a rejected request is not answered, whether the handler then throws or returns', async (t) => {
+  const { server, errors, call } = pair(t)
+  server.on('throws', (req) => {
+    assert.equal(req.reject(), true)
+    throw new Error('unwinding')
+  })
+  server.on('returns', (req) => {
+    req.reject()
+  })
+  for (const service of ['throws', 'returns']) {
+    await assert.rejects(call(service, '', { timeoutMs: 1500 }), HopTimeoutError)
+  }
+  assert.equal(errors.length, 1)
+})
+
 test('a body that cannot be encoded or sent is one error, one run and a 500', async (t) => {
   const { server, errors, call } = pair(t)
   const runs = { bigint: 0, huge: 0 }
@@ -148,6 +190,61 @@ test('an unhandled listener decides instead of the 404, and is asked once', asyn
   })
   const res = await call('anything')
   assert.deepEqual([res.status, res.text, asked], [202, 'anything', 1])
+})
+
+test('a request given to the unhandled listener is not also run by a handler added later', async (t) => {
+  const { server, call } = pair(t)
+  server.on('other', () => {})
+  let offered
+  const taken = new Promise((resolve) => (offered = resolve))
+  server.on('unhandled', async (req, reply) => {
+    offered()
+    await sleep(200)
+    reply(202, 'listener')
+  })
+  const pending = call('late')
+  await taken
+  let runs = 0
+  server.on('late', () => {
+    runs += 1
+    return 'handler'
+  })
+  const res = await pending
+  assert.deepEqual([res.status, res.text, runs], [202, 'listener', 0])
+})
+
+test('a late response whose acceptance fails is accepted on a later poll', async (t) => {
+  const { server, client, call } = pair(t)
+  let reply
+  server.on('later', (req, r) => {
+    reply = r
+  })
+  await assert.rejects(call('later', '', { timeoutMs: 100 }), HopTimeoutError)
+  const accept = client.acceptServiceResponse.bind(client)
+  const results = []
+  t.mock.method(client, 'acceptServiceResponse', (id) => {
+    results.push(results.length === 0 ? false : accept(id)) // the first attempt fails in storage
+    return results.at(-1)
+  })
+  reply(200, 'late')
+  await sleep(200)
+  assert.deepEqual(results, [false, true])
+})
+
+test('a timeout is forgotten once no response can follow', async (t) => {
+  const { server, client, call } = pair(t)
+  let reply
+  server.on('later', (req, r) => {
+    reply = r
+  })
+  const { requestId } = await call('later', '', { timeoutMs: 100 }).catch((e) => e)
+  const now = performance.now.bind(performance)
+  const clock = t.mock.method(performance, 'now', () => now() + 49 * 60 * 60 * 1000)
+  await sleep(50)
+  clock.mock.restore()
+  reply(200, 'late') // core's own clock has not moved, so it still takes the response
+  await sleep(200)
+  assert.equal(client.acceptServiceResponse(requestId), true, 'left queued, as for any unknown id')
 })
 
 test('80 calls succeed without accept()', async (t) => {
