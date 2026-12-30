@@ -4,7 +4,14 @@ Notable changes, generated from [conventional commits](https://www.conventionalc
 git-cliff. Do not edit by hand.
 ## Unreleased
 
+### Features
+- `HopClient.request` calls an hops:// service by contact code, returning a `HopReply` or a `HopTimeoutException` that carries the request id
+- `HopClient.reply` answers a message
+- `HopEngine` gains `learnContactCode`, `sendRequest` and `pollResponses`, with defaults so existing engines still compile
+
 ### Bug Fixes
+- `send` after the client has stopped is rejected instead of calling a closed engine
+- add the missing import that stopped `examples/ChatApp.kt` from compiling
 - publish a javadoc jar, and guard the declared version (9e8123e)
 - make HopClient.stop() teardown deterministic (3df729d)
 - let AGP 9 coexist with the KMP plugin (98acaa0)

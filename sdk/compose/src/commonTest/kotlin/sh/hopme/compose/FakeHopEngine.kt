@@ -30,6 +30,43 @@ class FakeHopEngine(
         override fun hashCode() = id.contentHashCode()
     }
 
+    // ---- hops:// requests ----
+
+    data class SentRequest(val id: ByteArray, val to: HopAddress, val service: String, val method: String, val args: ByteArray)
+
+    val requests = mutableListOf<SentRequest>()
+    val responses = mutableListOf<EngineResponse>()
+    val learned = mutableListOf<String>()
+    var responsePolls = 0
+        private set
+
+    /** Answers each request as it is sent (null = stay silent), like a service on the far side. */
+    var service: ((SentRequest) -> Pair<Int, String>?)? = null
+
+    /** Queue a response for request [id] to be offered on the next pollResponses. */
+    fun respond(id: ByteArray, status: Int, body: String) {
+        responses += EngineResponse(id, status, body.encodeToByteArray())
+    }
+
+    override fun learnContactCode(code: String): HopAddress? {
+        if (!code.startsWith("hop2:")) return null
+        learned += code
+        return HopAddress.of(ByteArray(32) { 2 })
+    }
+
+    override fun sendRequest(to: HopAddress, service: String, method: String, args: ByteArray): ByteArray {
+        val id = ByteArray(32).also { it[0] = 0x40; it[1] = requests.size.toByte() }
+        val request = SentRequest(id, to, service, method, args)
+        requests += request
+        this.service?.invoke(request)?.let { (status, body) -> respond(id, status, body) }
+        return id
+    }
+
+    override fun pollResponses(onResponse: (EngineResponse) -> Boolean) {
+        responsePolls++
+        responses.toList().forEach { if (onResponse(it)) responses.remove(it) }
+    }
+
     // ---- test-side controls ----
 
     /** Queue an inbound message from [from] to be delivered on the next pollInbox. Returns its id. */

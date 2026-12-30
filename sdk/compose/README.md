@@ -43,15 +43,15 @@ Compose composables  ->  HopClient (StateFlow + inbox Flow)  ->  HopEngine  ->  
 
 ```kotlin
 import androidx.compose.runtime.Composable
-import sh.hopme.compose.HopEngine
+import sh.hopme.compose.HopAddress
 import sh.hopme.compose.HopConversationScreen
+import sh.hopme.compose.HopEngine
 import sh.hopme.compose.rememberHopClient
 
 @Composable
-fun Chat(engine: HopEngine, peerBase58: String) {
+fun Chat(engine: HopEngine, peer: HopAddress) {
     val client = rememberHopClient(engine) // starts the loop, stops it when this leaves composition
-    val peer = remember(peerBase58) { /* client.parseAddress(...) off the main thread, or pass bytes */ }
-    if (peer != null) HopConversationScreen(client, peer)
+    HopConversationScreen(client, peer)
 }
 ```
 
@@ -62,14 +62,93 @@ from `client.state` (a `StateFlow<HopClientState>`) and `client.inbox` (a hot `F
 ## Sending
 
 ```kotlin
-when (val r = client.sendText(peer, "meet at the ridge")) {
-    is HopSendResult.Accepted -> Unit          // shown immediately as "sending", then advances on its own
-    is HopSendResult.Rejected -> showError(r.reason)
+import sh.hopme.compose.HopAddress
+import sh.hopme.compose.HopClient
+import sh.hopme.compose.HopSendResult
+
+suspend fun meet(client: HopClient, peer: HopAddress) {
+    when (val r = client.sendText(peer, "meet at the ridge")) {
+        is HopSendResult.Accepted -> Unit // shown immediately as "sending", then advances on its own
+        is HopSendResult.Rejected -> println(r.reason)
+    }
 }
 ```
 
 The message appears in `state` optimistically as `HopDelivery.Pending`, and the loop advances it to
 `Relayed` then `Delivered` as acks come back. `send(...)` is the untraceable path: no address on the wire.
+
+`client.reply(message, body)` answers a message. It is a new one-way message to the sender; nothing on the
+wire links it to the original.
+
+```kotlin
+import sh.hopme.compose.HopClient
+
+suspend fun acknowledge(client: HopClient) {
+    client.inbox.collect { message -> client.reply(message, "re: ${message.text}") }
+}
+```
+
+## Requests
+
+Ask a service a question and suspend until it answers. You need only the contact code you were given:
+
+```kotlin
+import sh.hopme.compose.HopClient
+
+suspend fun serverTime(client: HopClient, code: String): String =
+    client.request(code, "time", "now").text
+```
+
+The caller always gets one of three things:
+
+- **A reply**, as a `HopReply` with `status`, `body` and `text`. A 404 or 500 is a reply, not an exception.
+- **A `HopTimeoutException`** after `timeoutMs` (15 s by default), carrying the `requestId`. The request is
+  not cancelled: the mesh still carries it. A reply that arrives later is dropped.
+- **A `HopRequestException`** at once, if the request cannot be sent or the client stops.
+
+This SDK calls services; it does not serve them. The client must be running, and your app supplies the
+bearers that connect the node. A request body is a `String` or a `ByteArray`.
+
+A whole example, [`examples/Orders.kt`](./examples/Orders.kt), reserves parts at a parts desk that reserves
+each order id once, so a retry is safe:
+
+<!-- example: examples/Orders.kt -->
+```kotlin
+// A technician reserves a part from their van's stock list: two calls to the `parts/orders` service of a
+// parts desk, whose contact code they were given. Run it with a started HopClient.
+
+package sh.hopme.compose.examples
+
+import sh.hopme.compose.HopClient
+import sh.hopme.compose.HopTimeoutException
+
+suspend fun reserveParts(client: HopClient, code: String, print: (String) -> Unit = ::println) {
+    for ((id, qty) in listOf("van-7-1" to 2, "van-7-2" to 4)) {
+        val order = """{"id":"$id","part":"belt-a42","qty":$qty}"""
+        try {
+            val reply = client.request(code, "parts/orders", "reserve", order)
+            val error = field(reply.text, "error")
+            val answer = error ?: "reserved ${field(reply.text, "qty")} x ${field(reply.text, "part")}, " +
+                "${field(reply.text, "left")} left"
+            print("${reply.status} $answer")
+        } catch (e: HopTimeoutException) {
+            // Not cancelled: the desk may still get it. It answers a repeated order id the same way.
+            print("no answer yet for $id")
+        }
+    }
+}
+
+// One flat JSON field, to keep the example free of a JSON dependency. Use your JSON library in an app.
+private fun field(json: String, name: String): String? =
+    Regex("\"$name\"\\s*:\\s*\"?([^\",}]*)").find(json)?.groupValues?.get(1)
+```
+
+Against a parts desk with five belts it prints:
+
+```
+201 reserved 2 x belt-a42, 3 left
+409 only 3 left
+```
 
 ## Wiring the engine
 
@@ -81,11 +160,14 @@ into your app; it is shipped as an example so the library itself stays binding-n
 
 ```kotlin
 import sh.hopme.HopNode
+import sh.hopme.compose.HopEngine
 import sh.hopme.compose.examples.jvm.JnaHopEngine
 
-val node = HopNode.openKeyed(dbPath, keystoreKey)!!   // encrypted at rest
-node.setName("Ada's Pixel")
-val engine = JnaHopEngine(node)                         // -> HopEngine, hand to rememberHopClient
+fun engine(dbPath: String, keystoreKey: ByteArray): HopEngine {
+    val node = HopNode.openKeyed(dbPath, keystoreKey)!! // encrypted at rest
+    node.setName("Ada's Pixel")
+    return JnaHopEngine(node) // hand to rememberHopClient
+}
 ```
 
 ### iOS
@@ -93,7 +175,8 @@ val engine = JnaHopEngine(node)                         // -> HopEngine, hand to
 The Apple node lives in the [`sdk/apple`](https://github.com/hopmesh/hop-sdk-apple) xcframework your app
 already links. Implement `HopEngine` as a thin adapter over your Swift Hop node (the same handful of
 forwarding calls `JnaHopEngine` makes on the JVM) and pass it to `rememberHopClient`. Nothing above the
-seam changes.
+seam changes. `learnContactCode`, `sendRequest` and `pollResponses` have default bodies, so an adapter
+written earlier still compiles; override all three to make requests.
 
 ## What you get
 

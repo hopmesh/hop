@@ -52,6 +52,12 @@ kotlin {
                 implementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.11.0")
             }
         }
+        // Compile and run the shared example, so the README's copy of it cannot rot. examples/jvm needs
+        // the node SDK, which is not published, so it stays out.
+        val desktopTest by getting {
+            kotlin.srcDir("examples")
+            kotlin.exclude("jvm/**")
+        }
         val jvmSharedMain by creating { dependsOn(commonMain) }
         val androidMain by getting { dependsOn(jvmSharedMain) }
         val desktopMain by getting { dependsOn(jvmSharedMain) }

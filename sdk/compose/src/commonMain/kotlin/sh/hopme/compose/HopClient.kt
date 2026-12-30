@@ -10,6 +10,7 @@
 
 package sh.hopme.compose
 
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -25,6 +26,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 
 /** Tuning for the client's loop. Defaults are sensible for an interactive UI: a five-per-second tick is
  *  responsive without spinning, and a prekey republish every few seconds keeps sessions openable. */
@@ -69,7 +71,14 @@ class HopClient(
     // Outbound sends we are still tracking for delivery status: hex id -> tracking record.
     private val tracked = mutableMapOf<String, Tracked>()
     private var loop: Job? = null
+    private var stopped = false
     private var engineClosed = false
+
+    // hops:// requests, keyed by hex request id and guarded by engineLock. [waiting] has a caller
+    // suspended on it; [abandoned] timed out (or was cancelled), so its late reply is accepted and
+    // dropped. A response for any other id is not ours and stays queued in the engine.
+    private val waiting = mutableMapOf<String, CompletableDeferred<HopReply>>()
+    private val abandoned = mutableSetOf<String>()
 
     private class Tracked(val rawId: ByteArray, var delivery: HopDelivery, var ticksLeft: Int)
 
@@ -107,7 +116,21 @@ class HopClient(
             withEngine { it.publishPrekey() }
         }
         drainInbox(now)
+        drainResponses()
         refreshDeliveries()
+    }
+
+    // The response queue is only touched while this client has requests of its own outstanding.
+    private suspend fun drainResponses() = withEngine { e ->
+        if (waiting.isNotEmpty() || abandoned.isNotEmpty()) e.pollResponses(::routeResponse)
+    }
+
+    // The one place a response goes. Returning true accepts it out of the engine's queue.
+    private fun routeResponse(response: EngineResponse): Boolean {
+        val key = response.forRequestId.toHex()
+        val caller = waiting.remove(key) ?: return abandoned.remove(key)
+        caller.complete(HopReply(response.status, response.body))
+        return true
     }
 
     private suspend fun drainInbox(now: Long) {
@@ -169,7 +192,7 @@ class HopClient(
         requestAck: Boolean = true,
     ): HopSendResult {
         val now = clock()
-        val rawId = withEngine { it.send(to, contentType, body, requestAck) }
+        val rawId = withEngine { if (engineClosed) null else it.send(to, contentType, body, requestAck) }
             ?: return HopSendResult.Rejected("engine rejected the send")
         val hexId = rawId.toHex()
         val peer = withEngine { e ->
@@ -194,6 +217,96 @@ class HopClient(
     suspend fun sendText(to: HopAddress, text: String, requestAck: Boolean = true): HopSendResult =
         send(to, text.encodeToByteArray(), "text/plain", requestAck)
 
+    /** Reply to a message with a new one-way message to its sender. Nothing on the wire links the two. */
+    suspend fun reply(
+        message: HopMessage,
+        body: ByteArray,
+        contentType: String = "text/plain",
+        requestAck: Boolean = true,
+    ): HopSendResult = send(message.peer, body, contentType, requestAck)
+
+    /** [reply] with UTF-8 text. */
+    suspend fun reply(message: HopMessage, text: String, requestAck: Boolean = true): HopSendResult =
+        sendText(message.peer, text, requestAck)
+
+    /** Call [method] on the [service] of the peer named by [to] (a contact code or a base58 address) and
+     *  suspend until it replies. The client must be running (see [start]) for the reply to arrive.
+     *
+     *  Any reply is returned, whatever its status. Throws [HopTimeoutException] if none arrives within
+     *  [timeoutMs], which does not cancel the request, and [HopRequestException] at once if the request
+     *  cannot be sent, or if the client stops while waiting. */
+    suspend fun request(
+        to: String,
+        service: String,
+        method: String,
+        body: ByteArray = ByteArray(0),
+        timeoutMs: Long = DEFAULT_REQUEST_TIMEOUT_MS,
+    ): HopReply {
+        val address = withEngine { e ->
+            if (engineClosed || stopped) throw HopRequestException("client stopped")
+            // A request can be the first thing an app does, and a node that has never been ticked has
+            // no clock: it refuses to send.
+            e.tick(clock())
+            // A contact code carries a "hop2:" style prefix; base58 has no colon.
+            if (':' in to) e.learnContactCode(to) else e.addressFromBase58(to)
+        } ?: throw HopRequestException("not a contact code or base58 address")
+        return request(address, service, method, body, timeoutMs)
+    }
+
+    /** [request] with a UTF-8 text body, such as JSON. */
+    suspend fun request(
+        to: String,
+        service: String,
+        method: String,
+        body: String,
+        timeoutMs: Long = DEFAULT_REQUEST_TIMEOUT_MS,
+    ): HopReply = request(to, service, method, body.encodeToByteArray(), timeoutMs)
+
+    /** [request] to an address you already hold. */
+    suspend fun request(
+        to: HopAddress,
+        service: String,
+        method: String,
+        body: ByteArray = ByteArray(0),
+        timeoutMs: Long = DEFAULT_REQUEST_TIMEOUT_MS,
+    ): HopReply {
+        val pending = sendRequest(to, service, method, body)
+        return awaitReply(pending, timeoutMs)
+    }
+
+    private class PendingRequest(val id: ByteArray, val reply: CompletableDeferred<HopReply>)
+
+    // Send and register the waiter under one lock hold, so the loop cannot poll the reply in between.
+    private suspend fun sendRequest(
+        to: HopAddress,
+        service: String,
+        method: String,
+        body: ByteArray,
+    ): PendingRequest = withEngine { e ->
+        if (engineClosed || stopped) throw HopRequestException("client stopped")
+        e.tick(clock())
+        val id = e.sendRequest(to, service, method, body)
+            ?: throw HopRequestException("the engine did not send the request (unknown address, or no request support)")
+        val reply = CompletableDeferred<HopReply>()
+        waiting[id.toHex()] = reply
+        PendingRequest(id, reply)
+    }
+
+    private suspend fun awaitReply(pending: PendingRequest, timeoutMs: Long): HopReply {
+        try {
+            withTimeoutOrNull(timeoutMs) { pending.reply.await() }?.let { return it }
+        } finally {
+            // Timed out or cancelled while still waiting: remember the id so the late reply is dropped.
+            withContext(NonCancellable) {
+                val key = pending.id.toHex()
+                engineLock.withLock { if (waiting.remove(key) != null) abandoned += key }
+            }
+        }
+        // The reply can land between the timeout firing and the lock being taken.
+        if (pending.reply.isCompleted) return pending.reply.await()
+        throw HopTimeoutException(pending.id)
+    }
+
     /** Set this node's display name (reported through presence). Reflected into [state] immediately. */
     suspend fun setName(name: String) {
         withEngine { it.setName(name) }
@@ -211,6 +324,7 @@ class HopClient(
      *  completes deterministically whether or not the loop had started its run; the loop's cancellation
      *  finally is the backstop for the scope-cancelled path. */
     fun stop() {
+        stopped = true
         loop?.cancel()
         loop = null
         scope.launch { teardown() }
@@ -228,6 +342,9 @@ class HopClient(
     private suspend fun closeEngineOnce() = engineLock.withLock {
         if (!engineClosed) {
             engineClosed = true
+            waiting.values.forEach { it.completeExceptionally(HopRequestException("client stopped")) }
+            waiting.clear()
+            abandoned.clear()
             engine.close()
         }
     }
@@ -244,6 +361,8 @@ class HopClient(
 
     private suspend fun <T> withEngine(block: (HopEngine) -> T): T = engineLock.withLock { block(engine) }
 }
+
+private const val DEFAULT_REQUEST_TIMEOUT_MS = 15_000L
 
 /** Lowercase hex, the stable string form of a 32-byte id used as a Compose list key. */
 internal fun ByteArray.toHex(): String {
