@@ -3,6 +3,7 @@ package hop
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"sync"
@@ -91,9 +92,7 @@ func (e *Endpoint) Handle(service string, h ServiceFunc) {
 			if status == 0 {
 				status = 200
 			}
-			if !reply(status, res.Body) {
-				reply(500, handlerFailed) // libhop refused it; running the handler again would not help
-			}
+			reply(status, res.Body)
 		}
 		return nil
 	})
@@ -123,18 +122,24 @@ type job struct {
 	in      *inbound
 }
 
-// respond sends the one reply a request gets. It returns false if one was already sent, the endpoint
-// is closed, or libhop refused it.
+// respond makes the one reply a request gets. The first call settles it: a reply libhop refuses is
+// replaced by a 500, so nothing replies again or reruns the handler. It returns false if the request
+// was already answered, the endpoint is closed, or libhop refused the reply.
 func (e *Endpoint) respond(in *inbound, to, requestID []byte, status uint16, body []byte) bool {
 	in.mu.Lock()
 	defer in.mu.Unlock()
 	if in.replied {
 		return false
 	}
-	if e.withNode(func(n *node) { in.replied = n.sendServiceResponse(to, requestID, status, body) }) && !in.replied {
-		log.Printf("hop: libhop refused a %d byte reply with status %d", len(body), status)
-	}
-	return in.replied
+	sent := false
+	e.withNode(func(n *node) {
+		in.replied = true
+		if sent = n.sendServiceResponse(to, requestID, status, body); !sent {
+			log.Printf("hop: libhop refused a %d byte reply with status %d, replying 500", len(body), status)
+			n.sendServiceResponse(to, requestID, 500, handlerFailed)
+		}
+	})
+	return sent
 }
 
 func (in *inbound) answered() bool {
@@ -177,11 +182,8 @@ func (e *Endpoint) dispatch(now time.Time) {
 			case in.unmatchedAt.IsZero():
 				in.unmatchedAt = now
 			case now.Sub(in.unmatchedAt) >= unknownServiceAfter:
-				if e.respond(in, r.From, r.RequestID, 404, noSuchService) {
-					e.withNode(func(n *node) { n.acceptServiceRequest(r.RequestID) })
-				} else {
-					in.unmatchedAt = now
-				}
+				e.respond(in, r.From, r.RequestID, 404, noSuchService)
+				e.withNode(func(n *node) { n.acceptServiceRequest(r.RequestID) })
 			}
 			continue
 		}
@@ -214,10 +216,34 @@ func (e *Endpoint) work() {
 	}
 }
 
-// run makes one attempt at a request and settles it: accepted, or left queued for another attempt.
+// run makes one attempt at a request and settles it. A handler can end the attempt by returning, by
+// panicking or by calling runtime.Goexit, which also ends this worker, so a new one takes its place.
 func (e *Endpoint) run(j job) {
+	r := j.req
+	req := &Request{From: toB58(r.From), FromBytes: r.From, RequestID: r.RequestID, Service: r.Service, Method: r.Method, Args: r.Args}
+	var err error
+	returned := false
+	defer func() {
+		rec := recover()
+		switch {
+		case rec != nil:
+			err = fmt.Errorf("panic: %v", rec)
+		case !returned:
+			err = errors.New("the handler called runtime.Goexit")
+			defer func() { go e.work() }()
+		}
+		e.settle(j, err)
+	}()
+	err = j.handler(req, func(status uint16, body []byte) bool {
+		return e.respond(j.in, r.From, r.RequestID, status, body)
+	})
+	returned = true
+}
+
+// settle accepts the request after an attempt, or leaves it queued for another one.
+func (e *Endpoint) settle(j job, err error) {
 	finished := true
-	if err := e.attempt(j); err != nil {
+	if err != nil {
 		j.in.attempts++
 		log.Printf("hop: handler for hops://%s failed (attempt %d of %d): %v", j.req.Service, j.in.attempts, maxAttempts, err)
 		if !j.in.answered() {
@@ -237,17 +263,4 @@ func (e *Endpoint) run(j job) {
 	if !finished && j.in.attempts == maxAttempts-1 {
 		j.in.retryAt = time.Now().Add(retryDelay)
 	}
-}
-
-func (e *Endpoint) attempt(j job) (err error) {
-	defer func() {
-		if rec := recover(); rec != nil {
-			err = fmt.Errorf("panic: %v", rec)
-		}
-	}()
-	r := j.req
-	req := &Request{From: toB58(r.From), FromBytes: r.From, RequestID: r.RequestID, Service: r.Service, Method: r.Method, Args: r.Args}
-	return j.handler(req, func(status uint16, body []byte) bool {
-		return e.respond(j.in, r.From, r.RequestID, status, body)
-	})
 }

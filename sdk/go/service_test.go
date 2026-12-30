@@ -2,6 +2,7 @@ package hop
 
 import (
 	"errors"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -126,6 +127,47 @@ func TestReplyThatCannotBeSentIs500WithoutARerun(t *testing.T) {
 	}
 }
 
+func TestHandlerThatExitsItsGoroutineFailsLikeAnyOther(t *testing.T) {
+	server, client, code := pair(t) // one worker: losing it would strand every later request
+	var runs atomic.Int32
+	server.Handle("goexit", func(*Request) (*Response, error) {
+		runs.Add(1)
+		runtime.Goexit()
+		return nil, nil
+	})
+	server.On("replied", func(_ *Request, reply Reply) {
+		reply(201, nil)
+		runtime.Goexit()
+	})
+	server.Handle("ok", func(*Request) (*Response, error) { return Text(200, "ok"), nil })
+	want(t, client, code, "goexit", 500, "the handler failed")
+	want(t, client, code, "replied", 201, "")
+	want(t, client, code, "ok", 200, "ok")
+	if n := runs.Load(); n != 3 {
+		t.Fatalf("ran %d times, want 3", n)
+	}
+}
+
+func TestReplyLibhopRefusesIsFinal(t *testing.T) {
+	server, client, code := pair(t)
+	var runs atomic.Int32
+	accepted := make(chan [2]bool, 3)
+	server.On("huge", func(_ *Request, reply Reply) {
+		runs.Add(1)
+		first := reply(200, make([]byte, 17<<20))
+		accepted <- [2]bool{first, reply(201, []byte("smaller"))}
+		panic("after the refusal")
+	})
+	want(t, client, code, "huge", 500, "the handler failed")
+	if got := <-accepted; got != [2]bool{} {
+		t.Fatalf("replies reported sent: %v", got)
+	}
+	time.Sleep(100 * time.Millisecond) // a rerun would start on the next tick
+	if n := runs.Load(); n != 1 {
+		t.Fatalf("ran %d times, want once", n)
+	}
+}
+
 func TestFirstReplyWins(t *testing.T) {
 	server, client, code := pair(t)
 	second := make(chan bool, 1)
@@ -197,6 +239,30 @@ func TestTimeoutKeepsTheRequestAndDropsItsLateReply(t *testing.T) {
 	if n := queued(); n != 1 {
 		t.Fatalf("%d replies queued, want the unclaimed one", n)
 	}
+}
+
+func TestTimedOutIdsAreForgottenOnceNoReplyCanCome(t *testing.T) {
+	_, client, code := pair(t)
+	start := time.Now()
+	_, _, err := client.RequestTimeout(code, "silent", "call", nil, 50*time.Millisecond)
+	var timeout *TimeoutError
+	if !errors.As(err, &timeout) {
+		t.Fatalf("got %v, want a TimeoutError", err)
+	}
+	key := string(timeout.RequestID)
+	client.mu.Lock()
+	forgetAt, kept := client.timedOut[key]
+	// Age the id instead of waiting a day.
+	client.timedOut[key], client.sweepAt = time.Now(), time.Time{}
+	client.mu.Unlock()
+	if !kept || forgetAt.Before(start.Add(24*time.Hour)) || forgetAt.After(start.Add(25*time.Hour)) {
+		t.Fatalf("kept=%v until %s, want the request lifetime", kept, forgetAt)
+	}
+	eventually(t, "the id to be forgotten", func() bool {
+		client.mu.Lock()
+		defer client.mu.Unlock()
+		return len(client.timedOut) == 0
+	})
 }
 
 func TestCloseWhileAHandlerRuns(t *testing.T) {

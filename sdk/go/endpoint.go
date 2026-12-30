@@ -72,7 +72,8 @@ type Endpoint struct {
 	handlers map[string]serviceHandler
 	links    map[uint64]func([]byte)
 	pending  map[string]chan ServiceResp // reqID -> the waiting Request
-	timedOut map[string]bool             // reqIDs given up on, whose late reply is accepted and dropped
+	timedOut map[string]time.Time        // reqIDs given up on -> when to forget them; guarded by mu
+	sweepAt  time.Time                   // next pass over timedOut; guarded by mu
 	dmu      sync.Mutex                  // guards inbound; taken before mu and nodeMu, never after
 	inbound  map[string]*inbound         // reqID -> state of a request libhop still has queued
 	jobs     chan job
@@ -142,7 +143,7 @@ func New(opts ...Option) (*Endpoint, error) {
 		handlers: map[string]serviceHandler{},
 		links:    map[uint64]func([]byte){},
 		pending:  map[string]chan ServiceResp{},
-		timedOut: map[string]bool{},
+		timedOut: map[string]time.Time{},
 		inbound:  map[string]*inbound{},
 		jobs:     make(chan job, jobQueue),
 		done:     make(chan struct{}),
@@ -304,6 +305,10 @@ func (e *Endpoint) AcceptIdentityEvent(id []byte) (bool, error) {
 // which default the timeout too).
 const DefaultRequestTimeout = 15 * time.Second
 
+// lateReplyWindow is how long after sending a request its reply can still turn up: libhop admits one
+// for 24 hours, the request's lifetime, and the pump polls it within a tick.
+const lateReplyWindow = 24*time.Hour + time.Minute
+
 // Request calls a service on a remote endpoint (dst is its contact code or base58 address). Blocks
 // until the response returns (delay-tolerant) or DefaultRequestTimeout elapses, which is reported as
 // a *TimeoutError. Any reply, whatever its status, is returned without an error. Use RequestTimeout
@@ -371,6 +376,7 @@ func (e *Endpoint) send(dst, service, method string, args []byte) ([]byte, <-cha
 // await blocks for the reply to a sent request and accepts it.
 func (e *Endpoint) await(reqID []byte, reply <-chan ServiceResp, service, method string, timeout time.Duration) (uint16, []byte, error) {
 	key := string(reqID)
+	forgetAt := time.Now().Add(lateReplyWindow)
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	var r ServiceResp
@@ -386,7 +392,7 @@ func (e *Endpoint) await(reqID []byte, reply <-chan ServiceResp, service, method
 		_, waiting := e.pending[key]
 		if waiting {
 			delete(e.pending, key)
-			e.timedOut[key] = true
+			e.timedOut[key] = forgetAt
 		}
 		e.mu.Unlock()
 		if waiting {
@@ -411,7 +417,7 @@ func (e *Endpoint) routeResponse(r ServiceResp) {
 	e.mu.Lock()
 	waiter := e.pending[key]
 	delete(e.pending, key)
-	late := e.timedOut[key]
+	_, late := e.timedOut[key]
 	e.mu.Unlock()
 	if waiter != nil {
 		waiter <- r
@@ -424,6 +430,21 @@ func (e *Endpoint) routeResponse(r ServiceResp) {
 		e.mu.Lock()
 		delete(e.timedOut, key)
 		e.mu.Unlock()
+	}
+}
+
+// forgetTimedOut drops the ids of timed-out requests that can no longer be replied to.
+func (e *Endpoint) forgetTimedOut(now time.Time) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if now.Before(e.sweepAt) {
+		return
+	}
+	e.sweepAt = now.Add(time.Minute)
+	for key, forgetAt := range e.timedOut {
+		if now.After(forgetAt) {
+			delete(e.timedOut, key)
+		}
 	}
 }
 
@@ -477,7 +498,9 @@ func (e *Endpoint) pump() {
 			send(p.Bytes)
 		}
 	}
-	e.dispatch(time.Now())
+	now := time.Now()
+	e.dispatch(now)
+	e.forgetTimedOut(now)
 	var resps []ServiceResp
 	e.withNode(func(n *node) { resps = n.takeServiceResponses() })
 	for _, r := range resps {

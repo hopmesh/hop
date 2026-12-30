@@ -235,11 +235,12 @@ header, and `req.JSON(&v)` decodes the arguments.
 | an error, or it panics | a second attempt at once, a third a second later, then 500 `the handler failed` |
 
 The error text is logged on your side and never sent. A value `hop.JSON` cannot encode, or a body too
-large for libhop, is a 500 with no second attempt.
+large for libhop, is a 500 with no second attempt. A handler that calls `runtime.Goexit` has failed
+like one that panics.
 
 `On(service, func(req *hop.Request, reply hop.Reply))` is the same thing for a reply sent by calling
 `reply(status, body)`, during the handler or after it returns. A request gets one reply: a second
-`reply` returns `false`.
+`reply` returns `false`. A reply libhop refuses also returns `false`, and the caller gets 500.
 
 A handler runs once per request, off the pump, so it may block or call `Request` itself. Handlers run
 one at a time unless you pass `hop.WithWorkers(n)`, which needs shared state to be locked.
