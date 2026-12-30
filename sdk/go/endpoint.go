@@ -305,9 +305,10 @@ func (e *Endpoint) AcceptIdentityEvent(id []byte) (bool, error) {
 // which default the timeout too).
 const DefaultRequestTimeout = 15 * time.Second
 
-// lateReplyWindow is how long after sending a request its reply can still turn up: libhop admits one
-// for 24 hours, the request's lifetime, and the pump polls it within a tick.
-const lateReplyWindow = 24*time.Hour + time.Minute
+// lateReplyWindow is how long after sending a request its reply can still turn up. libhop may hold
+// the request 24 hours waiting for the peer's key, then admits a reply for another 24 once it is on
+// the wire; the pump polls it within a tick.
+const lateReplyWindow = 48*time.Hour + time.Minute
 
 // Request calls a service on a remote endpoint (dst is its contact code or base58 address). Blocks
 // until the response returns (delay-tolerant) or DefaultRequestTimeout elapses, which is reported as

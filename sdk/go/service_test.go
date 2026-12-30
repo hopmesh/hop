@@ -255,8 +255,9 @@ func TestTimedOutIdsAreForgottenOnceNoReplyCanCome(t *testing.T) {
 	// Age the id instead of waiting a day.
 	client.timedOut[key], client.sweepAt = time.Now(), time.Time{}
 	client.mu.Unlock()
-	if !kept || forgetAt.Before(start.Add(24*time.Hour)) || forgetAt.After(start.Add(25*time.Hour)) {
-		t.Fatalf("kept=%v until %s, want the request lifetime", kept, forgetAt)
+	// 24 h held for the peer's key, then 24 h on the wire.
+	if !kept || forgetAt.Before(start.Add(48*time.Hour)) || forgetAt.After(start.Add(49*time.Hour)) {
+		t.Fatalf("kept=%v until %s, want 48 h", kept, forgetAt)
 	}
 	eventually(t, "the id to be forgotten", func() bool {
 		client.mu.Lock()
