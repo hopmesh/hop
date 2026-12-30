@@ -1,9 +1,19 @@
 """Receive Hop messages in Python: an embeddable endpoint over the libhop C ABI (via ctypes)."""
-from .endpoint import Endpoint, HopEndpoint, HopRequest, HopResponse
+from .endpoint import Endpoint, HopEndpoint, HopRequest, HopResponse, HopTimeoutError
 from ._ffi import UnknownIdentity
 from .tcp_bearer import dial, listen
 
-__all__ = ["Endpoint", "HopEndpoint", "HopRequest", "HopResponse", "UnknownIdentity", "listen", "dial", "connect_in_process"]
+__all__ = [
+    "Endpoint",
+    "HopEndpoint",
+    "HopRequest",
+    "HopResponse",
+    "HopTimeoutError",
+    "UnknownIdentity",
+    "listen",
+    "dial",
+    "connect_in_process",
+]
 
 
 def connect_in_process(a: HopEndpoint, b: HopEndpoint, la: int = 11, lb: int = 22):
