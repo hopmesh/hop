@@ -323,9 +323,27 @@ private class Lane(private val manager: BearerManager, private val bearer: Beare
 }
 
 /** Ties a HopNode (C ABI) to a BearerManager: bearer links drive the node's seam; pump() drains the
- *  node's outbound packets back to the owning bearer. */
-class HopRuntime(val node: HopNode, baseLinkId: Long = 1_000_000, clockMs: () -> Long = System::currentTimeMillis) {
+ *  node's outbound packets back to the owning bearer.
+ *
+ *  It also serves and calls hops:// for you: [on] answers requests and [request] sends them, both
+ *  driven by [pump]. Handlers run on [handlerExecutor], by default one background thread. */
+class HopRuntime(
+    val node: HopNode,
+    baseLinkId: Long = 1_000_000,
+    private val clockMs: () -> Long = System::currentTimeMillis,
+    handlerExecutor: java.util.concurrent.Executor = serialHandlerExecutor(),
+) {
     val bearers = BearerManager(baseLinkId, clockMs)
+    private val requests = Requests(node, clockMs, handlerExecutor)
+
+    /** libhop refuses a request until its clock has been set once. */
+    private var clockSet = false
+
+    /** Where failures that no caller can see are reported: a handler or callback that threw, or a
+     *  reply that could not be sent. Prints the stack trace by default. */
+    var onError: (Throwable) -> Unit
+        get() = requests.onError
+        set(value) { requests.onError = value }
 
     init {
         bearers.sink = object : LinkSink {
@@ -341,8 +359,66 @@ class HopRuntime(val node: HopNode, baseLinkId: Long = 1_000_000, clockMs: () ->
     fun register(bearer: Bearer) = bearers.register(bearer)
     fun start() = bearers.start()
     fun stop() = bearers.stop()
-    fun pump() = node.drainOutgoing { link, bytes -> bearers.send(bytes, link) }
+    fun pump() {
+        requests.dispatch()
+        node.drainOutgoing { link, bytes -> bearers.send(bytes, link) }
+    }
+
+    /** Answer requests for [service] with what [handler] returns; null is 204 with an empty body.
+     *
+     *  The handler runs off the pump, once per request while it is in progress, so it may block and
+     *  may call [request]. One that throws gets three attempts and then the caller gets 500. Delivery
+     *  is at least once: after a restart, a request that was not yet answered arrives again.
+     *
+     *  Once any handler is registered, a request for a service with none is answered 404 after two
+     *  seconds. */
+    fun on(service: String, handler: (HopServiceRequest) -> HopReply?) = requests.on(service, handler)
+
+    /** Send a request to [to], a contact code or base58 address, and get the reply in [callback].
+     *
+     *  A reply of any status, 404 and 500 included, is a success. No reply within [timeoutMs] is a
+     *  [HopTimeoutException], and the request is still on its way. [callback] runs once, inside
+     *  [pump]. Returns the request id.
+     *
+     *  Throws, having sent nothing, for an address this node does not know
+     *  ([UnknownIdentity], [IllegalArgumentException]) or a closed node ([IllegalStateException]). */
+    fun request(
+        to: String,
+        service: String,
+        method: String,
+        body: ByteArray,
+        timeoutMs: Long = 15_000,
+        callback: (Result<HopReply>) -> Unit,
+    ): ByteArray = request(requests.address(to), service, method, body, timeoutMs, callback)
+
+    /** [request] with a text body. */
+    fun request(
+        to: String,
+        service: String,
+        method: String,
+        body: String,
+        timeoutMs: Long = 15_000,
+        callback: (Result<HopReply>) -> Unit,
+    ): ByteArray = request(to, service, method, body.toByteArray(Charsets.UTF_8), timeoutMs, callback)
+
+    /** [request] to a 32-byte address. */
+    fun request(
+        to: ByteArray,
+        service: String,
+        method: String,
+        body: ByteArray,
+        timeoutMs: Long = 15_000,
+        callback: (Result<HopReply>) -> Unit,
+    ): ByteArray {
+        if (!clockSet) {
+            node.tick(clockMs())
+            clockSet = true
+        }
+        return requests.request(to, service, method, body, timeoutMs, callback)
+    }
+
     fun tick(nowMs: Long) {
+        clockSet = true
         node.tick(nowMs)
         bearers.reconcile { node.isLinkUp(it) }
         bearers.checkPreauthDeadlines(nowMs)

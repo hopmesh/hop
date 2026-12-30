@@ -272,6 +272,9 @@ data class HopServiceRequest(val from: ByteArray, val requestId: ByteArray, val 
     fun requestIdCopy(): ByteArray = requestId.copyOf()
     fun argsCopy(): ByteArray = args.copyOf()
 
+    /** The arguments as UTF-8 text. */
+    val text: String get() = args.toString(Charsets.UTF_8)
+
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
         if (other !is HopServiceRequest) return false
@@ -817,6 +820,15 @@ class HopNode private constructor(rawPtr: Pointer) : AutoCloseable {
             if (C.hop_send_message(handle, dst, contentType, body, NativeLong(body.size.toLong()), requestAck.toCBool(), id).toBool()) id else null
         }
     }
+
+    /** Answer a one-way [message]: a new one-way message to its sender. Nothing on the wire links the
+     *  two. Returns the bundle id, or null on error. */
+    fun reply(message: HopMessage, body: ByteArray, contentType: String = "text/plain", requestAck: Boolean = false): ByteArray? =
+        send(message.from, contentType, body, requestAck)
+
+    /** [reply] with a text body. */
+    fun reply(message: HopMessage, body: String, contentType: String = "text/plain", requestAck: Boolean = false): ByteArray? =
+        reply(message, body.toByteArray(Charsets.UTF_8), contentType, requestAck)
 
     fun sendChecked(dst: ByteArray, contentType: String = "text/plain", body: ByteArray, requestAck: Boolean = false): ByteArray? {
         resolveAddressChecked(dst)
