@@ -108,8 +108,9 @@ dependencies:
     github: hopmesh/hop-sdk-crystal
     version: $version
 EOF
+# Shards installs a library under its shard name, so this is the line a dependent writes.
 cat > "$tmp/crystal/src/main.cr" <<'EOF'
-require "hop"
+require "hop-endpoint"
 endpoint = Hop::Endpoint.new
 raise "missing endpoint address" if endpoint.address.empty?
 puts endpoint.address
@@ -123,18 +124,17 @@ mkdir "$tmp/iyi"
 cat > "$tmp/iyi/verify.iyi" <<'EOF'
 module verify
 
-import hop/endpoint::{Endpoint, Response, HopError}
-import hop/ws::{WsBearer}
-import std/slice::{Bytes}
+import hop/endpoint::{Endpoint, Response}
+import hop/ws
 
-def run : String | HopError
+def run : String | Error
   Endpoint.open do |server|
-    server.on("acme/orders") { |request| Response.new(201, Bytes.of("ok " + request.text)) }
-    port = WsBearer.listen(server, "127.0.0.1", 0)
+    server.on("acme/orders") { |request| Response.new(201, "ok " + request.text) }
+    port = server.listen_ws("127.0.0.1", 0)
     code = server.contact_code
     Endpoint.open do |client|
-      WsBearer.dial(client, "ws://127.0.0.1:#{port}/_hop")!
-      answer = client.request(client.learn(code)!, "acme/orders", "create", Bytes.of("widget"))!
+      client.dial_ws("ws://127.0.0.1:#{port}/_hop")!
+      answer = client.request(code, "acme/orders", "create", "widget")!
       "#{answer.status} #{answer.text}"
     end
   end
