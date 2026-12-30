@@ -365,14 +365,18 @@ jobs:
           SOURCE_TOKEN: ${{ github.token }}
           DESTINATION_TOKEN: ${{ steps.token.outputs.token }}
           COMPONENTS: ${{ steps.plan.outputs.components }}
+          SEED: ${{ steps.plan.outputs.seed }}
         run: |
           set -euo pipefail
           umask 077
           fail=0
           for component in $COMPONENTS; do
             echo "::group::export ${component}"
+            # A mirror with no commits yet takes its whole history once.
+            init=false
+            case " $SEED " in *" $component "*) init=true ;; esac
             # Data-only mapping: dispatch.py validates the component and returns fixed paths/options.
-            json="$(SYNC_COMPONENT="$component" SYNC_DIRECTION=export SYNC_INIT_HISTORY=false SYNC_PR_NUMBER="" python3 tools/copybara/dispatch.py --json)"
+            json="$(SYNC_COMPONENT="$component" SYNC_DIRECTION=export SYNC_INIT_HISTORY="$init" SYNC_PR_NUMBER="" python3 tools/copybara/dispatch.py --json)"
             repo="$(printf '%s' "$json" | python3 -c 'import json,sys;print(json.load(sys.stdin)["repository"])')"
             workflow="$(printf '%s' "$json" | python3 -c 'import json,sys;print(json.load(sys.stdin)["workflow"])')"
             opts="$(printf '%s' "$json" | python3 -c 'import json,sys;print(json.load(sys.stdin)["copybara_options"])')"

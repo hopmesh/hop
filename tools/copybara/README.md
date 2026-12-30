@@ -85,7 +85,8 @@ state tracking so it can run continuously.
    gh workflow run "Sync component" -f component=hop-sdk-go -f direction=export -f init_history=true
    ```
 
-   After the first run, leave `init_history` off; subsequent exports are incremental.
+   After the first run, leave `init_history` off; subsequent exports are incremental. A push to `main`
+    seeds a mirror that exists but has no commits yet, so creating the repository is enough.
 
 ## Where the conversation happens, and where the merge happens
 

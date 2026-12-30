@@ -11,6 +11,7 @@ import os
 import sys
 import tempfile
 import threading
+import urllib.error
 from contextlib import redirect_stdout
 from pathlib import Path
 
@@ -195,6 +196,28 @@ try:
         assert observed["components"] == "hop-sdk-go", observed
         assert observed["any"] == "true", observed
         assert any(path.startswith(f"compare/{watermark}...{newest}") for _, path in requests)
+        assert observed["seed"] == "", observed
+
+        # A created but never-seeded mirror answers 409: it exports with its history and does not
+        # stop the other mirrors. Any other API failure still fails the plan.
+        def empty_iyi_api(path, token, repository=plan.EXPECTED, status=409):
+            if repository.endswith("/hop-sdk-iyi"):
+                raise urllib.error.HTTPError(path, status, "Git Repository is empty.", {}, None)
+            return planner_api(path, token, repository)
+        plan._api = empty_iyi_api
+        output.write_text("")
+        plan.main()
+        observed = dict(line.split("=", 1) for line in output.read_text().splitlines())
+        assert observed["components"] == "hop-sdk-go hop-sdk-iyi", observed
+        assert observed["repos"] == "hop-sdk-go,hop-sdk-iyi", observed
+        assert observed["seed"] == "hop-sdk-iyi", observed
+        plan._api = lambda path, token, repository=plan.EXPECTED: empty_iyi_api(path, token, repository, 500)
+        try:
+            plan.main()
+        except urllib.error.HTTPError:
+            pass
+        else:
+            raise AssertionError("planner swallowed a mirror API failure")
 finally:
     plan._api, plan.filter_existing_mirrors, sys.argv = saved_api, saved_filter, saved_argv
     for key, value in saved_env.items():
