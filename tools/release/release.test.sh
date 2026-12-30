@@ -277,7 +277,7 @@ with tempfile.TemporaryDirectory() as temp:
 # The draft journal is unambiguous, App-owned and contains only the expected safe bundle names.
 record = {"schema": 1, "version": "0.0.4", "source_sha": "a" * 40, "native_run_id": 1,
           "native_run_attempt": 1, "mirrors": {"hop-sdk-go": {"commit": "b" * 40, "tree": "c" * 40}},
-          "assets": {name: "0" * 64 for name in publish.expected_bundle_names()}}
+          "assets": {name: "0" * 64 for name in publish.bundle_name_sets("0.0.4")[0]}}
 release = {"body": publish.record_body(record), "target_commitish": "a" * 40,
            "author": {"login": "hop-component-sync[bot]"}}
 assert publish.read_record(release, "0.0.4", "hop-component-sync[bot]") == record

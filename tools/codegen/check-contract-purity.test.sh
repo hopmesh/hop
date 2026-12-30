@@ -22,7 +22,7 @@ setup_clean_sandbox() {
     mkdir -p "$target/core/hop/include"
     echo "// hop.h" > "$target/sdk/hop.h"
     echo "// core hop.h" > "$target/core/hop/include/hop.h"
-    local sdks=("android" "apple" "compose" "crystal" "elixir" "embedded" "flutter" "go" "node" "python" "react-native" "ruby")
+    local sdks=("android" "apple" "compose" "crystal" "elixir" "embedded" "flutter" "go" "iyi" "node" "python" "react-native" "ruby")
     for s in "${sdks[@]}"; do
         mkdir -p "$target/sdk/$s"
         echo "// clean $s code" > "$target/sdk/$s/contract.txt"
@@ -33,7 +33,7 @@ setup_clean_sandbox() {
 CLEAN_DIR="$TMP_DIR/clean"
 setup_clean_sandbox "$CLEAN_DIR"
 out="$(bash "$GUARD" --root "$CLEAN_DIR")"
-if ! echo "$out" | grep -q "PASS: scanned 14 contract targets"; then
+if ! echo "$out" | grep -q "PASS: scanned 15 contract targets"; then
     echo "FAIL: clean sandbox did not report expected target count" >&2
     echo "$out" >&2
     exit 1

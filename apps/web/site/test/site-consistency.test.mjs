@@ -479,6 +479,7 @@ test('BIZ-015: CLA templates must not contain generic template disclaimers, CONT
     'sdk/apple/CLA.md',
     'sdk/compose/CLA.md',
     'sdk/crystal/CLA.md',
+    'sdk/iyi/CLA.md',
     'sdk/elixir/CLA.md',
     'sdk/flutter/CLA.md',
     'sdk/go/CLA.md',

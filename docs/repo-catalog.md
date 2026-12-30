@@ -12,28 +12,29 @@ deleted from the `hopmesh` org. One of the twenty, `hop-bearers-apple`, has been
 but its repository has NOT been created: `hopmesh/hop-bearers-apple` returns 404 and has never
 existed, so nothing has ever been exported to it and no consumer can resolve it. Recreating it is a
 human action per `tools/copybara/bootstrap-mirrors.sh`, followed by one seeded `init_history` export.
-So **three** components mirror today, a fourth is configured and waiting on that repository, and
-nineteen names remain retired. This file records both sets, because the difference is load bearing: a
-name in the retired table is a repo that no longer exists, and any link to it 404s. The same is true
-today of the wired-but-absent fourth.
+Since then `hop-sdk-iyi` has been added, so **four** components mirror today, a fifth is configured and
+waiting on that repository, and nineteen names remain retired. This file records both sets, because the
+difference is load bearing: a name in the retired table is a repo that no longer exists, and any link
+to it 404s. The same is true today of the wired-but-absent fifth.
 
 Licensing has two tiers and `tools/repo-integrity-guard.sh` fails CI on a cross-tier license, so this
 file is not a second source of truth. The services (`services/*`) are FSL-1.1-ALv2, which is
 source-available; everything else, including the protocol core, is Apache-2.0. See the License section
 of `README.md`.
 
-## The three live mirrors, and one wired but absent
+## The four live mirrors, and one wired but absent
 
 | Repo | From | Ships as | Audience | State |
 | --- | --- | --- | --- | --- |
 | `hop-sdk-go` | `sdk/go` | Go module | Go services hosting an endpoint | live |
 | `hop-sdk-crystal` | `sdk/crystal` | shards | Crystal services hosting an endpoint | live |
+| `hop-sdk-iyi` | `sdk/iyi` | iyi package (`iyi get`) | iyi services hosting an endpoint | live |
 | `hop-sdk-apple` | `sdk/apple` | SwiftPM + xcframework | iOS/macOS apps | live |
 | `hop-bearers-apple` | `bearers/apple` | SwiftPM | iOS/macOS apps that need the radios (BLE, LAN, Multipeer, Relay, Meshtastic) without the monorepo | WIRED, repo does not exist |
 
 All of them publish by pushing a git tag: the repo is the package. None needs a registry account, a
 registry token, or a trusted-publisher configuration, which is why the three SDKs survived the
-retirement and why `hop-bearers-apple` is the mirror worth restoring: its package manager resolves
+retirement, why `hop-sdk-iyi` could join them, and why `hop-bearers-apple` is the mirror worth restoring: its package manager resolves
 from a repo root too. That restoration is not done. `tools/copybara/components.json` is the dispatch
 allowlist and `tools/copybara/copy.bara.sky` holds the matching list; their CI self-test rejects any
 drift between the two, which is why the config can be complete while the destination is missing.
@@ -242,7 +243,7 @@ Four repositories partition the project estate:
 - **Terraform roots**: Public runtime and bootstrap OpenTofu roots reside in `hopmesh/hop`. Private billing configuration remains in `hopmesh/platform`, but apply workflows originate in `hopmesh/hop`.
 - **Commercial backend (`hop-accountd`, `hop-billingd`)**: `hopmesh/platform` is the private source storage. Deployed via `hopmesh/hop` pinning an immutable commit.
 - **Stripe and Resend configuration**: Stored in `hopmesh/platform`, applied via workflow originating in `hopmesh/hop`.
-- **Public mirrors (`hop-sdk-go`, `hop-sdk-crystal`, `hop-sdk-apple`, `hop-bearers-apple`)**: `hopmesh/hop` is the sole source of truth. Copybara export is strictly one-directional from `hopmesh/hop` to the mirror repositories via `.github/workflows/sync-components.yml`. `hopmesh/monorepo` is not upstream for anything.
+- **Public mirrors (`hop-sdk-go`, `hop-sdk-crystal`, `hop-sdk-iyi`, `hop-sdk-apple`, `hop-bearers-apple`)**: `hopmesh/hop` is the sole source of truth. Copybara export is strictly one-directional from `hopmesh/hop` to the mirror repositories via `.github/workflows/sync-components.yml`. `hopmesh/monorepo` is not upstream for anything.
 ### 3. Forensic finding: why commits still land in the old monorepo and what production actually serves
 
 Commits continue to land daily in `hopmesh/monorepo` due to an un-decommissioned automated changelog loop:

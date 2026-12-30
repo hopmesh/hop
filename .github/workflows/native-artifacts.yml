@@ -319,9 +319,56 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  wasm:
+    name: Build freestanding wasm32 artifact
+    needs: authorize
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.authorize.outputs.source_sha }}
+          persist-credentials: false
+      - name: Install Rust toolchain
+        run: |
+          for attempt in 1 2 3; do
+            if rustup toolchain install 1.97.0 --profile minimal --target wasm32-unknown-unknown; then
+              break
+            fi
+            if [ "$attempt" -ge 3 ]; then
+              exit 1
+            fi
+            sleep 2
+          done
+      # A wasm module links this archive and supplies its randomness (core/hop/src/wasm_random.rs);
+      # the CI WASM job probes that contract on the same build.
+      - name: Build and package freestanding wasm32 libhop
+        env:
+          RUSTFLAGS: '--cfg getrandom_backend="custom"'
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: s
+        run: |
+          set -euo pipefail
+          target=wasm32-unknown-unknown
+          cargo rustc -p hop --lib --crate-type staticlib --no-default-features --features minimal \
+            --release --locked --target "$target"
+          stage="$RUNNER_TEMP/$target"
+          mkdir -p "$stage/lib" "$stage/include" "$RUNNER_TEMP/out"
+          cp "target/$target/release/libhop.a" "$stage/lib/libhop.a"
+          cp sdk/hop.h "$stage/include/hop.h"
+          cp THIRD-PARTY-NOTICES.md "$stage/THIRD-PARTY-NOTICES.md"
+          cp LICENSE.md "$stage/LICENSE.md"
+          python3 tools/native-artifacts.py pack --root "$stage" --format tar.gz \
+            --output "$RUNNER_TEMP/out/libhop-$target.tar.gz"
+      - name: Upload immutable wasm partial
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: native-wasm-${{ needs.authorize.outputs.source_sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/out/*
+          if-no-files-found: error
+          retention-days: 30
+
   authorize-ci:
     name: Authorize successful canonical CI
-    needs: [authorize, host-linux, apple, android, embedded]
+    needs: [authorize, host-linux, apple, android, embedded, wasm]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -339,7 +386,7 @@ jobs:
 
   attest:
     name: Sign and attest native release bundle
-    needs: [authorize, host-linux, apple, android, embedded, authorize-ci]
+    needs: [authorize, host-linux, apple, android, embedded, wasm, authorize-ci]
     if: needs.authorize.outputs.can_sign == 'true'
     environment: release
     runs-on: ubuntu-latest

@@ -298,7 +298,7 @@ test('tree staging, restaging cleanup, and signed bundle checks pass', async () 
       'x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu', 'aarch64-apple-darwin', 'x86_64-apple-darwin',
       'aarch64-linux-android', 'armv7-linux-androideabi', 'i686-linux-android', 'x86_64-linux-android',
       'xtensa-esp32-espidf', 'xtensa-esp32s2-espidf', 'xtensa-esp32s3-espidf',
-      'riscv32imc-esp-espidf', 'riscv32imac-esp-espidf',
+      'riscv32imc-esp-espidf', 'riscv32imac-esp-espidf', 'wasm32-unknown-unknown',
     ];
     const artifacts = ['--artifact', `apple-xcframework=${appleArchive}`];
     for (const target of targets) {

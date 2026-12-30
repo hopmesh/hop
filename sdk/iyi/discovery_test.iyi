@@ -1,0 +1,106 @@
+import discovery::{Discovery}
+import endpoint::{Endpoint, Response, HopError}
+import std/file::{File}
+import std/http::{HTTP}
+import std/process::{Process, ProcessResult}
+import std/slice::{Bytes}
+import std/socket::{IyiSocket}
+import std/time::{Time}
+import std/tls::{TlsConfig, TlsServerConfig}
+import std/x509::{Certificate}
+import ws::{WsBearer}
+
+def openssl(args : Array(String)) : Bool
+  ran = Process.run("openssl", args)
+  ran.is_a?(ProcessResult) && ran.success?
+end
+
+# A throwaway CA and a localhost certificate it signs: {CA PEM, server PEM, server key PEM}. std/x509
+# wants a CA as a root and a non-CA as a server.
+def certificate : {String, String, String}?
+  dir = "#{ENV["TMPDIR"]? || "/tmp"}/hop-iyi-tls-#{Time.utc.to_unix_ms}"
+  made = Process.run("mkdir", ["-p", dir])
+  return nil unless made.is_a?(ProcessResult) && made.success?
+  File.write("#{dir}/leaf.ext", "subjectAltName=DNS:localhost,IP:127.0.0.1\nbasicConstraints=CA:FALSE\n")
+  new_key = ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes"]
+  ok = openssl(["req", "-x509"] + new_key + ["-keyout", "#{dir}/ca.key", "-out", "#{dir}/ca.pem", "-days", "1", "-subj", "/CN=hop test CA"]) &&
+       openssl(["req"] + new_key + ["-keyout", "#{dir}/key.pem", "-out", "#{dir}/leaf.csr", "-subj", "/CN=localhost"]) &&
+       openssl(["x509", "-req", "-in", "#{dir}/leaf.csr", "-CA", "#{dir}/ca.pem", "-CAkey", "#{dir}/ca.key", "-CAcreateserial",
+                "-days", "1", "-extfile", "#{dir}/leaf.ext", "-out", "#{dir}/cert.pem"])
+  return nil unless ok
+  pems = {File.read("#{dir}/ca.pem"), File.read("#{dir}/cert.pem"), File.read("#{dir}/key.pem")}
+  Process.run("rm", ["-rf", dir])
+  pems
+end
+
+# A port free a moment ago: the public URL names it before the listener takes it.
+def free_port : Int32
+  probe = IyiSocket.listen("127.0.0.1", 0)
+  port = probe.local_port
+  probe.close
+  port
+end
+
+def discovered(server_tls : TlsServerConfig) : {Bool, Int32, String} | HopError
+  Endpoint.open do |server|
+    server.on("acme/orders") { |request| Response.new(201, Bytes.of("ok " + request.text)) }
+    port = free_port
+    WsBearer.listen(server, "127.0.0.1", port, server_tls, "wss://localhost:#{port}/_hop")
+    Endpoint.open do |client|
+      to = Discovery.dial(client, "https://localhost:#{port}")!
+      answer = client.request(to, "acme/orders", "create", Bytes.of("widget"), 5_000)!
+      {to == server.address, answer.status, answer.text}
+    end
+  end
+end
+
+def dialed(url : String, server_tls : TlsServerConfig?) : Bytes | HopError
+  Endpoint.open do |server|
+    port = free_port
+    WsBearer.listen(server, "127.0.0.1", port, server_tls, "wss://localhost:#{port}/_hop") if server_tls
+    Endpoint.open do |client|
+      Discovery.dial(client, url.sub("PORT", port.to_s))
+    end
+  end
+end
+
+test "a name's signed record over TLS names an endpoint that answers" do
+  pems = certificate
+  assert pems.is_a?({String, String, String}), "openssl could not make a certificate"
+  if pems
+    server_tls = TlsServerConfig.from_pem(pems[1], pems[2])
+    assert server_tls.is_a?(TlsServerConfig), server_tls.inspect
+    if server_tls.is_a?(TlsServerConfig)
+      # Before this CA is trusted, the same server is refused.
+      untrusted = dialed("https://localhost:PORT", server_tls)
+      assert untrusted.is_a?(HopError)
+
+      roots = Certificate.from_pem(pems[0])
+      assert roots.is_a?(Array(Certificate)), roots.inspect
+      if roots.is_a?(Array(Certificate))
+        trust = TlsConfig.new
+        trust.roots = roots
+        HTTP.tls_config = trust
+        got = discovered(server_tls)
+        assert got.is_a?({Bool, Int32, String}), got.is_a?(HopError) ? got.text : got.inspect
+        assert_eq({true, 201, "ok widget"}, got) if got.is_a?({Bool, Int32, String})
+      end
+    end
+  end
+end
+
+# Whether *url* was refused for its shape, before anything was fetched.
+def refused_shape?(url : String) : Bool
+  got = dialed(url, nil)
+  got.is_a?(HopError) && got.text.includes?("bare https:// origin")
+end
+
+test "a discovery URL that is not a bare https origin is refused" do
+  ["http://localhost:PORT", "https://user:secret@localhost:PORT", "https://localhost:PORT/path",
+   "https://localhost:PORT?x=1", "https://localhost:PORT/?x=1", "https://localhost:PORT#top",
+   "https://localhost:PORT//", "https://", "https://:PORT", "https://local host:PORT"].each do |url|
+    assert refused_shape?(url), url
+  end
+  # A lone trailing slash is still an origin: the refusal is the fetch's, not the URL's.
+  assert !refused_shape?("https://localhost:PORT/")
+end

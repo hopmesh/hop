@@ -1,0 +1,327 @@
+import endpoint::{Endpoint, Request, Response, HopError, Message}
+import std/slice::{Bytes}
+import std/socket::{IyiSocket}
+import std/time::{Time}
+import tcp::{TcpBearer}
+
+# Waits for *condition*, up to two seconds.
+def eventually(&condition : -> Bool) : Bool
+  200.times do
+    return true if condition.call
+    sleep(10)
+  end
+  false
+end
+
+def closed_port : {Int32, Bool} | HopError
+  port = 0
+  opened = Endpoint.open do |hop|
+    port = TcpBearer.listen(hop, "127.0.0.1", 0)
+    true
+  end
+  return opened if opened.is_a?(HopError)
+  {port, IyiSocket.connect("127.0.0.1", port, 1000).is_a?(IyiSocket)}
+end
+
+test "a secret that is not 32 bytes is refused" do
+  got = Endpoint.open(secret: Bytes.new(31)) { |hop| 1 }
+  assert got.is_a?(HopError)
+  assert got.text.includes?("32 bytes") if got.is_a?(HopError)
+end
+
+test "a db_key without a db_path is refused" do
+  got = Endpoint.open(db_key: Bytes.new(32)) { |hop| 1 }
+  assert got.is_a?(HopError)
+end
+
+test "open returns with no task left and its listener closed" do
+  got = closed_port
+  assert got.is_a?({Int32, Bool})
+  if got.is_a?({Int32, Bool})
+    assert got[0] > 0
+    assert !got[1]
+  end
+end
+
+test "a saved identity keeps its address" do
+  secret = Bytes.new(32)
+  secret.fill(7_u8)
+  first = Endpoint.open(secret: secret) { |hop| hop.address_text }
+  second = Endpoint.open(secret: secret) { |hop| hop.address_text }
+  assert first.is_a?(String)
+  assert second == first
+end
+
+def calls_out : {Int32, String} | HopError
+  Endpoint.open do |upstream|
+    upstream.on("acme/stock") { |request| Response.new(200, Bytes.of("in stock: " + request.text)) }
+    stock_port = TcpBearer.listen(upstream, "127.0.0.1", 0)
+    stock_code = upstream.contact_code
+    Endpoint.open do |front|
+      TcpBearer.dial(front, "127.0.0.1", stock_port)!
+      stock = front.learn(stock_code)!
+      front.on("acme/orders") do |request|
+        got = front.request(stock, "acme/stock", "check", request.body)
+        got.is_a?(Response) ? Response.new(201, got.body) : Response.new(502, Bytes.of("no stock service"))
+      end
+      order_port = TcpBearer.listen(front, "127.0.0.1", 0)
+      order_code = front.contact_code
+      Endpoint.open do |client|
+        TcpBearer.dial(client, "127.0.0.1", order_port)!
+        answer = client.request(client.learn(order_code)!, "acme/orders", "create", Bytes.of("widget"))!
+        {answer.status, answer.text}
+      end
+    end
+  end
+end
+
+test "a handler that itself calls request is answered" do
+  got = calls_out
+  assert got.is_a?({Int32, String}), got.inspect
+  if got.is_a?({Int32, String})
+    assert_eq 201, got[0]
+    assert_eq "in stock: widget", got[1]
+  end
+end
+
+def panicking : {Int32, Int32} | HopError
+  Endpoint.open do |server|
+    calls = 0
+    server.on("acme/broken") do |request|
+      calls += 1
+      raise "handler bug" if calls == 1
+      Response.new(200, Bytes.of("fine"))
+    end
+    port = TcpBearer.listen(server, "127.0.0.1", 0)
+    code = server.contact_code
+    Endpoint.open do |client|
+      TcpBearer.dial(client, "127.0.0.1", port)!
+      to = client.learn(code)!
+      first = client.request(to, "acme/broken", "go", Bytes.of("1"))!
+      second = client.request(to, "acme/broken", "go", Bytes.of("2"))!
+      {first.status, second.status}
+    end
+  end
+end
+
+test "a handler that panics answers 500 and the endpoint keeps serving" do
+  got = panicking
+  assert got.is_a?({Int32, Int32}), got.inspect
+  assert_eq({500, 200}, got) if got.is_a?({Int32, Int32})
+end
+
+def delivered : {String, String, Bool, Int32} | HopError
+  Endpoint.open do |receiver|
+    inbox = [] of Message
+    receiver.on_message { |message| inbox << message }
+    port = TcpBearer.listen(receiver, "127.0.0.1", 0)
+    code = receiver.contact_code
+    Endpoint.open do |sender|
+      TcpBearer.dial(sender, "127.0.0.1", port)!
+      id = sender.send(sender.learn(code)!, "text/plain", Bytes.of("hello"))!
+      return HopError.new("the message never arrived") unless eventually { !inbox.empty? }
+      # A second tick or more: an accepted message is not handed over again.
+      sleep(200)
+      message = inbox[0]
+      {message.content_type, message.text, message.from == sender.address && id.size == 32, inbox.size}
+    end
+  end
+end
+
+test "send reaches on_message" do
+  got = delivered
+  assert got.is_a?({String, String, Bool, Int32}), got.inspect
+  if got.is_a?({String, String, Bool, Int32})
+    assert_eq "text/plain", got[0]
+    assert_eq "hello", got[1]
+    assert got[2], "the message's sender is not the sending endpoint"
+    assert_eq 1, got[3]
+  end
+end
+
+# A link whose far side takes nothing: its send never returns. A second link's request must still be
+# answered promptly.
+def stalled_beside_live : {Int32, Int64} | HopError
+  Endpoint.open do |server|
+    server.on("acme/ping") { |request| Response.new(200, Bytes.of("pong")) }
+    # As the dialer core writes its handshake at once, and that write never returns.
+    server.link_up(true) do |data|
+      sleep(600_000)
+      nil
+    end
+    port = TcpBearer.listen(server, "127.0.0.1", 0)
+    code = server.contact_code
+    Endpoint.open do |client|
+      TcpBearer.dial(client, "127.0.0.1", port)!
+      started = Time.monotonic_nanoseconds
+      answer = client.request(client.learn(code)!, "acme/ping", "get", Bytes.new(0), 5_000)!
+      {answer.status, (Time.monotonic_nanoseconds - started).to_i64 // 1_000_000_i64}
+    end
+  end
+end
+
+test "a stalled peer does not delay another link" do
+  got = stalled_beside_live
+  assert got.is_a?({Int32, Int64}), got.inspect
+  if got.is_a?({Int32, Int64})
+    assert_eq 200, got[0]
+    assert got[1] < 3_000_i64, "took #{got[1]} ms"
+  end
+end
+
+# Two endpoints joined in memory; once *stalled* is set, the server's writes never return.
+def overflowing : Bool | HopError
+  Endpoint.open do |server|
+    Endpoint.open do |client|
+      stalled = false
+      dropped = false
+      on_server = 0_u64
+      on_client = 0_u64
+      drop = -> do
+        dropped = true
+        nil
+      end
+      on_server = server.link_up(false, drop) do |data|
+        sleep(600_000) if stalled
+        client.receive(on_client, data)
+        nil
+      end
+      on_client = client.link_up(true) do |data|
+        server.receive(on_server, data)
+        nil
+      end
+      code = client.contact_code
+      to = server.learn(code)!
+      inbox = [] of Message
+      client.on_message { |message| inbox << message }
+      server.send(to, "text/plain", Bytes.of("first"))!
+      return HopError.new("the in-memory link carried nothing") unless eventually { !inbox.empty? }
+      stalled = true
+      body = Bytes.new(65_536)
+      200.times { server.send(to, "text/plain", body)! }
+      eventually { dropped }
+    end
+  end
+end
+
+test "a link that falls behind by more than LINK_QUEUE packets is dropped" do
+  got = overflowing
+  assert got == true, got.inspect
+end
+
+# A request still waiting when `close` runs, and calls made after it: each answers, none reaches the
+# freed node.
+def closed_midway : {String, Bool, Bool} | HopError
+  Endpoint.open do |server|
+    server.on("acme/slow") do |request|
+      sleep(600_000)
+      Response.new(200, Bytes.new(0))
+    end
+    port = TcpBearer.listen(server, "127.0.0.1", 0)
+    code = server.contact_code
+    Endpoint.open do |client|
+      TcpBearer.dial(client, "127.0.0.1", port)!
+      to = client.learn(code)!
+      waited = Channel(String).new(1)
+      client.spawn do
+        got = client.request(to, "acme/slow", "go", Bytes.new(0), 60_000)
+        waited.send(got.is_a?(HopError) ? got.text : "answered")
+      end
+      sleep(100)
+      client.close
+      waiting = waited.receive
+      return HopError.new("the waiting task stopped") unless waiting.is_a?(String)
+      {waiting, client.request(to, "acme/slow", "go", Bytes.new(0)).is_a?(HopError), client.send(to, "text/plain", Bytes.new(0)).is_a?(HopError)}
+    end
+  end
+end
+
+test "close answers a waiting request and refuses later calls" do
+  got = closed_midway
+  assert got.is_a?({String, Bool, Bool}), got.inspect
+  assert_eq({"the endpoint closed", true, true}, got) if got.is_a?({String, Bool, Bool})
+end
+
+# How often a persistent server's handler was offered one request whose answer libhop refused (over
+# its 16 MiB input limit): once, then once more after the server is opened again, because the request
+# was never acknowledged and its sender sends it again.
+def unanswered(path : String) : {Int32, Int32} | HopError
+  secret = Bytes.new(32)
+  secret.fill(5_u8)
+  calls = 0
+  offered = 0
+  Endpoint.open do |client|
+    first = Endpoint.open(secret: secret, db_path: path) do |server|
+      server.on("acme/big") do |request|
+        calls += 1
+        Response.new(200, Bytes.new(17 * 1024 * 1024))
+      end
+      port = TcpBearer.listen(server, "127.0.0.1", 0)
+      TcpBearer.dial(client, "127.0.0.1", port)!
+      client.request(client.learn(server.contact_code)!, "acme/big", "get", Bytes.new(0), 1_000).is_a?(HopError)
+    end
+    return first if first.is_a?(HopError)
+    offered = calls
+    second = Endpoint.open(secret: secret, db_path: path) do |server|
+      server.on("acme/big") do |request|
+        calls += 1
+        Response.new(200, Bytes.of("ok"))
+      end
+      port = TcpBearer.listen(server, "127.0.0.1", 0)
+      TcpBearer.dial(client, "127.0.0.1", port)!
+      eventually { calls > offered }
+    end
+    return second if second.is_a?(HopError)
+    {offered, calls - offered}
+  end
+end
+
+test "a request whose answer is refused stays pending" do
+  path = "#{ENV["TMPDIR"]? || "/tmp"}/hop-iyi-pending-#{Time.utc.to_unix_ms}.db"
+  got = unanswered(path)
+  [path, path + ".lock"].each { |file| File.delete(file) if File.exists?(file) }
+  assert got.is_a?({Int32, Int32}), got.inspect
+  assert_eq({1, 1}, got) if got.is_a?({Int32, Int32})
+end
+
+def torn_down : {Bool, String} | HopError
+  Endpoint.open do |hop|
+    ran_after = false
+    hop.on_close { raise "close callback bug" }
+    hop.on_close { ran_after = true }
+    drop = -> do
+      raise "drop callback bug"
+      nil
+    end
+    hop.link_up(false, drop) { |data| nil }
+    hop.close
+    {ran_after, hop.contact_code}
+  end
+end
+
+test "close frees the node when a callback panics" do
+  got = torn_down
+  assert got.is_a?({Bool, String}), got.inspect
+  assert_eq({true, ""}, got) if got.is_a?({Bool, String})
+end
+
+def persisted(path : String) : {Bool, Bool, String, String} | HopError
+  secret = Bytes.new(32)
+  secret.fill(9_u8)
+  first = Endpoint.open(secret: secret, db_path: path) { |hop| {hop.persistent?, hop.address_text} }
+  return first if first.is_a?(HopError)
+  second = Endpoint.open(secret: secret, db_path: path) { |hop| {hop.persistent?, hop.address_text} }
+  return second if second.is_a?(HopError)
+  {first[0], second[0], first[1], second[1]}
+end
+
+test "a db_path endpoint is persistent and keeps its identity" do
+  path = "#{ENV["TMPDIR"]? || "/tmp"}/hop-iyi-test-#{Time.utc.to_unix_ms}.db"
+  got = persisted(path)
+  [path, path + ".lock"].each { |file| File.delete(file) if File.exists?(file) }
+  assert got.is_a?({Bool, Bool, String, String}), got.inspect
+  if got.is_a?({Bool, Bool, String, String})
+    assert got[0] && got[1]
+    assert_eq got[2], got[3]
+  end
+end

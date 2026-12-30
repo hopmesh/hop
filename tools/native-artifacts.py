@@ -46,7 +46,11 @@ NATIVE_TARGET_FILENAMES = {
     "xtensa-esp32s3-espidf": "libhop-xtensa-esp32s3-espidf.tar.gz",
     "riscv32imc-esp-espidf": "libhop-riscv32imc-esp-espidf.tar.gz",
     "riscv32imac-esp-espidf": "libhop-riscv32imac-esp-espidf.tar.gz",
+    "wasm32-unknown-unknown": "libhop-wasm32-unknown-unknown.tar.gz",
 }
+# Releases up to this version were signed before libhop shipped for wasm32, so their bundles may lack
+# that one target and must still verify. `create` always requires the full table.
+LAST_VERSION_WITHOUT_WASM = (0, 1, 0)
 PARTIAL_ARTIFACT_TARGETS = {
     "native-linux-x86_64-unknown-linux-gnu": ("x86_64-unknown-linux-gnu",),
     "native-linux-aarch64-unknown-linux-gnu": ("aarch64-unknown-linux-gnu",),
@@ -64,6 +68,7 @@ PARTIAL_ARTIFACT_TARGETS = {
         "riscv32imc-esp-espidf",
         "riscv32imac-esp-espidf",
     ),
+    "native-wasm": ("wasm32-unknown-unknown",),
 }
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -181,6 +186,15 @@ def archive_entries(path, expected_format=None):
     return archive_format, entries
 
 
+def release_inventories(version):
+    """The {target: filename} tables a signed bundle of this version may carry."""
+    if tuple(map(int, version.split("."))) > LAST_VERSION_WITHOUT_WASM:
+        return (NATIVE_TARGET_FILENAMES,)
+    without_wasm = dict(NATIVE_TARGET_FILENAMES)
+    del without_wasm["wasm32-unknown-unknown"]
+    return (NATIVE_TARGET_FILENAMES, without_wasm)
+
+
 def validate_manifest(value):
     exact_keys(value, ("schema", "version", "tag", "repository", "source_sha", "builder", "artifacts"), "manifest")
     require(value["schema"] == SCHEMA, "manifest schema is unsupported")
@@ -227,7 +241,10 @@ def validate_manifest(value):
             require(isinstance(entry["size"], int) and entry["size"] >= 0, f"{entry_label} size is invalid")
             require(entry["mode"] in ("0644", "0755"), f"{entry_label} mode is invalid")
     actual_inventory = {artifact["target"]: artifact["filename"] for artifact in artifacts}
-    require(actual_inventory == NATIVE_TARGET_FILENAMES, "manifest does not contain the canonical native target inventory")
+    require(
+        actual_inventory in release_inventories(value["version"]),
+        "manifest does not contain the canonical native target inventory",
+    )
     return value
 
 
@@ -612,6 +629,7 @@ def create_manifest(args):
         "artifacts": artifacts,
     }
     validate_manifest(value)
+    require(len(artifacts) == len(NATIVE_TARGET_FILENAMES), "a new bundle must carry every canonical native target")
     output = Path(args.output)
     require(not output.exists(), f"manifest output already exists: {output}")
     output.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n", encoding="utf-8")

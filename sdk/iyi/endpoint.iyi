@@ -1,0 +1,430 @@
+# A Hop endpoint: it answers hops:// services, takes messages and calls other endpoints.
+module endpoint
+
+import abi::{Node, Inbound, Mail, IdentityEvent, ABI_EXPECTED, base58}
+import std/slice::{Bytes}
+import std/time::{Time}
+
+# Packets a link's writer may hold before the link is dropped as stalled.
+pub LINK_QUEUE = 64
+
+# How long a bearer gives an accepted connection to finish its handshake.
+pub ESTABLISH_TIMEOUT_MS = 10_000
+
+pub struct HopError
+  getter text : String
+
+  def initialize(@text : String)
+  end
+end
+
+impl Error for HopError
+  def message : String
+    text
+  end
+end
+
+# A request from another endpoint. `from` is the sender's 32-byte address, authenticated by core.
+pub struct Request
+  getter from : Bytes
+  getter id : Bytes
+  getter service : String
+  getter method : String
+  getter body : Bytes
+
+  def initialize(@from : Bytes, @id : Bytes, @service : String, @method : String, @body : Bytes)
+  end
+
+  def text : String
+    String.new(body)
+  end
+end
+
+pub struct Response
+  getter status : Int32
+  getter body : Bytes
+
+  def initialize(@status : Int32, @body : Bytes)
+  end
+
+  def text : String
+    String.new(body)
+  end
+end
+
+# A one-way message. `created_at` is Unix milliseconds on the sender's clock.
+pub struct Message
+  getter id : Bytes
+  getter from : Bytes
+  getter content_type : String
+  getter body : Bytes
+  getter created_at : UInt64
+
+  def initialize(@id : Bytes, @from : Bytes, @content_type : String, @body : Bytes, @created_at : UInt64)
+  end
+
+  def text : String
+    String.new(body)
+  end
+end
+
+# One live link: the packets waiting for its writer, how its bearer closes it, and when (monotonic
+# nanoseconds) its handshake is due.
+class Link
+  getter queue : Channel(Bytes)
+  getter drop : Proc(Nil)?
+  getter due : Int64?
+
+  def initialize(@queue : Channel(Bytes), @drop : Proc(Nil)?, @due : Int64?)
+  end
+
+  def established : Nil
+    @due = nil
+  end
+end
+
+pub class Endpoint
+  @node : Node
+  @group : IyiGroup
+  @handlers = {} of String => Proc(Request, Response)
+  @on_message : Proc(Message, Nil)? = nil
+  @links = {} of UInt64 => Link
+  @waiting = {} of String => Channel(Response)
+  # Ids of requests and messages whose handler has not finished, so a redelivery is skipped.
+  @serving = Set(String).new
+  @closers = [] of Proc(Nil)
+  @next_link = 0_u64
+  @closed = false
+
+  def initialize(@node : Node, @group : IyiGroup)
+  end
+
+  # Opens an endpoint, runs the block with it, and closes it when the block ends. Every task the
+  # endpoint and its bearers start is joined before this returns.
+  #
+  # *secret* is a saved 32-byte identity. *db_path* keeps state across restarts, *db_key* encrypts
+  # it (libhop must be built with `sqlcipher`), and *app_secret* joins a private app fabric; both
+  # need *db_path*.
+  def self.open(secret : Bytes? = nil, db_path : String? = nil, db_key : Bytes? = nil, app_secret : Bytes? = nil, tick_ms : Int32 = 20, & : Endpoint -> U) : U | HopError forall U
+    found = Node.abi_version
+    return HopError.new("libhop speaks ABI #{found}, this package needs #{ABI_EXPECTED}") if found != ABI_EXPECTED
+    return HopError.new("an identity secret is exactly 32 bytes, not #{secret.size}") if secret && secret.size != 32
+    return HopError.new("an app secret is exactly 32 bytes, not #{app_secret.size}") if app_secret && app_secret.size != 32
+    return HopError.new("db_key and app_secret need a db_path") if !db_path && (db_key || app_secret)
+    node = Node.open(secret, db_path, db_key, app_secret)
+    return HopError.new("libhop could not open the node") unless node
+    group do |g|
+      hop = new(node, g)
+      hop.start(tick_ms)
+      defer hop.close
+      # Leaving the block early is what cancels the pump and the bearers' tasks (SPEC.md III.4.2).
+      return yield(hop)
+    end
+  end
+
+  protected def start(tick_ms : Int32) : Nil
+    @node.tick(now_ms)
+    @node.publish_prekey
+    spawn do
+      until @closed
+        pump
+        break if sleep(tick_ms).is_a?(Cancelled)
+      end
+    end
+  end
+
+  # Runs a task in the endpoint's unit, joined when the endpoint closes.
+  def spawn(&block : -> Nil) : Nil
+    return if @closed
+    @group.spawn(unit: :same) { block.call }
+    nil
+  end
+
+  # The 32-byte address other endpoints send to.
+  def address : Bytes
+    @node.address
+  end
+
+  def address_text : String
+    base58(address)
+  end
+
+  # The 32-byte routing key a signed reachability record names.
+  def legacy_address : Bytes
+    @node.legacy_address
+  end
+
+  def contact_code : String
+    @node.contact_code
+  end
+
+  # Learns another endpoint's contact code and answers its address.
+  def learn(code : String) : Bytes | HopError
+    @node.learn(code) || HopError.new("not a contact code this libhop can read")
+  end
+
+  # Answers requests for *service*. The block's answer is sealed back to the caller.
+  def on(service : String, &block : Request -> Response) : Nil
+    @node.subscribe(service)
+    @handlers[service] = block
+  end
+
+  def on_message(&block : Message -> Nil) : Nil
+    @on_message = block
+  end
+
+  # Calls a service on the endpoint at *to* and waits for its answer.
+  def request(to : Bytes, service : String, method : String, body : Bytes, timeout_ms : Int32 = 15_000) : Response | HopError
+    return HopError.new("the endpoint closed") if @closed
+    return HopError.new("an address is exactly 32 bytes, not #{to.size}") if to.size != 32
+    id = @node.send_request(to, service, method, body)
+    return HopError.new("no route key for that address: learn its contact code first") unless id
+    key = String.new(id)
+    channel = Channel(Response).new(1)
+    @waiting[key] = channel
+    answer : Response | HopError = HopError.new("hops://#{service}/#{method} had no answer in #{timeout_ms} ms")
+    select
+    when got = channel.receive
+      answer = got.is_a?(Response) ? got : HopError.new("the endpoint closed")
+    when timeout(timeout_ms)
+    end
+    @waiting.delete(key)
+    answer
+  end
+
+  # Sends a one-way message and answers its id.
+  def send(to : Bytes, content_type : String, body : Bytes) : Bytes | HopError
+    return HopError.new("the endpoint closed") if @closed
+    return HopError.new("an address is exactly 32 bytes, not #{to.size}") if to.size != 32
+    @node.send_message(to, content_type, body) || HopError.new("libhop refused the message: learn the address's contact code first")
+  end
+
+  def persistent? : Bool
+    @node.persistent?
+  end
+
+  def encrypted? : Bool
+    @node.encrypted?
+  end
+
+  # Joins the cluster of replicas that share this identity, so each request is handled once.
+  def cluster(passphrase : String) : Nil
+    @node.cluster(passphrase)
+  end
+
+  def cluster_quorum(n : Int32) : Nil
+    @node.cluster_quorum(n)
+  end
+
+  def cluster_members : Int32
+    @node.cluster_members
+  end
+
+  def relay_add(url : String, configured : Bool = true) : Bool
+    @node.relay_add(url, configured)
+  end
+
+  # The relay to dial now, or nil when none is dialable.
+  def relay_next : String?
+    @node.relay_next
+  end
+
+  def relay_report(url : String, ok : Bool) : Nil
+    @node.relay_report(url, ok)
+  end
+
+  def identity_events : Array(IdentityEvent)
+    @node.identity_events
+  end
+
+  def accept_identity_event(id : Bytes) : Bool
+    @node.accept_identity_event(id)
+  end
+
+  def sign_reach(url : String, ttl_secs : Int32 = 3600) : Bytes
+    @node.sign_reach(url, ttl_secs)
+  end
+
+  # A record that carries the identity commitment: serve it over authenticated TLS only.
+  def sign_tls_reach(url : String, ttl_secs : Int32 = 3600) : Bytes
+    @node.sign_tls_reach(url, ttl_secs)
+  end
+
+  # The bearer seam: a link is up, and *send* writes one packet to its far side. *send* runs in the
+  # link's own task, so it may block. A link that falls LINK_QUEUE packets behind is dropped, and so
+  # is one whose handshake has not finished *establish_ms* from now; *drop* then closes its
+  # connection, and `close` calls it too. Answers 0, and takes no link, once the endpoint is closed.
+  def link_up(dialer : Bool, drop : Proc(Nil)? = nil, establish_ms : Int32? = nil, &send : Bytes -> Nil) : UInt64
+    return 0_u64 if @closed
+    @next_link += 1_u64
+    link = @next_link
+    queue = Channel(Bytes).new(LINK_QUEUE)
+    due : Int64? = nil
+    if allowed = establish_ms
+      due = Time.monotonic_nanoseconds.to_i64 + allowed.to_i64 * 1_000_000_i64
+    end
+    @links[link] = Link.new(queue, drop, due)
+    @node.link_up(link, dialer)
+    spawn do
+      loop do
+        data = queue.receive
+        break unless data.is_a?(Bytes)
+        send.call(data)
+      end
+    end
+    link
+  end
+
+  def link_down(link : UInt64) : Nil
+    entry = @links[link]?
+    return unless entry
+    @links.delete(link)
+    entry.queue.close
+    @node.link_down(link)
+  end
+
+  # One packet arrived on *link*.
+  def receive(link : UInt64, data : Bytes) : Nil
+    @node.receive(link, data) if @links.has_key?(link)
+  end
+
+  # Runs *block* when the endpoint closes, or now if it already has.
+  def on_close(&block : -> Nil) : Nil
+    if @closed
+      block.call
+    else
+      @closers << block
+    end
+  end
+
+  def close : Nil
+    return if @closed
+    @closed = true
+    @closers.each { |closer| guarded(closer) }
+    @closers.clear
+    open_links = @links.values
+    @links.clear
+    open_links.each do |entry|
+      entry.queue.close
+      if drop = entry.drop
+        guarded(drop)
+      end
+    end
+    @waiting.each { |_, channel| channel.close }
+    @node.close
+  end
+
+  private def now_ms : UInt64
+    Time.utc.to_unix_ms.to_u64
+  end
+
+  private def drop_link(link : UInt64) : Nil
+    entry = @links[link]?
+    return unless entry
+    link_down(link)
+    if drop = entry.drop
+      guarded(drop)
+    end
+  end
+
+  # Runs a callback the program gave us at a task boundary, the only place a panic is caught, so one
+  # that panics (the runtime prints it) does not stop the teardown around it.
+  private def guarded(callback : Proc(Nil)) : Nil
+    group do |g|
+      g.spawn(unit: :same) { callback.call }.value
+    end
+    nil
+  end
+
+  private def drop_unestablished : Nil
+    now = Time.monotonic_nanoseconds.to_i64
+    overdue = [] of UInt64
+    @links.each do |link, entry|
+      due = entry.due
+      next unless due && now >= due
+      if @node.established?(link)
+        entry.established
+      else
+        overdue << link
+      end
+    end
+    overdue.each { |link| drop_link(link) }
+  end
+
+  private def pump : Nil
+    @node.tick(now_ms)
+    drop_unestablished
+    @node.drain.each do |packet|
+      entry = @links[packet.link]?
+      next unless entry
+      select
+      when entry.queue.send(packet.data)
+      else
+        drop_link(packet.link)
+      end
+    end
+    unless @handlers.empty?
+      wanted = ->(key : String, service : String) { @handlers.has_key?(service) && !@serving.includes?(key) }
+      @node.requests(wanted).each { |inbound| serve(inbound) }
+    end
+    if handler = @on_message
+      wanted = ->(key : String, _service : String) { !@serving.includes?(key) }
+      @node.messages(wanted).each { |mail| deliver(mail, handler) }
+    end
+    @node.responses.each do |answer|
+      key = String.new(answer.id)
+      if channel = @waiting[key]?
+        @waiting.delete(key)
+        channel.send(Response.new(answer.status, answer.body))
+      end
+      @node.accept_response(answer.id)
+    end
+  end
+
+  # Runs the request's handler in its own task, so it may call out. A handler that panics answers 500.
+  private def serve(inbound : Inbound) : Nil
+    key = String.new(inbound.id)
+    handler = @handlers[inbound.service]?
+    return unless handler
+    @serving.add(key)
+    request = Request.new(inbound.from, inbound.id, inbound.service, inbound.method, inbound.args)
+    spawn do
+      answer = group do |g|
+        g.spawn(unit: :same) { handler.call(request) }.value
+      end
+      if answer.is_a?(Panicked)
+        answer = Response.new(500, Bytes.of("the handler failed"))
+      end
+      status = answer.status
+      status = 500 if status < 0 || status > 65535
+      if @node.respond(request.from, request.id, status.to_u16, answer.body)
+        # libhop accepted the request along with its answer.
+        @serving.delete(key)
+      else
+        # Left pending in libhop, and in @serving so the pump does not run the handler again every
+        # tick. A persistent endpoint is offered it again when it next opens.
+        STDERR.puts "hop: the answer to hops://#{request.service}/#{request.method} was not sent" unless @closed
+      end
+    end
+  end
+
+  # A message is accepted only once its handler returns. One that panics stays queued, and is
+  # offered again when a persistent endpoint next opens.
+  private def deliver(mail : Mail, handler : Proc(Message, Nil)) : Nil
+    key = String.new(mail.id)
+    @serving.add(key)
+    message = Message.new(mail.id, mail.from, mail.content_type, mail.body, mail.created_at)
+    spawn do
+      outcome = group do |g|
+        g.spawn(unit: :same) do
+          handler.call(message)
+          true
+        end.value
+      end
+      if outcome == true
+        @node.accept_message(message.id)
+        @serving.delete(key)
+      end
+    end
+  end
+end

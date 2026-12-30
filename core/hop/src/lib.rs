@@ -48,6 +48,9 @@ compile_error!(
 /// for every non-UniFFI target (C/C++, ESP32, …). Wraps the SAME `HopNode` as the UniFFI surface.
 pub mod cabi;
 
+#[cfg(target_arch = "wasm32")]
+mod wasm_random;
+
 // core-ffi-03: UniFFI scaffolding is compiled only for the full build. The `minimal` build exposes
 // ONLY the C ABI (`cabi.rs`), which is all a constrained/embedded client binds.
 #[cfg(feature = "full")]

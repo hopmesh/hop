@@ -107,8 +107,8 @@ SWEEP_EXCLUDES=(
 #   validator : a packaging/release assertion about a built artifact's header. Not a wrapper, so it
 #               binds nothing, but it must still agree on the number.
 #
-# Thirteen entries, one per declaration in the tree. The sweep is what makes the coverage real;
-# this table is what makes an unaccounted-for fourteenth a hard failure.
+# One entry per declaration in the tree. The sweep is what makes the coverage real; this table is
+# what makes an unaccounted-for declaration a hard failure.
 #
 # tools/package-export-smoke.py is deliberately NOT here. Its Apple gate used to hard-code the level
 # (asserting 4 against a header that said 5, the drift PLAT-004 was filed for), and the fix was to
@@ -127,6 +127,7 @@ SITES=(
   "python|sdk/python/hop_endpoint/_ffi.py|wrapper|sdk/python/hop_endpoint"
   "ruby|sdk/ruby/lib/hop/ffi.rb|wrapper|sdk/ruby/lib"
   "crystal|sdk/crystal/src/hop/ffi.cr|wrapper|sdk/crystal/src"
+  "iyi|sdk/iyi/abi.iyi|wrapper|sdk/iyi"
   "go-install|sdk/go/cmd/hop-install/main.go|validator"
   "go-install-test|sdk/go/cmd/hop-install/builder_test.go|validator"
   "flutter|sdk/flutter/lib/src/ffi.dart|wrapper|sdk/flutter/lib"

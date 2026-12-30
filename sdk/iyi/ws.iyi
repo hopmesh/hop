@@ -1,0 +1,181 @@
+# The WebSocket bearer: one binary message carries one packet. core encrypts, so plain ws:// is only
+# for loopback and for a proxy that ends TLS in front.
+module ws
+
+import abi::{base58}
+import endpoint::{Endpoint, HopError, ESTABLISH_TIMEOUT_MS}
+import std/base64::{Base64}
+import std/http::{HTTP, Server, Request, Response, TlsStream, Upgraded, HTTPError}
+import std/json::{JSON}
+import std/random::{Random}
+import std/slice::{Bytes}
+import std/socket::{IyiSocket, SocketError}
+import std/tls::{TlsServerConfig}
+import std/websocket::{WebSocket}
+
+pub MAX_MESSAGE = 1048576
+# Connections a listener holds at once, upgraded ones included.
+pub MAX_CONNECTIONS = 1024
+
+PATH               = "/_hop"
+WELL_KNOWN         = "/.well-known/hop"
+CONNECT_TIMEOUT_MS = 10_000
+# How long a write may wait for a peer to take more before the connection fails.
+WRITE_TIMEOUT_MS = 30_000
+# Upgrades and discovery reads carry no body worth the room std/http's default gives.
+MAX_REQUEST_BODY =  4096
+MAX_REQUEST_HEAD = 16384
+
+pub class WsBearer
+  # Accepts Hop links at `/_hop`, over TLS when *tls* is given. With *public_url* (the `wss://` URL
+  # senders reach it at, through this server or a proxy in front) it also serves the signed record
+  # `Discovery.dial` reads at `/.well-known/hop`. Answers the port it listens on. At most
+  # *max_connections* are served at once, and an upgraded one with no handshake after *establish_ms*
+  # is dropped.
+  def self.listen(hop : Endpoint, host : String, port : Int32, tls : TlsServerConfig? = nil, public_url : String? = nil, max_connections : Int32 = MAX_CONNECTIONS, establish_ms : Int32 = ESTABLISH_TIMEOUT_MS) : Int32
+    listener = IyiSocket.listen(host, port)
+    bound = listener.local_port
+    hop.on_close do
+      listener.close
+      nil
+    end
+    hop.spawn do
+      Server.serve(listener, tls: tls, workers: 1, max_connections: max_connections, max_head: MAX_REQUEST_HEAD, max_body: MAX_REQUEST_BODY) do |request|
+        if request.path == PATH
+          accept(hop, request, establish_ms)
+        elsif request.path == WELL_KNOWN && public_url
+          well_known(hop, public_url)
+        else
+          Response.new(404, "")
+        end
+      end
+      nil
+    end
+    bound
+  end
+
+  def self.dial(hop : Endpoint, url : String) : Nil | HopError
+    colon = url.index(":")
+    scheme = colon ? url[0, colon].downcase : ""
+    return HopError.new("not a ws:// or wss:// URL: #{url}") unless colon && (scheme == "ws" || scheme == "wss")
+    target = (scheme == "wss" ? "https" : "http") + url[colon, url.bytesize - colon]
+    # The handshake is made here, not by WebSocket.connect, to keep hold of the socket: closing it is
+    # the only way to drop a stalled link without a second task reading it.
+    key = Random::Secure.base64(16)
+    headers = {"Sec-WebSocket-Key" => key, "Sec-WebSocket-Version" => "13"}
+    upgraded = HTTP.upgrade(target, "websocket", headers, timeout_ms: CONNECT_TIMEOUT_MS)
+    case upgraded
+    when Upgraded
+      raw = upgraded.socket
+      unless answers_handshake?(upgraded.response, key)
+        sever(raw)
+        return HopError.new("#{url}: the server did not answer the WebSocket handshake")
+      end
+      # A link may idle for as long as it likes; the handshake's read timeout ends here.
+      raw.read_timeout_ms = nil
+      raw.write_timeout_ms = WRITE_TIMEOUT_MS
+      socket = WebSocket.new(raw, upgraded.leftover, true, nil, MAX_MESSAGE)
+      attach_dialed(hop, socket, raw) ? nil : HopError.new("#{url}: the endpoint closed")
+    when HTTPError
+      HopError.new("#{url}: #{upgraded.message}")
+    when SocketError
+      HopError.new("#{url}: #{upgraded.message}")
+    else
+      HopError.new("#{url}: cancelled")
+    end
+  end
+
+  # The checks WebSocket.connect makes of a 101, for a handshake that offered no protocol and no
+  # extension (RFC 6455 §4.1).
+  private def self.answers_handshake?(answer : Response, key : String) : Bool
+    upgrade = answer.header("Upgrade")
+    connection = answer.header("Connection")
+    accepted = answer.header("Sec-WebSocket-Accept")
+    return false unless upgrade && token?(upgrade, "websocket")
+    return false unless connection && token?(connection, "upgrade")
+    return false unless accepted && accepted.strip == WebSocket.accept(key)
+    !answer.header("Sec-WebSocket-Protocol") && !answer.header("Sec-WebSocket-Extensions")
+  end
+
+  # Whether *token* (lower case) is one of the comma-separated *value*'s.
+  private def self.token?(value : String, token : String) : Bool
+    value.split(",").any? { |part| part.strip.downcase == token }
+  end
+
+  private def self.accept(hop : Endpoint, request : Request, establish_ms : Int32) : Response
+    held = [] of IyiSocket | TlsStream
+    upgrade = WebSocket.upgrade(request, max_message: MAX_MESSAGE, deflate: false) do |socket|
+      if raw = held[0]?
+        serve(hop, socket, attach(hop, socket, raw, false, establish_ms))
+      end
+    end
+    takeover = upgrade.takeover
+    return upgrade unless takeover
+    Response.upgrade(upgrade.headers) do |raw, leftover|
+      raw.write_timeout_ms = WRITE_TIMEOUT_MS
+      held << raw
+      takeover.call(raw, leftover)
+    end
+  end
+
+  private def self.well_known(hop : Endpoint, public_url : String) : Response
+    record = hop.sign_tls_reach(public_url)
+    body = JSON.build do |json|
+      json.object do
+        json.field("address", base58(hop.legacy_address))
+        json.field("endpoint", public_url)
+        json.field("reach", Base64.encode(String.new(record)))
+      end
+    end
+    Response.new(200, body, {"Content-Type" => "application/json"})
+  end
+
+  private def self.attach_dialed(hop : Endpoint, socket : WebSocket, raw : IyiSocket | TlsStream) : Bool
+    link = attach(hop, socket, raw, true, nil)
+    return false if link == 0
+    hop.spawn do
+      serve(hop, socket, link)
+      # The server's side is closed by std/websocket when its block returns; a dialed one is ours.
+      socket.close unless socket.closed?
+    end
+    true
+  end
+
+  # The link's number, or 0 with the connection severed when the endpoint took no link.
+  private def self.attach(hop : Endpoint, socket : WebSocket, raw : IyiSocket | TlsStream, dialer : Bool, establish_ms : Int32?) : UInt64
+    drop = -> do
+      sever(raw)
+      nil
+    end
+    link = hop.link_up(dialer, drop, establish_ms) do |data|
+      # A failed write ends the connection, which ends the read loop and the link.
+      sever(raw) unless socket.closed? || socket.send_binary(String.new(data)).nil?
+    end
+    sever(raw) if link == 0
+    link
+  end
+
+  private def self.serve(hop : Endpoint, socket : WebSocket, link : UInt64) : Nil
+    until socket.closed?
+      message = socket.receive
+      case message
+      when Std::Websocket::Message
+        break unless message.binary?
+        hop.receive(link, Bytes.of(message.data))
+      else
+        break
+      end
+    end
+    hop.link_down(link)
+  end
+
+  # Closes the connection at once, waking whatever is parked on it.
+  private def self.sever(raw : IyiSocket | TlsStream) : Nil
+    case raw
+    when IyiSocket
+      raw.close
+    else
+      raw.abort
+    end
+  end
+end

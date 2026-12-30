@@ -52,7 +52,7 @@ export const items = [
   },
   {
     id: 'N2', section: 'Native library and SDKs',
-    text: 'The Go, Dart, Swift, Kotlin, Node, Python, Ruby and Crystal SDKs check the native library\'s ABI version and refuse one that does not match. The Elixir SDK compiles the core into its own native component, so it has nothing to match.',
+    text: 'The Go, Dart, Swift, Kotlin, Node, Python, Ruby, Crystal and iyi SDKs check the native library\'s ABI version and refuse one that does not match. The Elixir SDK compiles the core into its own native component, so it has nothing to match.',
     limit: false, evidence: [
       { file: 'sdk/go/hop.go', has: 'if got := uint32(C.hop_abi_version()); got != abiExpected {' },
       { file: 'sdk/flutter/lib/src/ffi.dart', has: 'if (got != hopAbiVersion) {' },
@@ -62,6 +62,7 @@ export const items = [
       { file: 'sdk/python/hop_endpoint/_ffi.py', has: 'if got != _ABI_EXPECTED:' },
       { file: 'sdk/ruby/lib/hop/ffi.rb', has: 'if got != ABI_EXPECTED' },
       { file: 'sdk/crystal/src/hop/ffi.cr', has: 'if got != ABI_EXPECTED' },
+      { file: 'sdk/iyi/endpoint.iyi', has: 'if found != ABI_EXPECTED' },
       { file: 'sdk/elixir/native/hop_endpoint/Cargo.toml', has: 'hop = { path = "../../../../core/hop", features = ["sqlcipher"] }' },
     ],
   },
@@ -153,5 +154,6 @@ export const floors = [
   { name: 'Elixir', minimum: '1.15', file: 'sdk/elixir/mix.exs', has: 'elixir: "~> 1.15"' },
   { name: 'Go', minimum: '1.21', file: 'sdk/go/go.mod', has: 'go 1.21' },
   { name: 'Crystal', minimum: '1.15', file: 'sdk/crystal/shard.yml', has: 'crystal: ">= 1.15.0"' },
+  { name: 'iyi', minimum: '0.22', file: 'sdk/iyi/README.md', has: 'iyi 0.22.0 or later' },
   { name: 'Dart', minimum: '3.1', file: 'sdk/flutter/pubspec.yaml', has: 'sdk: ^3.1.0' },
 ];

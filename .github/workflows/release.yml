@@ -504,6 +504,17 @@ jobs:
         uses: crystal-lang/install-crystal@d8ef131ecec0352ce0e39b81b0a6d95def58fe2f # v1.9.2
         with:
           crystal: 1.17.1
+      - name: Install pinned iyi
+        env:
+          IYI_SHA256: a6e5710e276b2b63b93591e1a6c6012d6df2a091898fc34ff3fdb99bb13d2038
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/iyi-0.22.0-linux-x86_64.tar.gz"
+          curl -fsSL -o "$archive" https://github.com/iyilang/iyi/releases/download/v0.22.0/iyi-0.22.0-linux-x86_64.tar.gz
+          echo "$IYI_SHA256  $archive" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/iyi"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/iyi"
+          echo "$RUNNER_TEMP/iyi/bin" >> "$GITHUB_PATH"
       - uses: ./.github/actions/install-dart
       - name: Install pinned Rust toolchain
         run: rustup toolchain install 1.97.0 --profile minimal

@@ -1,0 +1,481 @@
+# libhop's C ABI (sdk/hop.h) and the helpers that keep raw memory inside this one module.
+@[Unsafe("binds libhop's C ABI: an opaque node handle, borrowed buffers and C callbacks")]
+module abi
+
+import std/box::{Box}
+import std/slice::{Bytes, Slice}
+
+# C's size_t and intptr_t. tools/codegen/verify-abi-signatures.py reads these two names.
+{% if flag?(:bits32) %}
+  alias Sz = UInt32
+  alias Ssz = Int32
+{% else %}
+  alias Sz = UInt64
+  alias Ssz = Int64
+{% end %}
+
+# Node handles are `HopNode *`, bound as `Void*`. Every id, address and secret is 32 bytes.
+@[Link("hop")]
+lib LibHop
+  fun abi_version = hop_abi_version : UInt32
+
+  fun node_new = hop_node_new : Void*
+  fun node_with_secret = hop_node_with_secret(secret : UInt8*, len : Sz) : Void*
+  fun node_open = hop_node_open(db_path : UInt8*, secret : UInt8*, len : Sz, app_secret : UInt8*, app_len : Sz) : Void*
+  fun node_open_keyed = hop_node_open_keyed(db_path : UInt8*, secret : UInt8*, len : Sz, app_secret : UInt8*, app_len : Sz, key : UInt8*, key_len : Sz) : Void*
+  fun node_free = hop_node_free(node : Void*) : Void
+  fun node_is_persistent = hop_node_is_persistent(node : Void*) : Bool
+  fun node_is_encrypted = hop_node_is_encrypted(node : Void*) : Bool
+  fun node_address = hop_node_address(node : Void*, addr : UInt8*) : Bool
+  fun node_legacy_address = hop_node_legacy_address(node : Void*, addr : UInt8*) : Bool
+  fun node_resolve_address = hop_node_resolve_address(node : Void*, address : UInt8*, addr : UInt8*) : Bool
+  fun node_contact_code = hop_node_contact_code(node : Void*, buf : UInt8*, capacity : Sz) : Sz
+  fun learn_contact_code = hop_learn_contact_code(node : Void*, code : UInt8*, addr : UInt8*) : Bool
+  fun poll_identity_events = hop_poll_identity_events(node : Void*, sink : (Void*, UInt8*, UInt8*, UInt8*, UInt8*, UInt8*, UInt8*, UInt8*, UInt8* ->), ctx : Void*) : Bool
+  fun accept_identity_event = hop_accept_identity_event(node : Void*, id : UInt8*) : Bool
+  fun node_tick = hop_node_tick(node : Void*, now_ms : UInt64) : Void
+  fun publish_prekey = hop_publish_prekey(node : Void*) : Bool
+
+  fun link_up = hop_link_up(node : Void*, link : UInt64, role : UInt32) : Void
+  fun link_down = hop_link_down(node : Void*, link : UInt64) : Void
+  fun link_is_up = hop_link_is_up(node : Void*, link : UInt64) : Bool
+  fun bytes_received = hop_bytes_received(node : Void*, link : UInt64, data : UInt8*, len : Sz) : Void
+  fun drain_outgoing = hop_drain_outgoing(node : Void*, sink : (Void*, UInt64, UInt8*, Sz ->), ctx : Void*) : Void
+
+  fun subscribe = hop_subscribe(node : Void*, topic : UInt8*) : Void
+  fun send_message = hop_send_message(node : Void*, dst : UInt8*, content_type : UInt8*, body : UInt8*, body_len : Sz, request_ack : Bool, id : UInt8*) : Bool
+  fun poll_inbox = hop_poll_inbox(node : Void*, sink : (Void*, UInt8*, UInt8*, UInt8*, UInt8*, Sz, UInt8, UInt64 -> Bool), ctx : Void*) : Void
+  fun accept_inbox = hop_accept_inbox(node : Void*, id : UInt8*) : Bool
+  fun send_service_request = hop_send_service_request(node : Void*, dst : UInt8*, service : UInt8*, method : UInt8*, args : UInt8*, args_len : Sz, id : UInt8*) : Bool
+  fun send_service_response = hop_send_service_response(node : Void*, to : UInt8*, id : UInt8*, status : UInt16, body : UInt8*, body_len : Sz) : Bool
+  fun poll_service_requests = hop_poll_service_requests(node : Void*, sink : (Void*, UInt8*, UInt8*, UInt8*, UInt8*, UInt8*, Sz -> Bool), ctx : Void*) : Void
+  fun poll_service_responses = hop_poll_service_responses(node : Void*, sink : (Void*, UInt8*, UInt8*, UInt16, UInt8*, Sz -> Bool), ctx : Void*) : Void
+  fun accept_service_request = hop_accept_service_request(node : Void*, id : UInt8*) : Bool
+  fun reject_service_request = hop_reject_service_request(node : Void*, id : UInt8*) : Bool
+  fun accept_service_response = hop_accept_service_response(node : Void*, id : UInt8*) : Bool
+
+  fun address_to_base58 = hop_address_to_base58(addr : UInt8*, buf : UInt8*, capacity : Sz) : Sz
+  fun address_from_base58 = hop_address_from_base58(text : UInt8*, addr : UInt8*) : Bool
+  fun sign_reach_record = hop_sign_reach_record(node : Void*, endpoint : UInt8*, ttl_secs : UInt32, sink : (Void*, UInt8*, Sz ->), ctx : Void*) : Void
+  fun sign_tls_reach_record = hop_sign_tls_reach_record(node : Void*, endpoint : UInt8*, ttl_secs : UInt32, sink : (Void*, UInt8*, Sz ->), ctx : Void*) : Void
+  fun verify_reach_record = hop_verify_reach_record(bytes : UInt8*, len : Sz, now_secs : UInt64, sink : (Void*, UInt8*, UInt8*, UInt64, UInt32 ->), ctx : Void*) : Bool
+  fun tls_reach_contact_code = hop_tls_reach_contact_code(bytes : UInt8*, len : Sz, address : UInt8*, now_secs : UInt64, buf : UInt8*, capacity : Sz) : Sz
+
+  fun relay_add = hop_relay_add(node : Void*, url : UInt8*, configured : Bool) : Bool
+  fun relay_next = hop_relay_next(node : Void*, buf : UInt8*, capacity : Sz) : Sz
+  fun relay_report = hop_relay_report(node : Void*, url : UInt8*, ok : Bool) : Void
+  fun relay_pool_size = hop_relay_pool_size(node : Void*, available : Sz*) : Sz
+
+  fun cluster_join = hop_cluster_join(node : Void*, secret : UInt8*) : Void
+  fun cluster_join_passphrase = hop_cluster_join_passphrase(node : Void*, pass : UInt8*, len : Sz) : Void
+  fun cluster_members = hop_cluster_members(node : Void*) : UInt32
+  fun cluster_set_quorum = hop_cluster_set_quorum(node : Void*, min_live : UInt32) : Void
+  fun cluster_mark_done = hop_cluster_mark_done(node : Void*, from : UInt8*, id : UInt8*) : Void
+  fun cluster_would_drop = hop_cluster_would_drop(node : Void*, from : UInt8*, id : UInt8*) : Bool
+
+  fun hps_register = hop_hps_register(node : Void*, path : UInt8*, kind : UInt32, access : UInt32, visibility : UInt32, pubkey : UInt8*, pubkey_cap : Sz, pubkey_len : Sz*) : Bool
+  fun hps_subscribe = hop_hps_subscribe(node : Void*, host : UInt8*, path : UInt8*, id : UInt8*) : Bool
+  fun hps_publish = hop_hps_publish(node : Void*, path : UInt8*, body : UInt8*, body_len : Sz, id : UInt8*) : Bool
+  fun poll_hps_messages = hop_poll_hps_messages(node : Void*, sink : (Void*, UInt8*, UInt8*, UInt8*, UInt8*, Sz -> Bool), ctx : Void*) : Void
+  fun accept_hps_message = hop_accept_hps_message(node : Void*, id : UInt8*) : Bool
+  fun hps_invite = hop_hps_invite(node : Void*, path : UInt8*, dest : UInt8*, id : UInt8*) : Bool
+  fun hps_accept_invite = hop_hps_accept_invite(node : Void*, host : UInt8*, path : UInt8*, id : UInt8*) : Bool
+  fun hps_decline_invite = hop_hps_decline_invite(node : Void*, host : UInt8*, path : UInt8*) : Bool
+  fun poll_hps_invites = hop_poll_hps_invites(node : Void*, sink : (Void*, UInt8*, UInt8*, UInt32 ->), ctx : Void*) : Void
+  fun hps_leave = hop_hps_leave(node : Void*, path : UInt8*, id : UInt8*, has_id : Bool*) : Bool
+  fun hps_pending = hop_hps_pending(node : Void*, path : UInt8*, sink : (Void*, UInt8* ->), ctx : Void*) : Sz
+  fun hps_approve = hop_hps_approve(node : Void*, path : UInt8*, requester : UInt8*, id : UInt8*) : Bool
+  fun hps_deny = hop_hps_deny(node : Void*, path : UInt8*, requester : UInt8*) : Bool
+  fun hps_rekey = hop_hps_rekey(node : Void*, path : UInt8*, new_path : UInt8*, remove : UInt8*, remove_count : Sz, sink : (Void*, UInt8* ->), ctx : Void*) : Ssz
+  fun hps_reach = hop_hps_reach(node : Void*, path : UInt8*) : UInt32
+  fun hps_members = hop_hps_members(node : Void*, path : UInt8*, sink : (Void*, UInt8* ->), ctx : Void*) : Sz
+  fun hps_my_topics = hop_hps_my_topics(node : Void*, sink : (Void*, UInt8*, UInt8*, UInt32, Bool, UInt32 ->), ctx : Void*) : Sz
+  fun hps_browse = hop_hps_browse(node : Void*, sink : (Void*, UInt8*, UInt8*, UInt32, UInt8*, UInt8*, UInt32 ->), ctx : Void*) : Sz
+end
+
+# The ABI this package is written against (HOP_ABI_VERSION in sdk/hop.h).
+pub ABI_EXPECTED = 8
+
+pub struct Packet
+  getter link : UInt64
+  getter data : Bytes
+
+  def initialize(@link : UInt64, @data : Bytes)
+  end
+end
+
+pub struct Inbound
+  getter from : Bytes
+  getter id : Bytes
+  getter service : String
+  getter method : String
+  getter args : Bytes
+
+  def initialize(@from : Bytes, @id : Bytes, @service : String, @method : String, @args : Bytes)
+  end
+end
+
+pub struct Answer
+  getter id : Bytes
+  getter status : Int32
+  getter body : Bytes
+
+  def initialize(@id : Bytes, @status : Int32, @body : Bytes)
+  end
+end
+
+pub struct Mail
+  getter id : Bytes
+  getter from : Bytes
+  getter content_type : String
+  getter body : Bytes
+  getter created_at : UInt64
+
+  def initialize(@id : Bytes, @from : Bytes, @content_type : String, @body : Bytes, @created_at : UInt64)
+  end
+end
+
+# An identity change core wants the host to act on. Absent fields are nil.
+pub struct IdentityEvent
+  getter id : Bytes
+  getter kind : String
+  getter routing_key : Bytes
+  getter old_address : Bytes?
+  getter new_address : Bytes?
+  getter expected : Bytes?
+  getter received : Bytes?
+  getter request_id : Bytes?
+
+  def initialize(@id : Bytes, @kind : String, @routing_key : Bytes, @old_address : Bytes?, @new_address : Bytes?, @expected : Bytes?, @received : Bytes?, @request_id : Bytes?)
+  end
+end
+
+# A verified reachability record.
+pub struct Reach
+  getter address : Bytes
+  getter endpoint : String
+  getter issued_at : UInt64
+  getter ttl_secs : UInt32
+
+  def initialize(@address : Bytes, @endpoint : String, @issued_at : UInt64, @ttl_secs : UInt32)
+  end
+end
+
+# What a poll wants copied: the sink asks before it copies a queued item's body, since core
+# redelivers every item not yet accepted on each poll.
+class Sieve(T)
+  getter wanted : Proc(String, String, Bool)
+  getter found : Array(T)
+
+  def initialize(@wanted : Proc(String, String, Bool))
+    @found = [] of T
+  end
+end
+
+def sz(n : Int32) : Sz
+  {% if flag?(:bits32) %}
+    n.to_u32
+  {% else %}
+    n.to_u64
+  {% end %}
+end
+
+def copy(ptr : UInt8*, len : Sz) : Bytes
+  return Bytes.new(0) if ptr.address == 0 || len == 0
+  Slice.new(ptr, len.to_i).dup
+end
+
+def copy32(ptr : UInt8*) : Bytes
+  copy(ptr, sz(32))
+end
+
+def optional32(ptr : UInt8*) : Bytes?
+  ptr.address == 0 ? nil : copy32(ptr)
+end
+
+def cstr(ptr : UInt8*) : String
+  return "" if ptr.address == 0
+  len = 0
+  while ptr[len] != 0_u8
+    len += 1
+  end
+  String.new(Slice.new(ptr, len))
+end
+
+def null_ptr : UInt8*
+  Pointer(UInt8).new(0_u64)
+end
+
+pub def base58(address : Bytes) : String
+  return "" if address.size != 32
+  buf = Bytes.new(64)
+  n = LibHop.address_to_base58(address.to_unsafe, buf.to_unsafe, sz(64))
+  String.new(buf[0, n.to_i])
+end
+
+# The record's fields when its signature holds and it has not expired at *now_secs*.
+pub def verify_reach(record : Bytes, now_secs : UInt64) : Reach?
+  acc = [] of Reach
+  ok = LibHop.verify_reach_record(record.to_unsafe, sz(record.size), now_secs, ->(ctx : Void*, address : UInt8*, endpoint : UInt8*, issued_at : UInt64, ttl_secs : UInt32) {
+    Box(Array(Reach)).unbox(ctx) << Reach.new(copy32(address), cstr(endpoint), issued_at, ttl_secs)
+    nil
+  }, Box.box(acc))
+  ok ? acc[0]? : nil
+end
+
+# The contact code a TLS reach record carries for *address*, if it carries one.
+pub def tls_contact_code(record : Bytes, address : Bytes, now_secs : UInt64) : String?
+  return nil if address.size != 32
+  need = LibHop.tls_reach_contact_code(record.to_unsafe, sz(record.size), address.to_unsafe, now_secs, null_ptr, sz(0))
+  return nil if need == 0
+  buf = Bytes.new(need.to_i)
+  wrote = LibHop.tls_reach_contact_code(record.to_unsafe, sz(record.size), address.to_unsafe, now_secs, buf.to_unsafe, need)
+  wrote == need ? cstr(buf.to_unsafe) : nil
+end
+
+# One libhop node. Every call on it is made from one unit, so it needs no lock; `close` nulls the
+# handle and every call after it answers empty.
+pub class Node
+  @raw : Void*
+
+  def initialize(@raw : Void*)
+  end
+
+  def self.abi_version : Int32
+    LibHop.abi_version.to_i
+  end
+
+  # A node on *db_path* when one is given, else in memory. Nil when libhop refuses to open it.
+  # Sizes of *secret* and *app_secret* are the caller's to check (32 bytes each).
+  def self.open(secret : Bytes?, db_path : String?, db_key : Bytes?, app_secret : Bytes?) : Node?
+    secret_ptr = secret ? secret.to_unsafe : null_ptr
+    secret_len = sz(secret ? secret.size : 0)
+    raw = if path = db_path
+            app_ptr = app_secret ? app_secret.to_unsafe : null_ptr
+            app_len = sz(app_secret ? app_secret.size : 0)
+            if key = db_key
+              LibHop.node_open_keyed(path.to_unsafe, secret_ptr, secret_len, app_ptr, app_len, key.to_unsafe, sz(key.size))
+            else
+              LibHop.node_open(path.to_unsafe, secret_ptr, secret_len, app_ptr, app_len)
+            end
+          elsif secret
+            LibHop.node_with_secret(secret_ptr, secret_len)
+          else
+            LibHop.node_new
+          end
+    raw.address == 0 ? nil : Node.new(raw)
+  end
+
+  def open? : Bool
+    @raw.address != 0
+  end
+
+  def close : Nil
+    return unless open?
+    raw = @raw
+    @raw = Pointer(Void).new(0_u64)
+    LibHop.node_free(raw)
+  end
+
+  def persistent? : Bool
+    open? && LibHop.node_is_persistent(@raw)
+  end
+
+  def encrypted? : Bool
+    open? && LibHop.node_is_encrypted(@raw)
+  end
+
+  def address : Bytes
+    buf = Bytes.new(32)
+    LibHop.node_address(@raw, buf.to_unsafe) if open?
+    buf
+  end
+
+  def legacy_address : Bytes
+    buf = Bytes.new(32)
+    LibHop.node_legacy_address(@raw, buf.to_unsafe) if open?
+    buf
+  end
+
+  def contact_code : String
+    return "" unless open?
+    need = LibHop.node_contact_code(@raw, null_ptr, sz(0))
+    return "" if need == 0
+    buf = Bytes.new(need.to_i)
+    LibHop.node_contact_code(@raw, buf.to_unsafe, need)
+    cstr(buf.to_unsafe)
+  end
+
+  def learn(code : String) : Bytes?
+    return nil unless open?
+    buf = Bytes.new(32)
+    LibHop.learn_contact_code(@raw, code.to_unsafe, buf.to_unsafe) ? buf : nil
+  end
+
+  def tick(now_ms : UInt64) : Nil
+    LibHop.node_tick(@raw, now_ms) if open?
+  end
+
+  def publish_prekey : Bool
+    open? && LibHop.publish_prekey(@raw)
+  end
+
+  def link_up(link : UInt64, dialer : Bool) : Nil
+    LibHop.link_up(@raw, link, dialer ? 0_u32 : 1_u32) if open?
+  end
+
+  def link_down(link : UInt64) : Nil
+    LibHop.link_down(@raw, link) if open?
+  end
+
+  # Whether the handshake on *link* has finished.
+  def established?(link : UInt64) : Bool
+    open? && LibHop.link_is_up(@raw, link)
+  end
+
+  def receive(link : UInt64, data : Bytes) : Nil
+    LibHop.bytes_received(@raw, link, data.to_unsafe, sz(data.size)) if open?
+  end
+
+  def subscribe(service : String) : Nil
+    LibHop.subscribe(@raw, service.to_unsafe) if open?
+  end
+
+  def drain : Array(Packet)
+    acc = [] of Packet
+    return acc unless open?
+    LibHop.drain_outgoing(@raw, ->(ctx : Void*, link : UInt64, data : UInt8*, len : Sz) {
+      Box(Array(Packet)).unbox(ctx) << Packet.new(link, copy(data, len))
+      nil
+    }, Box.box(acc))
+    acc
+  end
+
+  # The message id, or nil when core refuses the send.
+  def send_message(dst : Bytes, content_type : String, body : Bytes) : Bytes?
+    return nil unless open? && dst.size == 32
+    id = Bytes.new(32)
+    ok = LibHop.send_message(@raw, dst.to_unsafe, content_type.to_unsafe, body.to_unsafe, sz(body.size), true, id.to_unsafe)
+    ok ? id : nil
+  end
+
+  # Queued messages whose id *wanted* asks for. They stay queued until `accept_message`.
+  def messages(wanted : Proc(String, String, Bool)) : Array(Mail)
+    return [] of Mail unless open?
+    sieve = Sieve(Mail).new(wanted)
+    LibHop.poll_inbox(@raw, ->(ctx : Void*, id : UInt8*, from : UInt8*, content_type : UInt8*, body : UInt8*, len : Sz, hops : UInt8, created_at : UInt64) {
+      held = Box(Sieve(Mail)).unbox(ctx)
+      if held.wanted.call(String.new(Slice.new(id, 32)), "")
+        held.found << Mail.new(copy32(id), copy32(from), cstr(content_type), copy(body, len), created_at)
+      end
+      false
+    }, Box.box(sieve))
+    sieve.found
+  end
+
+  def accept_message(id : Bytes) : Nil
+    LibHop.accept_inbox(@raw, id.to_unsafe) if open? && id.size == 32
+  end
+
+  def send_request(dst : Bytes, service : String, method : String, args : Bytes) : Bytes?
+    return nil unless open? && dst.size == 32
+    id = Bytes.new(32)
+    ok = LibHop.send_service_request(@raw, dst.to_unsafe, service.to_unsafe, method.to_unsafe, args.to_unsafe, sz(args.size), id.to_unsafe)
+    ok ? id : nil
+  end
+
+  def respond(to : Bytes, id : Bytes, status : UInt16, body : Bytes) : Bool
+    return false unless open? && to.size == 32 && id.size == 32
+    LibHop.send_service_response(@raw, to.to_unsafe, id.to_unsafe, status, body.to_unsafe, sz(body.size))
+  end
+
+  # Queued requests whose id and service *wanted* asks for. They stay queued until accepted.
+  def requests(wanted : Proc(String, String, Bool)) : Array(Inbound)
+    return [] of Inbound unless open?
+    sieve = Sieve(Inbound).new(wanted)
+    LibHop.poll_service_requests(@raw, ->(ctx : Void*, from : UInt8*, id : UInt8*, service : UInt8*, method : UInt8*, args : UInt8*, len : Sz) {
+      held = Box(Sieve(Inbound)).unbox(ctx)
+      name = cstr(service)
+      if held.wanted.call(String.new(Slice.new(id, 32)), name)
+        held.found << Inbound.new(copy32(from), copy32(id), name, cstr(method), copy(args, len))
+      end
+      false
+    }, Box.box(sieve))
+    sieve.found
+  end
+
+  def responses : Array(Answer)
+    acc = [] of Answer
+    return acc unless open?
+    LibHop.poll_service_responses(@raw, ->(ctx : Void*, from : UInt8*, id : UInt8*, status : UInt16, body : UInt8*, len : Sz) {
+      Box(Array(Answer)).unbox(ctx) << Answer.new(copy32(id), status.to_i, copy(body, len))
+      false
+    }, Box.box(acc))
+    acc
+  end
+
+  def accept_response(id : Bytes) : Nil
+    LibHop.accept_service_response(@raw, id.to_unsafe) if open? && id.size == 32
+  end
+
+  def cluster(passphrase : String) : Nil
+    LibHop.cluster_join_passphrase(@raw, passphrase.to_unsafe, sz(passphrase.bytesize)) if open?
+  end
+
+  def cluster_quorum(min_live : Int32) : Nil
+    LibHop.cluster_set_quorum(@raw, min_live < 0 ? 0_u32 : min_live.to_u32) if open?
+  end
+
+  def cluster_members : Int32
+    open? ? LibHop.cluster_members(@raw).to_i : 0
+  end
+
+  def relay_add(url : String, configured : Bool) : Bool
+    open? && LibHop.relay_add(@raw, url.to_unsafe, configured)
+  end
+
+  def relay_next : String?
+    return nil unless open?
+    buf = Bytes.new(2048)
+    n = LibHop.relay_next(@raw, buf.to_unsafe, sz(buf.size))
+    n == 0 ? nil : String.new(buf[0, n.to_i])
+  end
+
+  def relay_report(url : String, ok : Bool) : Nil
+    LibHop.relay_report(@raw, url.to_unsafe, ok) if open?
+  end
+
+  def identity_events : Array(IdentityEvent)
+    acc = [] of IdentityEvent
+    return acc unless open?
+    LibHop.poll_identity_events(@raw, ->(ctx : Void*, id : UInt8*, kind : UInt8*, routing : UInt8*, old : UInt8*, new_address : UInt8*, expected : UInt8*, received : UInt8*, request_id : UInt8*) {
+      Box(Array(IdentityEvent)).unbox(ctx) << IdentityEvent.new(copy32(id), cstr(kind), copy32(routing), optional32(old), optional32(new_address), optional32(expected), optional32(received), optional32(request_id))
+      nil
+    }, Box.box(acc))
+    acc
+  end
+
+  def accept_identity_event(id : Bytes) : Bool
+    open? && id.size == 32 && LibHop.accept_identity_event(@raw, id.to_unsafe)
+  end
+
+  def sign_reach(url : String, ttl_secs : Int32) : Bytes
+    acc = [] of Bytes
+    return Bytes.new(0) unless open?
+    LibHop.sign_reach_record(@raw, url.to_unsafe, ttl_secs.to_u32, ->(ctx : Void*, data : UInt8*, len : Sz) {
+      Box(Array(Bytes)).unbox(ctx) << copy(data, len)
+      nil
+    }, Box.box(acc))
+    acc[0]? || Bytes.new(0)
+  end
+
+  def sign_tls_reach(url : String, ttl_secs : Int32) : Bytes
+    acc = [] of Bytes
+    return Bytes.new(0) unless open?
+    LibHop.sign_tls_reach_record(@raw, url.to_unsafe, ttl_secs.to_u32, ->(ctx : Void*, data : UInt8*, len : Sz) {
+      Box(Array(Bytes)).unbox(ctx) << copy(data, len)
+      nil
+    }, Box.box(acc))
+    acc[0]? || Bytes.new(0)
+  end
+end

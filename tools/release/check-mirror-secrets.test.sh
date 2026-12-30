@@ -26,6 +26,7 @@ root = Path(fixture.name)
 components_fixture = {
     "hop-sdk-go": {"prefix": "sdk/go"},
     "hop-sdk-crystal": {"prefix": "sdk/crystal"},
+    "hop-sdk-iyi": {"prefix": "sdk/iyi"},
     "hop-sdk-apple": {"prefix": "sdk/apple"},
 }
 mapping = root / "tools/copybara/components.json"

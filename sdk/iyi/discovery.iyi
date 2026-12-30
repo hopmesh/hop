@@ -1,0 +1,82 @@
+# Discovery: the domain's TLS certificate (WebPKI) binds a name to a Hop address, through a signed
+# reachability record the endpoint serves at /.well-known/hop.
+module discovery
+
+import abi::{Reach, verify_reach, tls_contact_code, base58}
+import endpoint::{Endpoint, HopError}
+import std/base64::{Base64}
+import std/http::{HTTP, HTTPError}
+import std/json::{JSON}
+import std/slice::{Bytes}
+import std/socket::{SocketError}
+import std/time::{Time}
+import ws::{WsBearer}
+
+WELL_KNOWN       = "/.well-known/hop"
+FETCH_TIMEOUT_MS = 10_000
+# A record is a few kilobytes; a larger answer is refused before it is held.
+MAX_DOCUMENT = 65536_i64
+
+pub class Discovery
+  # Reads and verifies `https://name`'s record, dials the endpoint it names and answers the address
+  # to `request` or `send` to. The certificate is checked against `HTTP.tls_config`.
+  def self.dial(hop : Endpoint, base : String) : Bytes | HopError
+    authority = bare_authority(base)
+    # The URL is not echoed: one refused here may carry a password.
+    return HopError.new("a discovery base URL is a bare https:// origin: no path, query, fragment or credentials") unless authority
+    document = fetch("https://" + authority + WELL_KNOWN)!
+    info, record = verified(document)!
+    return HopError.new("#{base}: the record names no wss:// endpoint") unless info.endpoint.starts_with?("wss://")
+    now = Time.utc.to_unix.to_u64
+    code = tls_contact_code(record, info.address, now)
+    return HopError.new("#{base}: the record carries no contact code") unless code
+    address = hop.learn(code)!
+    WsBearer.dial(hop, info.endpoint)!
+    address
+  end
+
+  # The `host` or `host:port` of a bare https:// origin (a lone trailing slash allowed), else nil.
+  private def self.bare_authority(base : String) : String?
+    return nil unless base.starts_with?("https://")
+    rest = base[8, base.bytesize - 8]
+    rest = rest[0, rest.bytesize - 1] if rest.ends_with?("/")
+    return nil if rest.empty? || rest.starts_with?(":")
+    return nil if ["/", "?", "#", "@", "\\", " "].any? { |mark| rest.includes?(mark) }
+    rest
+  end
+
+  private def self.fetch(url : String) : String | HopError
+    answer = HTTP.open("GET", url, redirects: 0, timeout_ms: FETCH_TIMEOUT_MS) do |response|
+      response.status == 200 ? response.body_io.read_all(MAX_DOCUMENT) : HopError.new("#{url}: HTTP #{response.status}")
+    end
+    case answer
+    when String
+      answer
+    when HopError
+      answer
+    when HTTPError
+      HopError.new("#{url}: #{answer.message}")
+    when SocketError
+      HopError.new("#{url}: #{answer.message}")
+    else
+      HopError.new("#{url}: cancelled")
+    end
+  end
+
+  private def self.verified(document : String) : {Reach, Bytes} | HopError
+    body = JSON.parse?(document)
+    return HopError.new("the well-known document is not JSON") unless body
+    reach_field = body["reach"]?
+    address_field = body["address"]?
+    encoded = reach_field ? reach_field.as_s? : nil
+    claimed = address_field ? address_field.as_s? : nil
+    return HopError.new("the well-known document has no address and reach fields") unless encoded && claimed
+    decoded = Base64.decode?(encoded)
+    return HopError.new("the reach record is not base64") unless decoded.is_a?(String)
+    record = Bytes.of(decoded)
+    info = verify_reach(record, Time.utc.to_unix.to_u64)
+    return HopError.new("the reach record failed verification (bad signature or expired)") unless info
+    return HopError.new("the well-known address does not match the reach record") unless claimed == base58(info.address)
+    {info, record}
+  end
+end

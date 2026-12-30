@@ -860,6 +860,8 @@ name = "hop"
 version = "0.1.0"
 dependencies = [
  "bs58",
+ "getrandom 0.2.17",
+ "getrandom 0.4.3",
  "hop-core",
  "hop-endpoint-core",
  "hop-store-sqlite",
@@ -877,7 +879,6 @@ dependencies = [
  "bs58",
  "chacha20poly1305",
  "ed25519-dalek",
- "getrandom 0.3.4",
  "getrandom 0.4.3",
  "libcrux-ml-dsa",
  "libcrux-ml-kem",
@@ -999,6 +1000,8 @@ name = "hop-wasm"
 version = "0.1.0"
 dependencies = [
  "getrandom 0.2.17",
+ "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "hop-core",
  "wasm-bindgen",
 ]
