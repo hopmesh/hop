@@ -142,7 +142,7 @@ void main() {
     test('in-process request/response round trip', () async {
       final server = HopEndpoint(tick: _fastTick);
       final client = HopEndpoint(tick: _fastTick);
-      server.on('acme/orders', (req, reply) => reply(200, 'got:${req.text}'));
+      server.on('acme/orders', (req) => 'got:${req.text}');
       client.learnContactCode(server.contactCode);
       server.learnContactCode(client.contactCode);
       connectInProcess(server, client);
@@ -164,61 +164,182 @@ void main() {
 
     test('TCP bearer request/response round trip', () async {
       final server = HopEndpoint(tick: _fastTick);
-      server.on('acme/orders', (req, reply) => reply(201, req.args));
+      server.on('acme/orders',
+          (req) => HopResponse.json(201, {'got': req.json['part']}));
       final listener = await listen(server, 0);
       final port = listener.port;
       final client = HopEndpoint(tick: _fastTick);
-      client.learnContactCode(server.contactCode);
-      server.learnContactCode(client.contactCode);
       await dial(client, '127.0.0.1', port);
       try {
+        // A contact code is all the caller needs; the args go as JSON.
         final resp = await client.request(
-          server.address,
+          server.contactCode,
           'acme/orders',
           'create',
-          args: 'widget',
+          args: {'part': 'belt-a42'},
           timeout: const Duration(seconds: 20),
         );
         expect(resp.status, 201);
-        expect(resp.text, 'widget');
+        expect(resp.json, {'got': 'belt-a42'});
       } finally {
         server.close();
         client.close();
       }
     });
 
-    test('a throwing handler does not kill the pump', () async {
+    test('a handler that keeps throwing runs 3 times, then answers 500',
+        () async {
       final errors = <Object>[];
       final server = HopEndpoint(
         tick: _fastTick,
         onError: (e, _) => errors.add(e),
       );
-      server.on('svc/bad', (req, reply) => throw StateError('boom'));
-      server.on('svc/good', (req, reply) => reply(200, 'ok'));
+      var attempts = 0;
+      var unencodable = 0;
+      server.on('svc/bad', (req) {
+        attempts++;
+        throw StateError('secret detail');
+      });
+      server.on('svc/unencodable', (req) {
+        unencodable++;
+        return Object();
+      });
       final client = HopEndpoint(tick: _fastTick);
-      client.learnContactCode(server.contactCode);
+      server.learnContactCode(client.contactCode);
+      connectInProcess(server, client);
+      try {
+        final started = DateTime.now();
+        final resp = await client.request(server.contactCode, 'svc/bad', 'go');
+        expect(resp.status, 500);
+        expect(resp.text, 'the handler failed');
+        expect(attempts, 3);
+        expect(errors.whereType<StateError>(), hasLength(3));
+        // The third attempt waits a second.
+        expect(DateTime.now().difference(started).inMilliseconds,
+            greaterThanOrEqualTo(1000));
+
+        // A value that cannot be encoded is not worth a retry.
+        final second =
+            await client.request(server.contactCode, 'svc/unencodable', 'go');
+        expect(second.status, 500);
+        expect(second.text, 'the handler failed');
+        expect(unencodable, 1);
+      } finally {
+        server.close();
+        client.close();
+      }
+    });
+
+    test('a returned value is the reply, and every reply frees its request',
+        () async {
+      final server = HopEndpoint(tick: _fastTick);
+      server.on('svc/nothing', (req) {});
+      server.on('svc/map', (req) async => {'n': req.json});
+      final client = HopEndpoint(tick: _fastTick);
+      server.learnContactCode(client.contactCode);
+      connectInProcess(server, client);
+      try {
+        final nothing =
+            await client.request(server.contactCode, 'svc/nothing', 'go');
+        expect(nothing.status, 204);
+        expect(nothing.body, isEmpty);
+        // More than core's 64 queued items per sender: a request or response
+        // left unaccepted on either side would stall this.
+        for (var i = 0; i < 70; i++) {
+          final resp = await client.request(server.contactCode, 'svc/map', 'go',
+              args: [i.toString()]);
+          expect(resp.status, 200);
+          expect(resp.json, {
+            'n': [i.toString()]
+          });
+        }
+      } finally {
+        server.close();
+        client.close();
+      }
+    });
+
+    test('an unknown service is 404, unless a handler appears in time',
+        () async {
+      final server = HopEndpoint(tick: _fastTick);
+      server.on('svc/known', (req) => 'ok');
+      final client = HopEndpoint(tick: _fastTick);
+      server.learnContactCode(client.contactCode);
+      connectInProcess(server, client);
+      try {
+        final missing = client.request(server.contactCode, 'svc/missing', 'go');
+        final late = client.request(server.contactCode, 'svc/late', 'go');
+        await Future<void>.delayed(const Duration(milliseconds: 500));
+        server.on('svc/late', (req) => 'registered late');
+        expect((await late).text, 'registered late');
+        final resp = await missing;
+        expect(resp.status, 404);
+        expect(resp.text, 'no such service');
+      } finally {
+        server.close();
+        client.close();
+      }
+    });
+
+    test('a reply libhop refuses is logged once and the handler is not rerun',
+        () async {
+      final errors = <Object>[];
+      final server = HopEndpoint(
+        tick: _fastTick,
+        onError: (e, _) => errors.add(e),
+      );
+      var runs = 0;
+      server.on('svc/huge', (req) {
+        runs++;
+        return Uint8List(17 << 20);
+      });
+      final client = HopEndpoint(tick: _fastTick);
       server.learnContactCode(client.contactCode);
       connectInProcess(server, client);
       try {
         await expectLater(
-          client.request(
-            server.addressBytes,
-            'svc/bad',
-            'go',
-            timeout: const Duration(seconds: 3),
-          ),
-          throwsA(isA<TimeoutException>()),
+          client.request(server.contactCode, 'svc/huge', 'go',
+              timeout: const Duration(seconds: 1)),
+          throwsA(isA<HopTimeoutException>()),
         );
-        // The pump survived the throw: a later request still completes.
-        final resp = await client.request(
-          server.addressBytes,
-          'svc/good',
-          'go',
-          timeout: const Duration(seconds: 20),
-        );
-        expect(resp.status, 200);
-        expect(resp.text, 'ok');
-        expect(errors.whereType<StateError>(), isNotEmpty);
+        expect(runs, 1);
+        expect(errors, hasLength(1));
+      } finally {
+        server.close();
+        client.close();
+      }
+    });
+
+    test('a timeout carries the request id, and late replies are dropped',
+        () async {
+      var handled = 0;
+      final server = HopEndpoint(tick: _fastTick);
+      server.on('svc/echo', (req) {
+        handled++;
+        return req.text;
+      });
+      final client = HopEndpoint(tick: _fastTick);
+      server.learnContactCode(client.contactCode);
+      connectInProcess(server, client);
+      try {
+        // More late replies than core queues per sender: they must be dropped,
+        // or the last call would never get its own.
+        for (var i = 0; i < 70; i++) {
+          try {
+            await client.request(server.contactCode, 'svc/echo', 'go',
+                timeout: Duration.zero);
+            fail('expected a timeout');
+          } on HopTimeoutException catch (e) {
+            expect(e.requestId, hasLength(32));
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 500));
+        // The requests were not cancelled by the timeouts.
+        expect(handled, 70);
+        final resp = await client.request(server.contactCode, 'svc/echo', 'go',
+            args: 'after');
+        expect(resp.text, 'after');
       } finally {
         server.close();
         client.close();
@@ -236,13 +357,13 @@ void main() {
         var attempts = 0;
         final firstAttemptDone = Completer<void>();
 
-        server.on('flaky', (req, reply) {
+        server.on('flaky', (req) {
           attempts++;
           if (attempts == 1) {
             if (!firstAttemptDone.isCompleted) firstAttemptDone.complete();
             throw StateError('handler failed on attempt 1');
           }
-          reply(200, 'recovered');
+          return 'recovered';
         });
 
         final client = HopEndpoint(tick: _fastTick);
@@ -281,10 +402,10 @@ void main() {
       () async {
         var dispatchCount = 0;
         final server = HopEndpoint(tick: const Duration(milliseconds: 50));
-        server.on('acme/slow', (req, reply) async {
+        server.on('acme/slow', (req) async {
           dispatchCount++;
           await Future<void>.delayed(const Duration(milliseconds: 200));
-          reply(200, 'done');
+          return 'done';
         });
 
         final client = HopEndpoint(tick: const Duration(milliseconds: 50));
@@ -329,7 +450,7 @@ void main() {
       e.close();
       expect(() => e.address, throwsStateError);
       expect(() => e.addressBytes, throwsStateError);
-      expect(() => e.on('svc', (_, __) {}), throwsStateError);
+      expect(() => e.on('svc', (_) {}), throwsStateError);
       expect(() => e.clusterMembers, throwsStateError);
       expect(() => e.signReach('wss://x.test/_hop'), throwsStateError);
       expect(
@@ -401,10 +522,7 @@ void main() {
         return;
       }
       final server = HopEndpoint(tick: _fastTick);
-      server.on(
-        'acme/orders',
-        (req, reply) => reply(200, jsonEncode({'echo': req.text})),
-      );
+      server.on('acme/orders', (req) => {'echo': req.text});
       final http = await server.attach(
         port: 0,
         context: context,

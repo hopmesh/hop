@@ -49,20 +49,16 @@ Dart 3.1+ is required.
 ## Quick start
 
 ```dart
-import 'dart:convert';
 import 'package:hop_endpoint/hop_endpoint.dart';
 
 Future<void> main() async {
   final hop = HopEndpoint();
 
-  hop.on('acme/orders', (req, reply) {
-    // req.from is a VERIFIED identity (base58), not a spoofable header
-    final order = jsonDecode(req.text);
-    reply(201, jsonEncode({'ok': true, 'order': order})); // uint16 status + body
-  });
+  // What the handler returns is the reply.
+  hop.on('time', (req) => DateTime.now().toIso8601String());
 
-  await listen(hop, 9944); // reachable by any device
-  print(hop.address);      // publish this (or its name); senders reach you by it
+  await listen(hop, 9944); // reachable over TCP
+  print(hop.contactCode); // hand this to callers (or publish a name, below)
 }
 ```
 
@@ -73,15 +69,128 @@ ephemeral storage (state does not survive a process restart). To enable durabili
 persistent storage, handled state, ratchets, and unconsumed queues survive restarts. core is poll-model,
 so the endpoint runs a periodic pump on the isolate's event loop (single-threaded, so there is no locking).
 
+## Replying
+
+A handler takes the request and returns the reply:
+
+| It returns                                              | The caller gets                |
+| ------------------------------------------------------- | ------------------------------ |
+| a `String`, bytes, or anything `jsonEncode` takes       | 200 with that body             |
+| `HopResponse(status, body)` or `HopResponse.json(...)`  | that status and body           |
+| nothing (`null`)                                        | 204 with an empty body         |
+
+`req` carries `from` (the verified sender), `service`, `method`, `text` and `json`. A `List<int>` is
+sent as raw bytes, so use `HopResponse.json` for a JSON array of integers.
+
+- A handler may be `async` and may call `hop.request`. It runs once per request while in progress.
+- A handler that throws gets 3 attempts (at once, on the next tick, 1 s later), then the caller gets
+  500 `the handler failed`. The exception stays on your side (`onError`, or stderr).
+- A request for a service nobody registered is answered 404 `no such service` after 2 s.
+- Delivery is at least once: if acting twice matters, dedupe on your own id (see the parts desk).
+
 ## Calling another endpoint
 
 ```dart
-final resp = await hop.request(address, 'acme/orders', 'create', args: 'widget x3');
-print('${resp.status}: ${resp.text}'); // e.g. 201: accepted
+import 'package:hop_endpoint/hop_endpoint.dart';
+
+Future<void> main(List<String> args) async {
+  final code = args[0]; // the contact code the server printed
+  final hop = HopEndpoint();
+  await dial(hop, 'localhost', 9944);
+  try {
+    final resp = await hop.request(code, 'time', 'get');
+    print('${resp.status}: ${resp.text}');
+  } on HopTimeoutException catch (e) {
+    print('no reply yet to request ${e.requestId}');
+  } finally {
+    hop.close();
+  }
+}
 ```
 
-`request` completes when the response returns (delay-tolerant), or throws `TimeoutException` after its
-`timeout` (default 15s). `address` is a base58 string or 32 raw bytes.
+The first argument is a contact code, a base58 address, or 32 raw bytes. `args` may be a `String`,
+bytes, or a JSON value. A 404 or 500 is a normal response, not an exception. `request` throws at once
+for an address it cannot send to, and `HopTimeoutException` (with the `requestId`) after `timeout`
+(default 15 s). A timeout does not cancel the request: it may still be delivered and handled, and a
+late reply to it is dropped.
+
+## A parts desk
+
+A technician reserves a part from a van's stock. The order `id` makes a repeat safe.
+
+<!-- example: example/orders_server.dart -->
+```dart
+// The parts desk: reserve parts from a van's stock. Prints the contact code a
+// client needs, then serves until interrupted. Run against a built libhop:
+//   HOP_LIBDIR=../../target/release dart run example/orders_server.dart
+// ignore_for_file: avoid_print
+import 'dart:io';
+
+import 'package:hop_endpoint/hop_endpoint.dart';
+
+Future<void> main() async {
+  final stock = {'belt-a42': 5};
+  // Order id -> receipt, so a repeated order is not reserved twice.
+  final placed = <String, Map<String, Object>>{};
+  final server = HopEndpoint();
+
+  server.on('parts/orders', (req) {
+    final {'id': String id, 'part': String part, 'qty': int qty} =
+        req.json as Map<String, dynamic>;
+    if (!placed.containsKey(id)) {
+      final left = stock[part] ?? 0;
+      if (qty > left) {
+        return HopResponse.json(409, {'error': 'only $left left'});
+      }
+      stock[part] = left - qty;
+      placed[id] = {'part': part, 'qty': qty, 'left': left - qty};
+    }
+    return HopResponse.json(201, placed[id]);
+  });
+
+  await listen(server, int.parse(Platform.environment['PORT'] ?? '9944'));
+  print('contact code: ${server.contactCode}');
+}
+```
+
+<!-- example: example/orders_client.dart -->
+```dart
+// Reserve parts from a running orders_server.dart. Run against a built libhop:
+//   HOP_LIBDIR=../../target/release dart run example/orders_client.dart <contact code> [host] [port]
+// ignore_for_file: avoid_print
+import 'dart:io';
+
+import 'package:hop_endpoint/hop_endpoint.dart';
+
+Future<void> main(List<String> args) async {
+  if (args.isEmpty) {
+    print('usage: orders_client.dart <contact code> [host] [port]');
+    exit(2);
+  }
+  final code = args[0];
+  final host = args.length > 1 ? args[1] : 'localhost';
+  final port = args.length > 2 ? int.parse(args[2]) : 9944;
+
+  final client = HopEndpoint();
+  await dial(client, host, port);
+  for (final (id, qty) in [('van-7-1', 2), ('van-7-2', 4)]) {
+    final res = await client.request(code, 'parts/orders', 'reserve',
+        args: {'id': id, 'part': 'belt-a42', 'qty': qty});
+    final answer = res.json as Map<String, dynamic>;
+    final line = answer['error'] ??
+        'reserved ${answer['qty']} x ${answer['part']}, ${answer['left']} left';
+    print('${res.status} $line');
+  }
+  client.close();
+}
+```
+
+The client prints:
+
+```
+201 reserved 2 x belt-a42, 3 left
+409 only 3 left
+```
 
 ## Reachable by name
 
@@ -90,17 +199,32 @@ Make an endpoint reachable at `myaddress.com` with no new port, on `dart:io`'s b
 (`/.well-known/hop`) in one call:
 
 ```dart
-final ctx = SecurityContext()
-  ..useCertificateChain('cert.pem')
-  ..usePrivateKey('key.pem');
-await hop.attach(port: 443, context: ctx, publicUrl: 'wss://myaddress.com/_hop');
+import 'dart:io';
+
+import 'package:hop_endpoint/hop_endpoint.dart';
+
+Future<void> main() async {
+  final hop = HopEndpoint();
+  hop.on('time', (req) => DateTime.now().toIso8601String());
+  final ctx = SecurityContext()
+    ..useCertificateChain('cert.pem')
+    ..usePrivateKey('key.pem');
+  await hop.attach(port: 443, context: ctx, publicUrl: 'wss://myaddress.com/_hop');
+}
 ```
 
 A client reaches it by name, verified end to end:
 
 ```dart
-final address = await client.dialByName('https://myaddress.com');
-final resp = await client.request(address, 'acme/orders', 'create', args: order);
+import 'package:hop_endpoint/hop_endpoint.dart';
+
+Future<void> main() async {
+  final client = HopEndpoint();
+  final address = await client.dialByName('https://myaddress.com');
+  final resp = await client.request(address, 'time', 'get');
+  print(resp.text);
+  client.close();
+}
 ```
 
 TLS proves the domain, a signed **reach record** proves the address, and the Noise handshake confirms it.
@@ -123,7 +247,7 @@ The endpoint is a `hop-core` node in host-a-mailbox mode, over the same C ABI ev
 | Endpoint                | libhop C ABI                                               |
 | ----------------------- | ---------------------------------------------------------- |
 | `hop.on(svc, fn)`       | `hop_subscribe` + `hop_poll_service_requests`              |
-| `reply(status, body)`   | `hop_send_service_response` (status is a `uint16`)         |
+| the handler's return    | `hop_send_service_response` (status is a `uint16`)         |
 | `hop.request(...)`      | `hop_send_service_request` + `hop_poll_service_responses`  |
 | the Internet bearer     | `hop_link_up` / `hop_bytes_received` / `hop_drain_outgoing`|
 
@@ -134,21 +258,21 @@ Point `HOP_LIBDIR` at a built `libhop`, then:
 ```sh
 dart test                          # in-process + TCP + reach + WSS discovery, all pass
 dart run example/raw_roundtrip.dart # raw C ABI round trip (proves the dart:ffi bindings)
-dart run example/echo.dart          # the hop.on / reply DX in-process
+dart run example/echo.dart          # the hop.on / request DX in-process
 dart run example/tcp.dart           # the same round trip over a real TCP bearer
 dart run example/discovery.dart     # the full reachable-by-name chain (HTTPS + WSS)
 ```
 
-Two-process shape (a standalone server plus a client that dials it):
+The [parts desk](#a-parts-desk) as two processes:
 
 ```sh
-dart run example/server.dart                    # prints its address, listens on tcp://0.0.0.0:9944
-dart run example/client.dart <address> localhost 9944
+dart run example/orders_server.dart                        # prints its contact code, listens on 9944
+dart run example/orders_client.dart <contact code> localhost 9944
 ```
 
 ## Status
 
-Prototype. Built and working: the `on` handler and `reply`, the client `request`, the in-process / TCP /
+Prototype. Built and working: the `on` handler and its reply, the client `request`, the in-process / TCP /
 WSS bearers, base58 addressing, reach-record `attach` / `dialByName` discovery, sibling-replica
 clustering, the ABI-version assert, and a use-after-free-safe `close` (bearer callbacks that fire after
 teardown short-circuit instead of touching a freed node). HNS name publish/resolve and multi-tenant

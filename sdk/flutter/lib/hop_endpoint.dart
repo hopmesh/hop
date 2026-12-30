@@ -5,9 +5,9 @@
 /// import 'package:hop_endpoint/hop_endpoint.dart';
 ///
 /// final hop = HopEndpoint();
-/// hop.on('acme/orders', (req, reply) => reply(201, 'got: ${req.text}'));
+/// hop.on('acme/orders', (req) => HopResponse(201, 'got: ${req.text}'));
 /// await listen(hop, 9944); // reachable over TCP
-/// print(hop.address);      // publish this; senders reach you by it
+/// print(hop.contactCode);  // publish this; senders reach you by it
 /// ```
 ///
 /// The DX looks like HTTP; the delivery is a durable, store-and-forward,
@@ -19,7 +19,7 @@ export 'src/endpoint.dart'
         HopEndpoint,
         HopRequest,
         HopResponse,
-        HopReply,
+        HopTimeoutException,
         HopHandler,
         connectInProcess;
 export 'src/ffi.dart' show HopFfi, ReachInfo, hopAbiVersion;

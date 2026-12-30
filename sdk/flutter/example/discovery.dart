@@ -41,7 +41,7 @@ SecurityContext _devCert() {
 
 Future<void> main() async {
   final server = HopEndpoint();
-  server.on('acme/orders', (req, reply) => reply(200, 'echo: ${req.text}'));
+  server.on('acme/orders', (req) => 'echo: ${req.text}');
   final http = await server.attach(
     port: 0,
     context: _devCert(),
