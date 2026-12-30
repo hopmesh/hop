@@ -4,7 +4,20 @@ Notable changes, generated from [conventional commits](https://www.conventionalc
 git-cliff. Do not edit by hand.
 ## Unreleased
 
+### Features
+- a handler may return its reply: a body is 200, nothing is 204
+- `request` takes a contact code, accepts the response itself, and rejects with `HopTimeoutError` (with `requestId`)
+- responses have `text` and `json()`; new `send` and `message.reply` for one-way messages
+
+### Behaviour changes
+- a handler that throws is tried 3 times, then the caller gets 500
+- an unregistered service is answered 404 after 2 s (unless an `unhandled` listener decides)
+- an unaccepted message is emitted once per process, not on every poll
+- `Uint8Array` bodies are sent as bytes, not JSON
+
 ### Bug Fixes
+- `on('error' | 'message' | 'unhandled', fn)` listens for the event instead of registering a service, so a throwing handler no longer kills the process
+- a slow async handler no longer runs again on every poll
 - per-mirror repository, and retryable release artifacts (bf04449)
 - declare the repository so npm provenance validates (c70e006)
 - pass the PR ref as COPYBARA_SOURCEREF; drop the leaked probe (31cec8a)

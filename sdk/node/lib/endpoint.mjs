@@ -1,6 +1,7 @@
 // HopEndpoint: receive Hop messages in your Node app with an Express/Fastify-shaped surface, over
-// the libhop C ABI. `hop.on(service, handler)` registers a receiver; the handler gets (req, reply)
-// and reply(status, body) seals a hops:// response back to the authenticated sender.
+// the libhop C ABI. `hop.on(service, handler)` registers a receiver; the handler returns the reply,
+// or takes (req, reply) and calls reply(status, body), which seals a hops:// response back to the
+// authenticated sender.
 //
 // SEMANTICS (read this): this is NOT synchronous HTTP. Inbound is a durable, store-and-forward
 // consume; a reply is a new addressed message that may arrive later. The DX looks like HTTP; the
@@ -34,8 +35,33 @@ function insecureFetch(url) {
 const DIALER = 0
 const ACCEPTOR = 1
 
-const toBuf = (v) =>
-  Buffer.isBuffer(v) ? v : typeof v === 'string' ? Buffer.from(v) : Buffer.from(JSON.stringify(v))
+// `on` registers these as event listeners; every other string names a service.
+const EVENTS = new Set(['error', 'message', 'unhandled'])
+const EMPTY = Buffer.alloc(0)
+const MAX_ATTEMPTS = 3 // at once, next tick, then RETRY_DELAY_MS later
+const RETRY_DELAY_MS = 1000
+const NOT_FOUND_AFTER_MS = 2000 // covers handlers registered just after a restart
+const FAILED = Buffer.from('the handler failed')
+const NOT_FOUND = Buffer.from('no such service')
+
+// Bytes and strings go as they are; anything else goes as JSON, and throws if it has no JSON form.
+function toBuf(v) {
+  if (Buffer.isBuffer(v)) return v
+  if (typeof v === 'string') return Buffer.from(v)
+  if (v instanceof Uint8Array) return Buffer.from(v.buffer, v.byteOffset, v.byteLength)
+  const json = JSON.stringify(v)
+  if (json === undefined) throw new TypeError(`cannot encode a ${typeof v} as a body`)
+  return Buffer.from(json)
+}
+
+// No response arrived in time. The request is not cancelled: `requestId` (32 bytes) still names it.
+export class HopTimeoutError extends Error {
+  constructor(message, requestId) {
+    super(message)
+    this.name = 'HopTimeoutError'
+    this.requestId = requestId
+  }
+}
 
 function addrToBytes(a) {
   if (Buffer.isBuffer(a) || a instanceof Uint8Array) return require32(a, 'address')
@@ -49,6 +75,9 @@ export class HopEndpoint extends EventEmitter {
   #handlers = new Map() // service -> handler(req, reply)
   #links = new Map() // linkId -> sendFn(buf)
   #pending = new Map() // reqId(hex) -> {resolve, reject, timer}
+  #timedOut = new Set() // reqId(hex) this process gave up on; its late response is accepted and dropped
+  #requests = new Map() // reqId(hex) -> what this process has done with a still-queued inbound request
+  #announced = new Set() // inbox id(hex) already emitted as 'message' and not yet accepted
   #timer = null
   #closed = false
   #activeNative = 0
@@ -57,7 +86,7 @@ export class HopEndpoint extends EventEmitter {
   // opts: { key?: 32-byte Buffer secret, dbPath?, dbKey?, appSecret?, name?, tickMs=50,
   //         cluster?: string passphrase | 32-byte Buffer secret, quorum?: min live members (CP) }
   constructor(opts = {}) {
-    super()
+    super({ captureRejections: true }) // an async listener that rejects is reported, not fatal
     assertAbi()
     const { key, dbPath, dbKey, appSecret, name, tickMs = 50, cluster, quorum } = opts
     if (key != null) require32(key, 'identity key')
@@ -251,36 +280,82 @@ export class HopEndpoint extends EventEmitter {
     })
   }
 
-  // Register a receiver for a hops:// service (the endpoint's "route"). handler(req, reply).
+  // Register a receiver for a hops:// service (the endpoint's "route"), or a listener for the
+  // 'error', 'message' and 'unhandled' events.
+  //
+  // handler(req) returns the reply: a body alone is status 200, nothing is 204.
+  // handler(req, reply) calls reply(status, body), now or later; its return value is ignored.
+  // A handler that throws is tried 3 times, then the caller gets 500.
   on(service, handler) {
-    if (typeof service === 'string' && typeof handler === 'function') {
-      this.#handlers.set(service, handler)
-      this.#native((node) => hop.subscribe(node, service))
-      return this
+    if (typeof service !== 'string' || typeof handler !== 'function' || EVENTS.has(service)) {
+      return super.on(service, handler)
     }
-    return super.on(service, handler) // EventEmitter passthrough for 'message'/'error'
+    this.#handlers.set(service, handler)
+    this.#native((node) => hop.subscribe(node, service))
+    return this
   }
 
-  // Client side: call a service on a remote endpoint. Resolves with { status, body } when the
-  // response returns (delay-tolerant; times out after `timeoutMs`).
-  request(dst, service, method, args = Buffer.alloc(0), { timeoutMs = 15000 } = {}) {
-    const dstBytes = addrToBytes(dst)
-    require32(dstBytes, 'dst') // ADV18-06: send_service_request reads a fixed 32 bytes from dst
-    const a = toBuf(args)
-    const reqId = Buffer.alloc(32)
+  // Client side: call a service on a remote endpoint, named by contact code, base58 address or raw
+  // address. Resolves with { status, body, text, json() } when the response returns, whatever its
+  // status. Rejects with HopTimeoutError after `timeoutMs`, and at once if nothing could be sent.
+  async request(dst, service, method, args = EMPTY, { timeoutMs = 15000 } = {}) {
+    const requestId = this.#sendRequest(this.#destination(dst), service, method, toBuf(args))
+    return this.#awaitResponse(requestId, timeoutMs, `hops://${service}/${method}`)
+  }
+
+  // Send a one-way message. Returns its 32-byte id. Delivery is store-and-forward; there is no
+  // response, and a reply from the other side is a new message.
+  send(to, body, { contentType } = {}) {
+    const dst = this.#destination(to)
+    const b = toBuf(body)
+    const type =
+      contentType ??
+      (typeof body === 'string' ? 'text/plain' : body instanceof Uint8Array ? 'application/octet-stream' : 'application/json')
+    const id = Buffer.alloc(32)
+    if (!this.#native((node) => hop.send_message(node, dst, type, b, b.length, false, id))) {
+      throw new Error('hop_send_message failed: unknown address or message too large')
+    }
+    return id
+  }
+
+  #destination(dst) {
+    // Only a contact code has a colon; base58 has none.
+    if (typeof dst === 'string' && dst.includes(':')) return this.learnContactCode(dst)
+    // ADV18-06: the send calls read a fixed 32 bytes from dst.
+    return require32(addrToBytes(dst), 'dst')
+  }
+
+  #sendRequest(dst, service, method, args) {
+    const requestId = Buffer.alloc(32)
     const ok = this.#native((node) =>
-      hop.send_service_request(node, dstBytes, service, method, a, a.length, reqId),
+      hop.send_service_request(node, dst, service, method, args, args.length, requestId),
     )
-    if (!ok) return Promise.reject(new Error('hop_send_service_request failed'))
-    const key = reqId.toString('hex')
+    if (!ok) throw new Error('hop_send_service_request failed: unknown address or request too large')
+    return requestId
+  }
+
+  #awaitResponse(requestId, timeoutMs, what) {
+    const key = requestId.toString('hex')
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.#pending.delete(key)
-        reject(new Error(`hops://${service}/${method} timed out after ${timeoutMs}ms`))
+        this.#timedOut.add(key)
+        reject(new HopTimeoutError(`${what} timed out after ${timeoutMs}ms`, requestId))
       }, timeoutMs)
-      if (timer.unref) timer.unref()
+      timer.unref()
       this.#pending.set(key, { resolve, reject, timer })
     })
+  }
+
+  // Every response comes through here. True accepts (removes) it; an id this process never waited
+  // on stays queued.
+  #onResponse(key, read) {
+    const waiter = this.#pending.get(key)
+    if (!waiter) return this.#timedOut.delete(key)
+    clearTimeout(waiter.timer)
+    this.#pending.delete(key)
+    waiter.resolve(read())
+    return true
   }
 
   // Sign a self-certifying reachability record for this endpoint's address bound to `endpoint`
@@ -360,6 +435,7 @@ export class HopEndpoint extends EventEmitter {
   }
 
   // Durably accept one stable inbox id after the application has finished its own async persistence.
+  // An unaccepted message is emitted once per process, and again after a restart.
   // A 64-character hex string or an exact 32-byte Buffer is accepted; every other shape is rejected.
   acceptInbox(id) {
     let idBytes
@@ -368,7 +444,9 @@ export class HopEndpoint extends EventEmitter {
     else throw new TypeError('inbox id must be a 64-character hex string or a 32-byte Buffer')
     if (idBytes.length !== 32) throw new RangeError(`inbox id must be exactly 32 bytes, got ${idBytes.length}`)
     if (this.#closed) return false
-    return this.#native((node) => hop.accept_inbox(node, idBytes))
+    const accepted = this.#native((node) => hop.accept_inbox(node, idBytes))
+    if (accepted) this.#announced.delete(idBytes.toString('hex'))
+    return accepted
   }
 
   // Durably accept a service response after the caller has completed any asynchronous local work.
@@ -408,6 +486,8 @@ export class HopEndpoint extends EventEmitter {
       hops: message.hops,
       createdAt: message.createdAt,
       accept: () => acceptInbox(Buffer.from(acceptId)),
+      // A new one-way message to the sender; nothing links it to this one.
+      reply: (body, options) => this.send(fromBytes, body, options),
     })
     return false
   }
@@ -426,54 +506,55 @@ export class HopEndpoint extends EventEmitter {
       null,
     ))
     if (this.#closed) return
-    // inbound service requests -> handlers
+    // inbound service requests -> handlers. An unaccepted request comes back on every poll, so each
+    // sink only copies what it will act on, and the acting happens after the poll returns.
+    const now = Date.now()
+    const requests = []
     this.#native((node) => hop.poll_service_requests(node, (_ctx, from, rid, service, method, argPtr, argLen) => {
       if (this.#closed) return false
       const requestId = addr(rid)
-      const req = new HopRequest(addr(from), requestId, service, method, bytes(argPtr, Number(argLen)))
-      req.accept = () => this.acceptServiceRequest(requestId)
-      req.reject = () => this.rejectServiceRequest(requestId)
+      const key = requestId.toString('hex')
+      let state = this.#requests.get(key)
+      if (state?.running || now < state?.retryAt) return false
       const handler = this.#handlers.get(service)
-      const reply = this.#makeReply(req)
-      if (handler) {
-        Promise.resolve()
-          .then(() => handler(req, reply))
-          .then(() => {
-            this.acceptServiceRequest(requestId)
-          })
-          .catch((e) => this.emit('error', e))
-      } else {
-        this.emit('unhandled', req, reply)
+      if (!handler && state?.offered) return false // the 'unhandled' listener has it
+      const unhandled = !handler && this.listenerCount('unhandled') > 0
+      if (!handler && !unhandled && this.#handlers.size === 0) return false
+      if (!state) {
+        state = { attempts: 0, retryAt: 0, running: false, replied: false, released: false, offered: false, unmatchedAt: 0 }
+        this.#requests.set(key, state)
       }
+      if (!handler && !unhandled) {
+        state.unmatchedAt ||= now
+        if (now - state.unmatchedAt < NOT_FOUND_AFTER_MS) return false
+      }
+      const args = handler || unhandled ? bytes(argPtr, Number(argLen)) : EMPTY
+      requests.push({ key, state, handler, unhandled, req: new HopRequest(addr(from), requestId, service, method, args) })
       return false
     }, null))
+    for (const request of requests) {
+      if (this.#closed) return
+      this.#dispatch(request)
+    }
     if (this.#closed) return
     // inbound service responses -> resolve pending client requests
     this.#native((node) => hop.poll_service_responses(node, (_ctx, from, forId, status, bodyPtr, bodyLen) => {
       if (this.#closed) return false
-      const requestId = addr(forId)
-      const key = requestId.toString('hex')
-      const p = this.#pending.get(key)
-      if (p) {
-        clearTimeout(p.timer)
-        this.#pending.delete(key)
-        const acceptedId = Buffer.from(requestId)
-        p.resolve({
-          status,
-          body: bytes(bodyPtr, Number(bodyLen)),
-          from: b58(addr(from)),
-          accept: () => this.acceptServiceResponse(acceptedId),
-        })
-      }
-      return false
+      return this.#onResponse(addr(forId).toString('hex'), () =>
+        new HopResponse(status, bytes(bodyPtr, Number(bodyLen)), addr(from)),
+      )
     }, null))
     if (this.#closed) return
     // plain untraceable messages -> 'message' events
+    const messages = []
     this.#native((node) => hop.poll_inbox(node, (_ctx, inboxId, from, ctype, bodyPtr, bodyLen, hops, created) => {
-      if (this.#closed) return false
+      if (this.#closed || this.listenerCount('message') === 0) return false
       const idBytes = addr(inboxId)
+      const key = idBytes.toString('hex')
+      if (this.#announced.has(key)) return false
+      this.#announced.add(key)
       const fromBytes = addr(from)
-      return this._emitInbox({
+      messages.push({
         idBytes,
         from: b58(fromBytes),
         fromBytes,
@@ -482,27 +563,130 @@ export class HopEndpoint extends EventEmitter {
         hops,
         createdAt: Number(created),
       })
+      return false
     }, null))
+    for (const message of messages) {
+      if (this.#closed) return
+      try {
+        this._emitInbox(message)
+      } catch (e) {
+        this.#report(e)
+      }
+    }
   }
 
-  // Build the reply callable for a request. It re-reads this.#node and re-checks #closed at CALL time
-  // (not at pump time), so a deferred/async reply issued after close() short-circuits instead of
-  // dereferencing the freed node (mirrors the guard the other SDKs route their reply through).
-  #makeReply(req) {
-    let sent = false
-    return (status, body = Buffer.alloc(0)) => {
-      if (sent) throw new Error('reply already sent')
-      sent = true
-      if (this.#closed) return false
-      // ADV18-06: send_service_response reads a fixed 32 bytes from `to` and `for_request_id`. These
-      // come from a decoded inbound request (already 32), but validate before the fixed-length read.
-      require32(req._raw, 'to')
-      require32(req._rid, 'forRequestId')
-      const b = toBuf(body)
-      return this.#native((node) =>
-        hop.send_service_response(node, req._raw, req._rid, status, b, b.length),
-      )
+  #dispatch({ key, state, handler, unhandled, req }) {
+    req.accept = () => {
+      const accepted = this.acceptServiceRequest(req._rid)
+      state.released ||= accepted
+      if (accepted && !state.running) this.#requests.delete(key)
+      return accepted
     }
+    req.reject = () => {
+      const rejected = this.rejectServiceRequest(req._rid)
+      state.released ||= rejected
+      if (rejected && !state.running) this.#requests.delete(key)
+      return rejected
+    }
+    if (handler) {
+      this.#run(key, state, handler, req)
+    } else if (unhandled) {
+      // The 'unhandled' listener decides: it is offered the request once.
+      state.offered = true
+      const reply = this.#makeReply(req, state, key)
+      queueMicrotask(() => {
+        try {
+          this.emit('unhandled', req, reply)
+        } catch (e) {
+          this.#report(e)
+        }
+      })
+    } else {
+      this.#requests.delete(key)
+      this.#respond(req, 404, NOT_FOUND)
+    }
+  }
+
+  // One attempt at a request. It stays queued, and is not run again, until the handler settles.
+  #run(key, state, handler, req) {
+    state.running = true
+    state.attempts += 1
+    const returnsReply = handler.length < 2
+    const reply = this.#makeReply(req, state)
+    Promise.resolve()
+      .then(() => handler(req, reply))
+      .then((value) => {
+        if (!state.replied) {
+          if (returnsReply) {
+            state.replied = true
+            const nothing = value === undefined || value === null
+            this.#respond(req, nothing ? 204 : 200, nothing ? EMPTY : value)
+          } else if (!state.released) {
+            this.acceptServiceRequest(req._rid) // the handler may still reply later
+          }
+        }
+        this.#requests.delete(key)
+      })
+      .catch((e) => {
+        state.running = false
+        this.#report(e)
+        if (!state.replied && !state.released && state.attempts < MAX_ATTEMPTS) {
+          if (state.attempts > 1) state.retryAt = Date.now() + RETRY_DELAY_MS
+          return
+        }
+        this.#requests.delete(key)
+        if (state.replied) return
+        state.replied = true
+        this.#respond(req, 500, FAILED) // never the exception text
+      })
+  }
+
+  // Build the reply callable for a request. The send re-checks #closed at CALL time (not at pump
+  // time), so a deferred/async reply issued after close() short-circuits instead of dereferencing
+  // the freed node.
+  #makeReply(req, state, key) {
+    return (status, body = EMPTY) => {
+      if (state.replied) throw new Error('reply already sent')
+      state.replied = true
+      if (key !== undefined) this.#requests.delete(key)
+      return this.#respond(req, status, body)
+    }
+  }
+
+  // Send the one response a request gets. A status or body that cannot be encoded, or a response
+  // libhop refuses, is reported once and answered with 500; the request is never rerun for it.
+  #respond(req, status, body) {
+    if (this.#closed) return false
+    try {
+      if (!Number.isInteger(status) || status < 0 || status > 0xffff) throw new TypeError(`invalid status ${status}`)
+      if (this.#sendResponse(req, status, toBuf(body))) return true
+      throw new Error(`libhop refused the ${status} response to ${req.service}/${req.method}`)
+    } catch (e) {
+      this.#report(e)
+      // If even the 500 cannot be sent, drop the request so it is not run again.
+      if (!this.#closed && !this.#sendResponse(req, 500, FAILED)) this.acceptServiceRequest(req._rid)
+      return false
+    }
+  }
+
+  #sendResponse(req, status, body) {
+    // ADV18-06: send_service_response reads a fixed 32 bytes from `to` and `for_request_id`. These
+    // come from a decoded inbound request (already 32), but validate before the fixed-length read.
+    require32(req._raw, 'to')
+    require32(req._rid, 'forRequestId')
+    return this.#native((node) =>
+      hop.send_service_response(node, req._raw, req._rid, status, body, body.length),
+    )
+  }
+
+  // Report a local failure without letting it take the process down.
+  #report(error) {
+    if (this.listenerCount('error') > 0) this.emit('error', error)
+    else console.error('hop endpoint:', error)
+  }
+
+  [EventEmitter.captureRejectionSymbol](error) {
+    this.#report(error)
   }
 
   #native(fn) {
@@ -538,6 +722,9 @@ export class HopEndpoint extends EventEmitter {
       }
     }
     this.#pending.clear()
+    this.#timedOut.clear()
+    this.#requests.clear()
+    this.#announced.clear()
     for (const c of this.#closers) {
       try {
         c()
@@ -564,6 +751,24 @@ class HopRequest {
   }
   json() {
     return JSON.parse(this.args.toString('utf8'))
+  }
+}
+
+class HopResponse {
+  constructor(status, body, fromBytes) {
+    this.status = status
+    this.body = body
+    this.from = b58(fromBytes)
+  }
+  get text() {
+    return this.body.toString('utf8')
+  }
+  json() {
+    return JSON.parse(this.body.toString('utf8'))
+  }
+  // `request` has already accepted the response; this is kept so older callers keep working.
+  accept() {
+    return true
   }
 }
 
