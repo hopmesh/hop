@@ -35,7 +35,8 @@ _log = logging.getLogger("hop_endpoint")
 _ATTEMPTS = 3  # a failing handler runs at once, on the next tick, and 1 s later
 _LAST_ATTEMPT_DELAY = 1.0
 _UNKNOWN_SERVICE_AFTER = 2.0  # covers a handler registered just after a restart
-_REQUEST_LIFETIME_MS = 24 * 60 * 60 * 1000  # core stops accepting a reply to a request after this
+# How long a reply can still arrive: core may hold a request 24 h for the peer's key, then 24 h on the wire.
+_REQUEST_LIFETIME_MS = 48 * 60 * 60 * 1000
 _FAILED = b"the handler failed"  # a 500 body never carries the exception text
 _NO_SERVICE = b"no such service"
 
