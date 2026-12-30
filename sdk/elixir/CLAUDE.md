@@ -32,8 +32,10 @@ test/ examples/               the round-trip + discovery ExUnit tests + a runnab
   vendored under `native/vendor` in a package-local workspace. Hex checksums that source and the
   `Cargo.lock`; no exported dependency path leaves the package.
 - **core is poll-model.** `Hop.Endpoint` pumps via `:timer.send_interval` (tick, drain outbound to the
-  bearer, take requests -> handlers, take responses -> reply to callers). Handlers currently run inline
-  in the pump; a slow handler stalls the pump (a known prototype simplification, spawn for real work).
+  bearer, take requests -> handlers, take responses -> reply to callers). Core returns a request on
+  every poll until it is accepted, so `requests` tracks what is running, waiting to retry or settled.
+  Each handler runs in a monitored (not linked) process; its `reply` calls back into the GenServer, so
+  never invoke a handler inside the pump.
 - **Bearer seam:** a bearer calls `Hop.Endpoint.register_link(pid, link, role, send_fun)` and feeds
   inbound frames via `deliver/3`. `Hop.TcpBearer` uses `packet: 4` so each recv is a whole frame.
 

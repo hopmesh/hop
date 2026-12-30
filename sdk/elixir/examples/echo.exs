@@ -29,7 +29,9 @@ IO.puts("client address: #{Hop.Endpoint.address(client)}")
 
 # --- client calls the service, like an HTTP request, but forward-secret + delay-tolerant ---
 {:ok, status, body} =
-  Hop.Endpoint.request(client, addr, "acme/orders", "create", Jason.encode!(%{item: "widget"}))
+  Hop.Endpoint.request(client, Hop.Endpoint.contact_code(server), "acme/orders", "create", %{
+    item: "widget"
+  })
 
 IO.puts("  [client] <- #{status} #{body}")
 

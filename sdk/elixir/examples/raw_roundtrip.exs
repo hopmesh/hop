@@ -26,7 +26,8 @@ N.publish_prekey(a)
 N.publish_prekey(b)
 pump.(pump, a, b)
 
-b_addr = N.address(b)
+# a must hold b's contact code (identity keys) before it can address a request to it
+b_addr = N.learn_contact_code(a, N.contact_code(b))
 req_id = N.send_service_request(a, b_addr, "weather", "report", "temp=21")
 pump.(pump, a, b)
 
