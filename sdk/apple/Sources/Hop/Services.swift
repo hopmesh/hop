@@ -97,6 +97,7 @@ final class ServiceDispatch: @unchecked Sendable {
     private static let unknownServiceDelay = Duration.seconds(2)
 
     private let node: HopNode
+    private let clockMs: () -> UInt64
     private let clock = ContinuousClock()
     private let lock = NSLock()
     private var handlers: [String: Handler] = [:]
@@ -107,7 +108,10 @@ final class ServiceDispatch: @unchecked Sendable {
     /// Ids this process gave up on: a late reply is accepted and dropped so it frees its queue slot.
     private var abandoned: Set<Data> = []
 
-    init(node: HopNode) { self.node = node }
+    init(node: HopNode, clockMs: @escaping () -> UInt64) {
+        self.node = node
+        self.clockMs = clockMs
+    }
 
     func on(_ service: String, _ handler: @escaping Handler) {
         lock.withLock { handlers[service] = handler }
@@ -127,6 +131,7 @@ final class ServiceDispatch: @unchecked Sendable {
     func request(
         to destination: String, service: String, method: String, body: Data, timeout: Duration
     ) async throws -> HopReply {
+        node.tick(nowMs: clockMs())  // learning a contact code is stamped with the node's clock
         let address: Data
         if destination.contains(":") {
             guard let learned = node.learnContactCode(destination) else {
@@ -146,6 +151,8 @@ final class ServiceDispatch: @unchecked Sendable {
     func request(
         to destination: Data, service: String, method: String, body: Data, timeout: Duration
     ) async throws -> HopReply {
+        // libhop refuses a send before the node's first tick, and a host may call before its loop runs.
+        node.tick(nowMs: clockMs())
         _ = try node.resolveAddressChecked(destination)
         let (replies, deliver) = AsyncStream.makeStream(of: HopReply.self)
         let id = try lock.withLock {

@@ -35,7 +35,7 @@ public final class HopRuntime: @unchecked Sendable {
     public init(node: HopNode, baseLinkId: LinkId = 1_000_000,
                 clockMs: @escaping () -> UInt64 = { UInt64(Date().timeIntervalSince1970 * 1000) }) {
         self.node = node
-        self.services = ServiceDispatch(node: node)
+        self.services = ServiceDispatch(node: node, clockMs: clockMs)
         self.bearers = BearerManager(baseLinkId: baseLinkId, clockMs: clockMs)
         self.bearers.sink = nodeSink
     }

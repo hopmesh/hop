@@ -308,6 +308,16 @@ final class ServiceTests: XCTestCase {
         XCTAssertEqual(tooBig as? HopRequestError, .refused)
     }
 
+    func testACallBeforeTheFirstTickIsSent() async throws {
+        // No tick, start or pump yet: libhop refuses a send while its clock still reads zero.
+        let runtime = HopRuntime(node: try XCTUnwrap(HopNode.ephemeral()))
+        do {
+            _ = try await runtime.request(
+                to: pair.serverCode, service: "s", method: "m", timeout: .milliseconds(50))
+            XCTFail("expected a timeout")
+        } catch HopRequestError.timeout {}
+    }
+
     func testReplyingToAMessageSendsOneBackToItsSender() async throws {
         let server = pair.server.node
         _ = try XCTUnwrap(pair.client.node.learnContactCode(pair.serverCode))
