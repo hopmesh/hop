@@ -30,7 +30,7 @@ F.publish_prekey(a)
 F.publish_prekey(b)
 pump(a, b)
 
-b_addr = F.address(b)
+b_addr = F.learn_contact_code(a, F.contact_code(b)) # a sends only to an identity it has learned
 req_id = F.send_service_request(a, b_addr, "weather", "report", "temp=21".to_slice)
 puts "request fired, reqId: #{req_id[0, 6].hexstring}"
 pump(a, b)
