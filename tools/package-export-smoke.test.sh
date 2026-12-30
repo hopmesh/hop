@@ -337,7 +337,7 @@ with tempfile.TemporaryDirectory(prefix="hop-package-export-test-") as temporary
     assert "workflow_run" not in native_workflow
     assert "run-name: Native artifacts for ${{ github.sha }}" in native_workflow
     assert "native-artifacts.py authorize-ci" in native_workflow
-    assert "needs: [authorize, host-linux, apple, android, embedded, authorize-ci]" in native_workflow
+    assert "needs: [authorize, host-linux, apple, android, embedded, wasm, authorize-ci]" in native_workflow
     native_schema = json.loads((root / "tools/native-artifacts.schema.json").read_text())
     assert native_schema["properties"]["artifacts"]["minItems"] == len(native.NATIVE_TARGET_FILENAMES)
     assert native_schema["properties"]["artifacts"]["maxItems"] == len(native.NATIVE_TARGET_FILENAMES)

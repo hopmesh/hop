@@ -24,6 +24,8 @@ core/stores       the persistence adapters (sqlite / sqlcipher, firestore) behin
 `cargo test -p hop-core` (the §39 + round-trip tests are the crown jewels), `cargo test --workspace`,
 `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --all --check`. Coverage via
 `cargo tarpaulin`. The crypto uses a real OS CSPRNG via getrandom; never key generation from a constant.
+hop-core picks no wasm32 randomness backend: hop-wasm selects the browser ones, and the freestanding
+`libhop.a` takes a callback (`hop/src/wasm_random.rs`, probed by `node hop/tests/wasm_random.mjs`).
 
 ## The C ABI (core/hop)
 

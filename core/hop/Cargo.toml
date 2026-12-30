@@ -31,6 +31,13 @@ thiserror.workspace = true
 bs58 = "0.5"
 postcard.workspace = true
 
+# A freestanding wasm32 `libhop.a` takes its random bytes from the embedding module
+# (src/wasm_random.rs). 0.2 needs the `custom` feature; 0.3 and 0.4 need
+# `--cfg getrandom_backend="custom"` in RUSTFLAGS.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom_v02 = { package = "getrandom", version = "0.2", features = ["custom"] }
+getrandom_v04 = { package = "getrandom", version = "0.4" }
+
 # Binary that generates the Swift/Kotlin bindings from the compiled library.
 [[bin]]
 name = "uniffi-bindgen"

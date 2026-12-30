@@ -21,9 +21,11 @@ crate-type = ["cdylib", "rlib"]
 hop-core = { workspace = true }
 wasm-bindgen = "0.2"
 
-# On wasm32 the crypto RNG (rand_core::OsRng → getrandom 0.2) needs the browser
-# crypto.getRandomValues backend. hop-core's tree also carries getrandom 0.3 (via snow, Noise
-# ephemeral keys) and 0.4 (hop-core's own bridge to the dalek crates' newer CryptoRng); those two
-# get the same wasm_js backend selected directly in core/hop-core/Cargo.toml.
+# On wasm32 every `getrandom` in the tree needs the browser crypto.getRandomValues backend selected,
+# or the build fails: 0.2 (rand_core::OsRng), 0.3 (snow, Noise ephemeral keys) and 0.4 (hop-core's
+# bridge to the dalek crates' newer CryptoRng). The last two are never referenced from source; they
+# are declared so Cargo's feature unification turns `wasm_js` on for the versions hop-core resolves.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { version = "0.2", features = ["js"] }
+getrandom-v03 = { package = "getrandom", version = "0.3", features = ["wasm_js"] }
+getrandom-v04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }

@@ -1045,6 +1045,20 @@ jobs:
         shell: stoop sh {0}
         run: cargo build -p hop-wasm --target wasm32-unknown-unknown
 
+      # The freestanding libhop.a that native-artifacts.yml ships for wasm modules to link. The build
+      # breaks if a wasm-bindgen randomness backend returns to hop-core or hop, and the probe links
+      # the archive and fails if it makes a key without a working random source.
+      - name: Build freestanding libhop for wasm32 and probe its random source
+        shell: stoop sh {0}
+        env:
+          RUSTFLAGS: '--cfg getrandom_backend="custom"'
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: s
+        run: |
+          set -euo pipefail
+          cargo rustc -p hop --lib --crate-type staticlib --no-default-features --features minimal \
+            --release --locked --target wasm32-unknown-unknown
+          node core/hop/tests/wasm_random.mjs target/wasm32-unknown-unknown/release/libhop.a
+
       # The DOM-free swarm sim invariant harness used to run here out of the mockups tree, which
       # moved to hopmesh/internal, so the harness went with it; what remains in this repo is the
       # compile gate above.

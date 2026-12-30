@@ -5,7 +5,7 @@
 # Its verification gates release publication and SDK installation across all platforms.
 #
 # Tests with synthetic fixtures under mktemp:
-# 1. Full clean round-trip: pack, create canonical 14-target manifest, sign with OpenSSL,
+# 1. Full clean round-trip: pack, create canonical 15-target manifest, sign with OpenSSL,
 #    verify with --strict, and extract target archive safely (all pass).
 # 2. Defect: corrupted archive payload / checksum mismatch (fails).
 # 3. Defect: corrupted/invalid manifest signature (fails).
@@ -59,6 +59,7 @@ targets=(
   "xtensa-esp32s3-espidf:libhop-xtensa-esp32s3-espidf.tar.gz"
   "riscv32imc-esp-espidf:libhop-riscv32imc-esp-espidf.tar.gz"
   "riscv32imac-esp-espidf:libhop-riscv32imac-esp-espidf.tar.gz"
+  "wasm32-unknown-unknown:libhop-wasm32-unknown-unknown.tar.gz"
 )
 
 create_args=()

@@ -36,17 +36,9 @@ bs58 = "0.5"
 # Wipe secret key material (prekey secrets, retired prekeys) from memory on drop (F-08).
 zeroize = "1"
 
-# On wasm32 the `getrandom` 0.4 dependency above (used to satisfy the dalek crates' CryptoRng
-# bound) needs the browser crypto.getRandomValues backend selected explicitly, the same way
-# hop-wasm/Cargo.toml already does for its own (separate, older) getrandom 0.2 need. Without this,
-# `getrandom`'s default backend selection fails to build for wasm32-unknown-unknown at all.
-[target.'cfg(target_arch = "wasm32")'.dependencies]
-getrandom = { version = "0.4", features = ["wasm_js"] }
-# snow 0.10 (bumped from 0.9) pulls its OWN `getrandom` for Noise ephemeral-key randomness, a
-# THIRD major version (0.3) alongside the 0.4 above and the 0.2 rand_core 0.6 still uses. Never
-# referenced directly from this crate's source; declared purely so Cargo's feature unification
-# flips on the wasm_js backend for whichever exact getrandom 0.3.x snow resolves to.
-getrandom-for-snow = { package = "getrandom", version = "0.3", features = ["wasm_js"] }
+# This crate picks no wasm32 randomness backend. The binary that links it does, for all three
+# `getrandom` majors in the tree (0.2 via rand_core 0.6, 0.3 via snow, 0.4 above): core/hop-wasm
+# selects the browser backends, and core/hop takes a C callback (src/wasm_random.rs).
 
 [dev-dependencies]
 libcrux-ml-dsa = { workspace = true, features = ["acvp"] }

@@ -46,6 +46,7 @@ NATIVE_TARGET_FILENAMES = {
     "xtensa-esp32s3-espidf": "libhop-xtensa-esp32s3-espidf.tar.gz",
     "riscv32imc-esp-espidf": "libhop-riscv32imc-esp-espidf.tar.gz",
     "riscv32imac-esp-espidf": "libhop-riscv32imac-esp-espidf.tar.gz",
+    "wasm32-unknown-unknown": "libhop-wasm32-unknown-unknown.tar.gz",
 }
 PARTIAL_ARTIFACT_TARGETS = {
     "native-linux-x86_64-unknown-linux-gnu": ("x86_64-unknown-linux-gnu",),
@@ -64,6 +65,7 @@ PARTIAL_ARTIFACT_TARGETS = {
         "riscv32imc-esp-espidf",
         "riscv32imac-esp-espidf",
     ),
+    "native-wasm": ("wasm32-unknown-unknown",),
 }
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
