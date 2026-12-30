@@ -1,5 +1,6 @@
 import endpoint::{Endpoint, Response, HopError}
 import std/slice::{Bytes}
+import std/socket::{IyiSocket}
 import std/websocket::{WebSocket}
 import ws::{WsBearer}
 
@@ -70,6 +71,97 @@ end
 test "a path that is not /_hop is refused" do
   got = refused("/elsewhere")
   assert got.is_a?(HopError)
+end
+
+# A peer upgrades and then says nothing, holding the listener's only place. True once the server has
+# closed it, with the status a real client then gets.
+def silent_peer : {Bool, Int32} | HopError
+  Endpoint.open do |server|
+    server.on("acme/orders") { |request| Response.new(201, Bytes.of("ok")) }
+    port = WsBearer.listen(server, "127.0.0.1", 0, max_connections: 1, establish_ms: 300)
+    socket = WebSocket.connect("ws://127.0.0.1:#{port}/_hop", deflate: false)
+    return HopError.new("no connection") unless socket.is_a?(WebSocket)
+    answer = round_trip(port, server.contact_code)!
+    closed = !socket.receive.is_a?(Std::Websocket::Message)
+    {closed, answer[0]}
+  end
+end
+
+test "a peer that never finishes a handshake gives up its place" do
+  got = silent_peer
+  assert got.is_a?({Bool, Int32}), got.inspect
+  assert_eq({true, 201}, got) if got.is_a?({Bool, Int32})
+end
+
+# The request head *peer* sends, up to its blank line.
+def head(peer : IyiSocket) : String
+  text = ""
+  until text.includes?("\r\n\r\n")
+    got = peer.read
+    break unless got.is_a?(String) && !got.empty?
+    text += got
+  end
+  text
+end
+
+# Dials a server that answers the upgrade with a 101 carrying *headers*, where ACCEPT stands for the
+# right Sec-WebSocket-Accept value.
+def upgraded_with(headers : Array(String)) : Nil | HopError
+  listener = IyiSocket.listen("127.0.0.1", 0)
+  port = listener.local_port
+  got = Endpoint.open do |client|
+    client.spawn do
+      peer = listener.accept
+      if peer.is_a?(IyiSocket)
+        key = ""
+        head(peer).split("\r\n").each do |line|
+          key = line[18, line.bytesize - 18].strip if line.downcase.starts_with?("sec-websocket-key:")
+        end
+        answer = "HTTP/1.1 101 Switching Protocols\r\n" + headers.join("\r\n").sub("ACCEPT", WebSocket.accept(key)) + "\r\n\r\n"
+        peer.write(answer)
+        sleep(2_000)
+        peer.close
+      end
+    end
+    WsBearer.dial(client, "ws://127.0.0.1:#{port}/_hop")
+  end
+  listener.close
+  got
+end
+
+test "a 101 that does not answer the handshake is refused" do
+  upgrade = "Upgrade: websocket"
+  connection = "Connection: Upgrade"
+  accept = "Sec-WebSocket-Accept: ACCEPT"
+  good = upgraded_with([upgrade, connection, accept])
+  assert good.is_a?(Nil), good.inspect
+  [
+    [connection, accept],
+    ["Upgrade: h2c", connection, accept],
+    [upgrade, accept],
+    [upgrade, "Connection: keep-alive", accept],
+    [upgrade, connection],
+    [upgrade, connection, accept, "Sec-WebSocket-Protocol: chat"],
+    [upgrade, connection, accept, "Sec-WebSocket-Extensions: permessage-deflate"],
+  ].each do |headers|
+    got = upgraded_with(headers)
+    assert got.is_a?(HopError), headers.join(", ")
+  end
+end
+
+def dialed_when_closed : Bool | HopError
+  Endpoint.open do |server|
+    port = WsBearer.listen(server, "127.0.0.1", 0)
+    Endpoint.open do |client|
+      client.close
+      WsBearer.dial(client, "ws://127.0.0.1:#{port}/_hop").is_a?(HopError)
+    end
+  end
+end
+
+test "dialing from a closed endpoint is an error" do
+  got = dialed_when_closed
+  assert got == true, got.inspect
 end
 
 test "a URL that is not ws:// or wss:// is refused" do

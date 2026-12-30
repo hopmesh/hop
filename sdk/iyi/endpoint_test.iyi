@@ -242,6 +242,69 @@ test "close answers a waiting request and refuses later calls" do
   assert_eq({"the endpoint closed", true, true}, got) if got.is_a?({String, Bool, Bool})
 end
 
+# How often a persistent server's handler was offered one request whose answer libhop refused (over
+# its 16 MiB input limit): once, then once more after the server is opened again, because the request
+# was never acknowledged and its sender sends it again.
+def unanswered(path : String) : {Int32, Int32} | HopError
+  secret = Bytes.new(32)
+  secret.fill(5_u8)
+  calls = 0
+  offered = 0
+  Endpoint.open do |client|
+    first = Endpoint.open(secret: secret, db_path: path) do |server|
+      server.on("acme/big") do |request|
+        calls += 1
+        Response.new(200, Bytes.new(17 * 1024 * 1024))
+      end
+      port = TcpBearer.listen(server, "127.0.0.1", 0)
+      TcpBearer.dial(client, "127.0.0.1", port)!
+      client.request(client.learn(server.contact_code)!, "acme/big", "get", Bytes.new(0), 1_000).is_a?(HopError)
+    end
+    return first if first.is_a?(HopError)
+    offered = calls
+    second = Endpoint.open(secret: secret, db_path: path) do |server|
+      server.on("acme/big") do |request|
+        calls += 1
+        Response.new(200, Bytes.of("ok"))
+      end
+      port = TcpBearer.listen(server, "127.0.0.1", 0)
+      TcpBearer.dial(client, "127.0.0.1", port)!
+      eventually { calls > offered }
+    end
+    return second if second.is_a?(HopError)
+    {offered, calls - offered}
+  end
+end
+
+test "a request whose answer is refused stays pending" do
+  path = "#{ENV["TMPDIR"]? || "/tmp"}/hop-iyi-pending-#{Time.utc.to_unix_ms}.db"
+  got = unanswered(path)
+  [path, path + ".lock"].each { |file| File.delete(file) if File.exists?(file) }
+  assert got.is_a?({Int32, Int32}), got.inspect
+  assert_eq({1, 1}, got) if got.is_a?({Int32, Int32})
+end
+
+def torn_down : {Bool, String} | HopError
+  Endpoint.open do |hop|
+    ran_after = false
+    hop.on_close { raise "close callback bug" }
+    hop.on_close { ran_after = true }
+    drop = -> do
+      raise "drop callback bug"
+      nil
+    end
+    hop.link_up(false, drop) { |data| nil }
+    hop.close
+    {ran_after, hop.contact_code}
+  end
+end
+
+test "close frees the node when a callback panics" do
+  got = torn_down
+  assert got.is_a?({Bool, String}), got.inspect
+  assert_eq({true, ""}, got) if got.is_a?({Bool, String})
+end
+
 def persisted(path : String) : {Bool, Bool, String, String} | HopError
   secret = Bytes.new(32)
   secret.fill(9_u8)

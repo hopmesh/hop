@@ -1,29 +1,57 @@
 # The raw TCP bearer: each packet is prefixed with its length, 4 bytes big-endian. core encrypts.
 module tcp
 
-import endpoint::{Endpoint, HopError}
+import endpoint::{Endpoint, HopError, ESTABLISH_TIMEOUT_MS}
 import std/slice::{Bytes}
 import std/socket::{IyiSocket, SocketError}
+import std/time::{Time}
 
 pub MAX_FRAME = 1048576
+# Accepted connections a listener holds at once.
+pub MAX_CONNECTIONS = 1024
+# How long a frame may take to arrive once its first byte has.
+pub FRAME_TIMEOUT_MS = 30_000
 
 CONNECT_TIMEOUT_MS = 10_000
 
+# The places a listener has left.
+class Slots
+  def initialize(@free : Int32)
+  end
+
+  def take : Bool
+    return false if @free <= 0
+    @free -= 1
+    true
+  end
+
+  def give : Nil
+    @free += 1
+  end
+end
+
 pub class TcpBearer
-  # Accepts Hop links. Answers the port it listens on.
-  def self.listen(hop : Endpoint, host : String, port : Int32) : Int32
+  # Accepts Hop links. Answers the port it listens on. A connection past *max_connections* is
+  # closed at once, one with no handshake after *establish_ms* or a frame unfinished after
+  # *frame_ms* is dropped.
+  def self.listen(hop : Endpoint, host : String, port : Int32, max_connections : Int32 = MAX_CONNECTIONS, establish_ms : Int32 = ESTABLISH_TIMEOUT_MS, frame_ms : Int32 = FRAME_TIMEOUT_MS) : Int32
     listener = IyiSocket.listen(host, port)
     bound = listener.local_port
     hop.on_close do
       listener.close
       nil
     end
+    slots = Slots.new(max_connections)
     hop.spawn do
       until listener.closed?
         client = listener.accept
         case client
         when IyiSocket
-          attach(hop, client, false)
+          if slots.take
+            attach(hop, client, false, establish_ms, frame_ms, slots)
+          else
+            client.close
+          end
         when Cancelled
           break
         else
@@ -38,8 +66,7 @@ pub class TcpBearer
     socket = IyiSocket.connect(host, port, CONNECT_TIMEOUT_MS)
     case socket
     when IyiSocket
-      attach(hop, socket, true)
-      nil
+      attach(hop, socket, true, nil, FRAME_TIMEOUT_MS, nil) ? nil : HopError.new("#{host}:#{port}: the endpoint closed")
     when SocketError
       HopError.new("#{host}:#{port}: #{socket.message}")
     else
@@ -47,19 +74,31 @@ pub class TcpBearer
     end
   end
 
-  private def self.attach(hop : Endpoint, socket : IyiSocket, dialer : Bool) : Nil
+  # False when the endpoint took no link, with the socket closed.
+  private def self.attach(hop : Endpoint, socket : IyiSocket, dialer : Bool, establish_ms : Int32?, frame_ms : Int32, slots : Slots?) : Bool
     drop = -> do
       socket.close
       nil
     end
-    link = hop.link_up(dialer, drop) do |data|
+    link = hop.link_up(dialer, drop, establish_ms) do |data|
       write_frame(socket, data)
     end
-    return socket.close if link == 0
+    if link == 0
+      release(socket, slots)
+      return false
+    end
     hop.spawn do
-      read_loop(hop, socket, link)
+      read_loop(hop, socket, link, frame_ms)
       hop.link_down(link)
-      socket.close
+      release(socket, slots)
+    end
+    true
+  end
+
+  private def self.release(socket : IyiSocket, slots : Slots?) : Nil
+    socket.close
+    if held = slots
+      held.give
     end
   end
 
@@ -76,23 +115,34 @@ pub class TcpBearer
     socket.close unless socket.write(frame).is_a?(Int32)
   end
 
-  private def self.read_loop(hop : Endpoint, socket : IyiSocket, link : UInt64) : Nil
+  private def self.read_loop(hop : Endpoint, socket : IyiSocket, link : UInt64, frame_ms : Int32) : Nil
     header = Bytes.new(4)
     loop do
-      break unless read_exact(socket, header)
+      # Between frames a link may be idle for as long as it likes; a started one has a deadline.
+      break unless read_exact(socket, header[0, 1], nil)
+      due = Time.monotonic_nanoseconds.to_i64 + frame_ms.to_i64 * 1_000_000_i64
+      break unless read_exact(socket, header[1, 3], due)
       size = (header[0].to_u32 << 24) | (header[1].to_u32 << 16) | (header[2].to_u32 << 8) | header[3].to_u32
       # Refused before the frame's buffer is allocated.
       break if size > MAX_FRAME
       data = Bytes.new(size.to_i)
-      break unless read_exact(socket, data)
+      break unless read_exact(socket, data, due)
       hop.receive(link, data)
     end
   end
 
-  private def self.read_exact(socket : IyiSocket, into : Bytes) : Bool
+  # False on the end of the stream, a failure, or *due* (monotonic nanoseconds) passing.
+  private def self.read_exact(socket : IyiSocket, into : Bytes, due : Int64?) : Bool
     got = 0
     while got < into.size
       return false if socket.closed?
+      wait : Int32? = nil
+      if limit = due
+        left = (limit - Time.monotonic_nanoseconds.to_i64) // 1_000_000_i64
+        return false if left <= 0
+        wait = left.to_i
+      end
+      socket.read_timeout_ms = wait
       n = socket.read(into[got, into.size - got])
       return false unless n.is_a?(Int32) && n > 0
       got += n

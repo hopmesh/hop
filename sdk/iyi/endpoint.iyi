@@ -8,6 +8,9 @@ import std/time::{Time}
 # Packets a link's writer may hold before the link is dropped as stalled.
 pub LINK_QUEUE = 64
 
+# How long a bearer gives an accepted connection to finish its handshake.
+pub ESTABLISH_TIMEOUT_MS = 10_000
+
 pub struct HopError
   getter text : String
 
@@ -65,12 +68,18 @@ pub struct Message
   end
 end
 
-# One live link: the packets waiting for its writer, and how its bearer closes it.
+# One live link: the packets waiting for its writer, how its bearer closes it, and when (monotonic
+# nanoseconds) its handshake is due.
 class Link
   getter queue : Channel(Bytes)
   getter drop : Proc(Nil)?
+  getter due : Int64?
 
-  def initialize(@queue : Channel(Bytes), @drop : Proc(Nil)?)
+  def initialize(@queue : Channel(Bytes), @drop : Proc(Nil)?, @due : Int64?)
+  end
+
+  def established : Nil
+    @due = nil
   end
 end
 
@@ -242,14 +251,19 @@ pub class Endpoint
   end
 
   # The bearer seam: a link is up, and *send* writes one packet to its far side. *send* runs in the
-  # link's own task, so it may block. A link that falls LINK_QUEUE packets behind is dropped, and
-  # *drop* then closes its connection; `close` calls it too.
-  def link_up(dialer : Bool, drop : Proc(Nil)? = nil, &send : Bytes -> Nil) : UInt64
+  # link's own task, so it may block. A link that falls LINK_QUEUE packets behind is dropped, and so
+  # is one whose handshake has not finished *establish_ms* from now; *drop* then closes its
+  # connection, and `close` calls it too. Answers 0, and takes no link, once the endpoint is closed.
+  def link_up(dialer : Bool, drop : Proc(Nil)? = nil, establish_ms : Int32? = nil, &send : Bytes -> Nil) : UInt64
     return 0_u64 if @closed
     @next_link += 1_u64
     link = @next_link
     queue = Channel(Bytes).new(LINK_QUEUE)
-    @links[link] = Link.new(queue, drop)
+    due : Int64? = nil
+    if allowed = establish_ms
+      due = Time.monotonic_nanoseconds.to_i64 + allowed.to_i64 * 1_000_000_i64
+    end
+    @links[link] = Link.new(queue, drop, due)
     @node.link_up(link, dialer)
     spawn do
       loop do
@@ -286,14 +300,14 @@ pub class Endpoint
   def close : Nil
     return if @closed
     @closed = true
-    @closers.each { |closer| closer.call }
+    @closers.each { |closer| guarded(closer) }
     @closers.clear
     open_links = @links.values
     @links.clear
     open_links.each do |entry|
       entry.queue.close
       if drop = entry.drop
-        drop.call
+        guarded(drop)
       end
     end
     @waiting.each { |_, channel| channel.close }
@@ -309,12 +323,37 @@ pub class Endpoint
     return unless entry
     link_down(link)
     if drop = entry.drop
-      drop.call
+      guarded(drop)
     end
+  end
+
+  # Runs a callback the program gave us at a task boundary, the only place a panic is caught, so one
+  # that panics (the runtime prints it) does not stop the teardown around it.
+  private def guarded(callback : Proc(Nil)) : Nil
+    group do |g|
+      g.spawn(unit: :same) { callback.call }.value
+    end
+    nil
+  end
+
+  private def drop_unestablished : Nil
+    now = Time.monotonic_nanoseconds.to_i64
+    overdue = [] of UInt64
+    @links.each do |link, entry|
+      due = entry.due
+      next unless due && now >= due
+      if @node.established?(link)
+        entry.established
+      else
+        overdue << link
+      end
+    end
+    overdue.each { |link| drop_link(link) }
   end
 
   private def pump : Nil
     @node.tick(now_ms)
+    drop_unestablished
     @node.drain.each do |packet|
       entry = @links[packet.link]?
       next unless entry
@@ -358,11 +397,14 @@ pub class Endpoint
       end
       status = answer.status
       status = 500 if status < 0 || status > 65535
-      unless @node.respond(request.from, request.id, status.to_u16, answer.body)
+      if @node.respond(request.from, request.id, status.to_u16, answer.body)
+        # libhop accepted the request along with its answer.
+        @serving.delete(key)
+      else
+        # Left pending in libhop, and in @serving so the pump does not run the handler again every
+        # tick. A persistent endpoint is offered it again when it next opens.
         STDERR.puts "hop: the answer to hops://#{request.service}/#{request.method} was not sent" unless @closed
       end
-      @node.accept_request(request.id)
-      @serving.delete(key)
     end
   end
 

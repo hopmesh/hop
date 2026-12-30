@@ -21,11 +21,10 @@ pub class Discovery
   # Reads and verifies `https://name`'s record, dials the endpoint it names and answers the address
   # to `request` or `send` to. The certificate is checked against `HTTP.tls_config`.
   def self.dial(hop : Endpoint, base : String) : Bytes | HopError
-    origin = base.ends_with?("/") ? base[0, base.bytesize - 1] : base
-    unless origin.starts_with?("https://") && !authority(origin).includes?("@")
-      return HopError.new("a discovery base URL is an https:// origin without credentials: #{base}")
-    end
-    document = fetch(origin + WELL_KNOWN)!
+    authority = bare_authority(base)
+    # The URL is not echoed: one refused here may carry a password.
+    return HopError.new("a discovery base URL is a bare https:// origin: no path, query, fragment or credentials") unless authority
+    document = fetch("https://" + authority + WELL_KNOWN)!
     info, record = verified(document)!
     return HopError.new("#{base}: the record names no wss:// endpoint") unless info.endpoint.starts_with?("wss://")
     now = Time.utc.to_unix.to_u64
@@ -36,10 +35,14 @@ pub class Discovery
     address
   end
 
-  private def self.authority(origin : String) : String
-    rest = origin[8, origin.bytesize - 8]
-    slash = rest.index("/")
-    slash ? rest[0, slash] : rest
+  # The `host` or `host:port` of a bare https:// origin (a lone trailing slash allowed), else nil.
+  private def self.bare_authority(base : String) : String?
+    return nil unless base.starts_with?("https://")
+    rest = base[8, base.bytesize - 8]
+    rest = rest[0, rest.bytesize - 1] if rest.ends_with?("/")
+    return nil if rest.empty? || rest.starts_with?(":")
+    return nil if ["/", "?", "#", "@", "\\", " "].any? { |mark| rest.includes?(mark) }
+    rest
   end
 
   private def self.fetch(url : String) : String | HopError

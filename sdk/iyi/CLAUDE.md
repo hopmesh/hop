@@ -29,6 +29,12 @@ examples/      loopback, server, client
   that panics answers 500; a message handler that panics leaves the message queued for the next open.
 - **Each link has a writer task and a 64-packet channel.** The pump never writes, so a stalled peer
   cannot block it; a full channel drops the link.
+- **Accepted links have a handshake deadline** (`link_up`'s `establish_ms`), checked by the pump with
+  `hop_link_is_up`, so a silent peer cannot keep a listener's place.
+- **A request is accepted only by a sent answer** (`hop_send_service_response` does it). A refused one
+  stays pending and in `@serving`, so the handler does not run again every tick.
+- **User callbacks run at a task boundary** (`guarded`): `close` must reach `hop_node_free` even when
+  one panics.
 - **C callbacks take no closures.** State travels through `ctx` with `Box`. A local declared in a callback
   must not share its name with one outside it, or the proc captures and will not convert.
 - **Every pointer lives only during its callback:** copy it.

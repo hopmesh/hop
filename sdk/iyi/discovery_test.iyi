@@ -89,11 +89,18 @@ test "a name's signed record over TLS names an endpoint that answers" do
   end
 end
 
-test "a discovery URL that is not an https origin is refused" do
-  plain = dialed("http://localhost:PORT", nil)
-  assert plain.is_a?(HopError)
-  assert plain.text.includes?("https://") if plain.is_a?(HopError)
-  credentials = dialed("https://user:secret@localhost:PORT", nil)
-  assert credentials.is_a?(HopError)
-  assert credentials.text.includes?("https://") if credentials.is_a?(HopError)
+# Whether *url* was refused for its shape, before anything was fetched.
+def refused_shape?(url : String) : Bool
+  got = dialed(url, nil)
+  got.is_a?(HopError) && got.text.includes?("bare https:// origin")
+end
+
+test "a discovery URL that is not a bare https origin is refused" do
+  ["http://localhost:PORT", "https://user:secret@localhost:PORT", "https://localhost:PORT/path",
+   "https://localhost:PORT?x=1", "https://localhost:PORT/?x=1", "https://localhost:PORT#top",
+   "https://localhost:PORT//", "https://", "https://:PORT", "https://local host:PORT"].each do |url|
+    assert refused_shape?(url), url
+  end
+  # A lone trailing slash is still an origin: the refusal is the fetch's, not the URL's.
+  assert !refused_shape?("https://localhost:PORT/")
 end

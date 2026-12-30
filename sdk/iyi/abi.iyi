@@ -38,6 +38,7 @@ lib LibHop
 
   fun link_up = hop_link_up(node : Void*, link : UInt64, role : UInt32) : Void
   fun link_down = hop_link_down(node : Void*, link : UInt64) : Void
+  fun link_is_up = hop_link_is_up(node : Void*, link : UInt64) : Bool
   fun bytes_received = hop_bytes_received(node : Void*, link : UInt64, data : UInt8*, len : Sz) : Void
   fun drain_outgoing = hop_drain_outgoing(node : Void*, sink : (Void*, UInt64, UInt8*, Sz ->), ctx : Void*) : Void
 
@@ -327,6 +328,11 @@ pub class Node
     LibHop.link_down(@raw, link) if open?
   end
 
+  # Whether the handshake on *link* has finished.
+  def established?(link : UInt64) : Bool
+    open? && LibHop.link_is_up(@raw, link)
+  end
+
   def receive(link : UInt64, data : Bytes) : Nil
     LibHop.bytes_received(@raw, link, data.to_unsafe, sz(data.size)) if open?
   end
@@ -396,10 +402,6 @@ pub class Node
       false
     }, Box.box(sieve))
     sieve.found
-  end
-
-  def accept_request(id : Bytes) : Nil
-    LibHop.accept_service_request(@raw, id.to_unsafe) if open? && id.size == 32
   end
 
   def responses : Array(Answer)

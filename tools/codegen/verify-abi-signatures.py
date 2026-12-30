@@ -1128,7 +1128,6 @@ WRAPPER_EXCLUSIONS = {
         "hop_validate_wire_bundle",
     },
     "iyi": {
-        "hop_link_is_up",
         "hop_link_up_private",
         "hop_is_secured",
         "hop_message_status",

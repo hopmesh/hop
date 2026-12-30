@@ -123,8 +123,13 @@ Behind a proxy that ends TLS, leave `tls` out and give the public `wss://` URL.
 (`cluster`, `cluster_quorum`), identity events, and signed reach records.
 
 Both bearers refuse a packet over 1 MiB, and a link that falls 64 packets behind is dropped, so one slow
-peer does not hold up the others. To carry packets another way, use the bearer seam: `link_up`,
-`receive` and `link_down`.
+peer does not hold up the others. A listener holds at most 1024 connections, drops one whose handshake
+has not finished in 10 seconds, and `TcpBearer` drops a frame that takes more than 30 seconds to arrive
+(`max_connections`, `establish_ms` and `frame_ms` change these). To carry packets another way, use the
+bearer seam: `link_up`, `receive` and `link_down`.
+
+An answer libhop refuses (a body over 16 MiB) is logged, and the request stays unanswered and
+unacknowledged: its sender sends it again, and a persistent endpoint is offered it when it next opens.
 
 ## Run the examples
 
