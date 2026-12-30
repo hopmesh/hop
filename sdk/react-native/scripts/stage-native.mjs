@@ -134,7 +134,7 @@ function verifySources(dir, name) {
         ...['HopBearerBle', 'HopBearerLan', 'HopBearerMeshtastic'].map(n => [`bearers/apple/${n}/Sources/${n}`, `ios/vendor/Sources/${n}`, '.swift']),
       ]
     : [
-        ...['Hop.kt', 'Bearers.kt', 'Transport.kt'].map(n => [`sdk/android/src/main/kotlin/sh/hopme/${n}`, `android/vendor/kotlin/sh/hopme/${n}`, '.kt']),
+        ...['Hop.kt', 'Bearers.kt', 'Requests.kt', 'Transport.kt'].map(n => [`sdk/android/src/main/kotlin/sh/hopme/${n}`, `android/vendor/kotlin/sh/hopme/${n}`, '.kt']),
         ...['ble', 'lan', 'meshtastic'].map(n => [`bearers/android/bearer-${n}/src/main/java/sh/hopme/bearers/${n}`, `android/vendor/kotlin/sh/hopme/bearers/${n}`, '.kt']),
       ];
   const expected = new Set();
@@ -225,7 +225,7 @@ function checkTree(dir) {
       }
       for (const file of ['Info.plist', 'LICENSE.md', 'THIRD-PARTY-NOTICES.md']) requireFile(join(base, 'libhop.xcframework', file));
     } else {
-      for (const source of ['Hop.kt', 'Bearers.kt', 'Transport.kt', 'bearers/ble/BleBearer.kt', 'bearers/lan/LanBearer.kt', 'bearers/meshtastic/MeshtasticBearer.kt']) requireFile(join(base, 'kotlin/sh/hopme', source));
+      for (const source of ['Hop.kt', 'Bearers.kt', 'Requests.kt', 'Transport.kt', 'bearers/ble/BleBearer.kt', 'bearers/lan/LanBearer.kt', 'bearers/meshtastic/MeshtasticBearer.kt']) requireFile(join(base, 'kotlin/sh/hopme', source));
       for (const abi of Object.keys(targets)) requireFile(join(base, 'jniLibs', abi, 'libhop.so'));
     }
   }
@@ -289,7 +289,7 @@ if (check) {
         }
       } else {
         const kotlin = join(dest, 'kotlin/sh/hopme');
-        for (const name of ['Hop.kt', 'Bearers.kt', 'Transport.kt']) copyFile(join(root, 'sdk/android/src/main/kotlin/sh/hopme', name), join(kotlin, name));
+        for (const name of ['Hop.kt', 'Bearers.kt', 'Requests.kt', 'Transport.kt']) copyFile(join(root, 'sdk/android/src/main/kotlin/sh/hopme', name), join(kotlin, name));
         for (const name of ['ble', 'lan', 'meshtastic']) copySources(join(root, `bearers/android/bearer-${name}/src/main/java/sh/hopme/bearers/${name}`), join(kotlin, 'bearers', name), '.kt');
         if (!sourcesOnly) for (const [abi, target] of Object.entries(targets)) {
           let source;

@@ -98,8 +98,8 @@ def check(path):
         require(notice in members and digest(archive, members[notice]) == record.get("noticesSha256"), "root notices hash differs")
 
         mandatory = {
-            *(f"ios/vendor/Sources/{source}" for source in ("Hop/Hop.swift", "Hop/Runtime.swift", "HopContract/Bearers.swift", "HopBearerBle/BleBearer.swift", "HopBearerLan/LanBearer.swift", "HopBearerMeshtastic/MeshtasticBearer.swift")),
-            *(f"android/vendor/kotlin/sh/hopme/{source}" for source in ("Hop.kt", "Bearers.kt", "Transport.kt", "bearers/ble/BleBearer.kt", "bearers/lan/LanBearer.kt", "bearers/meshtastic/MeshtasticBearer.kt")),
+            *(f"ios/vendor/Sources/{source}" for source in ("Hop/Hop.swift", "Hop/Runtime.swift", "Hop/Services.swift", "HopContract/Bearers.swift", "HopBearerBle/BleBearer.swift", "HopBearerLan/LanBearer.swift", "HopBearerMeshtastic/MeshtasticBearer.swift")),
+            *(f"android/vendor/kotlin/sh/hopme/{source}" for source in ("Hop.kt", "Bearers.kt", "Requests.kt", "Transport.kt", "bearers/ble/BleBearer.kt", "bearers/lan/LanBearer.kt", "bearers/meshtastic/MeshtasticBearer.kt")),
             *(f"android/vendor/jniLibs/{abi}/libhop.so" for abi in ABIS),
             *(f"ios/vendor/libhop.xcframework/{slice_id}/{file}" for slice_id in SLICES for file in ("libhop.a", "Headers/hop.h", "Headers/module.modulemap")),
             *(f"ios/vendor/libhop.xcframework/{file}" for file in ("Info.plist", "LICENSE.md", "THIRD-PARTY-NOTICES.md")),

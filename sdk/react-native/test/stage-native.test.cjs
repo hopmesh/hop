@@ -15,11 +15,11 @@ function fixture() {
     ios: [
       ...['ios-arm64', 'ios-arm64_x86_64-simulator'].flatMap(slice => ['libhop.a', 'Headers/hop.h', 'Headers/module.modulemap'].map(file => `ios/vendor/libhop.xcframework/${slice}/${file}`)),
       ...['Info.plist', 'LICENSE.md', 'THIRD-PARTY-NOTICES.md'].map(file => `ios/vendor/libhop.xcframework/${file}`),
-      ...['Hop/Hop.swift', 'Hop/Runtime.swift', 'HopContract/Bearers.swift', 'HopBearerBle/BleBearer.swift', 'HopBearerLan/LanBearer.swift', 'HopBearerMeshtastic/MeshtasticBearer.swift'].map(file => `ios/vendor/Sources/${file}`),
+      ...['Hop/Hop.swift', 'Hop/Runtime.swift', 'Hop/Services.swift', 'HopContract/Bearers.swift', 'HopBearerBle/BleBearer.swift', 'HopBearerLan/LanBearer.swift', 'HopBearerMeshtastic/MeshtasticBearer.swift'].map(file => `ios/vendor/Sources/${file}`),
     ],
     android: [
       ...['arm64-v8a', 'armeabi-v7a', 'x86', 'x86_64'].map(abi => `android/vendor/jniLibs/${abi}/libhop.so`),
-      ...['Hop.kt', 'Bearers.kt', 'Transport.kt', 'bearers/ble/BleBearer.kt', 'bearers/lan/LanBearer.kt', 'bearers/meshtastic/MeshtasticBearer.kt'].map(file => `android/vendor/kotlin/sh/hopme/${file}`),
+      ...['Hop.kt', 'Bearers.kt', 'Requests.kt', 'Transport.kt', 'bearers/ble/BleBearer.kt', 'bearers/lan/LanBearer.kt', 'bearers/meshtastic/MeshtasticBearer.kt'].map(file => `android/vendor/kotlin/sh/hopme/${file}`),
     ],
   };
   for (const [name, paths] of Object.entries(entries)) {
