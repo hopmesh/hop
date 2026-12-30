@@ -5,6 +5,8 @@ git-cliff. Do not edit by hand.
 ## Unreleased
 
 ### Bug Fixes
+- keep the wasm setter out of sdk/hop.h and keep pre-wasm release bundles verifiable (629ec59)
+- harden the iyi pack after review (2f01dc6)
 - route on the whole request head, keep refusals counted (5d87af5)
 - answer every request the WebSocket port turns away (469538a)
 - use contact codes in standalone SDK examples (30e7166)
@@ -12,14 +14,22 @@ git-cliff. Do not edit by hand.
 - update SDK tests for post-quantum identities (8fef2ea)
 
 ### Chore
+- regenerate third-party notices for the wasm32 random source move (0e6c8d1)
 - move the wire baseline to v0.1.0 (8774532)
 - pin the v0.1.0 archive (54b17e1)
 
 ### Documentation
+- regenerate from conventional commits (6d434fc)
 - say how far back the relay's logs reach, and what the counts show (3713f25)
 - regenerate from conventional commits (9a7b43c)
 
+### Features
+- mirror sdk/iyi as hop-sdk-iyi and check it on release (b468d79)
+- on wasm32 the application picks the getrandom backend, and libhop ships for freestanding wasm32 (930d5d4)
+- add the iyi endpoint pack (7b53f6a)
+
 ### Testing
+- build the journal fixture from the versioned bundle names (3239985)
 - learn the server by contact code in the acceptance run (0fb39c8)
 - exclude the forgery tests from the wire source manifest (ec1bc84)
 ## 0.1.0 (2026-12-28)
