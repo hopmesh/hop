@@ -2,6 +2,7 @@ package hop
 
 import (
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 )
@@ -20,7 +21,8 @@ type Request struct {
 type Reply func(status uint16, body []byte) bool
 
 // Handler receives an inbound request. Delivery is durable store-and-forward; a reply may arrive
-// later. Treat it like a queue consumer, not a synchronous HTTP handler.
+// later. Treat it like a queue consumer, not a synchronous HTTP handler. See Handle for the form
+// that returns its reply.
 type Handler func(req *Request, reply Reply)
 
 type config struct {
@@ -31,6 +33,7 @@ type config struct {
 	tickMs    int
 	cluster   string // passphrase; empty = unclustered
 	quorum    uint32 // min live members before processing (CP); 0 = disabled (default)
+	workers   int    // handlers that may run at once
 }
 
 // Option configures New.
@@ -66,9 +69,13 @@ type Endpoint struct {
 	n        *node
 	mu       sync.Mutex
 	nodeMu   sync.Mutex // serializes every libhop call on n vs. Close so a late bearer goroutine
-	handlers map[string]Handler
+	handlers map[string]serviceHandler
 	links    map[uint64]func([]byte)
-	pending  map[string]chan [2]interface{} // reqID -> {status, body}
+	pending  map[string]chan ServiceResp // reqID -> the waiting Request
+	timedOut map[string]bool             // reqIDs given up on, whose late reply is accepted and dropped
+	dmu      sync.Mutex                  // guards inbound; taken before mu and nodeMu, never after
+	inbound  map[string]*inbound         // reqID -> state of a request libhop still has queued
+	jobs     chan job
 	done     chan struct{}
 	closers  []func() // bearer teardown hooks (listeners/conns), run by Close before freeing n
 	closed   bool
@@ -105,7 +112,7 @@ func New(opts ...Option) (*Endpoint, error) {
 	if err := assertABI(); err != nil {
 		return nil, err
 	}
-	cfg := config{tickMs: 50}
+	cfg := config{tickMs: 50, workers: 1}
 	for _, o := range opts {
 		o(&cfg)
 	}
@@ -132,9 +139,12 @@ func New(opts ...Option) (*Endpoint, error) {
 	}
 	e := &Endpoint{
 		n:        n,
-		handlers: map[string]Handler{},
+		handlers: map[string]serviceHandler{},
 		links:    map[uint64]func([]byte){},
-		pending:  map[string]chan [2]interface{}{},
+		pending:  map[string]chan ServiceResp{},
+		timedOut: map[string]bool{},
+		inbound:  map[string]*inbound{},
+		jobs:     make(chan job, jobQueue),
 		done:     make(chan struct{}),
 	}
 	n.tick(nowMs())
@@ -144,6 +154,9 @@ func New(opts ...Option) (*Endpoint, error) {
 	}
 	if cfg.quorum > 0 {
 		n.clusterSetQuorum(cfg.quorum)
+	}
+	for i := 0; i < max(cfg.workers, 1); i++ {
+		go e.work()
 	}
 	go e.pumpLoop(time.Duration(cfg.tickMs) * time.Millisecond)
 	return e, nil
@@ -229,14 +242,6 @@ func (e *Endpoint) RelayPool() (total, available int) {
 	return total, available
 }
 
-// On registers a receiver for a hops:// service.
-func (e *Endpoint) On(service string, h Handler) {
-	e.mu.Lock()
-	e.handlers[service] = h
-	e.mu.Unlock()
-	e.withNode(func(n *node) { n.subscribe(service) })
-}
-
 // Address is this endpoint's base58 address (publish it, or its HNS name).
 func (e *Endpoint) Address() string {
 	var s string
@@ -299,8 +304,10 @@ func (e *Endpoint) AcceptIdentityEvent(id []byte) (bool, error) {
 // which default the timeout too).
 const DefaultRequestTimeout = 15 * time.Second
 
-// Request calls a service on a remote endpoint (dst is a base58 address). Blocks until the response
-// returns (delay-tolerant) or DefaultRequestTimeout elapses. Use RequestTimeout to override.
+// Request calls a service on a remote endpoint (dst is its contact code or base58 address). Blocks
+// until the response returns (delay-tolerant) or DefaultRequestTimeout elapses, which is reported as
+// a *TimeoutError. Any reply, whatever its status, is returned without an error. Use RequestTimeout
+// to override the timeout.
 func (e *Endpoint) Request(dst, service, method string, args []byte) (uint16, []byte, error) {
 	return e.RequestTimeout(dst, service, method, args, DefaultRequestTimeout)
 }
@@ -318,11 +325,26 @@ func (e *Endpoint) AcceptServiceResponse(requestID []byte) (bool, error) {
 
 // RequestTimeout is Request with an explicit timeout.
 func (e *Endpoint) RequestTimeout(dst, service, method string, args []byte, timeout time.Duration) (uint16, []byte, error) {
-	dstBytes, err := fromB58(dst)
+	reqID, reply, err := e.send(dst, service, method, args)
 	if err != nil {
 		return 0, nil, err
 	}
-	ch := make(chan [2]interface{}, 1)
+	return e.await(reqID, reply, service, method, timeout)
+}
+
+// send queues a request and registers the waiter for its reply.
+func (e *Endpoint) send(dst, service, method string, args []byte) ([]byte, <-chan ServiceResp, error) {
+	var dstBytes []byte
+	var err error
+	if strings.Contains(dst, ":") { // contact codes carry a scheme; base58 has no colon
+		dstBytes, err = e.LearnContactCode(dst)
+	} else {
+		dstBytes, err = fromB58(dst)
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	ch := make(chan ServiceResp, 1)
 	var reqID []byte
 	var sErr error
 	// Register the waiter WHILE still holding nodeMu (inside this withNode), so pump's
@@ -338,32 +360,70 @@ func (e *Endpoint) RequestTimeout(dst, service, method string, args []byte, time
 			e.mu.Unlock()
 		}
 	}) {
-		return 0, nil, fmt.Errorf("endpoint is closed")
+		return nil, nil, fmt.Errorf("endpoint is closed")
 	}
 	if sErr != nil {
-		return 0, nil, sErr
+		return nil, nil, sErr
 	}
+	return reqID, ch, nil
+}
+
+// await blocks for the reply to a sent request and accepts it.
+func (e *Endpoint) await(reqID []byte, reply <-chan ServiceResp, service, method string, timeout time.Duration) (uint16, []byte, error) {
 	key := string(reqID)
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	var r ServiceResp
 	select {
-	case r := <-ch:
-		accepted, err := e.AcceptServiceResponse(reqID)
-		if err != nil || !accepted {
-			if err == nil {
-				err = fmt.Errorf("service response acceptance failed")
-			}
-			return 0, nil, err
-		}
-		return r[0].(uint16), r[1].([]byte), nil
+	case r = <-reply:
 	case <-e.done: // Close() fires this, so an in-flight caller fails fast instead of blocking the full timeout
 		e.mu.Lock()
 		delete(e.pending, key)
 		e.mu.Unlock()
 		return 0, nil, fmt.Errorf("endpoint closed")
-	case <-time.After(timeout):
+	case <-timer.C:
 		e.mu.Lock()
-		delete(e.pending, key)
+		_, waiting := e.pending[key]
+		if waiting {
+			delete(e.pending, key)
+			e.timedOut[key] = true
+		}
 		e.mu.Unlock()
-		return 0, nil, fmt.Errorf("hops://%s/%s timed out after %s", service, method, timeout)
+		if waiting {
+			return 0, nil, &TimeoutError{RequestID: reqID, service: service, method: method, after: timeout}
+		}
+		r = <-reply // routed as the timer fired
+	}
+	accepted, err := e.AcceptServiceResponse(reqID)
+	if err != nil || !accepted {
+		if err == nil {
+			err = fmt.Errorf("service response acceptance failed")
+		}
+		return 0, nil, err
+	}
+	return r.Status, r.Body, nil
+}
+
+// routeResponse is where every polled response goes. One nobody here is waiting for stays queued,
+// unless this process timed out on it.
+func (e *Endpoint) routeResponse(r ServiceResp) {
+	key := string(r.ForRequestID)
+	e.mu.Lock()
+	waiter := e.pending[key]
+	delete(e.pending, key)
+	late := e.timedOut[key]
+	e.mu.Unlock()
+	if waiter != nil {
+		waiter <- r
+		return
+	}
+	if !late {
+		return
+	}
+	if ok, err := e.AcceptServiceResponse(r.ForRequestID); ok && err == nil {
+		e.mu.Lock()
+		delete(e.timedOut, key)
+		e.mu.Unlock()
 	}
 }
 
@@ -400,8 +460,8 @@ func (e *Endpoint) pumpLoop(dt time.Duration) {
 }
 
 func (e *Endpoint) pump() {
-	// Each node call is its own withNode; the lock is never held across a bearer send or a handler, so
-	// a reply issued from a handler re-enters via its own withNode without deadlocking.
+	// Each node call is its own withNode; the lock is never held across a bearer send. Handlers run in
+	// the workers, so one may block or call Request without stalling the pump.
 	var out []OutPacket
 	if !e.withNode(func(n *node) {
 		n.tick(nowMs())
@@ -417,42 +477,11 @@ func (e *Endpoint) pump() {
 			send(p.Bytes)
 		}
 	}
-	var reqs []ServiceReq
-	e.withNode(func(n *node) { reqs = n.takeServiceRequests() })
-	for _, r := range reqs {
-		e.mu.Lock()
-		h := e.handlers[r.Service]
-		e.mu.Unlock()
-		if h != nil {
-			req := &Request{From: toB58(r.From), FromBytes: r.From, RequestID: r.RequestID, Service: r.Service, Method: r.Method, Args: r.Args}
-			to, rid := r.From, r.RequestID
-			reply := Reply(func(status uint16, body []byte) bool {
-				ok := false
-				e.withNode(func(n *node) { ok = n.sendServiceResponse(to, rid, status, body) })
-				return ok
-			})
-			func() {
-				defer func() {
-					if rec := recover(); rec != nil {
-						// Handler panicked: leave request queued for redelivery
-					}
-				}()
-				h(req, reply)
-				e.withNode(func(n *node) { n.acceptServiceRequest(rid) })
-			}()
-		}
-	}
+	e.dispatch(time.Now())
 	var resps []ServiceResp
 	e.withNode(func(n *node) { resps = n.takeServiceResponses() })
 	for _, r := range resps {
-		key := string(r.ForRequestID)
-		e.mu.Lock()
-		ch := e.pending[key]
-		delete(e.pending, key)
-		e.mu.Unlock()
-		if ch != nil {
-			ch <- [2]interface{}{r.Status, r.Body}
-		}
+		e.routeResponse(r)
 	}
 }
 
