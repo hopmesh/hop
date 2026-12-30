@@ -36,6 +36,10 @@ defmodule Hop.Endpoint do
   # Delay before the attempt that follows the n-th failure: next pump tick, then one second.
   @retry_delay_ms %{1 => 0, 2 => 1_000}
   @unmatched_grace_ms 2_000
+  # Core's default lifetime for a request: no reply can arrive for one older than this.
+  @request_lifetime_ms 86_400_000
+  # The longest delay an Erlang timer takes.
+  @max_timeout_ms 4_294_967_295
   @handler_failed "the handler failed"
   @no_such_service "no such service"
 
@@ -75,8 +79,12 @@ defmodule Hop.Endpoint do
   it returns `{:error, {:timeout, request_id}}`; the request is **not** cancelled and may still be
   delivered and handled. Anything else is `{:error, reason}` and nothing was sent, except
   `{:error, :closed}`, which the endpoint also returns when it stops while you are waiting.
+
+  `timeout` is `:infinity` or an integer from 0 to #{@max_timeout_ms}. Anything else raises in the
+  caller, before anything is sent.
   """
-  def request(pid, dst, service, method, args \\ "", timeout \\ 15_000) do
+  def request(pid, dst, service, method, args \\ "", timeout \\ 15_000)
+      when timeout == :infinity or timeout in 0..@max_timeout_ms do
     case encode(args) do
       {:ok, bytes} ->
         GenServer.call(pid, {:request, dst, service, method, bytes, timeout}, :infinity)
@@ -198,8 +206,10 @@ defmodule Hop.Endpoint do
        links: %{},
        # request_id => {caller, timer} for callers still waiting
        pending: %{},
-       # ids whose caller gave up in this process: a late reply for one of these is dropped
-       timed_out: MapSet.new(),
+       # request_id => expiry timer, for responses to drop: the caller gave up in this process, or
+       # core could not yet remove a response that was delivered
+       late: %{},
+       accept_response: &Native.accept_service_response/2,
        # {from, request_id} => %{state, failures, replied} for requests core still holds
        requests: %{},
        # monitor ref => {from, request_id} for running handlers
@@ -258,8 +268,10 @@ defmodule Hop.Endpoint do
     end
   end
 
-  def handle_call({:respond, from, req_id, status, body}, _from, st),
-    do: {:reply, respond(st.node, from, req_id, status, body), st}
+  # The one place a handler's reply is claimed: a handler that dies before getting here has not
+  # replied, so it is retried.
+  def handle_call({:respond, {from, req_id, replied}, status, body}, _from, st),
+    do: {:reply, claim(replied) and respond(st.node, from, req_id, status, body), st}
 
   @impl true
   def handle_cast({:deliver, link, bytes}, st) do
@@ -303,9 +315,11 @@ defmodule Hop.Endpoint do
 
       {{caller, _timer}, pending} ->
         GenServer.reply(caller, {:error, {:timeout, req_id}})
-        {:noreply, %{st | pending: pending, timed_out: MapSet.put(st.timed_out, req_id)}}
+        {:noreply, mark_late(%{st | pending: pending}, req_id)}
     end
   end
+
+  def handle_info({:forget_late, req_id}, st), do: {:noreply, unmark_late(st, req_id)}
 
   # A handler process ended. It exits with `{:shutdown, outcome}`; any other reason means it was
   # killed (or took a linked crash), which counts as a failed attempt.
@@ -364,24 +378,40 @@ defmodule Hop.Endpoint do
     %{st | pending: Map.put(st.pending, req_id, {caller, timer})}
   end
 
-  # Every response goes through here. An id nobody is waiting on and that did not time out in this
-  # process stays queued in core.
+  # Every response goes through here. An id nobody is waiting on and that is not marked late stays
+  # queued in core.
   defp route_response(st, for_id, status, body) do
     cond do
       waiter = st.pending[for_id] ->
         {caller, timer} = waiter
         if timer, do: Process.cancel_timer(timer)
         GenServer.reply(caller, {:ok, status, body})
-        Native.accept_service_response(st.node, for_id)
-        %{st | pending: Map.delete(st.pending, for_id)}
+        drop_response(%{st | pending: Map.delete(st.pending, for_id)}, for_id)
 
-      MapSet.member?(st.timed_out, for_id) ->
-        Native.accept_service_response(st.node, for_id)
-        %{st | timed_out: MapSet.delete(st.timed_out, for_id)}
+      Map.has_key?(st.late, for_id) ->
+        drop_response(st, for_id)
 
       true ->
         st
     end
+  end
+
+  # Consume a response nobody is waiting on. If core cannot remove it durably the id stays marked, so
+  # a later poll tries again instead of leaving it to hold a queue slot.
+  defp drop_response(st, req_id) do
+    st = unmark_late(st, req_id)
+    if st.accept_response.(st.node, req_id), do: st, else: mark_late(st, req_id)
+  end
+
+  defp mark_late(st, req_id) do
+    timer = Process.send_after(self(), {:forget_late, req_id}, @request_lifetime_ms)
+    put_in(st.late[req_id], timer)
+  end
+
+  defp unmark_late(st, req_id) do
+    {timer, late} = Map.pop(st.late, req_id)
+    if timer, do: Process.cancel_timer(timer)
+    %{st | late: late}
   end
 
   # ---- server side ----
@@ -480,23 +510,23 @@ defmodule Hop.Endpoint do
   end
 
   # The `reply` handed to a handler. The flag is shared by every attempt at one request, so only the
-  # first reply is ever sent.
+  # first reply is ever sent. The endpoint sets it when it takes the reply.
   defp reply_fun(server, from, req_id, replied) do
     fn status, body when status in 0..0xFFFF ->
-      claim(replied) and deliver_reply(server, from, req_id, status, body)
+      deliver_reply(server, {from, req_id, replied}, status, body)
     end
   end
 
   defp claim(replied), do: :atomics.compare_exchange(replied, 1, 0, 1) == :ok
 
-  defp deliver_reply(server, from, req_id, status, body) do
+  defp deliver_reply(server, request, status, body) do
     case encode(body) do
       {:ok, bytes} ->
-        GenServer.call(server, {:respond, from, req_id, status, bytes})
+        GenServer.call(server, {:respond, request, status, bytes}, :infinity)
 
       {:error, why} ->
         Logger.error("Hop: a reply body could not be encoded: #{why}")
-        GenServer.call(server, {:respond, from, req_id, 500, @handler_failed})
+        GenServer.call(server, {:respond, request, 500, @handler_failed}, :infinity)
         false
     end
   catch

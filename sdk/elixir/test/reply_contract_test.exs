@@ -85,12 +85,80 @@ defmodule Hop.ReplyContractTest do
     send(handler, :go)
     assert_receive {:replied, true}
     # Once the reply lands it is consumed, so it does not hold a queue slot.
-    assert eventually(fn -> :sys.get_state(client).timed_out == MapSet.new() end)
+    assert eventually(fn -> :sys.get_state(client).late == %{} end)
+    refute id in queued_responses(client)
+  end
 
-    refute id in Enum.map(
-             Hop.Native.take_service_responses(:sys.get_state(client).node),
-             &elem(&1, 1)
-           )
+  test "a response core cannot remove stays marked until the removal succeeds" do
+    {server, client, _port} = pair()
+    test_pid = self()
+
+    Endpoint.on(server, "slow", fn _req, reply ->
+      receive do
+        :go -> reply.(200, "late")
+      end
+    end)
+
+    Endpoint.on(server, "fast", fn _req -> "now" end)
+    Endpoint.on(server, "who", fn _req, reply -> send(test_pid, {:handler, self(), reply}) end)
+
+    # A store that cannot remove the row, until it is restored below.
+    real = :sys.get_state(client).accept_response
+    :sys.replace_state(client, &%{&1 | accept_response: fn _node, _id -> false end})
+
+    assert {:ok, 200, "now"} = call(client, server, "fast")
+    assert {:error, {:timeout, late_id}} = call(client, server, "who", "", 500)
+    assert_receive {:handler, _pid, reply}
+    assert reply.(200, "late")
+
+    assert eventually(fn -> late_id in queued_responses(client) end)
+    Process.sleep(200)
+    assert late_id in queued_responses(client)
+    assert map_size(:sys.get_state(client).late) == 2
+
+    :sys.replace_state(client, &%{&1 | accept_response: real})
+    assert eventually(fn -> queued_responses(client) == [] end)
+    assert :sys.get_state(client).late == %{}
+  end
+
+  test "the mark for a reply that never comes expires with the request" do
+    {server, client, _port} = pair()
+    Endpoint.on(server, "silent", fn _req, _reply -> :ok end)
+
+    assert {:error, {:timeout, id}} = call(client, server, "silent", "", 200)
+
+    %{late: %{^id => timer}} = :sys.get_state(client)
+    assert Process.read_timer(timer) in 86_000_000..86_400_000
+    send(client, {:forget_late, id})
+    assert :sys.get_state(client).late == %{}
+  end
+
+  test "an invalid timeout raises in the caller and nothing is sent" do
+    {server, client, _port} = pair()
+    test_pid = self()
+    Endpoint.on(server, "s", counting(test_pid, fn _ -> "ok" end))
+
+    for timeout <- [0.5, -1, 4_294_967_296, nil] do
+      assert_raise FunctionClauseError, fn -> call(client, server, "s", "", timeout) end
+    end
+
+    assert {:ok, 200, "ok"} = call(client, server, "s", "", :infinity)
+    assert_received {:ran, "s"}
+    refute_received {:ran, "s"}
+  end
+
+  test "a handler killed while encoding its reply is retried, then answered with 500" do
+    {server, client, _port} = pair()
+    test_pid = self()
+    body = Jason.Fragment.new(fn _opts -> Process.exit(self(), :kill) end)
+    Endpoint.on(server, "dies", counting(test_pid, fn _ -> body end))
+
+    capture_log(fn ->
+      assert {:ok, 500, "the handler failed"} = call(client, server, "dies")
+    end)
+
+    for _ <- 1..3, do: assert_received({:ran, "dies"})
+    refute_received {:ran, "dies"}
   end
 
   test "a slow handler runs once, and a killed one does not take the endpoint down" do
@@ -173,6 +241,11 @@ defmodule Hop.ReplyContractTest do
     assert {:error, "UnknownIdentity"} = Endpoint.request(client, stranger, "s", "m")
     Endpoint.close(client)
     assert {:error, :closed} = Endpoint.request(client, "not an address", "s", "m")
+  end
+
+  defp queued_responses(client) do
+    node = :sys.get_state(client).node
+    Enum.map(Hop.Native.take_service_responses(node), &elem(&1, 1))
   end
 
   defp eventually(check, tries \\ 100) do
