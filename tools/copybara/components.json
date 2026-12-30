@@ -5,6 +5,9 @@
   "hop-sdk-crystal": {
     "prefix": "sdk/crystal"
   },
+  "hop-sdk-iyi": {
+    "prefix": "sdk/iyi"
+  },
   "hop-sdk-apple": {
     "prefix": "sdk/apple"
   }

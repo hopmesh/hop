@@ -39,6 +39,7 @@ def changed(files):
 cases = [
     (["sdk/go/hop.go", "README.md"], ["hop-sdk-go"]),
     (["sdk/crystal/src/hop.cr"], ["hop-sdk-crystal"]),
+    (["sdk/iyi/endpoint.iyi"], ["hop-sdk-iyi"]),
     (["sdk/apple/Package.swift"], ["hop-sdk-apple"]),
     # A retired prefix must now own nothing rather than silently matching a live component.
     (["core/hop-core/src/lib.rs", "services/hop-relayd/main.rs"], []),

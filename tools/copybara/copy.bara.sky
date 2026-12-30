@@ -35,14 +35,16 @@ ELIXIR_LOCK = "tools/copybara/elixir-native-Cargo.lock"
 # drivers are Apache-2.0. All public. (This comment previously claimed core/services/bearers/drivers
 # were all FSL, which was never true of bearers or drivers and stopped being true of core with the
 # 2026-07-31 tier inversion. tools/repo-integrity-guard.sh is the enforced source of truth.)
-# The three SDKs mirror because their package managers resolve FROM a git repo root: the Go module proxy
-# resolves a module from its repo root, shards needs shard.yml there, and SwiftPM needs Package.swift there.
+# The four SDKs mirror because their package managers resolve FROM a git repo root: the Go module proxy
+# resolves a module from its repo root, shards needs shard.yml there, iyi needs iyi.mod there, and SwiftPM
+# needs Package.swift there.
 # (hop-bearers-apple was previously wired as a fourth mirror, but its repository was never created under
 # hopmesh, so the component wiring was retired to avoid broken syncs and 404 references).
 # Keep this list in sync with tools/copybara/bootstrap-mirrors.sh and docs/repo-catalog.md.
 COMPONENTS = [
     ("sdk/go", "hop-sdk-go"),
     ("sdk/crystal", "hop-sdk-crystal"),
+    ("sdk/iyi", "hop-sdk-iyi"),
     ("sdk/apple", "hop-sdk-apple"),
 ]
 
@@ -400,6 +402,7 @@ def _register(prefix, name):
 REGISTERED = [
     _register("sdk/go", "hop-sdk-go"),
     _register("sdk/crystal", "hop-sdk-crystal"),
+    _register("sdk/iyi", "hop-sdk-iyi"),
     _register("sdk/apple", "hop-sdk-apple"),
 ]
 
@@ -421,7 +424,6 @@ REGISTERED = [
 # Both ran, the private trees were deleted from the source, the old monorepo was archived, and this
 # repo became the canonical monorepo. There is no public/private split left for Copybara to maintain
 # here: the only standing syncs are the per-component mirror workflows above. At the handover the
-# three SDK mirror repos (hop-sdk-go, hop-sdk-crystal, hop-sdk-apple) were the only destinations, and
-# they still are: hop-bearers-apple was previously registered as a fourth, but its repository has not been
-# created, so its component wiring was retired. Any addition follows the COMPONENTS list above rather than
-# this note.
+# three SDK mirror repos (hop-sdk-go, hop-sdk-crystal, hop-sdk-apple) were the only destinations:
+# hop-bearers-apple was previously registered as a fourth, but its repository has not been created, so
+# its component wiring was retired. Any addition follows the COMPONENTS list above rather than this note.

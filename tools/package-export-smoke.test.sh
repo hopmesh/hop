@@ -41,7 +41,7 @@ def rejected(call, label):
 
 
 components = exports.load_components(root)
-# The live mirror set: the three SDK mirrors that survived the 2026-08 retirement.
+# The live mirror set: the three SDK mirrors that survived the 2026-08 retirement, plus hop-sdk-iyi.
 # Asserted by NAME, not by count: a bare integer said nothing about WHICH components,
 # so swapping one for another would have passed. These three exist because their package
 # manager cannot resolve a library from a subdirectory (SwiftPM needs Package.swift at a
@@ -51,6 +51,7 @@ assert sorted(components) == [
     "hop-sdk-apple",
     "hop-sdk-crystal",
     "hop-sdk-go",
+    "hop-sdk-iyi",
 ], sorted(components)
 exports.check_copybara_contract(root, components)
 with tempfile.TemporaryDirectory(prefix="hop-package-export-test-") as temporary:
@@ -784,6 +785,7 @@ with tempfile.TemporaryDirectory(prefix="hop-package-export-test-") as temporary
     )
     assert all_surfaces["android"]["status"] == "ok"
     assert all_surfaces["crystal"]["status"] == "ok"
+    assert all_surfaces["iyi"]["status"] == "ok"
     assert all_surfaces["dart"]["status"] == "ok"
     assert all_surfaces["elixir"]["status"] == "ok"
     assert all_surfaces["mirrors"]["status"] == "ok"
@@ -961,6 +963,24 @@ with tempfile.TemporaryDirectory(prefix="hop-package-export-test-") as temporary
     shutil.copy2(root / "Cargo.toml", crystal_missing_src / "Cargo.toml")
     (crystal_missing_src / "sdk/crystal/src/hop/ffi.cr").unlink()
     rejected(lambda: exports.validate_crystal_surface(crystal_missing_src), "crystal missing source file")
+
+    # The mirror's root iyi.mod is what `iyi get` resolves; a wrong module path or a missing module
+    # file must not export.
+    iyi_wrong_module = temporary / "iyi-wrong-module"
+    shutil.copytree(root / "sdk/iyi", iyi_wrong_module / "sdk/iyi")
+    (iyi_wrong_module / "sdk/iyi/iyi.mod").write_text("module github.com/hopmesh/hop\n")
+    rejected(lambda: exports.validate_iyi_surface(iyi_wrong_module), "iyi wrong module path")
+
+    iyi_has_dep = temporary / "iyi-has-dep"
+    shutil.copytree(root / "sdk/iyi", iyi_has_dep / "sdk/iyi")
+    iyi_mod = iyi_has_dep / "sdk/iyi/iyi.mod"
+    iyi_mod.write_text(iyi_mod.read_text() + "require example.test/extra v1.0.0\n")
+    rejected(lambda: exports.validate_iyi_surface(iyi_has_dep), "iyi package has dependencies")
+
+    iyi_missing_src = temporary / "iyi-missing-src"
+    shutil.copytree(root / "sdk/iyi", iyi_missing_src / "sdk/iyi")
+    (iyi_missing_src / "sdk/iyi/abi.iyi").unlink()
+    rejected(lambda: exports.validate_iyi_surface(iyi_missing_src), "iyi missing source file")
 
     # 8. Dart surface fail-closed checks
     dart_no_ffi = temporary / "dart-no-ffi"

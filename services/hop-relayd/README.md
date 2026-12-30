@@ -139,6 +139,7 @@ Hop is one protocol with many faces. The endpoint SDKs, same surface in your lan
 [go](https://github.com/hopmesh/hop-sdk-go) ·
 [ruby](https://rubygems.org/gems/hop-endpoint) ·
 [crystal](https://github.com/hopmesh/hop-sdk-crystal) ·
+[iyi](https://github.com/hopmesh/hop-sdk-iyi) ·
 [elixir](https://hex.pm/packages/hop_endpoint) ·
 [apple](https://github.com/hopmesh/hop-sdk-apple) ·
 android.

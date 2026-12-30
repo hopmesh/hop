@@ -34,7 +34,7 @@ expected_go = {
 assert set(pub.GO_RELEASE_ASSETS) == expected_go
 with tempfile.TemporaryDirectory() as temp:
     t = Path(temp)
-    paths = ["sdk/apple", "sdk/go", "sdk/crystal", "sdk/hop.h", "THIRD-PARTY-NOTICES.md",
+    paths = ["sdk/apple", "sdk/go", "sdk/crystal", "sdk/iyi", "sdk/hop.h", "THIRD-PARTY-NOTICES.md",
              "tools/release-provenance.py", "tools/release-artifact.py", "tools/package-export-smoke.py",
              "tools/copybara/components.json", "tools/copybara/copy.bara.sky", "tools/native-artifacts.py",
              "tools/native-artifacts.schema.json", "tools/native-artifacts-public.pem"]

@@ -5,8 +5,8 @@ component subtree to its own standalone repo (so it has its own package page, is
 brings external contributions back, without forking. It is the Meta react-native / relay pattern,
 done with [Copybara](https://github.com/google/copybara) instead of fbshipit.
 
-Three components mirror today: `hop-sdk-go`, `hop-sdk-crystal`, and `hop-sdk-apple`.
-A fourth component, `hop-bearers-apple`, was previously wired in `components.json`, but because its
+Four components mirror: `hop-sdk-go`, `hop-sdk-crystal`, `hop-sdk-iyi`, and `hop-sdk-apple`.
+A fifth component, `hop-bearers-apple`, was previously wired in `components.json`, but because its
 repository `hopmesh/hop-bearers-apple` does not exist, the component wiring was retired so the tree does
 not reference a repository that returns 404. Creating it is a human action
 (`tools/copybara/bootstrap-mirrors.sh`, which this repository's automation deliberately cannot perform),
@@ -18,8 +18,8 @@ import workflow for each. Their CI self-test rejects any drift between the two. 
 components were retired and their repos deleted; see `docs/repo-catalog.md`.
 
 These mirrors exist because their package managers resolve FROM a git repo root: SwiftPM needs
-`Package.swift` at the repository root, shards needs `shard.yml` there, and the Go module proxy
-resolves a module from its repo root. Every other component publishes an artifact to a registry that
+`Package.swift` at the repository root, shards needs `shard.yml` there, `iyi get` needs `iyi.mod`
+there, and the Go module proxy resolves a module from its repo root. Every other component publishes an artifact to a registry that
 hosts the artifact itself, so it does not need a standalone repo.
 
 ## What it does
@@ -218,8 +218,8 @@ touches the real mirror.
 
 Every endpoint SDK binds `libhop`, the C ABI built from `core/`. The monorepo builds it in tree; a
 standalone mirror has no `core/`, so its own CI and its consumers must supply `libhop`: either a
-prebuilt binary the package downloads, or `HOP_LIBDIR` pointing at one. `sdk/go` binds it through cgo
-and `sdk/crystal` binds the C ABI directly, so both need this. `sdk/apple` is the exception: it ships a
+prebuilt binary the package downloads, or `HOP_LIBDIR` pointing at one. `sdk/go` binds it through cgo,
+and `sdk/crystal` and `sdk/iyi` bind the C ABI directly, so all three need this. `sdk/apple` is the exception: it ships a
 prebuilt xcframework inside the package, so the binary travels with the source. `bearers/apple` needs
 neither treatment: it does not bind libhop at all, it depends only on the published `hop-sdk-apple`
 package's `HopContract` product, so the framework travels with the SDK one hop away. That is a packaging
@@ -233,8 +233,8 @@ The dispatch self-test enforces the first three mappings. Then add the mirror to
 `bootstrap-mirrors.sh`, create the repo, and run the seed command above.
 
 The components wired today are the three that survived the 2026-08 retirement (`hop-sdk-go`,
-`hop-sdk-crystal`, `hop-sdk-apple`). `hop-bearers-apple` was previously wired as a fourth, but its repo
-was never recreated under `hopmesh`, so its component wiring was retired. Every component subtree still carries its
+`hop-sdk-crystal`, `hop-sdk-apple`) and `hop-sdk-iyi`. `hop-bearers-apple` was previously wired too,
+but its repo was never recreated under `hopmesh`, so its component wiring was retired. Every component subtree still carries its
 own `LICENSE.md` (FSL-1.1-ALv2 for `services/*`, Apache-2.0 for everything else including the core),
 so any of them is ready to stand alone if it is mirrored again.
 Bringing back a retired mirror means recreating its repository first (via `bootstrap-mirrors.sh`),

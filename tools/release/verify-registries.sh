@@ -5,7 +5,7 @@ version="${1:-}"
 [ -n "$version" ] || { echo 'usage: verify-registries.sh VERSION [--dry-run]' >&2; exit 2; }
 [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || { echo 'invalid version' >&2; exit 2; }
 if [ "${2:-}" = --dry-run ] && [ "$#" -eq 2 ]; then
-  echo "would install npm, React Native, PyPI, RubyGems, Hex, pub.dev, crates.io and Crystal packages at $version"
+  echo "would install npm, React Native, PyPI, RubyGems, Hex, pub.dev, crates.io, Crystal and iyi packages at $version"
   exit 0
 fi
 [ "$#" -eq 1 ] || { echo 'usage: verify-registries.sh VERSION [--dry-run]' >&2; exit 2; }
@@ -116,3 +116,32 @@ puts endpoint.address
 EOF
 (cd "$tmp/crystal" && shards install && CRYSTAL_LIBRARY_PATH="$HOP_LIBDIR${CRYSTAL_LIBRARY_PATH:+:$CRYSTAL_LIBRARY_PATH}" crystal run src/main.cr)
 echo 'PASS Crystal'
+
+# `iyi get` resolves the mirror's release tag; the program delivers one request between two endpoints.
+mkdir "$tmp/iyi"
+(cd "$tmp/iyi" && iyi init example.test/verify && iyi get "github.com/hopmesh/hop-sdk-iyi@v$version" --as hop)
+cat > "$tmp/iyi/verify.iyi" <<'EOF'
+module verify
+
+import hop/endpoint::{Endpoint, Response, HopError}
+import hop/ws::{WsBearer}
+import std/slice::{Bytes}
+
+def run : String | HopError
+  Endpoint.open do |server|
+    server.on("acme/orders") { |request| Response.new(201, Bytes.of("ok " + request.text)) }
+    port = WsBearer.listen(server, "127.0.0.1", 0)
+    code = server.contact_code
+    Endpoint.open do |client|
+      WsBearer.dial(client, "ws://127.0.0.1:#{port}/_hop")!
+      answer = client.request(client.learn(code)!, "acme/orders", "create", Bytes.of("widget"))!
+      "#{answer.status} #{answer.text}"
+    end
+  end
+end
+
+puts run.or_panic
+EOF
+answer="$(cd "$tmp/iyi" && IYI_LIBRARY_PATH="$HOP_LIBDIR${IYI_LIBRARY_PATH:+:$IYI_LIBRARY_PATH}" iyi run verify.iyi)"
+[ "$answer" = '201 ok widget' ] || { echo "iyi consumer got: $answer" >&2; exit 1; }
+echo 'PASS iyi'

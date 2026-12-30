@@ -162,6 +162,7 @@ hosting are on the roadmap (each an SDK-level follow-up, not a core change).
 [go](https://github.com/hopmesh/hop-sdk-go) &middot;
 [ruby](https://rubygems.org/gems/hop-endpoint) &middot;
 [crystal](https://github.com/hopmesh/hop-sdk-crystal) &middot;
+[iyi](https://github.com/hopmesh/hop-sdk-iyi) &middot;
 [elixir](https://hex.pm/packages/hop_endpoint) &middot;
 flutter.
 The protocol core is libhop / [hop-mesh-core](https://crates.io/crates/hop-mesh-core).

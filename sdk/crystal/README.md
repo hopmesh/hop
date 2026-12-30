@@ -167,6 +167,7 @@ change).
 [go](https://github.com/hopmesh/hop-sdk-go) ·
 [ruby](https://rubygems.org/gems/hop-endpoint) ·
 [crystal](https://github.com/hopmesh/hop-sdk-crystal) ·
+[iyi](https://github.com/hopmesh/hop-sdk-iyi) ·
 [elixir](https://hex.pm/packages/hop_endpoint).
 The protocol core is libhop / [hop-mesh-core](https://crates.io/crates/hop-mesh-core).
 The in-tree crate is hop-core, published under the hop-mesh- prefix. libhop is the C ABI it

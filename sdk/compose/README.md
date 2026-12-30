@@ -121,6 +121,7 @@ Same node, your language. The SDKs:
 [go](https://github.com/hopmesh/hop-sdk-go) &middot;
 [ruby](https://rubygems.org/gems/hop-endpoint) &middot;
 [crystal](https://github.com/hopmesh/hop-sdk-crystal) &middot;
+[iyi](https://github.com/hopmesh/hop-sdk-iyi) &middot;
 [elixir](https://hex.pm/packages/hop_endpoint) &middot;
 [apple](https://github.com/hopmesh/hop-sdk-apple) &middot;
 android &middot;

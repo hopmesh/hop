@@ -18,6 +18,7 @@ on:
         options:
           - hop-sdk-go
           - hop-sdk-crystal
+          - hop-sdk-iyi
           - hop-sdk-apple
       direction:
         description: "Sync direction"

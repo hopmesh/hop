@@ -29,8 +29,8 @@ ELIXIR_HOP_VENDOR_DEP = 'hop = { workspace = true, features = ["sqlcipher"] }'
 OWNER = "hopmesh"
 MONOREPO_REPOSITORY = 'repository = "https://github.com/hopmesh/hop"'
 
-# Emptied by the 2026-08 mirror retirement: COMPONENTS is now sdk/go, sdk/crystal and sdk/apple only,
-# and none of those is a Rust crate. Kept as an empty set rather than deleted so every code path that
+# Emptied by the 2026-08 mirror retirement: COMPONENTS is now sdk/go, sdk/crystal, sdk/iyi and
+# sdk/apple, and none of those is a Rust crate. Kept as an empty set rather than deleted so every code path that
 # consumes it stays live and re-arms automatically if a Rust crate is mirrored again.
 RUST_MIRRORS: set[str] = set()
 NATIVE_COMPONENTS = {"hop-sdk-go", "hop-sdk-apple"}
@@ -1710,6 +1710,23 @@ def validate_crystal_surface(root):
     return {"status": "ok", "shard": "hop-endpoint", "version": ws_ver}
 
 
+def validate_iyi_surface(root):
+    # No version check: `iyi get` reads the release from the git tag, so iyi.mod carries none.
+    sdk = Path(root).resolve() / "sdk/iyi"
+    manifest = sdk / "iyi.mod"
+    require(manifest.is_file(), "sdk/iyi/iyi.mod is missing")
+    content = manifest.read_text(encoding="utf-8")
+    module = "github.com/hopmesh/hop-sdk-iyi"
+    require(
+        re.search(rf"(?m)^module {re.escape(module)}[ \t]*$", content) is not None,
+        f"sdk/iyi/iyi.mod must declare module {module}",
+    )
+    require(re.search(r"(?m)^require\b", content) is None, "sdk/iyi/iyi.mod must have zero package dependencies")
+    for source in ("abi.iyi", "endpoint.iyi", "tcp.iyi", "ws.iyi", "discovery.iyi"):
+        require((sdk / source).is_file(), f"iyi source file missing: {source}")
+    return {"status": "ok", "module": module}
+
+
 def validate_dart_surface(root):
     root = Path(root).resolve()
     ws_ver = workspace_version(root)
@@ -1753,7 +1770,7 @@ def validate_elixir_hex_surface(root):
 def validate_mirrors_and_owner_held(root):
     root = Path(root).resolve()
     components = load_components(root)
-    expected = {"hop-sdk-go", "hop-sdk-crystal", "hop-sdk-apple"}
+    expected = {"hop-sdk-go", "hop-sdk-crystal", "hop-sdk-iyi", "hop-sdk-apple"}
     require(set(components.keys()) == expected, f"unexpected components: {set(components.keys())} != {expected}")
     owner_held = []
     return {"status": "ok", "components": sorted(list(components.keys())), "owner_held": owner_held}
@@ -1768,6 +1785,7 @@ def validate_all_surfaces(root):
         "apple": validate_apple_surface(root),
         "android": validate_android_surface(root),
         "crystal": validate_crystal_surface(root),
+        "iyi": validate_iyi_surface(root),
         "dart": validate_dart_surface(root),
         "elixir": validate_elixir_hex_surface(root),
         "mirrors": validate_mirrors_and_owner_held(root),
