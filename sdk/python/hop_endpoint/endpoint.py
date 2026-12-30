@@ -35,6 +35,7 @@ _log = logging.getLogger("hop_endpoint")
 _ATTEMPTS = 3  # a failing handler runs at once, on the next tick, and 1 s later
 _LAST_ATTEMPT_DELAY = 1.0
 _UNKNOWN_SERVICE_AFTER = 2.0  # covers a handler registered just after a restart
+_REQUEST_LIFETIME_MS = 24 * 60 * 60 * 1000  # core stops accepting a reply to a request after this
 _FAILED = b"the handler failed"  # a 500 body never carries the exception text
 _NO_SERVICE = b"no such service"
 
@@ -121,6 +122,7 @@ class _Waiter:
     def __init__(self):
         self.done = threading.Event()
         self.response: Optional[HopResponse] = None
+        self.expires_ms = _now_ms() + _REQUEST_LIFETIME_MS
 
 
 class HopEndpoint:
@@ -161,11 +163,14 @@ class HopEndpoint:
         self._handlers: dict[str, tuple[Callable, bool]] = {}  # service -> (handler, takes reply)
         self._links: dict[int, Callable[[bytes], None]] = {}
         self._pending: dict[bytes, _Waiter] = {}
-        self._timed_out: set[bytes] = set()  # request ids whose late reply is accepted and dropped
+        # request id -> expiry. A queued reply to one of these is accepted and dropped: the call timed
+        # out, or its reply was handed over but the accept did not stick.
+        self._discard: dict[bytes, int] = {}
         self._closers: list[Callable[[], None]] = []
         # A request stays queued in the node until it is accepted, so the pump sees it every tick.
         self._running: set[bytes] = set()  # handed to a worker, not settled yet
-        self._failures: dict[bytes, tuple[int, float]] = {}  # request id -> (attempts, not before)
+        # request id -> (attempts, not before, reply). Every attempt gets the same reply.
+        self._failures: dict[bytes, tuple[int, float, _Reply]] = {}
         self._unmatched: dict[bytes, float] = {}  # request id -> when first seen without a handler
         self._jobs: queue.SimpleQueue = queue.SimpleQueue()
         self._worker_count = workers
@@ -370,12 +375,20 @@ class HopEndpoint:
                 return waiter.response
             if self._closed:
                 raise RuntimeError("endpoint is closed")
-            self._timed_out.add(request_id)
+            self._discard_reply(request_id, waiter.expires_ms)
         raise HopTimeoutError(f"{what} timed out after {timeout}s", request_id)
 
+    def _discard_reply(self, request_id: bytes, expires_ms: int) -> None:
+        """Note an id whose queued reply is to be dropped, forgetting those core has given up on.
+        The caller holds ``_lock``."""
+        now = _now_ms()
+        for stale in [r for r, at in self._discard.items() if at <= now]:
+            del self._discard[stale]
+        self._discard[request_id] = expires_ms
+
     def _route_response(self, request_id: bytes, status: int, body: bytes) -> None:
-        """Every response passes through here. A waiter gets it, or it is the late reply to a call
-        that timed out and is dropped. Any other id stays queued in the node."""
+        """Every response passes through here. A waiter gets it, or it is one to drop (see
+        ``_discard``), forgotten only once the node has accepted it. Any other id stays queued."""
 
         def accept() -> bool:
             return bool(self._try_with_node(lambda n: ffi.accept_service_response(n, request_id)))
@@ -385,10 +398,11 @@ class HopEndpoint:
             if waiter is not None:
                 if not waiter.done.is_set():
                     waiter.response = HopResponse(status, body, request_id)
-                    accept()
+                    if not accept():
+                        self._discard_reply(request_id, waiter.expires_ms)  # still queued
                     waiter.done.set()
-            elif request_id in self._timed_out and accept():
-                self._timed_out.discard(request_id)
+            elif request_id in self._discard and accept():
+                del self._discard[request_id]
 
     def accept_service_response(self, request_id: bytes) -> bool:
         """Durably accept a response after local processing has completed."""
@@ -513,11 +527,14 @@ class HopEndpoint:
                     self._answer(frm, rid, 404, _NO_SERVICE)
                 continue
             self._unmatched.pop(rid, None)
-            if now < self._failures.get(rid, (0, 0.0))[1]:
+            failure = self._failures.get(rid)
+            if failure and now < failure[1]:
                 continue
             self._running.add(rid)
             req = HopRequest(ffi.to_b58(frm), frm, service, method, args, rid)
-            self._jobs.put((entry, req, _Reply(self, frm, rid)))
+            # One reply per request, so a callback kept from a failed attempt cannot send a second.
+            reply = failure[2] if failure else _Reply(self, frm, rid)
+            self._jobs.put((entry, req, reply))
         if self._unmatched or self._failures:  # forget requests the node no longer holds
             queued = {r[1] for r in reqs}
             for seen in (self._unmatched, self._failures):
@@ -554,12 +571,13 @@ class HopEndpoint:
         rid = req.request_id
         with self._lock:
             if failed and not reply.sent:
-                attempts = self._failures.get(rid, (0, 0.0))[0] + 1
+                attempts = (self._failures[rid][0] if rid in self._failures else 0) + 1
                 if attempts < _ATTEMPTS:
                     delay = _LAST_ATTEMPT_DELAY if attempts == _ATTEMPTS - 1 else 0.0
-                    self._failures[rid] = (attempts, time.monotonic() + delay)
+                    self._failures[rid] = (attempts, time.monotonic() + delay, reply)
                 else:
                     self._failures.pop(rid, None)
+                    reply.sent = True
                     self._answer(req.from_bytes, rid, 500, _FAILED)
             else:
                 self._failures.pop(rid, None)

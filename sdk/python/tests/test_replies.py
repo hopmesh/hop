@@ -4,6 +4,7 @@ import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from unittest import mock
 
 from hop_endpoint import HopEndpoint, HopTimeoutError, UnknownIdentity, connect_in_process
 from hop_endpoint import _ffi
@@ -109,6 +110,42 @@ class Replies(unittest.TestCase):
         self.assertGreaterEqual(runs[2] - runs[1], 1.0)
         self.assertIn("secret database password", "\n".join(logs.output))  # reported locally only
 
+    def test_reply_kept_from_a_failed_attempt_is_the_same_reply(self):
+        server, client = self.pair()
+        kept, second = [], []
+
+        def handler(req, reply):
+            kept.append(reply)
+            if len(kept) == 1:
+                raise RuntimeError("attempt 1")
+            kept[0](200, "first")
+            try:
+                reply(201, "second")
+            except RuntimeError as e:
+                second.append(str(e))
+
+        server.on("svc", handler)
+        with self.assertLogs("hop_endpoint", "ERROR"):
+            res = client.request(server.contact_code, "svc", "get")
+        self.assertEqual((res.status, res.text), (200, "first"))
+        self.wait_for(lambda: len(kept) == 2 and not server._running)
+        self.assertEqual(second, ["reply already sent"])
+
+    def test_kept_reply_cannot_follow_the_500(self):
+        server, client = self.pair()
+        kept = []
+
+        def broken(req, reply):
+            kept.append(reply)
+            raise RuntimeError("boom")
+
+        server.on("svc", broken)
+        with self.assertLogs("hop_endpoint", "ERROR"):
+            self.assertEqual(client.request(server.contact_code, "svc", "get", timeout=10).status, 500)
+        for reply in kept:
+            with self.assertRaisesRegex(RuntimeError, "reply already sent"):
+                reply(200, "too late")
+
     def test_unencodable_value_is_500_without_a_retry(self):
         server, client = self.pair()
         runs = []
@@ -190,9 +227,36 @@ class Replies(unittest.TestCase):
             client.request(server.contact_code, "slow", "get", timeout=0.3)
         self.assertEqual(len(caught.exception.request_id), 32)
         self.assertIsInstance(caught.exception, TimeoutError)
-        release.set()
-        self.wait_for(lambda: not client._timed_out)  # arrived, accepted, dropped
+        with self.refusing_accept():
+            release.set()
+            self.wait_for(lambda: client._try_with_node(_ffi.take_service_responses))
+            time.sleep(0.05)
+            self.assertIn(caught.exception.request_id, client._discard)  # kept until it is accepted
+        self.wait_for(lambda: not client._discard)  # arrived, accepted, dropped
         self.assertEqual(client._try_with_node(_ffi.take_service_responses), [])
+
+    def test_delivered_reply_whose_accept_failed_is_accepted_later(self):
+        server, client = self.pair()
+        server.on("svc", lambda req: "ok")
+        with self.refusing_accept():
+            self.assertEqual(client.request(server.contact_code, "svc", "get").text, "ok")
+        self.wait_for(lambda: not client._try_with_node(_ffi.take_service_responses))
+
+    def test_timeout_markers_expire_with_the_request(self):
+        server, client = self.pair()
+        server.on("silent", lambda req, reply: None)
+        code = server.contact_code
+        ids = []
+        with mock.patch("hop_endpoint.endpoint._REQUEST_LIFETIME_MS", 50):
+            for _ in range(3):
+                with self.assertRaises(HopTimeoutError) as caught:
+                    client.request(code, "silent", "get", timeout=0.1)
+                ids.append(caught.exception.request_id)
+        self.assertEqual(list(client._discard), ids[-1:])
+
+    def refusing_accept(self):
+        """The node cannot durably accept a response, as when its store fails."""
+        return mock.patch.object(_ffi, "accept_service_response", return_value=False)
 
     def test_reply_to_an_unknown_id_stays_queued(self):
         server, client = self.pair()

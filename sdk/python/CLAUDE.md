@@ -33,7 +33,8 @@ examples/ tests/           raw_roundtrip (proves the ABI), echo, tcp, and a unit
   The node is thread-safe (interior Mutex), so the pump thread and a caller thread can both touch it.
   Handlers run on `workers=` threads (default 1). A request stays queued until accepted, so the pump
   sees it every tick: `_running` stops a second dispatch, and settle shares the pump's lock.
-- **Leave unknown response ids queued.** Only a waiter, or an id this process timed out on, accepts.
+- **Leave unknown response ids queued.** Only a waiter, or an id in `_discard` (timed out, or handed
+  over but not yet accepted), accepts.
 - **Bearer seam:** a bearer calls `endpoint._register_link(link, role, send_fn)` and feeds inbound
   frames via `_deliver`. `tcp_bearer` reassembles the 4-byte length prefix; `connect_in_process` wires
   two endpoints directly.
