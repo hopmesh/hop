@@ -1,28 +1,109 @@
+require "json"
 require "openssl"
+require "set"
 require "./ffi"
 
 module Hop
+  # No reply arrived in time. The request is NOT cancelled: it may still be delivered and answered, and
+  # `request_id` (32 bytes) is the id that answer comes back under.
+  class TimeoutError < Exception
+    getter request_id : Bytes
+
+    def initialize(@request_id : Bytes, message : String)
+      super(message)
+    end
+  end
+
+  # A request takes one reply, and this one already had it.
+  class AlreadyReplied < Exception
+    def initialize
+      super("this request was already replied to")
+    end
+  end
+
+  # :nodoc: Bytes and text go as they are, nil is empty, anything else is sent as JSON.
+  def self.encode(value) : Bytes
+    case value
+    when Bytes  then value
+    when String then value.to_slice
+    when Nil    then Bytes.empty
+    else             value.to_json.to_slice
+    end
+  end
+
   # An inbound service request. `from` is the cryptographically verified sender identity (base58).
   record Request, from : String, from_bytes : Bytes, service : String, method : String, args : Bytes, request_id : Bytes = Bytes.empty do
     def text : String
       String.new(args)
     end
+
+    def json : JSON::Any
+      JSON.parse(text)
+    end
   end
 
   # The callable handed to an `on` handler: `reply.call(status, body)`. Sealing a response is a new
-  # addressed message back to the request's caller (it may arrive later, even after a restart).
-  struct Reply
+  # addressed message back to the request's caller (it may arrive later, even after a restart). A
+  # request takes one reply: a second `call` raises `AlreadyReplied`.
+  class Reply
+    FAILED = "the handler failed"
+
     def initialize(@endpoint : Endpoint, @to : Bytes, @request_id : Bytes)
+      @replied = Atomic(Int32).new(0)
     end
 
-    def call(status : Int, body : String | Bytes = "") : Nil
-      @endpoint.send_response(@to, @request_id, status.to_u16, body.is_a?(String) ? body.to_slice : body)
+    # Whether the one reply has been used.
+    def sent? : Bool
+      @replied.get == 1
+    end
+
+    # A String or Bytes *body* is sent as it is, anything else as JSON. A body that cannot be encoded,
+    # or that libhop refuses, reaches the caller as a 500.
+    def call(status : Int, body = "") : Nil
+      code = status.to_u16
+      raise AlreadyReplied.new unless claim?
+      begin
+        bytes = Hop.encode(body)
+      rescue ex
+        STDERR.puts "hop reply could not be encoded: #{ex.message}"
+        send_failure
+      else
+        return unless @endpoint.send_response(@to, @request_id, code, bytes) == false
+        STDERR.puts "hop reply refused by libhop (#{bytes.size} bytes)"
+        send_failure
+      end
+    end
+
+    # :nodoc: What the block returned. A body is a 200 and nil is a 204. Anything else (a Fiber, a
+    # Channel, this Reply) sends nothing, so a handler can answer later.
+    def returned(value) : Nil
+      return if sent?
+      case value
+      when Nil
+        call(204)
+      when String, Bytes, NamedTuple, Hash, JSON::Any, JSON::Serializable
+        call(200, value)
+      end
+    end
+
+    # :nodoc: Every attempt failed. The exception text stays here.
+    def fail : Nil
+      send_failure if claim?
+    end
+
+    private def claim? : Bool
+      @replied.swap(1) == 0
+    end
+
+    private def send_failure : Nil
+      @endpoint.send_response(@to, @request_id, 500_u16, FAILED.to_slice)
     end
   end
 
   # Receive Hop messages in Crystal with a Sinatra/Rails-shaped surface, over the libhop C ABI.
   #
   #   hop = Hop::Endpoint.new
+  #   hop.on("time") { Time.utc.to_rfc3339 }                       # return the reply
   #   hop.on("acme/orders") { |req, reply| reply.call(201, "ok") } # req.from is VERIFIED
   #
   # Semantics: inbound is a durable store-and-forward consume; a reply is a new addressed message that
@@ -31,6 +112,10 @@ module Hop
   # fiber-scheduled thread; a reentrant Mutex still guards the node so #close can free it safely even
   # under `-Dpreview_mt`.
   class Endpoint
+    # How long a request for a service nobody registered waits before it is answered 404. It covers
+    # handlers registered just after a restart.
+    UNMATCHED_AFTER_MS = 2_000_u64
+
     @node : Void*
 
     def initialize(
@@ -60,6 +145,9 @@ module Hop
       @handlers = {} of String => Proc(Request, Reply, Nil)
       @links = {} of UInt64 => Proc(Bytes, Nil)
       @pending = {} of Bytes => Channel({UInt16, Bytes})
+      @expired = Set(Bytes).new          # requests this process gave up waiting on
+      @running = Set(Bytes).new          # requests whose handler has not finished
+      @unmatched = {} of Bytes => UInt64 # request id => when it was first seen with no handler
       @closers = [] of Proc(Nil)
       @node_lock = Mutex.new(:reentrant) # serializes every libhop call on @node vs. #close
       @closed = false
@@ -183,11 +271,22 @@ module Hop
       with_node { |n| Hop::FFI.relay_pool(n) } || {0, 0}
     end
 
-    # Register a receiver for a hops:// service. The block gets (req, reply); reply is a callable
-    # reply.call(status, body). This is the surface shared with every Hop SDK.
-    def on(service : String, &block : Request, Reply -> Nil) : self
+    # Register a receiver for a hops:// service. The block gets (req, reply) and may take only `req`.
+    #
+    # * Return the reply: a String, Bytes, NamedTuple, Hash, JSON::Any or JSON::Serializable is a 200
+    #   (the last four as JSON), and nil is a 204.
+    # * Or call `reply.call(status, body)` for another status. The first reply wins.
+    # * To reply later, `spawn` it, or end the block with `reply`: any other return value sends
+    #   nothing.
+    #
+    # Each request runs once, in its own fiber, so a block may sleep or call #request. A block that
+    # raises gets 3 attempts (at once, next tick, 1 s later), then the caller gets a 500.
+    def on(service : String, &block : Request, Reply -> T) : self forall T
       with_node { |n| Hop::FFI.subscribe(n, service) }
-      @handlers[service] = block
+      @handlers[service] = ->(request : Request, reply : Reply) do
+        reply.returned(block.call(request, reply))
+        nil
+      end
       self
     end
 
@@ -204,39 +303,24 @@ module Hop
     #   end
     def channel(service : String, buffer : Int32 = 32) : Channel({Request, Reply})
       ch = Channel({Request, Reply}).new(buffer)
-      on(service) { |req, reply| ch.send({req, reply}) }
+      on(service) do |req, reply|
+        ch.send({req, reply})
+        reply # sends nothing: whoever reads the channel answers
+      end
       ch
     end
 
-    # Call a service on a remote endpoint. Blocks the calling fiber until the response returns
-    # (delay-tolerant). `dst` is a base58 address String or the 32 raw bytes.
+    # Call a service on a remote endpoint and return {status, body}. Blocks the calling fiber until the
+    # response returns (delay-tolerant). `dst` is a contact code, a base58 address or the 32 raw bytes.
+    # `args` that are not a String or Bytes are sent as JSON. Any status, 404 and 500 included, is a
+    # response; no reply within `timeout` raises `TimeoutError`.
     def request(dst : String | Bytes, service : String, method : String,
-                args : String | Bytes = "", timeout : Time::Span = 15.seconds) : {UInt16, Bytes}
-      dst_bytes = dst.is_a?(String) ? Hop::FFI.from_b58(dst) : dst
+                args = "", timeout : Time::Span = 15.seconds) : {UInt16, Bytes}
+      payload = Hop.encode(args)
       ch = Channel({UInt16, Bytes}).new(1)
-      # Send + register the waiter under @node_lock so #pump (which also holds it) cannot deliver the
-      # response before @pending knows to route it.
-      req_id = with_node do |n|
-        id = Hop::FFI.send_service_request(n, dst_bytes, service, method, to_bytes(args))
-        @pending[id] = ch
-        id
-      end
-      raise "endpoint is closed" unless req_id
-
-      begin
-        select
-        when res = ch.receive
-          accepted = with_node { |n| Hop::FFI.accept_service_response(n, req_id) }
-          raise "service response acceptance failed" unless accepted
-          res
-        when timeout(timeout)
-          @node_lock.synchronize { @pending.delete(req_id) } # under the node lock, like register + pump
-          raise "hops://#{service}/#{method} timed out after #{timeout}"
-        end
-      rescue Channel::ClosedError
-        # #close closed our waiter channel: fail fast instead of blocking the full timeout.
-        raise "endpoint is closed"
-      end
+      id = send_request(address_of(dst), service, method, payload, ch)
+      await_response(id, ch, timeout) ||
+        raise TimeoutError.new(id, "hops://#{service}/#{method} timed out after #{timeout}")
     end
 
     # Sign a self-certifying reachability record for this endpoint's address bound to `endpoint`.
@@ -290,8 +374,8 @@ module Hop
       end
     end
 
-    # Internal: seal a hops:// response (used by Reply).
-    protected def send_response(to : Bytes, request_id : Bytes, status : UInt16, body : Bytes) : Nil
+    # Internal: seal a hops:// response (used by Reply). false: libhop refused it. nil: closed.
+    protected def send_response(to : Bytes, request_id : Bytes, status : UInt16, body : Bytes) : Bool?
       with_node { |n| Hop::FFI.send_service_response(n, to, request_id, status, body) }
     end
 
@@ -323,8 +407,103 @@ module Hop
       Time.utc.to_unix_ms.to_u64
     end
 
-    private def to_bytes(v : String | Bytes) : Bytes
-      v.is_a?(String) ? v.to_slice : v
+    private def address_of(dst : String | Bytes) : Bytes
+      return dst if dst.is_a?(Bytes)
+      dst.includes?(':') ? learn_contact_code(dst) : Hop::FFI.from_b58(dst) # base58 has no ':'
+    end
+
+    # Send + register the waiter under @node_lock so #pump (which also holds it) cannot deliver the
+    # response before @pending knows to route it.
+    private def send_request(dst : Bytes, service : String, method : String, args : Bytes,
+                             waiter : Channel({UInt16, Bytes})) : Bytes
+      id = with_node do |n|
+        sent = Hop::FFI.send_service_request(n, dst, service, method, args)
+        @pending[sent] = waiter
+        sent
+      end
+      id || raise "endpoint is closed"
+    end
+
+    # Wait for the response to `id` and accept it. nil: it did not come in time.
+    private def await_response(id : Bytes, waiter : Channel({UInt16, Bytes}),
+                               timeout : Time::Span) : {UInt16, Bytes}?
+      response = nil
+      select
+      when response = waiter.receive
+      when timeout(timeout)
+        gave_up = @node_lock.synchronize do
+          next false unless @pending.delete(id)
+          @expired << id
+          true
+        end
+        return nil if gave_up
+        response = waiter.receive # the pump delivered it as the timer fired
+      end
+      accepted = with_node { |n| Hop::FFI.accept_service_response(n, id) }
+      raise "service response acceptance failed" unless accepted
+      response
+    rescue Channel::ClosedError
+      # #close closed our waiter channel: fail fast instead of blocking the full timeout.
+      raise "endpoint is closed"
+    end
+
+    # Every response goes through here. One nobody here gave up on stays queued in the node; one that
+    # is late for a request this process timed out on is accepted and dropped.
+    private def route_response(id : Bytes, status : UInt16, body : Bytes) : Nil
+      @node_lock.synchronize do
+        if waiter = @pending.delete(id)
+          waiter.send({status, body}) # buffered, never blocks
+        elsif @expired.delete(id)
+          with_node { |n| Hop::FFI.accept_service_response(n, id) }
+        end
+      end
+    end
+
+    # Start a fiber for each request that has a handler and none running, and answer the ones whose
+    # service nobody registered. A request stays queued in the node until it is accepted.
+    private def dispatch_requests : Nil
+      with_node do |n|
+        Hop::FFI.take_service_requests(n).each do |(frm, rid, service, method, args)|
+          next if @running.includes?(rid)
+          if handler = @handlers[service]?
+            @unmatched.delete(rid)
+            @running << rid
+            request = Request.new(Hop::FFI.to_b58(frm), frm, service, method, args, rid)
+            spawn serve(handler, request, Reply.new(self, frm, rid))
+          elsif !@handlers.empty?
+            now = now_ms
+            next if now < (@unmatched[rid] ||= now) + UNMATCHED_AFTER_MS
+            @unmatched.delete(rid)
+            Reply.new(self, frm, rid).call(404, "no such service")
+            Hop::FFI.accept_service_request(n, rid)
+          end
+        end
+      end
+    end
+
+    # One request's fiber. A handler that raises runs again on the next tick and once more 1 s later;
+    # the request is accepted when the handler returns, replies, or has used all three.
+    private def serve(handler : Proc(Request, Reply, Nil), request : Request, reply : Reply) : Nil
+      attempts = 0
+      loop do
+        begin
+          handler.call(request, reply)
+          break
+        rescue ex
+          STDERR.puts "hop handler error (#{request.service}): #{ex.message}"
+          break if reply.sent?
+          attempts += 1
+          if attempts == 3
+            reply.fail
+            break
+          end
+          sleep(attempts == 1 ? @tick : 1.second)
+          return if @closed # still queued, so the next process runs it
+        end
+      end
+      accept_service_request(request.request_id)
+    ensure
+      @node_lock.synchronize { @running.delete(request.request_id) }
     end
 
     # Run a libhop call on the node under the reentrant lock, unless the endpoint has been closed (in
@@ -354,28 +533,11 @@ module Hop
       return unless outgoing
       outgoing.each { |(link, data)| (fn = @links[link]?) && fn.call(data) }
 
-      requests = with_node { |n| Hop::FFI.take_service_requests(n) }
-      return unless requests
-      requests.each do |(frm, rid, service, method, args)|
-        handler = @handlers[service]?
-        next unless handler
-        begin
-          handler.call(Request.new(Hop::FFI.to_b58(frm), frm, service, method, args, rid), Reply.new(self, frm, rid))
-          with_node { |n| Hop::FFI.accept_service_request(n, rid) }
-        rescue ex
-          STDERR.puts "hop handler error: #{ex.message}"
-        end
-      end
+      dispatch_requests
 
       responses = with_node { |n| Hop::FFI.take_service_responses(n) }
       return unless responses
-      responses.each do |(_frm, for_id, status, body)|
-        # audit LOW: mutate @pending under @node_lock (the reentrant node lock the register + timeout
-        # paths use), so all three @pending accesses share one lock and cannot race under -Dpreview_mt.
-        if ch = @node_lock.synchronize { @pending.delete(for_id) }
-          ch.send({status, body})
-        end
-      end
+      responses.each { |(_frm, for_id, status, body)| route_response(for_id, status, body) }
     end
   end
 end

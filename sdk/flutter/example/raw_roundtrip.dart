@@ -19,7 +19,8 @@ void main() {
       ffi.publishPrekey(n);
     }
     ffi.subscribe(server, 'demo/echo');
-    final serverAddr = ffi.address(server);
+    // The client learns the server from its contact code before it can send.
+    final serverAddr = ffi.learnContactCode(client, ffi.contactCode(server));
 
     // One bidirectional link, id 7: client dials, server accepts.
     ffi.connected(client, 7, true);

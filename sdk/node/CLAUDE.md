@@ -12,7 +12,8 @@ lib/endpoint.mjs    HopEndpoint: hop.on/reply/request + pump loop + bearer seam 
 lib/tcp-bearer.mjs  the raw-TCP Internet bearer: length-prefixed frames (core does the Noise)
 lib/wss-bearer.mjs  the WSS Internet bearer: Noise over a WebSocket (ws dep); reachable on 443 under /_hop
 lib/discovery.mjs   /.well-known/hop body (a signed reach record) + resolve() (fetch + verify)
-examples/           raw-roundtrip, echo, tcp, server/client, discovery (HTTPS well-known + WSS by name)
+examples/           raw-roundtrip, echo, tcp, orders_server/orders_client (the cross-SDK parts desk),
+                    discovery (HTTPS well-known + WSS by name), cluster
 ```
 
 ## Non-obvious things
@@ -23,6 +24,9 @@ examples/           raw-roundtrip, echo, tcp, server/client, discovery (HTTPS we
 - **The DX is HTTP-shaped; the semantics are not.** Inbound is a durable store-and-forward consume; a
   reply is a new addressed message that can arrive later. Do not "fix" it into synchronous request/
   response, that would throw away delay-tolerance, which is the point.
+- **An unaccepted request comes back on every poll.** `#requests` keeps a handler from running twice
+  while in progress and counts its attempts; `#announced` does the same for `message` events. A sender
+  may have 64 requests queued at one server, so every request must end in a response or an accept.
 - **core is poll-model** ("core never pushes asynchronously", per hop.h). `HopEndpoint` runs a
   `setInterval` pump that ticks, drains outbound to the bearer, and polls requests/responses/inbox.
   The pump timer is intentionally NOT `unref`'d: a running endpoint keeps the process alive like a

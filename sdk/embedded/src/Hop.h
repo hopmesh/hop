@@ -92,6 +92,8 @@ struct Message {
   std::vector<uint8_t> body;
   uint8_t hops;
   uint64_t createdAtMs;
+
+  std::string text() const { return std::string(body.begin(), body.end()); }
 };
 
 struct IdentityEvent {
@@ -108,6 +110,8 @@ struct ServiceRequest {
   std::string service;
   std::string method;
   std::vector<uint8_t> body;
+
+  std::string text() const { return std::string(body.begin(), body.end()); }
 };
 
 // One addressed hops:// response delivered to this node acting as a caller.
@@ -117,6 +121,25 @@ struct ServiceResponse {
   std::array<uint8_t, kIdSize> correlationId;
   uint16_t status;
   std::vector<uint8_t> body;
+
+  std::string text() const { return std::string(body.begin(), body.end()); }
+};
+
+// What an on() handler returns. A body on its own is status 200; Reply() is 204
+// with an empty body. The body is text or bytes: JSON is yours to encode.
+struct Reply {
+  uint16_t status;
+  std::string body;
+
+  Reply() : status(204) {}
+  Reply(const char *text) : status(200), body(text != nullptr ? text : "") {}
+  Reply(std::string text) : status(200), body(std::move(text)) {}
+  Reply(const std::vector<uint8_t> &bytes)
+      : status(200), body(bytes.begin(), bytes.end()) {}
+  Reply(uint16_t code, std::string text)
+      : status(code), body(std::move(text)) {}
+  Reply(uint16_t code, const std::vector<uint8_t> &bytes)
+      : status(code), body(bytes.begin(), bytes.end()) {}
 };
 
 // A packet the core wants shipped over your radio, handed to the
@@ -136,6 +159,14 @@ using ServiceRequestHandler =
 // work is durable.
 using ServiceResponseHandler =
     std::function<bool(const ServiceResponse &response)>;
+// Answers one request by returning the reply. See on().
+using ServiceHandler = std::function<Reply(const ServiceRequest &request)>;
+// Receives the one reply to a request(), of any status.
+using ReplyHandler = std::function<void(const ServiceResponse &response)>;
+// Reports a handler that threw, or a reply libhop refused. `what` stays on this
+// device: the caller only ever sees status 500.
+using HandlerErrorHandler = std::function<void(
+    const std::array<uint8_t, kIdSize> &requestId, const char *what)>;
 using UnixTimeProvider = std::function<bool(uint64_t &unix_epoch_ms)>;
 
 class CallbackGuard;
@@ -191,6 +222,36 @@ public:
   // onServiceRequest(). Call after begin(). Matches hop_subscribe.
   void subscribe(const char *topic);
 
+  // Serve `service`: the handler runs inside tick(), once per request, and what
+  // it returns is sent back. A handler that throws gets three attempts (now,
+  // the next tick, one second later), then the caller gets 500. Once any on()
+  // is registered, and unless onServiceRequest() is set, a request for any
+  // other service gets 404 after two seconds. An empty handler removes the
+  // service. To answer later instead, use onServiceRequest() and
+  // sendServiceResponse().
+  void on(const char *service, ServiceHandler handler);
+
+  // Call a service. `to` is a contact code, a base58 address or a raw address.
+  // Returns at once with the request id; `on_reply` runs inside tick() whenever
+  // the reply lands. There is no timeout and nothing is cancelled. A result
+  // other than Ok means nothing was sent and `on_reply` will never run.
+  SendResult request(const std::string &to, const char *service,
+                     const char *method, const std::string &body,
+                     ReplyHandler on_reply);
+  SendResult request(const std::array<uint8_t, kIdSize> &to,
+                     const char *service, const char *method,
+                     const std::string &body, ReplyHandler on_reply);
+
+  // Send a new one-way message to the sender of `message`. Nothing on the wire
+  // links it to the original.
+  SendResult reply(const Message &message, const std::string &body,
+                   bool request_ack = false,
+                   const char *content_type = "text/plain");
+
+  void onHandlerError(HandlerErrorHandler handler) {
+    on_handler_error_ = std::move(handler);
+  }
+
   // Send forward-secret user content through hop_send_message. Ok means a
   // ratcheted bundle was emitted; Deferred means it was safely queued pending
   // the peer's prekey/session. Both return a stable 32-byte id. This path never
@@ -206,8 +267,8 @@ public:
     return sendMessage(dst, N, content_type, body, body_len, request_ack);
   }
 
-  // Convenience: base58 destination and text body.
-  SendResult sendMessage(const std::string &dst_base58, const std::string &body,
+  // Convenience: contact code or base58 destination, and a text body.
+  SendResult sendMessage(const std::string &dst, const std::string &body,
                          bool request_ack = false,
                          const char *content_type = "text/plain");
 
@@ -224,9 +285,8 @@ public:
     return sendServiceRequest(dst, N, service, method, body, body_len);
   }
 
-  SendResult sendServiceRequest(const std::string &dst_base58,
-                                const char *service, const char *method,
-                                const std::string &body);
+  SendResult sendServiceRequest(const std::string &dst, const char *service,
+                                const char *method, const std::string &body);
 
   OperationStatus sendServiceResponse(const uint8_t *to, size_t to_len,
                                       const uint8_t *request_id,
@@ -388,8 +448,32 @@ private:
   void resetClock();
   ClockStatus acceptUnixTime(uint64_t unix_epoch_ms, uint32_t monotonic_ms,
                              bool trusted_wall_sample);
-  void pump();
+  void pump(uint32_t monotonic_ms);
   static SendResult result(OperationStatus status);
+  bool resolveDestination(const std::string &to, uint8_t *out);
+  // True when the request is finished with and leaves libhop's queue.
+  bool dispatch(const ServiceRequest &request);
+  void answer(const ServiceRequest &request, const Reply &reply);
+  void report(const std::array<uint8_t, kIdSize> &request_id, const char *what);
+
+  struct Service {
+    std::string name;
+    ServiceHandler handler;
+  };
+  struct Waiting {
+    std::array<uint8_t, kIdSize> id;
+    ReplyHandler handler;
+  };
+  // A request left in libhop's queue for a later tick: unmatched (no failures
+  // yet) or waiting for another attempt after its handler threw.
+  struct Held {
+    std::array<uint8_t, kIdSize> id;
+    uint32_t since_ms;
+    uint8_t failures;
+    bool seen;
+  };
+  size_t heldIndex(const std::array<uint8_t, kIdSize> &id) const;
+  void release(const std::array<uint8_t, kIdSize> &id);
 
   const HopNode *node_ = nullptr;
   bool prekey_published_ = false;
@@ -404,6 +488,14 @@ private:
   ServiceRequestHandler on_service_request_;
   ServiceResponseHandler on_service_response_;
   OutgoingHandler on_outgoing_;
+  HandlerErrorHandler on_handler_error_;
+  std::vector<Service> services_;
+  std::vector<Waiting> waiting_;
+  std::vector<Held> held_;
+  // The request whose handler is running, and whether it already answered.
+  const uint8_t *answering_ = nullptr;
+  bool answered_ = false;
+  uint32_t pump_ms_ = 0;
   int in_callback_ = 0;
   bool deferred_reset_ = false;
 };

@@ -116,6 +116,33 @@ data class HopPeer(
     val displayName: String get() = name ?: (base58.take(8) + if (base58.length > 8) "..." else "")
 }
 
+/** The answer to a [HopClient.request]. Any status is an answer, including 404 and 500: the service
+ *  replied, and [status] says what it decided. */
+class HopReply(val status: Int, val body: ByteArray) {
+    /** The body decoded as UTF-8. */
+    val text: String get() = body.decodeToString()
+
+    override fun equals(other: Any?): Boolean =
+        this === other || (other is HopReply && status == other.status && body.contentEquals(other.body))
+
+    override fun hashCode(): Int = 31 * status + body.contentHashCode()
+
+    override fun toString(): String = "HopReply(status=$status, ${body.size} bytes)"
+}
+
+/** A request that could not be sent, or whose client stopped before the reply arrived. */
+class HopRequestException(message: String) : Exception(message)
+
+/** No reply yet. The request is NOT cancelled: the mesh still carries it, so the service may act on it
+ *  later. Retry with the same application-level id if repeating it must be safe. */
+class HopTimeoutException(requestId: ByteArray) :
+    Exception("no reply yet to request ${requestId.toHex()}; it has not been cancelled") {
+    private val id = requestId.copyOf()
+
+    /** The 32-byte id of the unanswered request. */
+    val requestId: ByteArray get() = id.copyOf()
+}
+
 /** The outcome of a [HopClient.send]. Carries the bundle id so a caller can await delivery, or the
  *  reason a send never left the node. */
 sealed interface HopSendResult {

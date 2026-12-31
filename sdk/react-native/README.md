@@ -81,6 +81,7 @@ node.onMessage(async (msg) => {
 });
 
 // Send an untraceable message to a base58 address.
+const peerAddress = "..."; // theirs, shared out of band
 const bundleId = await node.send({ to: peerAddress, body: "hello mesh" });
 if (bundleId) {
   const status = await node.status(bundleId);
@@ -91,6 +92,131 @@ if (bundleId) {
 console.log(await node.address());
 ```
 
+### Requests and replies
+
+Serve a service with `node.on`, and call one with `node.request`. What the handler returns is the
+reply.
+
+```ts
+import { Hop } from "@hop-mesh/react-native";
+
+const node = await Hop.ephemeral();
+node.on("time", () => new Date().toISOString()); // register, then start
+await node.start();
+```
+
+This is the whole parts desk: one phone holds the stock and a technician's phone reserves from it. The
+two need a path to each other, such as BLE range or the same LAN.
+
+<!-- example: examples/orders.ts -->
+```ts
+// Parts desk: a technician in a basement reserves a part from their van's stock list. Run
+// `serveParts` on the phone that holds the stock, then pass its contact code to `orderParts` on the
+// technician's phone.
+
+import { Hop, reply, type HopNode } from "@hop-mesh/react-native";
+
+interface Order {
+  id: string;
+  part: string;
+  qty: number;
+}
+
+export async function serveParts(): Promise<HopNode> {
+  const stock: Record<string, number> = { "belt-a42": 5 };
+  const placed = new Map<string, object>(); // order id -> receipt, so a repeat is not reserved twice
+  const server = await Hop.ephemeral();
+
+  server.on("parts/orders", (req) => {
+    const { id, part, qty } = req.json<Order>();
+    if (!placed.has(id)) {
+      const left = stock[part] ?? 0;
+      if (qty > left) return reply(409, { error: `only ${left} left` });
+      stock[part] = left - qty;
+      placed.set(id, { part, qty, left: stock[part] });
+    }
+    return reply(201, placed.get(id));
+  });
+
+  await server.start();
+  console.log(`contact code: ${await server.contactCode()}`);
+  return server;
+}
+
+export async function orderParts(code: string): Promise<void> {
+  const client = await Hop.ephemeral();
+  await client.start();
+  for (const [id, qty] of [["van-7-1", 2], ["van-7-2", 4]] as const) {
+    const body = { id, part: "belt-a42", qty };
+    const res = await client.request({ to: code, service: "parts/orders", method: "reserve", body });
+    const answer = res.json();
+    console.log(res.status, answer.error ?? `reserved ${answer.qty} x ${answer.part}, ${answer.left} left`);
+  }
+  await client.close();
+}
+```
+
+`orderParts` prints:
+
+```
+201 reserved 2 x belt-a42, 3 left
+409 only 3 left
+```
+
+What a handler returns, or resolves:
+
+| Return | Reply |
+|---|---|
+| text, bytes or a JSON value | status 200 |
+| `reply(status, body)` | that status |
+| nothing | status 204 |
+
+- A handler may be `async` and may call `node.request`. It runs once per request while in progress.
+- Delivery is at least once, so make a handler safe to repeat, as the order id does above.
+- A handler that throws gets three attempts (at once, after one pump interval, then 1 s later). The
+  caller then gets 500 with body `the handler failed`. The error is logged on your device, never sent.
+- A service with no handler gets 404 `no such service` after 2 seconds, once you have at least one
+  handler. If you also use `onServiceRequest`, those requests are yours to answer.
+- Register handlers before `start()`, so no request arrives ahead of them.
+
+What the caller gets:
+
+- Any reply, including 404, 409 and 500, resolves as `{ status, from, body, text(), json() }`.
+- No reply within `timeoutMs` (15 s by default) rejects with `HopTimeoutError`, which carries
+  `requestId`. The request is **not** cancelled: it may still be delivered and handled.
+- A request that cannot be sent rejects at once.
+
+`to` is a contact code, a base58 address or a raw 32-byte address.
+
+```ts
+import { Hop, HopTimeoutError } from "@hop-mesh/react-native";
+
+const node = await Hop.ephemeral();
+await node.start();
+const code = "hop2:..."; // theirs, shared out of band
+try {
+  const res = await node.request({ to: code, service: "time", method: "get", timeoutMs: 5000 });
+  console.log(res.status, res.text());
+} catch (error) {
+  if (!(error instanceof HopTimeoutError)) throw error;
+  console.log("no reply yet", error.requestId);
+}
+```
+
+To answer a one-way message, use `node.reply`. It sends a new message to the sender; nothing on the
+wire links the two.
+
+```ts
+import { Hop, bytesToUtf8 } from "@hop-mesh/react-native";
+
+const node = await Hop.ephemeral();
+await node.start();
+node.onMessage(async (msg) => {
+  if (bytesToUtf8(msg.body) === "ping") await node.reply(msg, "pong");
+  await node.acceptInbox(msg.id);
+});
+```
+
 ### Moving bytes: the bearer seam
 
 The client SDK owns the protocol but not the radios. To actually transmit, drive a transport from your
@@ -98,6 +224,9 @@ app: subscribe to `onOutgoing` to get packets the core wants sent, and feed inbo
 `bytesReceived`. Bring links up and down as peers connect and disconnect.
 
 ```ts
+import { Hop } from "@hop-mesh/react-native";
+
+const node = await Hop.ephemeral();
 node.onOutgoing(({ link, bytes }) => myTransport.send(link, bytes));
 await node.linkUp(linkId, "dialer", relayUrl); // use the actual URL for a relay link
 myTransport.onData((link, bytes) => node.bytesReceived(link, bytes));
@@ -114,11 +243,17 @@ Use `await node.loraRadios(8000)` to discover Meshtastic radios, then
 forget the selection. Android requires a bonded radio and Bluetooth permissions; iOS requires the
 Bluetooth usage description and uses CoreBluetooth peripheral identifiers.
 
-### hops:// request/response
+### hops:// by hand
 
-A node can also act as a service and answer addressed requests:
+`on` and `request` are built on these calls, which stay available when you want the request ids:
 
 ```ts
+import { Hop, bytesToUtf8 } from "@hop-mesh/react-native";
+
+const node = await Hop.ephemeral();
+await node.start();
+const svc = "..."; // the service's base58 address
+
 node.onServiceRequest(async (req) => {
   await node.sendServiceResponse({ to: req.from, forRequestId: req.requestId, status: 200, body: "pong" });
 });
@@ -142,6 +277,11 @@ signed by the writer's own identity so readers see a verified sender. A **servic
 the host can produce a post subscribers will verify, even if the read key leaks.
 
 ```ts
+import { Hop, bytesToUtf8 } from "@hop-mesh/react-native";
+
+const node = await Hop.ephemeral();
+await node.start();
+
 // Host a channel. Access is "open" | "requestToJoin" | "invite"; visibility is "private" | "discoverable".
 // A channel resolves an EMPTY Uint8Array (it has no service signing key); a service resolves its public
 // verify key. null means the register failed, which is not the same thing.
@@ -191,9 +331,12 @@ A single hardcoded relay URL is a single point of failure. Offer the node every 
 let it score them:
 
 ```ts
+import { Hop } from "@hop-mesh/react-native";
+
+const node = await Hop.ephemeral();
 await node.relayAdd("wss://relay.example/hop");   // `configured` defaults to true: an operator choice
 const url = await node.relayNext();               // the one to dial now, or null
-await node.relayReport(url, ok);                  // scores it: success clears backoff, failure extends it
+if (url) await node.relayReport(url, true);       // scores it: success clears backoff, failure extends it
 ```
 
 `relayNext()` resolving null is two different states, and a UI must tell them apart. With a non-zero
@@ -205,14 +348,16 @@ because the backoff always eventually recovers. With a zero total the pool is si
 
 - `Hop.ephemeral()`, `Hop.withSecret(secret)`, `Hop.open({ dbPath, secret?, appSecret?, key? })` create a `HopNode`.
 - `HopNode`: `address()`, `secret()`, `setName()`, `subscribe()`, `publishPrekey()`, `isSecured()`,
-  `send()`, `sendTo()`, `status()`, `acceptInbox()`, the `sendServiceRequest`/`sendServiceResponse`
-  surface, the hps:// surface (`hpsRegister`/`hpsSubscribe`/`hpsPublish`/`acceptHpsMessage`,
+  `send()`, `sendTo()`, `reply()`, `status()`, `acceptInbox()`, `on()`/`request()`, the
+  `sendServiceRequest`/`sendServiceResponse` surface, the hps:// surface (`hpsRegister`/`hpsSubscribe`/`hpsPublish`/`acceptHpsMessage`,
   `hpsInvite`/`hpsAcceptInvite`/`hpsDeclineInvite`/`hpsLeave`, the host controls
   `hpsPending`/`hpsApprove`/`hpsDeny`/`hpsRekey`/`hpsReach`/`hpsMembers`, and
   `hpsMyTopics`/`hpsBrowse`), the relay pool (`relayAdd`/`relayNext`/`relayReport`/`relayPool`), the
   bearer seam (`linkUp`/`linkDown`/`bytesReceived`), `start()`/`stop()`, the
   `onMessage`/`onServiceRequest`/`onServiceResponse`/`onOutgoing`/`onHpsMessage`/`onHpsInvite`
   subscriptions, and `close()`.
+- `reply(status, body)` builds a handler's non-200 reply; `HopTimeoutError` is a request that got no
+  reply in time.
 - `HopAddress.toBase58(bytes)` / `HopAddress.fromBase58(text)` convert between raw 32-byte addresses and
   their base58 form.
 

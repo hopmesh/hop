@@ -65,6 +65,33 @@ template <size_t N> void fillBytes(uint8_t (&bytes)[N], uint8_t value) {
   std::fill(bytes, bytes + N, value);
 }
 
+// What libhop holds until the host is done with it. A queued row is offered on
+// every poll until the sink returns true (or, for a request, a reply accepts
+// it).
+struct FakeRequest {
+  uint8_t id;
+  std::string service;
+  std::string body;
+};
+struct FakeResponse {
+  uint8_t id;
+  uint16_t status;
+  std::string body;
+};
+std::vector<FakeRequest> queued_requests;
+std::vector<FakeResponse> queued_responses;
+std::vector<std::pair<uint16_t, std::string>> sent_replies;
+std::vector<std::string> learned_codes;
+uint8_t next_request_id = 0xb2;
+size_t max_reply_bytes = 1024;
+
+void dropRequest(uint8_t id) {
+  queued_requests.erase(
+      std::remove_if(queued_requests.begin(), queued_requests.end(),
+                     [id](const FakeRequest &r) { return r.id == id; }),
+      queued_requests.end());
+}
+
 bool allBytes(const std::array<uint8_t, hop::kIdSize> &bytes, uint8_t value) {
   return std::all_of(bytes.begin(), bytes.end(), [value](uint8_t byte) { return byte == value; });
 }
@@ -107,8 +134,13 @@ bool hop_node_resolve_address(const HopNode *, const uint8_t *, uint8_t *) {
 uintptr_t hop_node_contact_code(const HopNode *, char *, uintptr_t) {
   return 0;
 }
-bool hop_learn_contact_code(const HopNode *, const char *, uint8_t *) {
-  return false;
+bool hop_learn_contact_code(const HopNode *, const char *code, uint8_t *out) {
+  if (std::strncmp(code, "hop2:", 5) != 0) {
+    return false;
+  }
+  learned_codes.push_back(code);
+  std::memset(out, 0x66, hop::kIdSize);
+  return true;
 }
 bool hop_poll_identity_events(const HopNode *,
                               void (*)(void *, const uint8_t *, const char *,
@@ -181,14 +213,21 @@ void hop_subscribe(const HopNode *, const char *) {}
 bool hop_send_service_request(const HopNode *, const uint8_t *, const char *, const char *,
                               const uint8_t *, uintptr_t, uint8_t *out_id) {
   ++service_request_send_calls;
-  std::memset(out_id, 0xb2, hop::kIdSize);
+  std::memset(out_id, next_request_id, hop::kIdSize);
   return true;
 }
 
 bool hop_send_service_response(const HopNode *, const uint8_t *to,
                                const uint8_t *for_request_id, uint16_t status,
                                const uint8_t *body, uintptr_t body_len) {
+  if (body_len > max_reply_bytes) {
+    return false;
+  }
   ++service_response_send_calls;
+  sent_replies.push_back(std::make_pair(
+      status,
+      body_len == 0 ? std::string() : std::string(body, body + body_len)));
+  dropRequest(for_request_id[0]);
   std::copy(to, to + hop::kIdSize, last_response_to.begin());
   std::copy(for_request_id, for_request_id + hop::kIdSize,
             last_response_request_id.begin());
@@ -206,6 +245,18 @@ void hop_poll_service_requests(const HopNode *,
                                             const char *, const uint8_t *, uintptr_t),
                                void *ctx) {
   ++service_request_poll_calls;
+  const std::vector<FakeRequest> offered = queued_requests;
+  for (const FakeRequest &row : offered) {
+    uint8_t from[hop::kIdSize];
+    uint8_t request_id[hop::kIdSize];
+    fillBytes(from, 0x33);
+    fillBytes(request_id, row.id);
+    if (sink(ctx, from, request_id, row.service.c_str(), "reserve",
+             reinterpret_cast<const uint8_t *>(row.body.data()),
+             row.body.size())) {
+      dropRequest(row.id);
+    }
+  }
   if (!emit_service_request) {
     return;
   }
@@ -230,6 +281,22 @@ void hop_poll_service_responses(const HopNode *,
                                               const uint8_t *, uintptr_t),
                                  void *ctx) {
   ++service_response_poll_calls;
+  const std::vector<FakeResponse> offered = queued_responses;
+  for (const FakeResponse &row : offered) {
+    uint8_t from[hop::kIdSize];
+    uint8_t correlation_id[hop::kIdSize];
+    fillBytes(from, 0x55);
+    fillBytes(correlation_id, row.id);
+    if (sink(ctx, from, correlation_id, row.status,
+             reinterpret_cast<const uint8_t *>(row.body.data()),
+             row.body.size())) {
+      const uint8_t id = row.id;
+      queued_responses.erase(
+          std::remove_if(queued_responses.begin(), queued_responses.end(),
+                         [id](const FakeResponse &r) { return r.id == id; }),
+          queued_responses.end());
+    }
+  }
   if (!emit_service_response) {
     return;
   }
@@ -709,6 +776,220 @@ void testHostileReproAbi006ReentrantFreeInCallback() {
   assert(free_calls_during_callback == 0 && "node must not be freed reentrantly during active callback");
 }
 
+// A ready node with a clean fake queue, ticked at chosen monotonic times.
+void readyNode(hop::Hop &node) {
+  queued_requests.clear();
+  queued_responses.clear();
+  sent_replies.clear();
+  assert(node.begin());
+  assert(node.synchronizeClock(1700004000000ULL, 0) == hop::ClockStatus::Ready);
+}
+
+typedef std::pair<uint16_t, std::string> Sent;
+
+void testHandlerReturnValueIsTheReply() {
+  hop::Hop node;
+  readyNode(node);
+  node.on("text",
+          [](const hop::ServiceRequest &r) { return "got " + r.text(); });
+  node.on("conflict",
+          [](const hop::ServiceRequest &) { return hop::Reply(409, "no"); });
+  node.on("empty", [](const hop::ServiceRequest &) { return hop::Reply(); });
+  queued_requests = {{1, "text", "a"}, {2, "conflict", ""}, {3, "empty", ""}};
+  node.tick(10);
+  node.tick(20);
+  assert((sent_replies == std::vector<Sent>{Sent(200, "got a"), Sent(409, "no"),
+                                            Sent(204, "")}));
+  assert(queued_requests.empty());
+}
+
+void testSlowHandlerRunsOnce() {
+  hop::Hop node;
+  readyNode(node);
+  int runs = 0;
+  // A handler that pumps the radio while it works is not handed its request
+  // again.
+  node.on("slow", [&node, &runs](const hop::ServiceRequest &) {
+    ++runs;
+    node.tick(600);
+    node.tick(5000);
+    return "done";
+  });
+  queued_requests = {{1, "slow", ""}};
+  node.tick(10);
+  node.tick(5010);
+  assert(runs == 1);
+  assert((sent_replies == std::vector<Sent>{Sent(200, "done")}));
+}
+
+void testThrowingHandlerGetsThreeAttemptsThenFails() {
+  hop::Hop node;
+  readyNode(node);
+  int runs = 0;
+  std::vector<std::string> reported;
+  node.onHandlerError(
+      [&reported](const std::array<uint8_t, hop::kIdSize> &, const char *what) {
+        reported.push_back(what);
+      });
+  node.on("broken", [&runs](const hop::ServiceRequest &) -> hop::Reply {
+    ++runs;
+    throw std::runtime_error("secret detail");
+  });
+  queued_requests = {{1, "broken", ""}};
+  node.tick(10);
+  assert(runs == 1);
+  node.tick(20);
+  assert(runs == 2);
+  node.tick(30);
+  node.tick(1019);
+  assert(runs == 2);
+  assert(sent_replies.empty());
+  node.tick(1020);
+  assert(runs == 3);
+  assert((sent_replies == std::vector<Sent>{Sent(500, "the handler failed")}));
+  node.tick(3000);
+  assert(runs == 3);
+  assert(reported.size() == 3 && reported[0] == "secret detail");
+
+  // onServiceRequest() keeps "throw means redeliver", with the same bound.
+  hop::Hop catch_all;
+  readyNode(catch_all);
+  int calls = 0;
+  catch_all.onServiceRequest([&calls](const hop::ServiceRequest &) -> bool {
+    ++calls;
+    throw std::runtime_error("boom");
+  });
+  queued_requests = {{1, "any", ""}};
+  for (uint32_t now = 10; now < 3000; now += 10) {
+    catch_all.tick(now);
+  }
+  assert(calls == 3);
+  assert((sent_replies == std::vector<Sent>{Sent(500, "the handler failed")}));
+}
+
+void testUnknownServiceGets404AfterTwoSeconds() {
+  hop::Hop node;
+  readyNode(node);
+  node.on("known", [](const hop::ServiceRequest &) { return "ok"; });
+  queued_requests = {{1, "missing", ""}};
+  node.tick(10);
+  node.tick(2009);
+  assert(sent_replies.empty());
+  node.tick(2010);
+  assert((sent_replies == std::vector<Sent>{Sent(404, "no such service")}));
+  assert(queued_requests.empty());
+
+  // A handler registered inside the window answers instead.
+  sent_replies.clear();
+  queued_requests = {{2, "late", ""}};
+  node.tick(3000);
+  node.on("late", [](const hop::ServiceRequest &) { return "here"; });
+  node.tick(3500);
+  node.tick(9000);
+  assert((sent_replies == std::vector<Sent>{Sent(200, "here")}));
+
+  // With no on() handler at all, nothing is polled or answered.
+  hop::Hop bare;
+  readyNode(bare);
+  queued_requests = {{3, "missing", ""}};
+  bare.tick(10);
+  bare.tick(9000);
+  assert(sent_replies.empty() && queued_requests.size() == 1);
+}
+
+void testRefusedReplyDoesNotRunTheHandlerAgain() {
+  hop::Hop node;
+  readyNode(node);
+  int runs = 0;
+  int reported = 0;
+  node.onHandlerError([&reported](const std::array<uint8_t, hop::kIdSize> &,
+                                  const char *) { ++reported; });
+  node.on("big", [&runs](const hop::ServiceRequest &) {
+    ++runs;
+    return std::string(max_reply_bytes + 1, 'x');
+  });
+  queued_requests = {{1, "big", ""}};
+  node.tick(10);
+  node.tick(2000);
+  assert(runs == 1 && reported == 1);
+  assert((sent_replies == std::vector<Sent>{Sent(500, "the handler failed")}));
+}
+
+void testFirstReplyWins() {
+  hop::Hop node;
+  readyNode(node);
+  node.on("manual", [&node](const hop::ServiceRequest &r) {
+    assert(node.sendServiceResponse(r, 202, "first") ==
+           hop::OperationStatus::Ok);
+    return "second";
+  });
+  queued_requests = {{1, "manual", ""}};
+  node.tick(10);
+  node.tick(20);
+  assert((sent_replies == std::vector<Sent>{Sent(202, "first")}));
+}
+
+void testRequestCallsBackOnceAndLeavesUnknownRepliesQueued() {
+  hop::Hop node;
+  readyNode(node);
+  learned_codes.clear();
+  std::vector<std::string> answers;
+  const hop::ReplyHandler keep = [&answers](const hop::ServiceResponse &r) {
+    answers.push_back(std::to_string(r.status) + " " + r.text());
+  };
+
+  next_request_id = 0x21;
+  const hop::SendResult sent =
+      node.request("hop2:desk", "parts/orders", "reserve", "{}", keep);
+  assert(sent.status == hop::OperationStatus::Ok && allBytes(sent.id, 0x21));
+  assert((learned_codes == std::vector<std::string>{"hop2:desk"}));
+  next_request_id = 0x22;
+  assert(node.request("base58address", "parts/orders", "reserve", "{}", keep)
+             .status == hop::OperationStatus::Ok);
+  next_request_id = 0xb2;
+
+  // Refused at once, sent nowhere, and never called back.
+  const int sends_before = service_request_send_calls;
+  assert(node.request("bad:code", "s", "m", "", keep).status ==
+         hop::OperationStatus::InvalidArgument);
+  assert(node.request("invalid", "s", "m", "", keep).status ==
+         hop::OperationStatus::InvalidArgument);
+  assert(node.request("hop2:desk", "s", "m", "", hop::ReplyHandler()).status ==
+         hop::OperationStatus::InvalidArgument);
+  hop::Hop closed;
+  assert(closed.request("hop2:desk", "s", "m", "", keep).status ==
+         hop::OperationStatus::NotInitialized);
+  assert(service_request_send_calls == sends_before);
+
+  // 0x77 is not ours; 0x22 answers before 0x21, with an error status.
+  queued_responses = {{0x77, 200, "stranger"}, {0x22, 409, "no"}};
+  node.tick(10);
+  queued_responses.push_back({0x21, 201, "yes"});
+  node.tick(20);
+  node.tick(30);
+  assert((answers == std::vector<std::string>{"409 no", "201 yes"}));
+  assert(queued_responses.size() == 1 && queued_responses[0].id == 0x77);
+
+  // Code that polls by hand still sees what request() did not claim.
+  int by_hand = 0;
+  node.onServiceResponse([&by_hand](const hop::ServiceResponse &r) {
+    assert(r.text() == "stranger");
+    ++by_hand;
+    return true;
+  });
+  node.tick(40);
+  assert(by_hand == 1 && queued_responses.empty());
+}
+
+void testReplyToAMessageGoesToItsSender() {
+  hop::Hop node;
+  readyNode(node);
+  hop::Message message = {};
+  message.from.fill(0x22);
+  assert(node.reply(message, "pong").accepted());
+  assert(allBytes(last_message_dst, 0x22));
+}
+
 } // namespace
 
 int main() {
@@ -719,6 +1000,14 @@ int main() {
   testRelayPoolSurface();
   testHostileReproAbi007ThrowingCallback();
   testHostileReproAbi006ReentrantFreeInCallback();
+  testHandlerReturnValueIsTheReply();
+  testSlowHandlerRunsOnce();
+  testThrowingHandlerGetsThreeAttemptsThenFails();
+  testUnknownServiceGets404AfterTwoSeconds();
+  testRefusedReplyDoesNotRunTheHandlerAgain();
+  testFirstReplyWins();
+  testRequestCallsBackOnceAndLeavesUnknownRepliesQueued();
+  testReplyToAMessageGoesToItsSender();
   assert(new_calls > 0);
   assert(free_calls > 0);
   assert(inbox_poll_calls > 0);

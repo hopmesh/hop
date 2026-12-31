@@ -20,12 +20,14 @@ import {
   NativeHpsTopic,
   NativeHpsTopicInfo,
 } from "./native";
+import { HopServices } from "./services";
 import { HOP_BEARERS } from "./types";
 import {
   HopBearer,
   HopLoraRadio,
   HopBearerSnapshot,
   HopBearerState,
+  HopHandler,
   HopHpsInvite,
   HopHpsMessage,
   HopHpsTopic,
@@ -33,6 +35,8 @@ import {
   HopMessage,
   HopOutgoing,
   HopRelayPool,
+  HopRequestOptions,
+  HopResponse,
   HopRole,
   HopSendOptions,
   HopServiceRequest,
@@ -186,13 +190,23 @@ export class HopNode {
   private closed = false;
   private loraScan: Promise<HopLoraRadio[]> | null = null;
   private readonly subscriptions = new Set<Subscription>();
+  private readonly requestListeners = new Set<Subscription>();
+  private readonly services: HopServices;
 
   constructor(
     private readonly native: HopNativeModule,
     private readonly emitter: Emitter,
     /** The opaque native handle. Exposed for advanced interop; treat as read-only. */
     public readonly handle: number,
-  ) {}
+  ) {
+    this.services = new HopServices(this, {
+      isClosed: () => this.closed,
+      hasRequestListener: () => this.requestListeners.size > 0,
+      onRequest: (cb) => this.subscribe$(HopEvent.ServiceRequest, decodeServiceRequest, cb),
+      onResponse: (cb) => this.subscribe$(HopEvent.ServiceResponse, decodeServiceResponse, cb),
+      toBase58: (address) => this.native.addressToBase58(toBase64(address)),
+    });
+  }
 
   private assertOpen(): void {
     if (this.closed) {
@@ -319,6 +333,18 @@ export class HopNode {
     return id == null ? null : fromBase64(id);
   }
 
+  /**
+   * Answer a message: a new one-way message to its sender. Nothing on the wire links it to the
+   * original, so put what the sender needs to match it in the body.
+   */
+  async reply(
+    message: Pick<HopMessage, "from">,
+    body: Uint8Array | string,
+    contentType?: string,
+  ): Promise<Uint8Array | null> {
+    return this.send({ to: message.from, contentType, body });
+  }
+
   /** Delivery status of a message we sent, by its bundle id. */
   async status(id: Uint8Array): Promise<HopStatus> {
     this.assertOpen();
@@ -332,6 +358,27 @@ export class HopNode {
   }
 
   // ---- hops:// request / response ----
+
+  /**
+   * Serve `service`: what `handler` returns is the reply (see `HopHandler`). A handler runs once per
+   * request while in progress. One that throws gets three attempts, then the caller gets 500. A
+   * request for a service nobody handles gets 404 after 2 seconds, unless the app also listens with
+   * `onServiceRequest`, which then decides. Register before `start()`. The returned handle removes it.
+   */
+  on(service: string, handler: HopHandler): Subscription {
+    this.assertOpen();
+    return this.services.on(service, handler);
+  }
+
+  /**
+   * Call a service and resolve with its reply, whatever its status. Rejects with `HopTimeoutError`
+   * when no reply arrives in time (the request is not cancelled), and with an ordinary `Error` when it
+   * cannot be sent. Needs a running pump (`start()`). The reply is accepted for you.
+   */
+  async request(options: HopRequestOptions): Promise<HopResponse> {
+    this.assertOpen();
+    return this.services.request(options);
+  }
 
   /** Send an hops:// service request. Resolves the request id, or null on error. */
   async sendServiceRequest(args: {
@@ -360,6 +407,7 @@ export class HopNode {
   }): Promise<boolean> {
     this.assertOpen();
     assertStatus(args.status);
+    this.services.takenOver(args.forRequestId);
     return this.native.sendServiceResponse(
       this.handle,
       args.to,
@@ -378,12 +426,14 @@ export class HopNode {
   /** Durably accept a previously-polled request by its 32-byte request id. */
   async acceptServiceRequest(requestId: Uint8Array): Promise<boolean> {
     this.assertOpen();
+    this.services.takenOver(requestId);
     return this.native.acceptServiceRequest(this.handle, toBase64(requestId));
   }
 
   /** Reject a previously-polled request without ACK so a retransmission can retry. */
   async rejectServiceRequest(requestId: Uint8Array): Promise<boolean> {
     this.assertOpen();
+    this.services.takenOver(requestId);
     return this.native.rejectServiceRequest(this.handle, toBase64(requestId));
   }
 
@@ -655,6 +705,8 @@ export class HopNode {
    *  interval. */
   async start(intervalMs: number = 250): Promise<void> {
     this.assertOpen();
+    this.services.tickMs = intervalMs;
+    this.services.listen();
     return this.native.startPump(this.handle, intervalMs);
   }
 
@@ -692,7 +744,15 @@ export class HopNode {
    *  succeeds, or `rejectServiceRequest(req.requestId)` (or leave unaccepted) on failure.
    */
   onServiceRequest(cb: (request: HopServiceRequest) => void): Subscription {
-    return this.subscribe$(HopEvent.ServiceRequest, decodeServiceRequest, cb);
+    const inner = this.subscribe$(HopEvent.ServiceRequest, decodeServiceRequest, cb);
+    const sub: Subscription = {
+      remove: () => {
+        this.requestListeners.delete(sub);
+        inner.remove();
+      },
+    };
+    this.requestListeners.add(sub);
+    return sub;
   }
 
   /** Subscribe to inbound hops:// service responses (this node acting as a caller). */
@@ -764,6 +824,7 @@ export class HopNode {
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    this.services.close();
     for (const sub of this.subscriptions) {
       sub.remove();
     }

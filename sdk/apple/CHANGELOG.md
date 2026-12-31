@@ -15,6 +15,7 @@ git-cliff. Do not edit by hand.
 - regenerate from conventional commits (9a7b43c)
 
 ### Features
+- answer requests with `HopRuntime.on`, call them with `HopRuntime.request`, and reply to messages with `HopNode.reply(to:body:)`
 - mirror sdk/iyi as hop-sdk-iyi and check it on release (b468d79)
 ## 0.1.0 (2026-12-28)
 

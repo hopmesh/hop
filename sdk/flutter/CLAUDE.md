@@ -14,12 +14,13 @@ lib/src/library.dart     resolves + opens libhop (HOP_LIBDIR or target/{debug,re
 lib/src/ffi.dart         raw dart:ffi bindings to libhop (one-to-one with hop_*, incl. sign/verify_reach)
                          + thin typed wrappers; the sink callbacks use NativeCallable.isolateLocal
 lib/src/endpoint.dart    HopEndpoint (pump via Timer.periodic on the event loop) + HopRequest +
-                         HopResponse + the HopReply callable + connectInProcess
+                         HopResponse + HopTimeoutException + connectInProcess
 lib/src/tcp_bearer.dart  the Internet bearer: length-prefixed frames over a dart:io Socket (core does Noise)
 lib/src/wss_bearer.dart  the WSS bearer on dart:io's built-in TLS + WebSocket (HttpServer.bindSecure +
                          WebSocketTransformer; no third-party WS lib) + the attach/dialByName surface
 lib/src/discovery.dart   wellKnownBody (signed reach record) + resolve (HTTPS fetch + verify)
-example/ test/           raw_roundtrip (proves the ABI), echo, tcp, discovery, server/client, and a
+example/ test/           raw_roundtrip (proves the ABI), echo, tcp, discovery, orders_server/client
+                         (the parts desk every SDK ships, copied verbatim into the README), and a
                          test of in-process + TCP + reach + the full WSS/WebPKI discovery round trip
 ```
 
@@ -49,10 +50,13 @@ example/ test/           raw_roundtrip (proves the ABI), echo, tcp, discovery, s
 - **`calloc<Utf8>` does NOT compile** (`Utf8` is unsized). Allocate the out buffer as `calloc<Uint8>(n)`
   and pass `.cast<Utf8>()` where the C ABI wants a `char*` (see `toBase58`). In-strings use
   `String.toNativeUtf8()` and must be freed.
-- **`request()` auto-accepts on delivery.** The `takeServiceResponses` sink returns false (leaves the
-  durable row), then the pump calls `hop_accept_service_response` right as it completes the awaiting
-  `request` future and pops `_pending`. So a redelivery of the same response finds no pending entry and
-  is dropped; the row is not redelivered forever.
+- **Every response goes through `_onResponse`.** The `takeServiceResponses` sink returns false (leaves
+  the durable row); `_onResponse` calls `hop_accept_service_response` only for an id it is awaiting or
+  has timed out on. An unknown id (sent before a restart) stays queued for a later API to claim.
+- **A request gets exactly one reply, and sending it accepts the request.** A failing handler leaves the
+  request queued (3 attempts, `_Inbound`); a refused reply is accepted anyway so it never reruns.
+  The server-side `requestId` is not always the caller's (core re-ids a request sent before a link
+  exists), so never compare the two.
 
 ## Verify
 

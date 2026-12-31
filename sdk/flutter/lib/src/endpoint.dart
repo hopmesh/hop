@@ -3,11 +3,11 @@
 /// endpoint SDKs; same C-ABI contract, idiomatic Dart surface.
 ///
 /// ```dart
+/// import 'package:hop_endpoint/hop_endpoint.dart';
+///
 /// final hop = HopEndpoint();
-/// hop.on('acme/orders', (req, reply) {
-///   // req.from is a cryptographically VERIFIED identity, not a spoofable header
-///   reply(201, jsonEncode({'ok': true}));
-/// });
+/// // req.from is a cryptographically VERIFIED identity, not a spoofable header
+/// hop.on('acme/orders', (req) => HopResponse.json(201, {'ok': true}));
 /// await listen(hop, 9944); // reachable by any device
 /// ```
 ///
@@ -27,10 +27,23 @@ import 'dart:typed_data';
 
 import 'ffi.dart';
 
-/// A handler for an inbound `hops://` service request. Return type is
-/// [FutureOr] so an `async` handler is fine; the pump does not await it (call
-/// [HopReply] when the reply is ready, whenever that is).
-typedef HopHandler = FutureOr<void> Function(HopRequest req, HopReply reply);
+/// A handler for an inbound `hops://` service request. What it returns is the
+/// reply:
+///
+/// - a [HopResponse] sets the status and body;
+/// - a body on its own ([String], bytes, or anything [jsonEncode] takes) is a
+///   200;
+/// - `null` (or no return value) is a 204 with an empty body.
+///
+/// It may be `async`; it runs once per request while in progress, and may call
+/// [HopEndpoint.request]. A handler that throws gets 3 attempts (at once, on
+/// the next tick, then 1 s later), after which the caller gets a 500. A return
+/// value that cannot be encoded is a 500 at once.
+typedef HopHandler = dynamic Function(HopRequest req);
+
+/// A request matching no handler for this long is answered 404.
+const _unknownServiceAfterMs = 2000;
+const _handlerAttempts = 3;
 
 int _nowMs() => DateTime.now().millisecondsSinceEpoch;
 
@@ -42,11 +55,13 @@ String _hex(Uint8List b) {
   return sb.toString();
 }
 
-Uint8List _asBytes(Object v) {
+/// A body on the wire: bytes as they are, a [String] as UTF-8, `null` as empty,
+/// anything else as JSON.
+Uint8List _encode(Object? v) {
+  if (v == null) return Uint8List(0);
   if (v is Uint8List) return v;
   if (v is List<int>) return Uint8List.fromList(v);
-  if (v is String) return Uint8List.fromList(utf8.encode(v));
-  throw ArgumentError('body/args must be String, List<int>, or Uint8List');
+  return Uint8List.fromList(utf8.encode(v is String ? v : jsonEncode(v)));
 }
 
 /// A verified inbound request. [from] is the ratchet-verified sender identity
@@ -59,8 +74,6 @@ class HopRequest {
     required this.method,
     required this.args,
     this.requestId,
-    this.accept,
-    this.reject,
   });
 
   /// The verified sender address, base58 encoded.
@@ -75,12 +88,6 @@ class HopRequest {
   /// The 32-byte request id.
   final Uint8List? requestId;
 
-  /// Explicitly accept this request.
-  final bool Function()? accept;
-
-  /// Explicitly reject this request so it remains queued for redelivery.
-  final bool Function()? reject;
-
   /// The request body decoded as UTF-8 text.
   String get text => utf8.decode(args);
 
@@ -88,12 +95,20 @@ class HopRequest {
   dynamic get json => jsonDecode(text);
 }
 
-/// The response to a [request]. The endpoint durably accepts it on delivery, so
-/// a redelivery of the same response is ignored.
+/// A status and a body: what a handler returns, and what
+/// [HopEndpoint.request] completes with. The endpoint durably accepts a
+/// response on delivery, so a redelivery of the same one is ignored.
 class HopResponse {
-  HopResponse(this.status, this.body);
+  /// [body] may be a [String], bytes (`Uint8List` or `List<int>`), `null`, or
+  /// anything [jsonEncode] takes.
+  HopResponse(this.status, [Object? body]) : body = _encode(body);
 
-  /// The `uint16` status the peer replied with.
+  /// [value] as a JSON body. Use this for a JSON string or a JSON array of
+  /// integers, which the default constructor sends as text and as raw bytes.
+  HopResponse.json(this.status, Object? value)
+      : body = Uint8List.fromList(utf8.encode(jsonEncode(value)));
+
+  /// The `uint16` status.
   final int status;
 
   /// The response body bytes.
@@ -106,22 +121,23 @@ class HopResponse {
   dynamic get json => jsonDecode(text);
 }
 
-/// The `reply(status, body)` callable handed to a handler. Single-shot.
-class HopReply {
-  HopReply._(this._endpoint, this._to, this._for);
+/// No reply to a [HopEndpoint.request] arrived in time. The request is not
+/// cancelled: it may still be delivered and handled.
+class HopTimeoutException extends TimeoutException {
+  HopTimeoutException(this.requestId, super.message, [super.duration]);
 
-  final HopEndpoint _endpoint;
-  final Uint8List _to;
-  final Uint8List _for;
-  bool _sent = false;
+  /// The 32-byte id of the unanswered request.
+  final Uint8List requestId;
+}
 
-  /// Seal a `hops://` response back to the request's caller. [body] may be a
-  /// [String], `List<int>`, or [Uint8List]. Returns whether the send succeeded.
-  bool call(int status, [Object body = '']) {
-    if (_sent) throw StateError('reply already sent');
-    _sent = true;
-    return _endpoint._replySend(_to, _for, status, _asBytes(body));
-  }
+/// Where one polled, not yet answered request stands.
+class _Inbound {
+  final int firstSeenMs = _nowMs();
+
+  /// The handler is running, or has finished for good: do not dispatch again.
+  bool running = false;
+  int failures = 0;
+  int retryAtMs = 0;
 }
 
 /// An embeddable Hop endpoint. Construct one, register handlers with [on], make
@@ -174,7 +190,10 @@ class HopEndpoint {
   final _handlers = <String, HopHandler>{};
   final _links = <int, void Function(Uint8List)>{};
   final _pending = <String, Completer<HopResponse>>{};
-  final _inFlightRequests = <String>{};
+
+  /// Requests this process gave up waiting for: their late replies are dropped.
+  final _timedOut = <String>{};
+  final _inbound = <String, _Inbound>{};
   final _closers = <void Function()>[];
   void _ensureOpen() {
     if (_closed) throw StateError('endpoint is closed');
@@ -195,14 +214,14 @@ class HopEndpoint {
   /// Durably accept a service request after application processing completes.
   bool acceptServiceRequest(Uint8List requestId) {
     _ensureOpen();
-    _inFlightRequests.remove(_hex(requestId));
+    _inbound.remove(_hex(requestId));
     return _ffi.acceptServiceRequest(_node, requestId);
   }
 
   /// Reject a service request without ACK so it remains queued for redelivery.
   bool rejectServiceRequest(Uint8List requestId) {
     _ensureOpen();
-    _inFlightRequests.remove(_hex(requestId));
+    _inbound.remove(_hex(requestId));
     return _ffi.rejectServiceRequest(_node, requestId);
   }
 
@@ -307,36 +326,61 @@ class HopEndpoint {
     return this;
   }
 
-  /// Call a service on a remote endpoint. Completes when the response returns
-  /// (delay-tolerant), or with a [TimeoutException] after [timeout].
+  /// Call a service on a remote endpoint. Completes with whatever status the
+  /// handler replied (a 404 or 500 is a normal response), or with a
+  /// [HopTimeoutException] after [timeout].
   ///
-  /// [dst] is a base58 [String] address or 32 raw bytes; [args] may be a
-  /// [String], `List<int>`, or [Uint8List].
+  /// [dst] is the endpoint's contact code, its base58 address, or 32 raw bytes.
+  /// [args] may be a [String], bytes, or anything [jsonEncode] takes. An
+  /// address that cannot be sent to, or a closed endpoint, throws at once.
   Future<HopResponse> request(
     Object dst,
     String service,
     String method, {
-    Object args = '',
+    Object? args,
     Duration timeout = const Duration(seconds: 15),
   }) {
     _ensureOpen();
-    final dstBytes = _asAddress(dst);
-    final reqId = _ffi.sendServiceRequest(
-        _node, dstBytes, service, method, _asBytes(args));
-    final key = _hex(reqId);
+    final id = _ffi.sendServiceRequest(
+        _node, _asAddress(dst), service, method, _encode(args));
+    return _awaitResponse(id, 'hops://$service/$method', timeout);
+  }
+
+  Future<HopResponse> _awaitResponse(
+      Uint8List requestId, String what, Duration timeout) {
+    final key = _hex(requestId);
     final completer = Completer<HopResponse>();
     _pending[key] = completer;
     return completer.future.timeout(timeout, onTimeout: () {
       _pending.remove(key);
-      throw TimeoutException('hops://$service/$method timed out', timeout);
+      _timedOut.add(key);
+      throw HopTimeoutException(requestId, '$what timed out', timeout);
     });
+  }
+
+  /// Every polled response comes through here.
+  void _onResponse(Uint8List forId, int status, Uint8List body) {
+    final key = _hex(forId);
+    final completer = _pending.remove(key);
+    // An id we neither await nor gave up on is not ours to discard (say, a
+    // request sent before a restart): leave it queued.
+    if (completer == null && !_timedOut.remove(key)) return;
+    // Durably accept, so a redelivery of this response is dropped.
+    _ffi.acceptServiceResponse(_node, forId);
+    completer?.complete(HopResponse(status, body));
   }
 
   Uint8List _asAddress(Object dst) {
     if (dst is Uint8List && dst.length == 32) return dst;
-    if (dst is String) return _ffi.fromBase58(dst);
+    if (dst is String) {
+      // A contact code has a colon ("hop2:..."); base58 has none.
+      return dst.contains(':')
+          ? _ffi.learnContactCode(_node, dst)
+          : _ffi.fromBase58(dst);
+    }
     if (dst is List<int> && dst.length == 32) return Uint8List.fromList(dst);
-    throw ArgumentError('destination must be a base58 String or 32 bytes');
+    throw ArgumentError(
+        'destination must be a contact code, a base58 address, or 32 bytes');
   }
 
   /// Sign a self-certifying reachability record for this endpoint's address
@@ -367,9 +411,72 @@ class HopEndpoint {
         record, nowSecs ?? DateTime.now().millisecondsSinceEpoch ~/ 1000);
   }
 
-  bool _replySend(Uint8List to, Uint8List forId, int status, Uint8List body) {
-    if (_closed) return false;
-    return _ffi.sendServiceResponse(_node, to, forId, status, body);
+  void _dispatch(Uint8List from, Uint8List requestId, String service,
+      String method, Uint8List args, _Inbound state) {
+    final now = _nowMs();
+    if (state.running || now < state.retryAtMs) return;
+    final handler = _handlers[service];
+    if (handler == null) {
+      // The delay covers handlers registered just after a restart.
+      if (_handlers.isNotEmpty &&
+          now - state.firstSeenMs >= _unknownServiceAfterMs) {
+        _answer(from, requestId, state, HopResponse(404, 'no such service'));
+      }
+      return;
+    }
+    state.running = true;
+    final request = HopRequest(
+      from: _ffi.toBase58(from),
+      fromBytes: from,
+      service: service,
+      method: method,
+      args: args,
+      requestId: requestId,
+    );
+    unawaited(_run(handler, request, state));
+  }
+
+  Future<void> _run(
+      HopHandler handler, HopRequest request, _Inbound state) async {
+    HopResponse reply;
+    try {
+      final result = await handler(request);
+      reply = result is HopResponse
+          ? result
+          : HopResponse(result == null ? 204 : 200, result);
+    } on JsonUnsupportedObjectError catch (error, stack) {
+      // Running it again would not make the value encodable.
+      _reportError(error, stack);
+      reply = HopResponse(500, 'the handler failed');
+    } catch (error, stack) {
+      _reportError(error, stack);
+      if (++state.failures < _handlerAttempts) {
+        // The request stays queued: the first retry is the next tick.
+        if (state.failures > 1) state.retryAtMs = _nowMs() + 1000;
+        state.running = false;
+        return;
+      }
+      // Never the exception text: it stays on this side.
+      reply = HopResponse(500, 'the handler failed');
+    }
+    _answer(request.fromBytes, request.requestId!, state, reply);
+  }
+
+  /// Send the one reply a request gets; sending it also accepts the request.
+  void _answer(
+      Uint8List to, Uint8List requestId, _Inbound state, HopResponse reply) {
+    if (_closed) return;
+    state.running = true;
+    var done = _ffi.sendServiceResponse(
+        _node, to, requestId, reply.status, reply.body);
+    if (!done) {
+      // Refused (too large, say). Drop the request: rerunning would not help.
+      _reportError(
+          StateError('libhop refused the ${reply.status} reply to a request'),
+          StackTrace.current);
+      done = _ffi.acceptServiceRequest(_node, requestId);
+    }
+    if (done) _inbound.remove(_hex(requestId));
   }
 
   // ---- bearer seam (internal; used by tcp_bearer / wss_bearer / connectInProcess) ----
@@ -414,7 +521,7 @@ class HopEndpoint {
     }
     // Default: report and keep running (the pump must not die), like the other
     // SDKs' pumps. Pass an `onError` callback to route this elsewhere.
-    stderr.writeln('HopEndpoint pump error: $error\n$stack');
+    stderr.writeln('HopEndpoint error: $error\n$stack');
   }
 
   void _runPump() {
@@ -434,54 +541,21 @@ class HopEndpoint {
       _links[link]?.call(data);
       if (_closed) return;
     }
+    final queued = <String>{};
     for (final (from, rid, service, method, args)
         in _ffi.takeServiceRequests(_node)) {
       final key = _hex(rid);
-      if (_inFlightRequests.contains(key)) continue;
-      final handler = _handlers[service];
-      if (handler != null) {
-        _inFlightRequests.add(key);
-        final req = HopRequest(
-          from: _ffi.toBase58(from),
-          fromBytes: from,
-          service: service,
-          method: method,
-          args: args,
-          requestId: rid,
-          accept: () => acceptServiceRequest(rid),
-          reject: () => rejectServiceRequest(rid),
-        );
-        // A synchronous throw in one handler must not skip response routing or
-        // stall the others; isolate it.
-        try {
-          final res = handler(req, HopReply._(this, from, rid));
-          if (res is Future) {
-            res.then((_) {
-              _inFlightRequests.remove(key);
-              if (!_closed) _ffi.acceptServiceRequest(_node, rid);
-            }).catchError((Object error, StackTrace stack) {
-              _inFlightRequests.remove(key);
-              _reportError(error, stack);
-            });
-          } else {
-            _inFlightRequests.remove(key);
-            _ffi.acceptServiceRequest(_node, rid);
-          }
-        } catch (error, stack) {
-          _inFlightRequests.remove(key);
-          _reportError(error, stack);
-        }
-      }
+      queued.add(key);
+      final state = _inbound.putIfAbsent(key, _Inbound.new);
+      _dispatch(from, rid, service, method, args, state);
       if (_closed) return;
     }
+    // Forget requests that left the queue some other way (a sibling replica
+    // handled it, it expired). A running handler keeps its entry.
+    _inbound
+        .removeWhere((key, state) => !state.running && !queued.contains(key));
     for (final (_, forId, status, body) in _ffi.takeServiceResponses(_node)) {
-      final completer = _pending.remove(_hex(forId));
-      if (completer != null && !completer.isCompleted) {
-        // Durably accept: the awaiting caller has the value, so a redelivery of
-        // this exact response should be dropped rather than re-complete.
-        _ffi.acceptServiceResponse(_node, forId);
-        completer.complete(HopResponse(status, body));
-      }
+      _onResponse(forId, status, body);
       if (_closed) return;
     }
   }
@@ -494,7 +568,8 @@ class HopEndpoint {
     _pump?.cancel();
     _pump = null;
     final closers = List<void Function()>.of(_closers);
-    _inFlightRequests.clear();
+    _inbound.clear();
+    _timedOut.clear();
     _closers.clear();
     for (final c in closers) {
       try {

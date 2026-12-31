@@ -56,24 +56,38 @@ After `begin()`, the node is initialized but intentionally not protocol-ready. S
 two ways:
 
 ```cpp
-node.setUnixTimeProvider([](uint64_t &unixEpochMs) {
-  // Return false until SNTP, GNSS, a trusted host, or an RTC has synchronized.
-  return readTrustedUnixEpochMilliseconds(unixEpochMs);
-});
+#include <Hop.h>
+
+// Yours: false until SNTP, GNSS, a trusted host, or an RTC has synchronized.
+bool readTrustedUnixEpochMilliseconds(uint64_t &unixEpochMs);
+
+void useClock(hop::Hop &node) {
+  node.setUnixTimeProvider(readTrustedUnixEpochMilliseconds);
+}
 ```
 
 or anchor a one-time trusted sample for offline operation:
 
 ```cpp
-node.synchronizeClock(trustedUnixEpochMs, static_cast<uint32_t>(millis()));
+#include <Arduino.h>
+#include <Hop.h>
+
+void anchorClock(hop::Hop &node, uint64_t trustedUnixEpochMs) {
+  node.synchronizeClock(trustedUnixEpochMs, static_cast<uint32_t>(millis()));
+}
 ```
 
 Then pump with a local monotonic counter:
 
 ```cpp
-hop::ClockStatus status = node.tick(static_cast<uint32_t>(millis()));
-if (status != hop::ClockStatus::Ready) {
-  // Keep transports initialized, but wait. No authenticated Hop state is emitted.
+#include <Arduino.h>
+#include <Hop.h>
+
+void pump(hop::Hop &node) {
+  hop::ClockStatus status = node.tick(static_cast<uint32_t>(millis()));
+  if (status != hop::ClockStatus::Ready) {
+    // Keep transports initialized, but wait. No authenticated Hop state is emitted.
+  }
 }
 ```
 
@@ -88,19 +102,29 @@ gate. Do not use `esp_timer_get_time()`, FreeRTOS ticks, or Arduino uptime as pr
 ## Forward-Secret Messaging
 
 User content uses `sendMessage`, which calls `hop_send_message`. It never falls back to statically
-sealed service requests.
+sealed service requests. The destination is a contact code, a base58 address, or 32 raw bytes.
 
 ```cpp
-node.onMessage([](const hop::Message &message) {
-  consume(message.from, message.contentType, message.body);
-  return true; // synchronous acceptance; false requests redelivery
-});
+#include <Hop.h>
 
-hop::SendResult result = node.sendMessage(peerAddress, "hello", true);
-if (result.status == hop::OperationStatus::Deferred) {
-  // Accepted locally, waiting for the peer prekey and a Double Ratchet session.
+static hop::Hop node;
+
+void chat(const char *peerContactCode) {
+  node.onMessage([](const hop::Message &message) {
+    if (message.text() == "ping") {
+      node.reply(message, "pong");
+    }
+    return true; // synchronous acceptance; false requests redelivery
+  });
+
+  hop::SendResult result = node.sendMessage(peerContactCode, "ping", true);
+  if (result.status == hop::OperationStatus::Deferred) {
+    // Accepted locally, waiting for the peer prekey and a Double Ratchet session.
+  }
 }
 ```
+
+`reply` sends a new one-way message to the sender. Nothing on the wire links it to the original.
 
 `Ok` means a ratcheted bundle was emitted. `Deferred` means libhop accepted the message into its local
 queue but has not emitted user content because no peer prekey/session is available yet. The minimal
@@ -112,39 +136,88 @@ callback returns is safe.
 ## Addressed RPC
 
 `hops://` service RPC is statically sealed by design and has explicit names so it cannot be mistaken
-for chat:
+for chat. Serve a request by returning the reply, and call a service with its contact code:
 
 ```cpp
-node.subscribe("weather");
+#include <Arduino.h>
+#include <Hop.h>
 
-node.onServiceRequest([](const hop::ServiceRequest &request) {
-  // request.from and request.requestId are owned 32-byte values.
-  node.sendServiceResponse(request, 202, "stored ok");
-});
+static hop::Hop node;
 
-hop::SendResult request =
-    node.sendServiceRequest(serviceAddress, "weather", "report", "{\"tempF\":72}");
+void serveParts() {
+  node.on("parts/orders", [](const hop::ServiceRequest &request) {
+    // request.method and request.text() say what was asked.
+    return hop::Reply(201, "{\"part\":\"belt-a42\",\"qty\":2,\"left\":3}");
+  });
+}
 
-node.onServiceResponse([](const hop::ServiceResponse &response) {
-  // response.from, response.status, response.body, and response.correlationId are owned values.
-  return true; // synchronous processing is complete
-});
+void reserveParts(const char *serverContactCode) {
+  node.request(serverContactCode, "parts/orders", "reserve",
+               "{\"id\":\"van-7-1\",\"part\":\"belt-a42\",\"qty\":2}",
+               [](const hop::ServiceResponse &response) {
+                 Serial.printf("%u %s\n", response.status, response.text().c_str());
+               });
+}
 ```
 
-For asynchronous work, copy the response and return `false`; call
-`node.acceptServiceResponse(response)` only after that work is durable.
+**Replying.**
 
-See `examples/service_rpc` for the complete caller and service flow. Use `examples/blink_send` for
-forward-secret user messaging.
+- `return "text";` is status 200, `return hop::Reply(409, body);` is any other status, and
+  `return hop::Reply();` is 204 with no body. A lambda with more than one kind of return needs
+  `-> hop::Reply`. Bodies are text or bytes; JSON is yours to encode.
+- The handler runs inside `tick()`, once per request. Delivery is at least once, so keep your own
+  order id if running twice would matter.
+- A handler that throws gets three attempts (now, the next tick, one second later), then the caller
+  gets 500 `the handler failed`. The exception text goes only to `onHandlerError` on this device.
+- A request for a service nobody registered gets 404 `no such service` after two seconds.
+
+**Calling.**
+
+- `request` returns at once with the request id in `SendResult::id`. The callback runs inside
+  `tick()`, once, with whatever status came back.
+- There is no timeout and nothing is cancelled. The callback is held until the reply lands, even if
+  that is hours later, so do not queue requests without bound.
+- A result other than `Ok` means nothing was sent (not begun, clock not ready, unknown address) and
+  the callback will not run.
+
+**By hand.** `onServiceRequest`, `sendServiceResponse`, `sendServiceRequest`, and
+`onServiceResponse` still work. Use them to answer a request later: return `true` from
+`onServiceRequest` and call `sendServiceResponse` when the work is done. `onServiceRequest` receives
+whatever no `on` handler claimed, so it replaces the automatic 404. `onServiceResponse` receives
+replies that no `request` callback is waiting for; return `false` to keep one queued and call
+`acceptServiceResponse` once your work is durable.
+
+## Examples
+
+| Sketch | What it does |
+| --- | --- |
+| `examples/orders_server` | A parts desk: reserves stock and replies 201 or 409 |
+| `examples/orders_client` | Orders 2 belts, then 4, and prints both answers |
+| `examples/blink_send` | A button sends a forward-secret message |
+
+The two orders sketches carry Hop over Wi-Fi TCP. Set the Wi-Fi name and password in both, flash the
+server, then paste its printed contact code and IP address into the client. The client prints:
+
+```text
+201 reserved 2 x belt-a42, 3 left
+409 only 3 left
+```
+
+The endpoint SDKs (Node, Python, Go and the rest) ship the same parts desk over the same TCP framing,
+so either sketch can be paired with one of theirs.
 
 ## Bearer Seam
 
 Hop does not own a radio. Once `ready()` is true, report links and frames:
 
 ```cpp
-node.linkUp(linkId, hop::LinkRole::Dialer);
-node.bytesReceived(linkId, frame, frameLen);
-node.linkDown(linkId);
+#include <Hop.h>
+
+void onFrame(hop::Hop &node, uint64_t linkId, const uint8_t *frame, size_t frameLen) {
+  node.linkUp(linkId, hop::LinkRole::Dialer); // once, when the link opens
+  node.bytesReceived(linkId, frame, frameLen);
+  node.linkDown(linkId); // when it closes
+}
 ```
 
 `onOutgoing` receives opaque frames to transmit. `linkUp` and `bytesReceived` return
@@ -154,18 +227,26 @@ records. `linkDown` remains available for cleanup after a later clock fault.
 ## Identity Persistence
 
 ```cpp
-uint8_t secret[32];
-node.secret(secret); // save to NVS or flash
+#include <Hop.h>
+
+void saveIdentity(hop::Hop &node) {
+  uint8_t secret[32];
+  node.secret(secret); // save to NVS or flash
+}
 
 // On the next boot, before supplying a fresh trusted clock:
-node.begin(secret, sizeof(secret));
+void restoreIdentity(hop::Hop &node, const uint8_t (&secret)[32]) {
+  node.begin(secret, sizeof(secret));
+}
 ```
 
 ## C ABI Mapping
 
 | C++ surface | C ABI |
 | --- | --- |
-| `sendMessage` / `onMessage` | `hop_send_message` / `hop_poll_inbox` |
+| `sendMessage`, `reply` / `onMessage` | `hop_send_message` / `hop_poll_inbox` |
+| `on` | `hop_subscribe` / `hop_poll_service_requests` / `hop_send_service_response` |
+| `request` | `hop_learn_contact_code` / `hop_send_service_request` / `hop_poll_service_responses` |
 | `sendServiceRequest` | `hop_send_service_request` |
 | `sendServiceResponse` | `hop_send_service_response` |
 | `acceptServiceResponse` | `hop_accept_service_response` |
@@ -180,9 +261,10 @@ Every wrapper input consumed by C as exactly 32 bytes is size-checked before tha
 
 ## Host Tests
 
-The mock-C host suite compiles the wrapper with strict warnings and proves clock gating, rollover,
-restart behavior, exact symbol routing, complete RPC correlation, fixed-width rejection, and callback
-byte ownership:
+The mock-C host suite compiles the wrapper with strict warnings and covers clock gating, rollover,
+restart behavior, exact symbol routing, complete RPC correlation, handler replies, retries and 404,
+fixed-width rejection, and callback byte ownership. It also type-checks every example against a stub
+Arduino core:
 
 ```sh
 bash test/run-host-tests.sh

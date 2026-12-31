@@ -1,6 +1,6 @@
 # Proves the Internet bearer: a server endpoint LISTENS on a TCP port, a client endpoint DIALS it over
 # a real socket, and the hops:// round trip completes over TCP with real Noise. One process, real
-# loopback sockets (see server.exs + client.exs for the two-process deployment shape).
+# loopback sockets (see orders_server.exs + orders_client.exs for the two-process deployment shape).
 #   mise exec -- mix run examples/tcp.exs
 {:ok, server} = Hop.Endpoint.start_link([])
 
@@ -17,7 +17,9 @@ IO.puts("server listening on tcp://localhost:9946  addr=#{String.slice(addr, 0, 
 {:ok, _} = Hop.TcpBearer.dial(client, "localhost", 9946)
 
 {:ok, status, body} =
-  Hop.Endpoint.request(client, addr, "acme/orders", "create", Jason.encode!(%{item: "widget"}))
+  Hop.Endpoint.request(client, Hop.Endpoint.contact_code(server), "acme/orders", "create", %{
+    item: "widget"
+  })
 
 IO.puts("  [client] <- #{status} #{body}")
 

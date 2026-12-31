@@ -51,6 +51,13 @@ integration-content-guard.sh proves every lane commit's content is present in th
                            and residual diff analysis to detect dropped or superseded commits (such as
                            historical f6cfd1fa on fix/r3-legal).
                            Self-test: integration-content-guard.test.sh.
+sdk-orders-example.sh      runs one SDK's parts desk pair (or a cross-language pair) over loopback: free
+                           port, waits for `contact code: <code>`, runs the client, requires exactly the
+                           two expected lines, and stops only the process groups it started. Every
+                           endpoint SDK job in ci.yml calls it. Self-test: sdk-orders-example.test.sh.
+readme-example-guard.py    fails when a README code block marked `<!-- example: path -->` differs from
+                           that file (path relative to the README; the iyi `hop/` import prefix is
+                           ignored), or when a marker claims nothing. Self-test: readme-example-guard.test.sh.
 repo-integrity-guard.sh    fails if a critical file (LICENSE, load-bearing docs, sdk/hop.h) is missing,
                            empty, truncated, or drifted. TWO-TIER licenses: services/* byte-identical
                            FSL-1.1-ALv2, every other component (core, sdk, bearers, drivers, examples)

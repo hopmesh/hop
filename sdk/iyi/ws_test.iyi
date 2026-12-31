@@ -2,20 +2,20 @@ import endpoint::{Endpoint, Response, HopError}
 import std/slice::{Bytes}
 import std/socket::{IyiSocket}
 import std/websocket::{WebSocket}
-import ws::{WsBearer}
+import ws
 
-def round_trip(port : Int32, code : String) : {Int32, String} | HopError
+def round_trip(port : Int32, code : String) : {Int32, String} | Error
   Endpoint.open do |client|
-    WsBearer.dial(client, "ws://127.0.0.1:#{port}/_hop")!
-    answer = client.request(client.learn(code)!, "acme/orders", "create", Bytes.of("widget"), 5_000)!
+    client.dial_ws("ws://127.0.0.1:#{port}/_hop")!
+    answer = client.request(code, "acme/orders", "create", "widget", 5_000)!
     {answer.status, answer.text}
   end
 end
 
-def crossed : {Int32, String} | HopError
+def crossed : {Int32, String} | Error
   Endpoint.open do |server|
-    server.on("acme/orders") { |request| Response.new(201, Bytes.of("ok " + request.text)) }
-    port = WsBearer.listen(server, "127.0.0.1", 0)
+    server.on("acme/orders") { |request| Response.new(201, "ok " + request.text) }
+    port = server.listen_ws("127.0.0.1", 0)
     round_trip(port, server.contact_code)
   end
 end
@@ -43,10 +43,10 @@ def closed_after_oversize(port : Int32) : Bool
   false
 end
 
-def oversized : {Bool, Int32} | HopError
+def oversized : {Bool, Int32} | Error
   Endpoint.open do |server|
-    server.on("acme/orders") { |request| Response.new(201, Bytes.of("ok")) }
-    port = WsBearer.listen(server, "127.0.0.1", 0)
+    server.on("acme/orders") { |request| Response.new(201, "ok") }
+    port = server.listen_ws("127.0.0.1", 0)
     dropped = closed_after_oversize(port)
     answer = round_trip(port, server.contact_code)!
     {dropped, answer[0]}
@@ -61,9 +61,9 @@ end
 
 def refused(path : String) : Nil | HopError
   Endpoint.open do |server|
-    port = WsBearer.listen(server, "127.0.0.1", 0)
+    port = server.listen_ws("127.0.0.1", 0)
     Endpoint.open do |client|
-      WsBearer.dial(client, "ws://127.0.0.1:#{port}#{path}")
+      client.dial_ws("ws://127.0.0.1:#{port}#{path}")
     end
   end
 end
@@ -75,10 +75,10 @@ end
 
 # A peer upgrades and then says nothing, holding the listener's only place. True once the server has
 # closed it, with the status a real client then gets.
-def silent_peer : {Bool, Int32} | HopError
+def silent_peer : {Bool, Int32} | Error
   Endpoint.open do |server|
-    server.on("acme/orders") { |request| Response.new(201, Bytes.of("ok")) }
-    port = WsBearer.listen(server, "127.0.0.1", 0, max_connections: 1, establish_ms: 300)
+    server.on("acme/orders") { |request| Response.new(201, "ok") }
+    port = server.listen_ws("127.0.0.1", 0, max_connections: 1, establish_ms: 300)
     socket = WebSocket.connect("ws://127.0.0.1:#{port}/_hop", deflate: false)
     return HopError.new("no connection") unless socket.is_a?(WebSocket)
     answer = round_trip(port, server.contact_code)!
@@ -123,7 +123,7 @@ def upgraded_with(headers : Array(String)) : Nil | HopError
         peer.close
       end
     end
-    WsBearer.dial(client, "ws://127.0.0.1:#{port}/_hop")
+    client.dial_ws("ws://127.0.0.1:#{port}/_hop")
   end
   listener.close
   got
@@ -151,10 +151,10 @@ end
 
 def dialed_when_closed : Bool | HopError
   Endpoint.open do |server|
-    port = WsBearer.listen(server, "127.0.0.1", 0)
+    port = server.listen_ws("127.0.0.1", 0)
     Endpoint.open do |client|
       client.close
-      WsBearer.dial(client, "ws://127.0.0.1:#{port}/_hop").is_a?(HopError)
+      client.dial_ws("ws://127.0.0.1:#{port}/_hop").is_a?(HopError)
     end
   end
 end
@@ -165,6 +165,6 @@ test "dialing from a closed endpoint is an error" do
 end
 
 test "a URL that is not ws:// or wss:// is refused" do
-  got = Endpoint.open { |hop| WsBearer.dial(hop, "http://127.0.0.1:1/_hop") }
+  got = Endpoint.open { |hop| hop.dial_ws("http://127.0.0.1:1/_hop") }
   assert got.is_a?(HopError)
 end

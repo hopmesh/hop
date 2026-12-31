@@ -1,5 +1,6 @@
 # Discovery: the domain's TLS certificate (WebPKI) binds a name to a Hop address, through a signed
-# reachability record the endpoint serves at /.well-known/hop.
+# reachability record the endpoint serves at /.well-known/hop. `import hop/discovery` gives every
+# `Endpoint` `dial_name`.
 module discovery
 
 import abi::{Reach, verify_reach, tls_contact_code, base58}
@@ -10,16 +11,14 @@ import std/json::{JSON}
 import std/slice::{Bytes}
 import std/socket::{SocketError}
 import std/time::{Time}
-import ws::{WsBearer}
+import ws
 
 WELL_KNOWN       = "/.well-known/hop"
 FETCH_TIMEOUT_MS = 10_000
 # A record is a few kilobytes; a larger answer is refused before it is held.
 MAX_DOCUMENT = 65536_i64
 
-pub class Discovery
-  # Reads and verifies `https://name`'s record, dials the endpoint it names and answers the address
-  # to `request` or `send` to. The certificate is checked against `HTTP.tls_config`.
+class Discovery
   def self.dial(hop : Endpoint, base : String) : Bytes | HopError
     authority = bare_authority(base)
     # The URL is not echoed: one refused here may carry a password.
@@ -31,7 +30,7 @@ pub class Discovery
     code = tls_contact_code(record, info.address, now)
     return HopError.new("#{base}: the record carries no contact code") unless code
     address = hop.learn(code)!
-    WsBearer.dial(hop, info.endpoint)!
+    hop.dial_ws(info.endpoint)!
     address
   end
 
@@ -79,4 +78,15 @@ pub class Discovery
     return HopError.new("the well-known address does not match the reach record") unless claimed == base58(info.address)
     {info, record}
   end
+end
+
+pub trait NameLinks
+  # Reads and verifies `https://name`'s record, dials the endpoint it names and answers the address
+  # to `request` or `send` to. The certificate is checked against `HTTP.tls_config`.
+  def dial_name(base : String) : Bytes | HopError
+    Discovery.dial(self, base)
+  end
+end
+
+impl NameLinks for Endpoint
 end

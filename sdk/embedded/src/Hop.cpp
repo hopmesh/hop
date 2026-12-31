@@ -7,6 +7,8 @@
 #include "Hop.h"
 
 #include <algorithm>
+#include <cstring>
+#include <exception>
 
 extern "C" {
 
@@ -195,6 +197,10 @@ namespace hop {
 namespace {
 
 constexpr uint64_t kProviderLagToleranceMs = 1000;
+constexpr uint32_t kNoServiceDelayMs = 2000;
+constexpr uint32_t kRetryDelayMs = 1000;
+constexpr uint8_t kHandlerAttempts = 3;
+constexpr const char *kHandlerFailed = "the handler failed";
 
 std::array<uint8_t, kIdSize> copyId(const uint8_t *bytes) {
   std::array<uint8_t, kIdSize> result = {};
@@ -248,6 +254,9 @@ bool Hop::begin() {
   node_ = hop_node_new();
   clock_status_ = node_ == nullptr ? ClockStatus::NotInitialized
                                    : ClockStatus::WaitingForSync;
+  for (const Service &service : services_) {
+    subscribe(service.name.c_str());
+  }
   return node_ != nullptr;
 }
 
@@ -266,6 +275,9 @@ bool Hop::begin(const uint8_t *secret, size_t secret_len) {
   node_ = hop_node_with_secret(secret, static_cast<uintptr_t>(secret_len));
   clock_status_ = node_ == nullptr ? ClockStatus::NotInitialized
                                    : ClockStatus::WaitingForSync;
+  for (const Service &service : services_) {
+    subscribe(service.name.c_str());
+  }
   return node_ != nullptr;
 }
 
@@ -305,7 +317,7 @@ ClockStatus Hop::tick(uint32_t monotonic_ms) {
     }
   }
 
-  pump();
+  pump(monotonic_ms);
   return clock_status_;
 }
 
@@ -343,11 +355,24 @@ SendResult Hop::sendMessage(const uint8_t *dst, size_t dst_len,
   return send_result;
 }
 
-SendResult Hop::sendMessage(const std::string &dst_base58,
-                            const std::string &body, bool request_ack,
-                            const char *content_type) {
+bool Hop::resolveDestination(const std::string &to, uint8_t *out) {
+  // Contact codes start "hop2:"; base58 has no colon.
+  if (to.find(':') != std::string::npos) {
+    return node_ != nullptr && hop_learn_contact_code(node_, to.c_str(), out);
+  }
+  return hop_address_from_base58(to.c_str(), out);
+}
+
+SendResult Hop::sendMessage(const std::string &to, const std::string &body,
+                            bool request_ack, const char *content_type) {
   uint8_t dst[kIdSize];
-  if (!hop_address_from_base58(dst_base58.c_str(), dst)) {
+  if (node_ == nullptr) {
+    return result(OperationStatus::NotInitialized);
+  }
+  if (!ready()) {
+    return result(OperationStatus::ClockNotReady);
+  }
+  if (!resolveDestination(to, dst)) {
     return result(OperationStatus::InvalidArgument);
   }
   return sendMessage(dst, sizeof(dst), content_type,
@@ -382,11 +407,17 @@ SendResult Hop::sendServiceRequest(const uint8_t *dst, size_t dst_len,
   return send_result;
 }
 
-SendResult Hop::sendServiceRequest(const std::string &dst_base58,
-                                   const char *service, const char *method,
+SendResult Hop::sendServiceRequest(const std::string &to, const char *service,
+                                   const char *method,
                                    const std::string &body) {
   uint8_t dst[kIdSize];
-  if (!hop_address_from_base58(dst_base58.c_str(), dst)) {
+  if (node_ == nullptr) {
+    return result(OperationStatus::NotInitialized);
+  }
+  if (!ready()) {
+    return result(OperationStatus::ClockNotReady);
+  }
+  if (!resolveDestination(to, dst)) {
     return result(OperationStatus::InvalidArgument);
   }
   return sendServiceRequest(dst, sizeof(dst), service, method,
@@ -409,8 +440,13 @@ OperationStatus Hop::sendServiceResponse(const uint8_t *to, size_t to_len,
     return OperationStatus::InvalidArgument;
   }
   if (hop_send_service_response(node_, to, request_id, status, body,
-                                static_cast<uintptr_t>(body_len)))
+                                static_cast<uintptr_t>(body_len))) {
+    if (answering_ != nullptr &&
+        std::memcmp(answering_, request_id, kIdSize) == 0) {
+      answered_ = true;
+    }
     return OperationStatus::Ok;
+  }
   uint8_t routing[kIdSize];
   return hop_node_resolve_address(node_, to, routing)
              ? OperationStatus::CoreError
@@ -424,6 +460,184 @@ OperationStatus Hop::sendServiceResponse(const ServiceRequest &request,
       request.from.data(), request.from.size(), request.requestId.data(),
       request.requestId.size(), status,
       reinterpret_cast<const uint8_t *>(body.data()), body.size());
+}
+
+SendResult Hop::request(const std::string &to, const char *service,
+                        const char *method, const std::string &body,
+                        ReplyHandler on_reply) {
+  if (node_ == nullptr) {
+    return result(OperationStatus::NotInitialized);
+  }
+  if (!ready()) {
+    return result(OperationStatus::ClockNotReady);
+  }
+  std::array<uint8_t, kIdSize> address;
+  if (!resolveDestination(to, address.data())) {
+    return result(OperationStatus::InvalidArgument);
+  }
+  return request(address, service, method, body, std::move(on_reply));
+}
+
+SendResult Hop::request(const std::array<uint8_t, kIdSize> &to,
+                        const char *service, const char *method,
+                        const std::string &body, ReplyHandler on_reply) {
+  if (!on_reply) {
+    return result(OperationStatus::InvalidArgument);
+  }
+  SendResult sent = sendServiceRequest(
+      to.data(), to.size(), service, method,
+      reinterpret_cast<const uint8_t *>(body.data()), body.size());
+  if (sent.status == OperationStatus::Ok) {
+    waiting_.push_back(Waiting{sent.id, std::move(on_reply)});
+  }
+  return sent;
+}
+
+SendResult Hop::reply(const Message &message, const std::string &body,
+                      bool request_ack, const char *content_type) {
+  return sendMessage(message.from.data(), message.from.size(), content_type,
+                     reinterpret_cast<const uint8_t *>(body.data()),
+                     body.size(), request_ack);
+}
+
+void Hop::on(const char *service, ServiceHandler handler) {
+  if (service == nullptr) {
+    return;
+  }
+  for (auto it = services_.begin(); it != services_.end(); ++it) {
+    if (it->name == service) {
+      if (handler) {
+        it->handler = std::move(handler);
+      } else {
+        services_.erase(it);
+      }
+      return;
+    }
+  }
+  if (handler) {
+    services_.push_back(Service{service, std::move(handler)});
+    subscribe(service);
+  }
+}
+
+size_t Hop::heldIndex(const std::array<uint8_t, kIdSize> &id) const {
+  for (size_t i = 0; i < held_.size(); ++i) {
+    if (held_[i].id == id) {
+      return i;
+    }
+  }
+  return held_.size();
+}
+
+void Hop::release(const std::array<uint8_t, kIdSize> &id) {
+  const size_t at = heldIndex(id);
+  if (at < held_.size()) {
+    held_.erase(held_.begin() + at);
+  }
+}
+
+void Hop::report(const std::array<uint8_t, kIdSize> &request_id,
+                 const char *what) {
+  if (!on_handler_error_) {
+    return;
+  }
+  try {
+    on_handler_error_(request_id, what);
+  } catch (...) {
+  }
+}
+
+void Hop::answer(const ServiceRequest &request, const Reply &reply) {
+  if (sendServiceResponse(request, reply.status, reply.body) !=
+      OperationStatus::Ok) {
+    // Running the handler again would not make this reply any more sendable.
+    report(request.requestId, "libhop refused the reply");
+    sendServiceResponse(request, 500, kHandlerFailed);
+  }
+}
+
+bool Hop::dispatch(const ServiceRequest &request) {
+  // Copied, so a handler may replace or remove itself.
+  ServiceHandler handler;
+  for (const Service &service : services_) {
+    if (service.name == request.service) {
+      handler = service.handler;
+      break;
+    }
+  }
+
+  const size_t at = heldIndex(request.requestId);
+  uint8_t failures = 0;
+  if (at < held_.size()) {
+    held_[at].seen = true;
+    failures = held_[at].failures;
+  }
+
+  if (!handler && !on_service_request_) {
+    // The delay covers a handler registered just after a restart.
+    if (at == held_.size()) {
+      held_.push_back(Held{request.requestId, pump_ms_, 0, true});
+      return false;
+    }
+    if (static_cast<uint32_t>(pump_ms_ - held_[at].since_ms) <
+        kNoServiceDelayMs) {
+      return false;
+    }
+    release(request.requestId);
+    answer(request, Reply(404, "no such service"));
+    return true;
+  }
+
+  // The first retry runs on the next tick; the last one a second after that.
+  if (failures + 1 == kHandlerAttempts &&
+      static_cast<uint32_t>(pump_ms_ - held_[at].since_ms) < kRetryDelayMs) {
+    return false;
+  }
+
+  answering_ = request.requestId.data();
+  answered_ = false;
+  bool finished = false;
+  bool failed = false;
+  Reply reply;
+  try {
+    if (handler) {
+      reply = handler(request);
+      finished = true;
+    } else {
+      finished = on_service_request_(request);
+    }
+  } catch (const std::exception &error) {
+    failed = true;
+    report(request.requestId, error.what());
+  } catch (...) {
+    failed = true;
+    report(request.requestId, "unknown exception");
+  }
+  const bool answered = answered_;
+  answering_ = nullptr;
+
+  if (failed && !answered) {
+    if (++failures < kHandlerAttempts) {
+      const size_t slot = heldIndex(request.requestId);
+      const Held held = {request.requestId, pump_ms_, failures, true};
+      if (slot == held_.size()) {
+        held_.push_back(held);
+      } else {
+        held_[slot] = held;
+      }
+      return false;
+    }
+    release(request.requestId);
+    answer(request, Reply(500, kHandlerFailed));
+    return true;
+  }
+  release(request.requestId);
+  if (handler && !answered) {
+    answer(request, reply);
+    return true;
+  }
+  // A false from onServiceRequest() leaves the request queued, as before.
+  return finished || answered;
 }
 
 bool Hop::acceptServiceResponse(const uint8_t *request_id,
@@ -661,7 +875,7 @@ bool Hop::requestTrampoline(void *ctx, const uint8_t *from,
                             const char *method, const uint8_t *args,
                             size_t args_len) {
   Hop *self = static_cast<Hop *>(ctx);
-  if (!self || !self->on_service_request_) {
+  if (!self || (!self->on_service_request_ && self->services_.empty())) {
     return false;
   }
   CallbackGuard guard(self->in_callback_, self->deferred_reset_, self);
@@ -669,7 +883,7 @@ bool Hop::requestTrampoline(void *ctx, const uint8_t *from,
     ServiceRequest request{
         copyId(from), copyId(request_id), service == nullptr ? "" : service,
         method == nullptr ? "" : method, copyBytes(args, args_len)};
-    return self->on_service_request_(request);
+    return self->dispatch(request);
   } catch (...) {
     return false;
   }
@@ -678,15 +892,31 @@ bool Hop::requestTrampoline(void *ctx, const uint8_t *from,
 bool Hop::responseTrampoline(void *ctx, const uint8_t *from,
                              const uint8_t *request_id, uint16_t status,
                              const uint8_t *body, size_t body_len) {
+  // Every response passes through here. One for a request() goes to its
+  // callback; any other goes to onServiceResponse(), or stays queued.
   Hop *self = static_cast<Hop *>(ctx);
-  if (!self || !self->on_service_response_) {
+  if (!self) {
     return false;
   }
   CallbackGuard guard(self->in_callback_, self->deferred_reset_, self);
   try {
     ServiceResponse response{copyId(from), copyId(request_id), status,
                              copyBytes(body, body_len)};
-    return self->on_service_response_(response);
+    for (auto it = self->waiting_.begin(); it != self->waiting_.end(); ++it) {
+      if (it->id == response.correlationId) {
+        const ReplyHandler on_reply = std::move(it->handler);
+        self->waiting_.erase(it);
+        try {
+          on_reply(response);
+        } catch (const std::exception &error) {
+          self->report(response.correlationId, error.what());
+        } catch (...) {
+          self->report(response.correlationId, "unknown exception");
+        }
+        return true;
+      }
+    }
+    return self->on_service_response_ && self->on_service_response_(response);
   } catch (...) {
     return false;
   }
@@ -701,6 +931,8 @@ void Hop::resetNode() {
     hop_node_free(node_);
     node_ = nullptr;
   }
+  waiting_.clear();
+  held_.clear();
 }
 
 void Hop::resetClock() {
@@ -757,15 +989,29 @@ ClockStatus Hop::acceptUnixTime(uint64_t unix_epoch_ms, uint32_t monotonic_ms,
   return clock_status_;
 }
 
-void Hop::pump() {
+void Hop::pump(uint32_t monotonic_ms) {
+  const bool nested = in_callback_ > 0;
   hop_drain_outgoing(node_, &Hop::outgoingTrampoline, this);
+  // A handler that calls tick() flushes the radio. It is not handed the same
+  // request, reply or message a second time.
+  if (nested) {
+    return;
+  }
+  pump_ms_ = monotonic_ms;
   if (on_message_) {
     hop_poll_inbox(node_, &Hop::messageTrampoline, this);
   }
-  if (on_service_request_) {
+  if (on_service_request_ || !services_.empty()) {
+    for (Held &held : held_) {
+      held.seen = false;
+    }
     hop_poll_service_requests(node_, &Hop::requestTrampoline, this);
+    // Forget requests libhop no longer offers (expired or accepted elsewhere).
+    held_.erase(std::remove_if(held_.begin(), held_.end(),
+                               [](const Held &held) { return !held.seen; }),
+                held_.end());
   }
-  if (on_service_response_) {
+  if (on_service_response_ || !waiting_.empty()) {
     hop_poll_service_responses(node_, &Hop::responseTrampoline, this);
   }
 }

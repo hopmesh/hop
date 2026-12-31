@@ -1340,6 +1340,16 @@ jobs:
         env:
           STOOP_PROBE: git ls-files
         run: python3 tools/executable-reference-guard.py
+      # Every SDK job runs its parts desk example through this harness, and every README copy of an
+      # example is held to the file.
+      - name: Self-test the SDK example harness and the README example guard
+        run: |
+          bash tools/sdk-orders-example.test.sh
+          bash tools/readme-example-guard.test.sh
+      - name: README example blocks match their files
+        env:
+          STOOP_PROBE: git ls-files
+        run: python3 tools/readme-example-guard.py
       - name: Self-test wasm tool installer
         run: bash core/hop-wasm/install-wasm-pack.test.sh
       # PROC-014's guard inspects the LOCAL agent worktrees, of which a CI checkout has none, so only
@@ -1612,7 +1622,8 @@ jobs:
     name: Node endpoint SDK (proofs)
     runs-on: ubuntu-latest
     needs: changes
-    if: needs.changes.outputs.full == 'true' || needs.changes.outputs.sdk_node == 'true'
+    # Runs the parts desk pairs against the Python SDK too, so a change there fires this job.
+    if: needs.changes.outputs.full == 'true' || needs.changes.outputs.sdk_node == 'true' || needs.changes.outputs.sdk_python == 'true'
     permissions:
       contents: read
       # hop-mesh service account bindings restrict WIF to named workflows on main.
@@ -1628,6 +1639,18 @@ jobs:
       - uses: ./sdk/node/.github/actions/ci
         with:
           pkg-dir: sdk/node
+      # The parts desk: one request and reply over loopback TCP, this SDK against itself and against
+      # the Python SDK in each direction (all the TCP bearers share one framing).
+      - name: Parts desk example pairs (own and Python)
+        working-directory: sdk/node
+        env:
+          HOP_LIBDIR: ${{ github.workspace }}/target/release
+        shell: stoop sh {0}
+        run: |
+          npm ci
+          bash ../../tools/sdk-orders-example.sh --server 'node examples/orders_server.mjs' --client 'node examples/orders_client.mjs'
+          bash ../../tools/sdk-orders-example.sh --server 'node examples/orders_server.mjs' --client 'env PYTHONPATH=../python python3 ../python/examples/orders_client.py'
+          bash ../../tools/sdk-orders-example.sh --server 'env PYTHONPATH=../python python3 ../python/examples/orders_server.py' --client 'node examples/orders_client.mjs'
 
   python-sdk:
     name: Python endpoint SDK (proofs)
@@ -1675,7 +1698,7 @@ jobs:
         working-directory: sdk/python
         run: >-
           python -m pip install --require-hashes --only-binary=:all: -r requirements-ci.txt
-      - name: Test Python SDK (in-process + TCP + reach + WSS discovery)
+      - name: Test Python SDK (in-process + TCP + reach + WSS discovery + parts desk pair)
         working-directory: sdk/python
         env:
           HOP_LIBDIR: ${{ github.workspace }}/target/release
@@ -1683,6 +1706,7 @@ jobs:
         run: |
           python -m unittest discover -s tests
           python examples/discovery.py
+          bash ../../tools/sdk-orders-example.sh --server 'env PYTHONPATH=. python examples/orders_server.py' --client 'env PYTHONPATH=. python examples/orders_client.py'
       # INFRA-013: Report resolved dependency graph
       - name: Report resolved dependency graph (INFRA-013)
         working-directory: sdk/python
@@ -1692,7 +1716,8 @@ jobs:
     name: Go endpoint SDK (race)
     runs-on: ubuntu-latest
     needs: changes
-    if: needs.changes.outputs.full == 'true' || needs.changes.outputs.sdk_go == 'true'
+    # Runs the parts desk pairs against the Python SDK too, so a change there fires this job.
+    if: needs.changes.outputs.full == 'true' || needs.changes.outputs.sdk_go == 'true' || needs.changes.outputs.sdk_python == 'true'
     permissions:
       contents: read
       # hop-mesh service account bindings restrict WIF to named workflows on main.
@@ -1729,7 +1754,7 @@ jobs:
         # The SDK test loads this shared library from target/release.
         shell: stoop sh --restore target/release/libhop.so {0}
         run: cargo build -p hop --release --locked
-      - name: Test Go SDK (gofmt + vet + race)
+      - name: Test Go SDK (gofmt + vet + race + parts desk pairs)
         working-directory: sdk/go
         env:
           HOP_LIBDIR: ${{ github.workspace }}/target/release
@@ -1739,6 +1764,12 @@ jobs:
           test -z "$(gofmt -l . | grep -v _test || true)"
           go vet ./...
           go test -race ./...
+          # The parts desk pairs: one request and reply over loopback, own and against Python.
+          bin="$(mktemp -d)"
+          go build -o "$bin/" ./examples/orders_server ./examples/orders_client
+          bash ../../tools/sdk-orders-example.sh --server "$bin/orders_server" --client "$bin/orders_client"
+          bash ../../tools/sdk-orders-example.sh --server "$bin/orders_server" --client 'env PYTHONPATH=../python python3 ../python/examples/orders_client.py'
+          bash ../../tools/sdk-orders-example.sh --server 'env PYTHONPATH=../python python3 ../python/examples/orders_server.py' --client "$bin/orders_client"
       - name: Go SDK acceptance against in-tree relay
         env:
           HOP_LIBDIR: ${{ github.workspace }}/target/release
@@ -1758,7 +1789,8 @@ jobs:
     name: Ruby endpoint SDK (proofs)
     runs-on: ubuntu-latest
     needs: changes
-    if: needs.changes.outputs.full == 'true' || needs.changes.outputs.sdk_ruby == 'true'
+    # Runs the parts desk pairs against the Python SDK too, so a change there fires this job.
+    if: needs.changes.outputs.full == 'true' || needs.changes.outputs.sdk_ruby == 'true' || needs.changes.outputs.sdk_python == 'true'
     permissions:
       contents: read
       # hop-mesh service account bindings restrict WIF to named workflows on main.
@@ -1795,12 +1827,16 @@ jobs:
         # The SDK test loads this shared library from target/release.
         shell: stoop sh --restore target/release/libhop.so {0}
         run: cargo build -p hop --release --locked
-      - name: Test Ruby SDK (in-process + reach + WSS discovery)
+      - name: Test Ruby SDK (in-process + reach + WSS discovery + parts desk pairs)
         working-directory: sdk/ruby
         env:
           HOP_LIBDIR: ${{ github.workspace }}/target/release
         shell: stoop sh {0}
-        run: ruby -Ilib test/test_hop.rb
+        run: |
+          ruby -Ilib test/test_hop.rb
+          bash ../../tools/sdk-orders-example.sh --server 'ruby -Ilib examples/orders_server.rb' --client 'ruby -Ilib examples/orders_client.rb'
+          bash ../../tools/sdk-orders-example.sh --server 'ruby -Ilib examples/orders_server.rb' --client 'env PYTHONPATH=../python python3 ../python/examples/orders_client.py'
+          bash ../../tools/sdk-orders-example.sh --server 'env PYTHONPATH=../python python3 ../python/examples/orders_server.py' --client 'ruby -Ilib examples/orders_client.rb'
       # INFRA-013: Report resolved dependency graph. The gem has no runtime dependencies beyond
       # Ruby's stdlib (fiddle binds libhop directly), so the report is the gemspec's own declared
       # graph plus the interpreter that resolved it; `gem dependency` has no --list flag.
@@ -1815,7 +1851,8 @@ jobs:
     name: Crystal endpoint SDK (spec)
     runs-on: ubuntu-24.04
     needs: changes
-    if: needs.changes.outputs.full == 'true' || needs.changes.outputs.sdk_crystal == 'true'
+    # Runs the parts desk pairs against the Python SDK too, so a change there fires this job.
+    if: needs.changes.outputs.full == 'true' || needs.changes.outputs.sdk_crystal == 'true' || needs.changes.outputs.sdk_python == 'true'
     permissions:
       contents: read
       # hop-mesh service account bindings restrict WIF to named workflows on main.
@@ -1855,20 +1892,30 @@ jobs:
         # The SDK test loads this shared library from target/release.
         shell: stoop sh --restore target/release/libhop.so {0}
         run: cargo build -p hop --release --locked
-      - name: Format check + spec (in-process + reach + WSS discovery)
+      - name: Format check + spec (in-process + reach + WSS discovery) + parts desk pairs
         working-directory: sdk/crystal
         env:
           LD_LIBRARY_PATH: ${{ github.workspace }}/target/release
+          HOP_LIBDIR: ${{ github.workspace }}/target/release
         shell: stoop sh {0}
         run: |
           crystal tool format --check
           crystal spec
+          # The examples say `require "hop-endpoint"`, what a dependent writes after shards installs it.
+          export CRYSTAL_PATH="src:$(crystal env CRYSTAL_PATH)"
+          bin="$(mktemp -d)"
+          crystal build examples/orders_server.cr -o "$bin/orders_server"
+          crystal build examples/orders_client.cr -o "$bin/orders_client"
+          bash ../../tools/sdk-orders-example.sh --server "$bin/orders_server" --client "$bin/orders_client"
+          bash ../../tools/sdk-orders-example.sh --server "$bin/orders_server" --client 'env PYTHONPATH=../python python3 ../python/examples/orders_client.py'
+          bash ../../tools/sdk-orders-example.sh --server 'env PYTHONPATH=../python python3 ../python/examples/orders_server.py' --client "$bin/orders_client"
 
   iyi-sdk:
     name: iyi endpoint SDK (tests)
     runs-on: ubuntu-24.04
     needs: changes
-    if: needs.changes.outputs.full == 'true' || needs.changes.outputs.sdk_iyi == 'true'
+    # Runs the parts desk pairs against the Python SDK too, so a change there fires this job.
+    if: needs.changes.outputs.full == 'true' || needs.changes.outputs.sdk_iyi == 'true' || needs.changes.outputs.sdk_python == 'true'
     permissions:
       contents: read
       # hop-mesh service account bindings restrict WIF to named workflows on main.
@@ -1911,11 +1958,12 @@ jobs:
         # The SDK tests link and load this shared library from target/release.
         shell: stoop sh --restore target/release/libhop.so {0}
         run: cargo build -p hop --release --locked
-      - name: Format check + tests + loopback example
+      - name: Format check + tests + loopback example + parts desk pairs
         working-directory: sdk/iyi
         env:
           IYI_LIBRARY_PATH: ${{ github.workspace }}/target/release
           LD_LIBRARY_PATH: ${{ github.workspace }}/target/release
+          HOP_LIBDIR: ${{ github.workspace }}/target/release
         shell: stoop sh {0}
         run: |
           iyi fmt --check *.iyi examples
@@ -1923,6 +1971,12 @@ jobs:
           out=$(iyi run examples/loopback.iyi)
           echo "$out"
           test "$(echo "$out" | tail -n1)" = 201
+          bin="$(mktemp -d)"
+          iyi build examples/orders_server.iyi -o "$bin/orders_server"
+          iyi build examples/orders_client.iyi -o "$bin/orders_client"
+          bash ../../tools/sdk-orders-example.sh --server "$bin/orders_server" --client "$bin/orders_client"
+          bash ../../tools/sdk-orders-example.sh --server "$bin/orders_server" --client 'env PYTHONPATH=../python python3 ../python/examples/orders_client.py'
+          bash ../../tools/sdk-orders-example.sh --server 'env PYTHONPATH=../python python3 ../python/examples/orders_server.py' --client "$bin/orders_client"
 
   elixir-sdk:
     name: Elixir endpoint SDK (mix test)
@@ -1977,7 +2031,7 @@ jobs:
             target
           key: cargo-elixir-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: cargo-elixir-${{ runner.os }}-
-      - name: mix format check + test (compiles the Rustler NIF)
+      - name: mix format check + test (compiles the Rustler NIF) + parts desk pair
         working-directory: sdk/elixir
         shell: stoop sh {0}
         run: |
@@ -1986,6 +2040,10 @@ jobs:
           mix deps.tree
           mix format --check-formatted
           mix test
+          # Own pair only: this job builds no libhop.so for the Python SDK to load. Compile first, so
+          # that compiler output does not land in what the client prints.
+          mix compile
+          bash ../../tools/sdk-orders-example.sh --server 'mix run examples/orders_server.exs' --client 'mix run examples/orders_client.exs'
       # The Elixir EXPORT validation lived here and is gone with the hop-sdk-elixir mirror (2026-08
       # retirement): it built the vendored Hex archive from a Copybara export that no longer exists.
       # The Elixir SDK itself is unchanged and still fully tested above (compile --warnings-as-errors,
@@ -1996,7 +2054,8 @@ jobs:
     name: Flutter endpoint SDK (proofs)
     runs-on: ubuntu-latest
     needs: changes
-    if: needs.changes.outputs.full == 'true' || needs.changes.outputs.sdk_flutter == 'true'
+    # Runs the parts desk pairs against the Python SDK too, so a change there fires this job.
+    if: needs.changes.outputs.full == 'true' || needs.changes.outputs.sdk_flutter == 'true' || needs.changes.outputs.sdk_python == 'true'
     permissions:
       contents: read
       # hop-mesh service account bindings restrict WIF to named workflows on main.
@@ -2035,7 +2094,7 @@ jobs:
         # The SDK test loads this shared library from target/release.
         shell: stoop sh --restore target/release/libhop.so {0}
         run: cargo build -p hop --release --locked
-      - name: Analyze + format + test (in-process + TCP + reach + WSS discovery)
+      - name: Analyze + format + test (in-process + TCP + reach + WSS discovery) + parts desk pairs
         working-directory: sdk/flutter
         env:
           HOP_LIBDIR: ${{ github.workspace }}/target/release
@@ -2047,6 +2106,9 @@ jobs:
           dart analyze
           dart format --output=none --set-exit-if-changed .
           dart test
+          bash ../../tools/sdk-orders-example.sh --server 'dart run example/orders_server.dart' --client 'dart run example/orders_client.dart'
+          bash ../../tools/sdk-orders-example.sh --server 'dart run example/orders_server.dart' --client 'env PYTHONPATH=../python python3 ../python/examples/orders_client.py'
+          bash ../../tools/sdk-orders-example.sh --server 'env PYTHONPATH=../python python3 ../python/examples/orders_server.py' --client 'dart run example/orders_client.dart'
 
 
   # ---- release package builds, rehearsed --------------------------------------------------------------

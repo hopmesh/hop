@@ -24,6 +24,8 @@ iosMain      the wall-clock actual (NSDate). The engine on iOS is app-supplied o
 examples/    NOT compiled into the library. jvm/JnaHopEngine.kt is the ready-to-copy adapter from
              `sh.hopme:hop`'s JNA HopNode to HopEngine (Android + Desktop); ChatApp.kt is a full screen.
              Kept out of the compiled artifact so it carries no `sh.hopme:hop` dependency of its own.
+             desktopTest compiles everything but jvm/ and runs Orders.kt on the fake engine; the README
+             holds an exact copy of Orders.kt, so change both together.
 ```
 
 `Clock.kt` (`internal expect fun hopNowMillis`) is the SDK's ONLY expect/actual. Everything else is plain
@@ -40,6 +42,9 @@ commonMain behind the seam. Do not add expect/actual for things the seam can car
   message. Keep that order.
 - **`reduceHopState` is pure and total.** Same `(state, event)` always yields the same next state, never
   throws. That is the contract the reducer tests rely on; keep new events inside it, not in the client.
+- **Only our own responses are consumed.** The client polls the response queue only while it has requests
+  outstanding or timed out, accepts replies to those ids, and leaves every other one queued for the host.
+  A timeout never cancels the request.
 - **Optimistic send, then track.** `send` shows the outbound message as `Pending` before any ack, then the
   loop advances it via `statusOf`. A no-ack send is intentionally not tracked.
 

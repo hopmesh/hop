@@ -51,7 +51,7 @@ resource "google_cloudbuild_trigger" "example" {
   }
 }
 TF
-for example in blink_send service_rpc; do
+for example in blink_send orders_server; do
   mkdir -p "$tmp/good/sdk/embedded/examples/$example"
   cat >"$tmp/good/sdk/embedded/examples/$example/platformio.ini" <<'INI'
 [env]
@@ -155,7 +155,7 @@ if python3 "$guard" --root "$tmp/platformio-floating-package" >/dev/null 2>&1; t
 fi
 
 make_case platformio-second-example
-for example in blink_send service_rpc; do
+for example in blink_send orders_server; do
   mkdir -p "$tmp/platformio-second-example/sdk/embedded/examples/$example"
   cat >"$tmp/platformio-second-example/sdk/embedded/examples/$example/platformio.ini" <<'INI'
 [env]
@@ -166,9 +166,9 @@ INI
 done
 printf '%s\n' '[env]' 'platform = espressif32@^7.0.0' 'platform_packages =' \
   '    platformio/framework-arduinoespressif32@3.20017.241212+sha.dcc1105b' \
-  >"$tmp/platformio-second-example/sdk/embedded/examples/service_rpc/platformio.ini"
+  >"$tmp/platformio-second-example/sdk/embedded/examples/orders_server/platformio.ini"
 if python3 "$guard" --root "$tmp/platformio-second-example" >/dev/null 2>&1; then
-  echo "guard did not scan the service_rpc PlatformIO example" >&2
+  echo "guard did not scan the orders_server PlatformIO example" >&2
   exit 1
 fi
 

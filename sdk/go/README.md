@@ -53,34 +53,206 @@ also verifies the attached GitHub OIDC SLSA provenance bundle before publishing 
 
 ## Quick start
 
+A parts desk: a technician in a basement reserves a part from their van's stock list. The server
+keeps the stock and answers each order.
+
+<!-- example: examples/orders_server/main.go -->
 ```go
+// The parts desk: a technician reserves a part from their van's stock list. Run it, then give
+// examples/orders_client the contact code it prints.
+//
+//	go run ./examples/orders_server
 package main
 
 import (
 	"fmt"
+	"log"
+	"os"
+	"strconv"
 
 	hop "github.com/hopmesh/hop-sdk-go"
 )
 
-func main() {
-	server, _ := hop.New()
+type order struct {
+	ID   string `json:"id"`
+	Part string `json:"part"`
+	Qty  int    `json:"qty"`
+}
 
-	server.On("acme/orders", func(req *hop.Request, reply hop.Reply) {
-		// req.From is a VERIFIED identity, not a spoofable header
-		reply(201, req.Args) // uint16 status + bytes body
+type receipt struct {
+	Part string `json:"part"`
+	Qty  int    `json:"qty"`
+	Left int    `json:"left"`
+}
+
+func main() {
+	port := 9944
+	if p := os.Getenv("PORT"); p != "" {
+		var err error
+		if port, err = strconv.Atoi(p); err != nil {
+			log.Fatalf("PORT: %v", err)
+		}
+	}
+	server, err := hop.New()
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	// Handlers run one at a time by default, so these maps need no lock.
+	stock := map[string]int{"belt-a42": 5}
+	placed := map[string]receipt{} // order id -> answer, so a repeat is not reserved twice
+
+	server.Handle("parts/orders", func(req *hop.Request) (*hop.Response, error) {
+		var o order
+		if err := req.JSON(&o); err != nil || o.Qty < 1 {
+			return hop.Text(400, "bad order"), nil
+		}
+		answer, repeat := placed[o.ID]
+		if !repeat {
+			left := stock[o.Part]
+			if o.Qty > left {
+				return hop.JSON(409, map[string]string{"error": fmt.Sprintf("only %d left", left)}), nil
+			}
+			stock[o.Part] = left - o.Qty
+			answer = receipt{Part: o.Part, Qty: o.Qty, Left: stock[o.Part]}
+			placed[o.ID] = answer
+		}
+		return hop.JSON(201, answer), nil
 	})
 
-	hop.Listen(server, 9944) // reachable by any device
+	if _, err := hop.Listen(server, port); err != nil {
+		log.Fatal(err)
+	}
 	code, err := server.ContactCode()
 	if err != nil {
-		panic(err)
+		log.Fatal(err)
 	}
-	fmt.Println(code) // share with senders so they can learn the identity
+	fmt.Println("contact code:", code)
+	select {} // keep serving
 }
 ```
 
-Before sending to a new peer's v2 address, call `client.LearnContactCode(code)` with that peer's
-contact code. A routing key from `LegacyAddress()` can also be used without a pinned contact.
+The client needs only the contact code the server prints:
+
+<!-- example: examples/orders_client/main.go -->
+```go
+// Reserves parts from examples/orders_server, using the contact code it prints.
+//
+//	go run ./examples/orders_client <contact code> [host] [port]
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"strconv"
+
+	hop "github.com/hopmesh/hop-sdk-go"
+)
+
+type order struct {
+	ID   string `json:"id"`
+	Part string `json:"part"`
+	Qty  int    `json:"qty"`
+}
+
+type answer struct {
+	Part  string `json:"part"`
+	Qty   int    `json:"qty"`
+	Left  int    `json:"left"`
+	Error string `json:"error"`
+}
+
+func main() {
+	if len(os.Args) < 2 {
+		log.Fatal("usage: orders_client <contact code> [host] [port]")
+	}
+	code, host, port := os.Args[1], "localhost", 9944
+	if len(os.Args) > 2 {
+		host = os.Args[2]
+	}
+	if len(os.Args) > 3 {
+		var err error
+		if port, err = strconv.Atoi(os.Args[3]); err != nil {
+			log.Fatalf("port: %v", err)
+		}
+	}
+
+	client, err := hop.New()
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer client.Close()
+	if _, err := hop.Dial(client, host, port); err != nil {
+		log.Fatal(err)
+	}
+
+	for _, o := range []order{{"van-7-1", "belt-a42", 2}, {"van-7-2", "belt-a42", 4}} {
+		args, err := json.Marshal(o)
+		if err != nil {
+			log.Fatal(err)
+		}
+		status, body, err := client.Request(code, "parts/orders", "reserve", args)
+		var timeout *hop.TimeoutError
+		if errors.As(err, &timeout) {
+			// Not cancelled: the order can still be placed, and its id keeps a retry from doubling it.
+			log.Fatalf("no reply yet to request %x: %v", timeout.RequestID, err)
+		} else if err != nil {
+			log.Fatal(err)
+		}
+		var a answer
+		if err := json.Unmarshal(body, &a); err != nil {
+			log.Fatalf("%d %s", status, body)
+		}
+		if a.Error != "" {
+			fmt.Println(status, a.Error)
+		} else {
+			fmt.Printf("%d reserved %d x %s, %d left\n", status, a.Qty, a.Part, a.Left)
+		}
+	}
+}
+```
+
+It prints:
+
+```
+201 reserved 2 x belt-a42, 3 left
+409 only 3 left
+```
+
+## Replying
+
+`Handle` answers a request by returning a value. `req.From` is a verified identity, not a spoofable
+header, and `req.JSON(&v)` decodes the arguments.
+
+| The handler returns | The caller gets |
+| --- | --- |
+| `hop.JSON(status, v)` or `hop.Text(status, s)` | that status and body |
+| `&hop.Response{Body: b}` | 200 and `b` |
+| `nil, nil` | 204 and an empty body |
+| an error, or it panics | a second attempt at once, a third a second later, then 500 `the handler failed` |
+
+The error text is logged on your side and never sent. A value `hop.JSON` cannot encode, or a body too
+large for libhop, is a 500 with no second attempt. A handler that calls `runtime.Goexit` has failed
+like one that panics.
+
+`On(service, func(req *hop.Request, reply hop.Reply))` is the same thing for a reply sent by calling
+`reply(status, body)`, during the handler or after it returns. A request gets one reply: a second
+`reply` returns `false`. A reply libhop refuses also returns `false`, and the caller gets 500.
+
+A handler runs once per request, off the pump, so it may block or call `Request` itself. Handlers run
+one at a time unless you pass `hop.WithWorkers(n)`, which needs shared state to be locked.
+
+A request for a service nobody registered is answered 404 `no such service` after two seconds, once
+the endpoint has any handler.
+
+On the calling side, `Request` takes a contact code or an address. Any reply, including 404 or 500, is
+a normal `(status, body)`. No reply in `hop.DefaultRequestTimeout` (15 s, or your own with
+`RequestTimeout`) is a `*hop.TimeoutError` carrying the `RequestID`. **The request is not cancelled**,
+and delivery is at least once, so make handlers safe to repeat. An unknown address or a closed
+endpoint fails at once.
 
 **The DX looks like HTTP; the semantics are better.** Inbound is a store-and-forward consume; a reply
 is a new addressed message that may arrive later. By default, `hop.New()` runs an in-memory node with
@@ -96,11 +268,30 @@ Make an endpoint reachable at `myaddress.com` with no new port. In Go a WS upgra
 into your mux in one call:
 
 ```go
-httpsServer := hop.NewHTTPServer(":443", appHandler)
-if err := server.Attach(httpsServer, "wss://myaddress.com/_hop"); err != nil {
-    log.Fatal(err)
+package main
+
+import (
+	"log"
+	"net/http"
+
+	hop "github.com/hopmesh/hop-sdk-go"
+)
+
+func main() {
+	server, err := hop.New()
+	if err != nil {
+		log.Fatal(err)
+	}
+	server.Handle("parts/orders", func(req *hop.Request) (*hop.Response, error) {
+		return hop.Text(200, "received"), nil
+	})
+
+	httpsServer := hop.NewHTTPServer(":443", http.NotFoundHandler()) // your app's handler
+	if err := server.Attach(httpsServer, "wss://myaddress.com/_hop"); err != nil {
+		log.Fatal(err)
+	}
+	log.Fatal(httpsServer.ListenAndServeTLS("cert.pem", "key.pem"))
 }
-log.Fatal(httpsServer.ListenAndServeTLS(cert, key))
 ```
 
 `(*Endpoint).Attach` is mandatory and must run before any serve method. The returned server path installs
@@ -111,8 +302,33 @@ start returns an error; these limits cannot be left as optional caller configura
 A client reaches it by name, verified end to end:
 
 ```go
-address, _ := client.DialByName("https://myaddress.com", false)
-status, body, _ := client.Request(address, "acme/orders", "create", order)
+package main
+
+import (
+	"fmt"
+	"log"
+
+	hop "github.com/hopmesh/hop-sdk-go"
+)
+
+func main() {
+	client, err := hop.New()
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer client.Close()
+
+	address, err := client.DialByName("https://myaddress.com", false)
+	if err != nil {
+		log.Fatal(err)
+	}
+	status, body, err := client.Request(address, "parts/orders", "reserve",
+		[]byte(`{"id":"van-7-1","part":"belt-a42","qty":2}`))
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(status, string(body))
+}
 ```
 
 TLS proves the domain, a signed **reach record** proves the address, and the Noise handshake confirms it.
@@ -124,12 +340,12 @@ handshake as the address, and a request sealed to that address is unreadable to 
 The endpoint is a `hop-core` node in host-a-mailbox mode, over the same C ABI every Hop SDK binds (via
 cgo), with zero core changes:
 
-| Endpoint                | libhop C ABI                                               |
-| ----------------------- | ---------------------------------------------------------- |
-| `server.On(svc, h)`     | `hop_subscribe` + `hop_poll_service_requests`              |
-| `reply(status, body)`   | `hop_send_service_response` (status is a `uint16`)         |
-| `client.Request(...)`   | `hop_send_service_request` + `hop_poll_service_responses`  |
-| the Internet bearer     | `hop_link_up` / `hop_bytes_received` / `hop_drain_outgoing`|
+| Endpoint                      | libhop C ABI                                               |
+| ----------------------------- | ---------------------------------------------------------- |
+| `server.Handle(svc, h)`, `On` | `hop_subscribe` + `hop_poll_service_requests`              |
+| the returned reply, `reply`   | `hop_send_service_response` (status is a `uint16`)         |
+| `client.Request(...)`         | `hop_send_service_request` + `hop_poll_service_responses`  |
+| the Internet bearer           | `hop_link_up` / `hop_bytes_received` / `hop_drain_outgoing`|
 
 ## Examples
 
@@ -142,11 +358,11 @@ go run ./examples/tcp       # the same round trip over a real TCP bearer
 go run ./examples/discovery # the full reachable-by-name chain (HTTPS + WSS)
 ```
 
-Two-process shape (a standalone server plus a client that dials it):
+Two-process shape (the parts desk above, a standalone server plus a client that dials it):
 
 ```sh
-go run ./examples/server                       # prints its address, listens on tcp://0.0.0.0:9944
-go run ./examples/client <address> localhost 9944
+go run ./examples/orders_server                  # prints its contact code, listens on tcp port 9944
+go run ./examples/orders_client <contact code> localhost 9944
 ```
 
 (The raw C ABI round trip lives in `TestRawRoundTrip`, since Go's FFI layer is unexported; `go test`
@@ -154,7 +370,7 @@ runs it.)
 
 ## Status
 
-Prototype. Built and working: `On` and `reply`, the client `Request`, the in-process / TCP / WSS bearers,
+Prototype. Built and working: `Handle`, `On` and `reply`, the client `Request`, the in-process / TCP / WSS bearers,
 base58 addressing, reach records (`SignReach` / `VerifyReach`) with `Attach` / `DialByName` discovery,
 sibling-replica clustering, and the ABI-version assert. HNS name publish/resolve and multi-tenant hosting
 are on the roadmap (each an SDK-level follow-up, not a core change).

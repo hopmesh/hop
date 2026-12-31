@@ -1,21 +1,20 @@
 # Two endpoints in one program: a request crosses a loopback WebSocket and its answer comes back.
 module examples/loopback
 
-import endpoint::{Endpoint, Response, HopError}
-import std/slice::{Bytes}
-import ws::{WsBearer}
+import endpoint::{Endpoint, Response}
+import ws
 
-def run : Int32 | HopError
+def run : Int32 | Error
   Endpoint.open do |server|
     server.on("acme/orders") do |request|
       puts "server got #{request.method}: #{request.text}"
-      Response.new(201, Bytes.of("ok"))
+      Response.new(201, "ok")
     end
-    port = WsBearer.listen(server, "127.0.0.1", 0)
+    port = server.listen_ws("127.0.0.1", 0)
     code = server.contact_code
     Endpoint.open do |client|
-      WsBearer.dial(client, "ws://127.0.0.1:#{port}/_hop")!
-      answer = client.request(client.learn(code)!, "acme/orders", "create", Bytes.of("widget"))!
+      client.dial_ws("ws://127.0.0.1:#{port}/_hop")!
+      answer = client.request(code, "acme/orders", "create", "widget")!
       puts "client got #{answer.status} #{answer.text}"
       answer.status
     end

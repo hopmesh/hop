@@ -2,7 +2,7 @@
 
 # Proves the Internet bearer: a server endpoint LISTENS on a TCP port, a client endpoint DIALS it over
 # a real socket, and the hops:// round trip completes over TCP with real Noise. One process, real
-# loopback sockets (see server.rb + client.rb for the two-process deployment shape).
+# loopback sockets (see orders_server.rb + orders_client.rb for the two-process deployment shape).
 $LOAD_PATH.unshift File.expand_path("../lib", __dir__)
 require "json"
 require "hop"

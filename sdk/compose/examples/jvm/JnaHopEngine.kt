@@ -11,6 +11,7 @@
 package sh.hopme.compose.examples.jvm
 
 import sh.hopme.compose.EngineMessage
+import sh.hopme.compose.EngineResponse
 import sh.hopme.compose.EngineStatus
 import sh.hopme.compose.HopAddress
 import sh.hopme.compose.HopEngine
@@ -66,6 +67,18 @@ class JnaHopEngine(private val node: HopNode) : HopEngine {
     }
 
     override fun close() = node.close()
+
+    override fun learnContactCode(code: String): HopAddress? =
+        node.learnContactCode(code)?.let { HopAddress.of(it) }
+
+    override fun sendRequest(to: HopAddress, service: String, method: String, args: ByteArray): ByteArray? =
+        node.sendServiceRequest(to.toBytes(), service, method, args)
+
+    override fun pollResponses(onResponse: (EngineResponse) -> Boolean) {
+        node.pollServiceResponsesAccepting { r ->
+            onResponse(EngineResponse(forRequestId = r.forRequestId, status = r.status, body = r.body))
+        }
+    }
 }
 
 /** Wrap an existing [HopNode] as a [HopEngine]. Sugar for `JnaHopEngine(node)`, so app code reads

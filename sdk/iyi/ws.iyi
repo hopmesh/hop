@@ -1,5 +1,6 @@
 # The WebSocket bearer: one binary message carries one packet. core encrypts, so plain ws:// is only
-# for loopback and for a proxy that ends TLS in front.
+# for loopback and for a proxy that ends TLS in front. `import hop/ws` gives every `Endpoint`
+# `listen_ws` and `dial_ws`.
 module ws
 
 import abi::{base58}
@@ -26,13 +27,8 @@ WRITE_TIMEOUT_MS = 30_000
 MAX_REQUEST_BODY =  4096
 MAX_REQUEST_HEAD = 16384
 
-pub class WsBearer
-  # Accepts Hop links at `/_hop`, over TLS when *tls* is given. With *public_url* (the `wss://` URL
-  # senders reach it at, through this server or a proxy in front) it also serves the signed record
-  # `Discovery.dial` reads at `/.well-known/hop`. Answers the port it listens on. At most
-  # *max_connections* are served at once, and an upgraded one with no handshake after *establish_ms*
-  # is dropped.
-  def self.listen(hop : Endpoint, host : String, port : Int32, tls : TlsServerConfig? = nil, public_url : String? = nil, max_connections : Int32 = MAX_CONNECTIONS, establish_ms : Int32 = ESTABLISH_TIMEOUT_MS) : Int32
+class WsBearer
+  def self.listen(hop : Endpoint, host : String, port : Int32, tls : TlsServerConfig?, public_url : String?, max_connections : Int32, establish_ms : Int32) : Int32
     listener = IyiSocket.listen(host, port)
     bound = listener.local_port
     hop.on_close do
@@ -178,4 +174,23 @@ pub class WsBearer
       raw.abort
     end
   end
+end
+
+pub trait WsLinks
+  # Accepts Hop links at `/_hop`, over TLS when *tls* is given. With *public_url* (the `wss://` URL
+  # senders reach it at, through this server or a proxy in front) it also serves the signed record
+  # `dial_name` reads at `/.well-known/hop`. Answers the port it listens on. At most
+  # *max_connections* are served at once, and an upgraded one with no handshake after *establish_ms*
+  # is dropped.
+  def listen_ws(host : String, port : Int32, tls : TlsServerConfig? = nil, public_url : String? = nil, max_connections : Int32 = MAX_CONNECTIONS, establish_ms : Int32 = ESTABLISH_TIMEOUT_MS) : Int32
+    WsBearer.listen(self, host, port, tls, public_url, max_connections, establish_ms)
+  end
+
+  # Dials a `ws://` or `wss://` URL.
+  def dial_ws(url : String) : Nil | HopError
+    WsBearer.dial(self, url)
+  end
+end
+
+impl WsLinks for Endpoint
 end

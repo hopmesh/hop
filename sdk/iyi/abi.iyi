@@ -213,6 +213,12 @@ pub def base58(address : Bytes) : String
   String.new(buf[0, n.to_i])
 end
 
+# The 32-byte address *text* spells in base58, if it spells one.
+pub def from_base58(text : String) : Bytes?
+  buf = Bytes.new(32)
+  LibHop.address_from_base58(text.to_unsafe, buf.to_unsafe) ? buf : nil
+end
+
 # The record's fields when its signature holds and it has not expired at *now_secs*.
 pub def verify_reach(record : Bytes, now_secs : UInt64) : Reach?
   acc = [] of Reach
@@ -404,14 +410,18 @@ pub class Node
     sieve.found
   end
 
-  def responses : Array(Answer)
-    acc = [] of Answer
-    return acc unless open?
+  # Queued responses whose request id *wanted* asks for. They stay queued until accepted.
+  def responses(wanted : Proc(String, String, Bool)) : Array(Answer)
+    return [] of Answer unless open?
+    sieve = Sieve(Answer).new(wanted)
     LibHop.poll_service_responses(@raw, ->(ctx : Void*, from : UInt8*, id : UInt8*, status : UInt16, body : UInt8*, len : Sz) {
-      Box(Array(Answer)).unbox(ctx) << Answer.new(copy32(id), status.to_i, copy(body, len))
+      held = Box(Sieve(Answer)).unbox(ctx)
+      if held.wanted.call(String.new(Slice.new(id, 32)), "")
+        held.found << Answer.new(copy32(id), status.to_i, copy(body, len))
+      end
       false
-    }, Box.box(acc))
-    acc
+    }, Box.box(sieve))
+    sieve.found
   end
 
   def accept_response(id : Bytes) : Nil

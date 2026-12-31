@@ -1,0 +1,32 @@
+# Reserves parts from a running examples/orders_server.iyi.
+#
+#   iyi run examples/orders_client.iyi -- <contact code> [host] [port]
+module examples/orders_client
+
+import endpoint::{Endpoint}
+import std/json::{JSON}
+import tcp
+
+def order(code : String, host : String, port : Int32) : Nil | Error
+  Endpoint.open do |client|
+    client.dial_tcp(host, port)!
+    [{"van-7-1", 2}, {"van-7-2", 4}].each do |line|
+      id, qty = line
+      answer = client.request(code, "parts/orders", "reserve", JSON.to_json({"id" => id, "part" => "belt-a42", "qty" => qty}))!
+      reply = answer.json
+      if answer.status == 201 && reply
+        puts "201 reserved #{reply["qty"].as_i} x #{reply["part"].as_s}, #{reply["left"].as_i} left"
+      else
+        puts "#{answer.status} #{reply ? reply["error"].as_s : answer.text}"
+      end
+    end
+    nil
+  end
+end
+
+args = Program.args
+if args.empty?
+  STDERR.puts "usage: orders_client <contact code> [host] [port]"
+  exit(1)
+end
+order(args[0], args[1]? || "localhost", (args[2]? || "9944").to_i).or_panic

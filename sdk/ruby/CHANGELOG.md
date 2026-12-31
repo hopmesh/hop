@@ -4,6 +4,22 @@ Notable changes, generated from [conventional commits](https://www.conventionalc
 git-cliff. Do not edit by hand.
 ## Unreleased
 
+### Features
+- a block with one parameter (or none) replies by returning a body: status 200, or 204 for nil
+- `request` accepts a contact code, and returns a `Hop::Response` with `text` and `json`
+- `Hop::TimeoutError` carries the `request_id` of a request that is still outstanding
+- `Hop::Endpoint.new(workers:)`; handlers run off the pump thread and may call `request`
+- `Request#json`
+- parts desk examples, `orders_server.rb` and `orders_client.rb`, replace `server.rb` and `client.rb`
+
+### Changed behaviour
+- `status, body = request(...)` still works, but the result is no longer equal to `[status, body]`
+- bodies and args that are not Strings are sent as JSON, not `to_s`
+- a block that keeps raising runs three times, then the caller gets 500 `the handler failed`
+- a service with no handler gets 404 `no such service` after 2 seconds
+- a second `reply.call` raises `Hop::AlreadyReplied`
+- `Request#text` is UTF-8
+
 ### Bug Fixes
 - per-mirror repository, and retryable release artifacts (bf04449)
 

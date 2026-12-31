@@ -1,19 +1,28 @@
 """HopEndpoint: receive Hop messages in Python with a Flask/FastAPI-shaped surface, over the libhop
 C ABI.
 
+    from hop_endpoint import HopEndpoint, listen
+
     hop = HopEndpoint()
+
     @hop.on("acme/orders")
-    def handle(req, reply):
+    def handle(req):
         # req.from_addr is a cryptographically VERIFIED identity, not a spoofable header
-        reply(201, json.dumps({"ok": True}).encode())
+        return {"ok": True}
+
     listen(hop, 9944)   # reachable by any device
 
 SEMANTICS: this is not synchronous HTTP. Inbound is a durable store-and-forward consume; a reply is a
 new addressed message that may arrive later. The DX is HTTP-shaped; delivery is delay-tolerant. core
-is poll-model, so the endpoint runs a pump thread.
+is poll-model, so the endpoint runs a pump thread, and handlers run on worker threads.
 """
 from __future__ import annotations
 
+import asyncio
+import inspect
+import json
+import logging
+import queue
 import threading
 import time
 from dataclasses import dataclass
@@ -21,17 +30,53 @@ from typing import Callable, Optional
 
 from . import _ffi as ffi
 
+_log = logging.getLogger("hop_endpoint")
+
+_ATTEMPTS = 3  # a failing handler runs at once, on the next tick, and 1 s later
+_LAST_ATTEMPT_DELAY = 1.0
+_UNKNOWN_SERVICE_AFTER = 2.0  # covers a handler registered just after a restart
+# How long a reply can still arrive: core may hold a request 24 h for the peer's key, then 24 h on the wire.
+_REQUEST_LIFETIME_MS = 48 * 60 * 60 * 1000
+_FAILED = b"the handler failed"  # a 500 body never carries the exception text
+_NO_SERVICE = b"no such service"
+
 
 def _now_ms() -> int:
     return int(time.time() * 1000)
 
 
-def _to_bytes(v) -> bytes:
-    if isinstance(v, bytes):
-        return v
+def _encode(v) -> bytes:
+    """Bytes as given, text as UTF-8, None as empty, anything else as JSON."""
+    if v is None:
+        return b""
     if isinstance(v, str):
         return v.encode()
-    raise TypeError("body/args must be bytes or str")
+    if isinstance(v, (bytes, bytearray, memoryview)):
+        return bytes(v)
+    return json.dumps(v, allow_nan=False).encode()
+
+
+def _takes_reply(handler: Callable) -> bool:
+    """Two positional parameters (or *args) means the handler answers through its second one."""
+    try:
+        params = inspect.signature(handler).parameters.values()
+    except (TypeError, ValueError):
+        return True  # no signature to read: call it (req, reply)
+    positional = 0
+    for p in params:
+        if p.kind is p.VAR_POSITIONAL:
+            return True
+        if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD):
+            positional += 1
+    return positional >= 2
+
+
+class HopTimeoutError(TimeoutError):
+    """No reply within the timeout. The request is NOT cancelled; ``request_id`` names it."""
+
+    def __init__(self, message: str, request_id: bytes):
+        super().__init__(message)
+        self.request_id = request_id
 
 
 @dataclass
@@ -47,22 +92,38 @@ class HopRequest:
     def text(self) -> str:
         return self.args.decode()
 
+    def json(self):
+        return json.loads(self.args)
+
 
 @dataclass
 class HopResponse:
     status: int
     body: bytes
     request_id: bytes
-    _accept: Callable[[], bool]
 
     def __iter__(self):
-        # Keep the established ``status, body = request(...)`` surface while making acceptance explicit.
+        # ``status, body = request(...)``
         yield self.status
         yield self.body
-        self.accept()
+
+    @property
+    def text(self) -> str:
+        return self.body.decode()
+
+    def json(self):
+        return json.loads(self.body)
 
     def accept(self) -> bool:
-        return self._accept()
+        """Does nothing: ``request`` already accepted the reply. Kept for existing callers."""
+        return True
+
+
+class _Waiter:
+    def __init__(self):
+        self.done = threading.Event()
+        self.response: Optional[HopResponse] = None
+        self.expires_ms = _now_ms() + _REQUEST_LIFETIME_MS
 
 
 class HopEndpoint:
@@ -75,8 +136,12 @@ class HopEndpoint:
         tick_ms: int = 50,
         cluster=None,
         quorum=None,
+        workers: int = 1,
     ):
+        """``workers`` is how many handlers may run at once. The default of 1 keeps them serial."""
         ffi.assert_abi()
+        if workers < 1:
+            raise ValueError(f"workers must be at least 1, got {workers}")
         if key is not None and len(key) != 32:
             raise ValueError(f"identity key must be exactly 32 bytes, got {len(key)}")
         if app_secret is not None and len(app_secret) != 32:
@@ -96,10 +161,21 @@ class HopEndpoint:
             self._node = ffi.node_with_secret(key)
         else:
             self._node = ffi.node_new()
-        self._handlers: dict[str, Callable] = {}
+        self._handlers: dict[str, tuple[Callable, bool]] = {}  # service -> (handler, takes reply)
         self._links: dict[int, Callable[[bytes], None]] = {}
-        self._pending: dict[bytes, tuple[threading.Event, dict]] = {}
+        self._pending: dict[bytes, _Waiter] = {}
+        # request id -> expiry. A queued reply to one of these is accepted and dropped: the call timed
+        # out, or its reply was handed over but the accept did not stick.
+        self._discard: dict[bytes, int] = {}
         self._closers: list[Callable[[], None]] = []
+        # A request stays queued in the node until it is accepted, so the pump sees it every tick.
+        self._running: set[bytes] = set()  # handed to a worker, not settled yet
+        # request id -> (attempts, not before, reply). Every attempt gets the same reply.
+        self._failures: dict[bytes, tuple[int, float, _Reply]] = {}
+        self._unmatched: dict[bytes, float] = {}  # request id -> when first seen without a handler
+        self._jobs: queue.SimpleQueue = queue.SimpleQueue()
+        self._worker_count = workers
+        self._workers_started = False
         # Cluster with sibling replicas (same identity, no shared datastore) if configured: dedup then
         # applies transparently to inbound requests. See cluster() below.
         if cluster is not None:
@@ -238,41 +314,96 @@ class HopEndpoint:
         return self._with_node(lambda node: ffi.accept_identity_event(node, event_id))
 
     def on(self, service: str, handler: Optional[Callable] = None):
-        """Register a receiver for a hops:// service. Usable as a decorator: @hop.on("svc")."""
+        """Register a receiver for a hops:// service. Usable as a decorator: @hop.on("svc").
+
+        ``handler(req)`` returns the reply: str, bytes or a JSON value is a 200, None is an empty 204.
+        ``handler(req, reply)`` calls ``reply(status, body)``, now or later; its return is ignored.
+        Either may be ``async def``. A handler that raises runs 3 times, then the caller gets 500.
+        """
         if handler is None:
             def deco(fn):
                 self.on(service, fn)
                 return fn
             return deco
-        self._with_node(lambda n: ffi.subscribe(n, service))
-        self._handlers[service] = handler
+        entry = (handler, _takes_reply(handler))
+
+        def register(node):
+            ffi.subscribe(node, service)
+            self._handlers[service] = entry
+            if not self._workers_started:
+                self._workers_started = True
+                for _ in range(self._worker_count):
+                    threading.Thread(target=self._work, daemon=True).start()
+
+        self._with_node(register)
         return self
 
-    def request(self, dst, service: str, method: str, args=b"", timeout: float = 15.0):
-        """Call a service on a remote endpoint. Blocks until the response returns (delay-tolerant)."""
-        dst_bytes = dst if isinstance(dst, bytes) and len(dst) == 32 else ffi.from_b58(dst)
-        ev, holder = threading.Event(), {}
+    def request(self, dst, service: str, method: str, args=b"", timeout: float = 15.0) -> HopResponse:
+        """Call a service and block for the reply. ``dst`` is a contact code, a base58 address or the
+        32 raw bytes. ``args`` is bytes, str or a JSON value.
+
+        Every reply is a ``HopResponse``, whatever its status. No reply in time raises
+        ``HopTimeoutError``; an unknown address or a closed endpoint raises before anything is sent.
+        """
+        request_id = self._send_request(dst, service, method, args)
+        return self._await_response(request_id, timeout, f"hops://{service}/{method}")
+
+    def _send_request(self, dst, service: str, method: str, args) -> bytes:
+        payload = _encode(args)
+        if isinstance(dst, str) and ":" in dst:  # a contact code; base58 has no colon
+            address = self.learn_contact_code(dst)
+        elif isinstance(dst, bytes) and len(dst) == 32:
+            address = dst
+        else:
+            address = ffi.from_b58(dst)
+
         # Send + register the waiter atomically so the pump can't deliver the response before _pending
         # knows to route it, and so a concurrent close() cannot free the node mid-send.
         def send_and_register(node):
-            req_id = ffi.send_service_request(node, dst_bytes, service, method, _to_bytes(args))
-            self._pending[req_id] = (ev, holder)
-            return req_id
+            request_id = ffi.send_service_request(node, address, service, method, payload)
+            self._pending[request_id] = _Waiter()
+            return request_id
 
-        req_id = self._with_node(send_and_register)
-        if not ev.wait(timeout):
-            with self._lock:
-                self._pending.pop(req_id, None)
-            raise TimeoutError(f"hops://{service}/{method} timed out after {timeout}s")
-        if holder.get("closed"):
-            # close() woke us instead of a response: fail fast rather than KeyError on holder["status"].
-            raise RuntimeError("endpoint is closed")
-        return HopResponse(
-            holder["status"],
-            holder["body"],
-            req_id,
-            lambda: self.accept_service_response(req_id),
-        )
+        return self._with_node(send_and_register)
+
+    def _await_response(self, request_id: bytes, timeout: float, what: str) -> HopResponse:
+        with self._lock:
+            waiter = self._pending[request_id]
+        waiter.done.wait(timeout)
+        with self._lock:
+            del self._pending[request_id]
+            if waiter.response is not None:
+                return waiter.response
+            if self._closed:
+                raise RuntimeError("endpoint is closed")
+            self._discard_reply(request_id, waiter.expires_ms)
+        raise HopTimeoutError(f"{what} timed out after {timeout}s", request_id)
+
+    def _discard_reply(self, request_id: bytes, expires_ms: int) -> None:
+        """Note an id whose queued reply is to be dropped, forgetting those core has given up on.
+        The caller holds ``_lock``."""
+        now = _now_ms()
+        for stale in [r for r, at in self._discard.items() if at <= now]:
+            del self._discard[stale]
+        self._discard[request_id] = expires_ms
+
+    def _route_response(self, request_id: bytes, status: int, body: bytes) -> None:
+        """Every response passes through here. A waiter gets it, or it is one to drop (see
+        ``_discard``), forgotten only once the node has accepted it. Any other id stays queued."""
+
+        def accept() -> bool:
+            return bool(self._try_with_node(lambda n: ffi.accept_service_response(n, request_id)))
+
+        with self._lock:
+            waiter = self._pending.get(request_id)
+            if waiter is not None:
+                if not waiter.done.is_set():
+                    waiter.response = HopResponse(status, body, request_id)
+                    if not accept():
+                        self._discard_reply(request_id, waiter.expires_ms)  # still queued
+                    waiter.done.set()
+            elif request_id in self._discard and accept():
+                del self._discard[request_id]
 
     def accept_service_response(self, request_id: bytes) -> bool:
         """Durably accept a response after local processing has completed."""
@@ -359,8 +490,8 @@ class HopEndpoint:
             time.sleep(dt)
 
     def _pump(self) -> None:
-        # Collect under the lock (fast native calls); run bearer sends + handlers OUTSIDE it, so a slow
-        # handler never blocks close() or another link, and a reply re-enters via its own _with_node.
+        # Collect under the lock (fast native calls); run bearer sends OUTSIDE it, and handlers on the
+        # worker threads, so a slow handler never blocks the pump, close() or another link.
         def tick_and_drain(node):
             ffi.tick(node, _now_ms())
             return ffi.drain_outgoing(node)
@@ -372,30 +503,87 @@ class HopEndpoint:
             fn = self._links.get(link)
             if fn:
                 fn(data)
-        reqs = self._try_with_node(ffi.take_service_requests)
-        if reqs is None:
-            return
-        for frm, rid, service, method, args in reqs:
-            handler = self._handlers.get(service)
-            if handler:
-                req = HopRequest(ffi.to_b58(frm), frm, service, method, args, rid)
-                reply = _Reply(self, frm, rid)
-                try:
-                    handler(req, reply)
-                    self._try_with_node(lambda n: ffi.accept_service_request(n, rid))
-                except Exception:
-                    # handler threw: leave request queued for redelivery
-                    pass
+        # One lock over the poll and the dispatch: a worker settles under the same lock, so a request
+        # it just finished cannot be handed out again from a stale snapshot.
+        with self._lock:
+            reqs = self._try_with_node(ffi.take_service_requests)
+            if reqs is None:
+                return
+            self._dispatch(reqs)
         resps = self._try_with_node(ffi.take_service_responses)
         if resps is None:
             return
         for _frm, for_id, status, body in resps:
-            with self._lock:
-                p = self._pending.pop(for_id, None)
-            if p:
-                ev, holder = p
-                holder["status"], holder["body"] = status, body
-                ev.set()
+            self._route_response(for_id, status, body)
+
+    def _dispatch(self, reqs) -> None:
+        now = time.monotonic()
+        for frm, rid, service, method, args in reqs:
+            if rid in self._running:
+                continue
+            entry = self._handlers.get(service)
+            if entry is None:
+                if self._handlers and now - self._unmatched.setdefault(rid, now) >= _UNKNOWN_SERVICE_AFTER:
+                    del self._unmatched[rid]
+                    self._answer(frm, rid, 404, _NO_SERVICE)
+                continue
+            self._unmatched.pop(rid, None)
+            failure = self._failures.get(rid)
+            if failure and now < failure[1]:
+                continue
+            self._running.add(rid)
+            req = HopRequest(ffi.to_b58(frm), frm, service, method, args, rid)
+            # One reply per request, so a callback kept from a failed attempt cannot send a second.
+            reply = failure[2] if failure else _Reply(self, frm, rid)
+            self._jobs.put((entry, req, reply))
+        if self._unmatched or self._failures:  # forget requests the node no longer holds
+            queued = {r[1] for r in reqs}
+            for seen in (self._unmatched, self._failures):
+                for rid in [r for r in seen if r not in queued]:
+                    del seen[rid]
+
+    def _answer(self, frm: bytes, request_id: bytes, status: int, body: bytes) -> None:
+        """Reply on the endpoint's own behalf, then drop the request whether or not the send worked."""
+        try:
+            self._try_with_node(lambda n: ffi.send_service_response(n, frm, request_id, status, body))
+        except Exception:
+            _log.exception("hop: could not send the %d reply", status)
+        self._try_with_node(lambda n: ffi.accept_service_request(n, request_id))
+
+    def _work(self) -> None:
+        while (job := self._jobs.get()) is not None:
+            if not self._closed:
+                self._run(*job)
+
+    def _run(self, entry: tuple[Callable, bool], req: HopRequest, reply: "_Reply") -> None:
+        handler, takes_reply = entry
+        failed = False
+        try:
+            result = handler(req, reply) if takes_reply else handler(req)
+            if inspect.iscoroutine(result):
+                result = asyncio.run(result)
+            if not takes_reply:
+                reply(204 if result is None else 200, result)
+        except BaseException:  # a SystemExit must not kill the worker and strand every later request
+            failed = True
+            if not self._closed:
+                _log.exception("hop: the handler for %s/%s failed", req.service, req.method)
+
+        rid = req.request_id
+        with self._lock:
+            if failed and not reply.sent:
+                attempts = (self._failures[rid][0] if rid in self._failures else 0) + 1
+                if attempts < _ATTEMPTS:
+                    delay = _LAST_ATTEMPT_DELAY if attempts == _ATTEMPTS - 1 else 0.0
+                    self._failures[rid] = (attempts, time.monotonic() + delay, reply)
+                else:
+                    self._failures.pop(rid, None)
+                    reply.sent = True
+                    self._answer(req.from_bytes, rid, 500, _FAILED)
+            else:
+                self._failures.pop(rid, None)
+                self._try_with_node(lambda n: ffi.accept_service_request(n, rid))
+            self._running.discard(rid)
 
     def close(self) -> None:
         with self._lock:
@@ -405,10 +593,13 @@ class HopEndpoint:
             reentrant = self._native_calls > 0
             closers, self._closers = self._closers, []
             # Wake in-flight request() waiters so they fail fast instead of blocking their full timeout.
-            for ev, holder in self._pending.values():
-                holder["closed"] = True
-                ev.set()
-            self._pending.clear()
+            for waiter in self._pending.values():
+                waiter.done.set()
+        # One sentinel per worker. A handler still running finishes on its own: its reply raises
+        # "endpoint is closed" and never touches the freed node.
+        if self._workers_started:
+            for _ in range(self._worker_count):
+                self._jobs.put(None)
         for c in closers:  # unblock bearer accept/recv threads so they exit
             try:
                 c()
@@ -424,18 +615,32 @@ class HopEndpoint:
 
 
 class _Reply:
+    """The handler's ``reply``. The first call wins; a second raises and sends nothing."""
+
     def __init__(self, endpoint, to: bytes, for_request_id: bytes):
         self._ep, self._to, self._for = endpoint, to, for_request_id
-        self._sent = False
+        self.sent = False
 
     def __call__(self, status: int, body=b"") -> bool:
-        if self._sent:
-            raise RuntimeError("reply already sent")
-        sent = self._ep._with_node(
-            lambda n: ffi.send_service_response(n, self._to, self._for, status, _to_bytes(body))
-        )
-        self._sent = True
-        return bool(sent)
+        """``body`` is bytes, str or a JSON value. False means libhop refused it and sent 500."""
+        try:
+            data = _encode(body)
+        except Exception:
+            self._send(500, _FAILED)  # no retry can encode it
+            raise
+        return self._send(status, data)
+
+    def _send(self, status: int, data: bytes) -> bool:
+        ep = self._ep
+        with ep._lock:
+            if self.sent:
+                raise RuntimeError("reply already sent")
+            ok = bool(ep._with_node(lambda n: ffi.send_service_response(n, self._to, self._for, status, data)))
+            self.sent = True
+            if not ok:
+                _log.error("hop: libhop refused a reply of %d bytes; sending 500", len(data))
+                ep._answer(self._to, self._for, 500, _FAILED)
+        return ok
 
 # Alias Endpoint to HopEndpoint for standard convention
 Endpoint = HopEndpoint

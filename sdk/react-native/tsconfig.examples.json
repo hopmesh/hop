@@ -1,0 +1,11 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "rootDir": ".",
+    "outDir": "node_modules/.cache/hop-examples",
+    "declaration": false,
+    "paths": { "@hop-mesh/react-native": ["./src/index.tsx"] }
+  },
+  "include": ["examples", "src"],
+  "exclude": ["lib"]
+}

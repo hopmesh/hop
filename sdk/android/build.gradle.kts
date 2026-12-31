@@ -33,7 +33,12 @@ repositories { mavenCentral() }
 dependencies {
     implementation("net.java.dev.jna:jna:5.19.1")
     testImplementation(kotlin("test"))
+    // examples/Orders.kt uses org.json, which Android ships; the JVM test run needs the real one.
+    testImplementation("org.json:json:20260814")
 }
+
+// The README example is compiled and run by `gradle test` (ExamplesTest).
+sourceSets.test { kotlin.srcDir("examples") }
 
 val buildHopNative by tasks.registering(Exec::class) {
     val rootDir = layout.projectDirectory.dir("../..").asFile

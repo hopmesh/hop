@@ -69,6 +69,79 @@ request/response:
 
 Faking synchronicity would throw away delay-tolerance, which is the entire reason to use Hop here.
 
+## The reply contract
+
+Every SDK that serves or calls `hops://` follows these rules. The spelling is the language's own; what
+happens on each side is the same.
+
+### Handler
+
+- **Return the reply.** A body on its own is status 200. A body is text, bytes, or a JSON-able value
+  where the language has standard JSON. Returning nothing is 204 with an empty body.
+- **Another status.** Dynamic languages call the second argument, `reply(status, body)`. Typed
+  languages return a response value (`Response` in iyi, `HopReply` or `hop.JSON` / `hop.Text` elsewhere).
+- **The first reply wins.** A value returned after `reply` is ignored, and a second `reply` never
+  sends: it raises in Node, Python, Ruby and Crystal, and returns `false` in Go and Elixir.
+- **A `(req, reply)` handler may answer later.** Its return value is ignored and `reply` can be called
+  afterwards. Crystal cannot see how many arguments a block declared, so it goes by what the block
+  returns: a block that keeps `reply` for later has to end with `reply`, `spawn` or a channel send.
+- **One run per request.** A handler may await or block. It runs once while it is in progress, off the
+  loop that pumps the node, so it can call `request` itself. Go, Python and Ruby run one handler at a
+  time unless told otherwise; Crystal and Elixir start one per request. The C++ wrapper for boards is
+  single threaded and calls it from `tick()`.
+- **Failures are bounded.** A failing handler gets three attempts (at once, on the next tick, one
+  second later), then the caller gets 500 with the body `the handler failed`. The exception text is
+  reported locally and never sent. iyi makes one attempt. A value that cannot be encoded is a 500
+  with no retry. A body too large for libhop is logged and not retried; depending on the SDK the caller
+  gets a 500 or times out.
+- **Unknown service.** Once an endpoint has a handler, a request no handler matches for 2 seconds is
+  answered 404 `no such service`. The delay covers handlers registered just after a restart. Node's
+  `unhandled` listener and React Native's `onServiceRequest`, when present, decide instead.
+
+### Caller
+
+`request` takes the other side's contact code (`hop2:...`), a base58 address or a raw address. Which
+forms a language has is in its README.
+
+| What happened                        | What the caller gets                                     |
+| ------------------------------------ | -------------------------------------------------------- |
+| Any reply, including 404, 409 or 500 | A normal response with that status, never an exception   |
+| No reply in time (15 s by default)   | A typed timeout naming the 32-byte request id            |
+| Unreadable address, closed endpoint  | An immediate error, and nothing is sent                  |
+
+A timeout does **not** cancel the request: it is still queued and may still be handled. A reply that
+arrives after the caller gave up is accepted and dropped. Accepting a reply is the SDK's job, so
+`accept()`, where it still exists, does nothing further. The C++ wrapper takes a callback and has no
+timeout.
+
+Libhop holds at most 64 queued requests from one sender. A burst beyond that can end in timeouts.
+
+### One-way messages
+
+In the SDKs that carry messages (iyi, Node, React Native, Apple, Android, Compose and the C++
+wrapper), replying to a message sends **a new one-way message to its sender**. Nothing on the wire
+links the two.
+
+### One example in every SDK: a parts desk
+
+A technician reserves a part from a van's stock list, which starts at 5 of `belt-a42`. The service is
+`parts/orders`, the method `reserve`, and the request is `{"id":"van-7-1","part":"belt-a42","qty":2}`.
+The reply is 201 `{"part":"belt-a42","qty":2,"left":3}` or 409 `{"error":"only 3 left"}`. Delivery is
+at least once, so a repeated `id` gets the first answer back.
+
+The server SDKs ship it as an `orders_server` and an `orders_client` under `examples/` (`example/` in
+Flutter). The server reads `PORT` (9944 by default) and prints `contact code: <code>`; the client takes
+`<contact code> [host] [port]` and prints:
+
+```
+201 reserved 2 x belt-a42, 3 left
+409 only 3 left
+```
+
+CI runs each pair through `tools/sdk-orders-example.sh`, and against the Python SDK in both directions
+where the job builds libhop. The app SDKs compile or run their `Orders` example inside their own tests,
+and `tools/readme-example-guard.py` keeps every README copy equal to its file.
+
 ## Config is the key
 
 The only secret configuration is the node's identity key; everything else is derived (the address) or
@@ -106,24 +179,25 @@ fn)`) are built. Ruby (Fiddle) and others bind the C ABI and follow the same sha
 ### Aligned surface
 
 The four SDKs are kept as close as possible while staying idiomatic per language. Same verbs, same
-argument order, same handler shape `(req, reply)`, a callable `reply(status, body)`, and a `request`
-that defaults its timeout. Differences below are language convention, not divergence: casing (Go
-exports `On`), Elixir's `.()` anonymous-call syntax, and Python's `req.from_addr` (because `from` is a
-keyword).
+argument order, a handler that returns its reply or calls `reply(status, body)`, and a `request` that
+defaults its timeout. Differences below are language convention, not divergence: casing (Go exports
+`On`), Go's typed `Handle`, Elixir's `.()` anonymous-call syntax, and Python's `req.from_addr` (because
+`from` is a keyword).
 
 | Concept   | Node                          | Python                         | Go                              | Elixir                              |
 | --------- | ----------------------------- | ------------------------------ | ------------------------------- | ----------------------------------- |
-| register  | `hop.on(svc, fn)`             | `@hop.on(svc)` / `hop.on(...)` | `ep.On(svc, fn)`                | `Endpoint.on(ep, svc, fn)`          |
-| handler   | `(req, reply) =>`             | `def fn(req, reply)`           | `func(req, reply)`              | `fn req, reply ->`                  |
-| reply     | `reply(status, body)`         | `reply(status, body)`          | `reply(status, body)`           | `reply.(status, body)`              |
+| register  | `hop.on(svc, fn)`             | `@hop.on(svc)` / `hop.on(...)` | `ep.Handle` / `ep.On(svc, fn)`  | `Endpoint.on(ep, svc, fn)`          |
+| handler   | `(req) =>` / `(req, reply) =>`| `def fn(req[, reply])`         | `func(req) (*Response, error)`  | `fn req ->` / `fn req, reply ->`    |
+| reply     | return, or `reply(status, body)` | return, or `reply(status, body)` | return `hop.JSON(status, v)` | return, or `reply.(status, body)` |
 | request   | `await hop.request(dst,s,m,a)`| `hop.request(dst,s,m,a)`       | `ep.Request(dst,s,m,a)`         | `Endpoint.request(ep,dst,s,m,a)`    |
 | address   | `hop.address`                 | `hop.address`                  | `ep.Address()`                  | `Endpoint.address(ep)`              |
 | sender id | `req.from`                    | `req.from_addr`                | `req.From`                      | `req.from`                          |
 | listen    | `listen(hop, port)`           | `listen(hop, port)`            | `hop.Listen(ep, port)`          | `TcpBearer.listen(ep, port)`        |
 | dial      | `dial(hop, host, port)`       | `dial(hop, host, port)`        | `hop.Dial(ep, host, port)`      | `TcpBearer.dial(ep, host, port)`    |
 
-Return shapes stay idiomatic: Node resolves a `{status, body}` object (a Promise), Python returns a
-`(status, body)` tuple, Go returns `(status, body, err)`, Elixir returns `{:ok, status, body}`.
+Return shapes stay idiomatic: Node resolves a `HopResponse` (`status`, `body`, `text`, `json()`),
+Python returns a `HopResponse` that still unpacks as `status, body`, Go returns `(status, body, err)`,
+Elixir returns `{:ok, status, body}` or `{:error, reason}`.
 
 ## The privacy dial (never a silent default)
 

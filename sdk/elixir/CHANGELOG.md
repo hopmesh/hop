@@ -4,7 +4,28 @@ Notable changes, generated from [conventional commits](https://www.conventionalc
 git-cliff. Do not edit by hand.
 ## Unreleased
 
+### Features
+- reply by returning a value: a one-argument handler's result is a 200 (`nil` or `:ok` a 204)
+- `request/6` takes a contact code, and it and `reply` encode non-binary values as JSON
+- the parts desk example (`examples/orders_server.exs`, `examples/orders_client.exs`) replaces
+  `server.exs` and `client.exs`
+
+### Changed behaviour
+- `request/6` returns `{:error, {:timeout, request_id}}` instead of exiting the caller; a closed
+  endpoint is `{:error, :closed}`, and an unusable destination is `{:error, :invalid_address}` or
+  `{:error, :invalid_contact_code}`
+- non-binary `args` and reply bodies are sent as JSON, not Erlang external term format
+- handlers run in their own process, one per request, so they run concurrently and may call `request/6`
+- a failing handler is tried three times, then the caller gets 500 `the handler failed`, instead of the
+  handler being rerun on every tick
+- a request for an unregistered service gets 404 `no such service` after two seconds, once any handler
+  is registered
+- a second `reply` to one request returns `false` and sends nothing
+
 ### Bug Fixes
+- a request to an address whose contact code was never learned returns `{:error, "UnknownIdentity"}`
+  at once instead of waiting out the timeout
+- the `echo`, `tcp` and `raw_roundtrip` examples learn the server's contact code, so they run again
 - per-mirror repository, and retryable release artifacts (bf04449)
 - declare Apache-2.0 on the non-core packages (a9c580f)
 - use-after-free-safe teardown across go/python/node (+ elixir safety test) (#134) (42a4a2e)

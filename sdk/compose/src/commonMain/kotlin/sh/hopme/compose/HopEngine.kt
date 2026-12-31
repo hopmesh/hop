@@ -54,7 +54,27 @@ interface HopEngine {
 
     /** Release the native node. Idempotent. After this, no other method is called. */
     fun close()
+
+    // ---- hops:// requests (caller side). Defaults keep an engine written before them compiling; such
+    // an engine cannot make requests, so HopClient.request fails immediately on it. ----
+
+    /** Learn the peer named by a contact code and return its address, or null if the code is invalid. */
+    fun learnContactCode(code: String): HopAddress? = null
+
+    /** Send an hops:// request. Returns the 32-byte request id, or null if nothing was sent. */
+    fun sendRequest(to: HopAddress, service: String, method: String, args: ByteArray): ByteArray? = null
+
+    /** Hand each queued hops:// response to [onResponse]; returning true durably accepts it, false leaves
+     *  it queued for a later poll. */
+    fun pollResponses(onResponse: (EngineResponse) -> Boolean) {}
 }
+
+/** The raw shape the engine reports for an inbound hops:// response. */
+class EngineResponse(
+    val forRequestId: ByteArray,
+    val status: Int,
+    val body: ByteArray,
+)
 
 /** The raw shape the engine reports for an inbound message, before the client turns it into a UI
  *  [HopMessage]. Kept separate so the engine surface stays in ABI-adjacent terms (raw 32-byte ids and

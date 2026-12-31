@@ -6,14 +6,15 @@ and `sdk/python` (ctypes); all SERVER SDKs, same C-ABI contract.
 
 ```
 hop.go            the cgo layer: C trampolines for the sink callbacks (incl. reach) + Go wrappers over hop_*
-endpoint.go       hop.Endpoint (pump GOROUTINE + handler dispatch) + Request + the Reply func type
+endpoint.go       hop.Endpoint (pump GOROUTINE) + Request + Reply + the client call and response routing
+service.go        On / Handle, Response, TimeoutError, and the workers that run handlers off the pump
 tcp_bearer.go     the raw-TCP Internet bearer (length-prefixed frames over net.Conn) + ConnectInProcess
 wss_bearer.go     the WSS Internet bearer (gorilla/websocket; one WS message = one frame, no prefix)
 discovery.go      SignReach/VerifyReach + the /.well-known/hop responder + Resolve + Attach + DialByName
 raw_test.go       proves the cgo layer (the cabi.rs round trip)
 endpoint_test.go  in-process + TCP round trips
 discovery_test.go reach record sign/verify + the full HTTPS well-known + WSS discovery round trip
-examples/tcp/     a runnable demo
+examples/         orders_server + orders_client (the README's parts desk), tcp, echo, discovery
 ```
 
 Reachable-by-name: create a `NewHTTPServer`, then `endpoint.Attach(server, publicURL)` before serving.
@@ -38,9 +39,14 @@ The reach cgo bindings reuse the trampoline + `runtime/cgo.Handle` pattern from 
   Do not pass a Go slice pointer into a call that may retain it; core copies synchronously so it is safe
   here, but keep the slice alive across the call.
 - **core is poll-model.** `Endpoint` runs a pump GOROUTINE (ticker: tick, drain to bearer, take
-  requests -> handlers, take responses -> resolve `Request` callers via a channel). The node is
-  thread-safe (interior Mutex), so the pump, bearer, and caller goroutines can all touch it; the Go-side
-  maps are guarded by `e.mu`. Handlers run inline in the pump; a slow handler stalls it (prototype).
+  requests -> worker queue, take responses -> resolve `Request` callers via a channel). The node is
+  thread-safe (interior Mutex), so the pump, workers, bearer, and caller goroutines can all touch it;
+  the Go-side maps are guarded by `e.mu`, and per-request state by `e.dmu` (taken first).
+- **A request stays queued in core until accepted**, and every poll returns it again. `e.inbound`
+  keeps it from running twice; `dispatch` holds `e.dmu` across the poll so a worker cannot finish a
+  request between the snapshot and the check.
+- **A response nobody here is waiting for stays queued** (it may answer a request a previous process
+  sent). Only a late reply to a request this process timed out on is accepted and dropped.
 
 ## Verify
 

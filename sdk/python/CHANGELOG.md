@@ -4,7 +4,12 @@ Notable changes, generated from [conventional commits](https://www.conventionalc
 git-cliff. Do not edit by hand.
 ## Unreleased
 
+### Features
+- a one-argument handler returns the reply; `request` takes a contact code and JSON values; `HopTimeoutError` carries the request id; `workers=`; parts desk example
+
 ### Bug Fixes
+- handlers run off the pump, once per request, and may call another endpoint
+- a failing handler gets 3 attempts then 500, an unknown service gets 404, and `request` accepts its reply
 - per-mirror repository, and retryable release artifacts (bf04449)
 - guard fixed-32-byte C-ABI reads in all wrappers (ADV18-06) (c95c826)
 - use-after-free-safe teardown across go/python/node (+ elixir safety test) (#134) (42a4a2e)

@@ -7,6 +7,7 @@ require "hop/dev_tls"
 require "hop/tcp_bearer"
 require "hop/wss_bearer"
 require "stringio"
+require_relative "test_replies"
 
 class TestHop < Minitest::Test
   def test_tls_discovery_only_exposes_contact_code_when_verified
@@ -259,7 +260,7 @@ class TestHop < Minitest::Test
 
     req_thread.join(3)
     assert_equal 2, attempts.length, "request was redelivered after throwing handler"
-    assert_equal [200, "recovered"], res
+    assert_equal [200, "recovered"], res.to_a
   ensure
     server&.close
     client&.close

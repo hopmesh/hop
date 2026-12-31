@@ -30,16 +30,19 @@ links for iOS devices and macOS with no manual `-L`/`-l` flags.
 
 ### Swift Package Manager
 
-Add the package in Xcode (File > Add Package Dependencies) or in `Package.swift`:
+Add the package in Xcode (File > Add Package Dependencies), or depend on the `Hop` product in
+`Package.swift`:
 
 ```swift
-.package(url: "https://github.com/hopmesh/hop-sdk-apple.git", from: "0.1.0")
-```
+// swift-tools-version:5.9
+import PackageDescription
 
-Then depend on the `Hop` product:
-
-```swift
-.target(name: "MyApp", dependencies: [.product(name: "Hop", package: "hop-sdk-apple")])
+let package = Package(
+    name: "MyApp",
+    platforms: [.macOS(.v13), .iOS(.v16)],
+    dependencies: [.package(url: "https://github.com/hopmesh/hop-sdk-apple.git", from: "0.1.0")],
+    targets: [.target(name: "MyApp", dependencies: [.product(name: "Hop", package: "hop-sdk-apple")])]
+)
 ```
 
 The published manifest uses the immutable `v0.1.0/libhop.xcframework.zip` release URL and its SwiftPM
@@ -93,6 +96,7 @@ You do not have to configure anything for this; it is recorded here because it i
 ## Quick start
 
 ```swift
+import Foundation
 import Hop
 
 // A device-local identity with storage encrypted at rest (SQLCipher, keyed from the Keychain).
@@ -100,7 +104,7 @@ guard let node = HopNode.openKeyed(dbPath: dbURL.path, key: keychainKey) else { 
 node.setName("Ada's iPhone")
 
 // Advance the clock and publish a prekey so peers can open a forward-secret session with you.
-node.tick(nowMs: nowMs())
+node.tick(nowMs: UInt64(Date().timeIntervalSince1970 * 1000))
 node.publishPrekey()
 
 // Send an untraceable, end-to-end-encrypted message to a 32-byte address.
@@ -115,8 +119,139 @@ node.pollInbox { msg in
 ```
 
 `send(to:)` is the untraceable path (§39): the address is sealed, not on the wire. Use `sendTo(peer:)`
-for a directed send to a peer you're connected to, and `sendServiceRequest`/`sendServiceResponse` for the
-`hops://` request/response surface.
+for a directed send to a peer you're connected to, `node.reply(to: msg, body:)` to answer a message
+(a new one-way message to its sender; nothing on the wire links the two), and `HopRuntime.on` /
+`request` below for `hops://` request/response.
+
+## Requests and replies
+
+`HopRuntime` pairs a node with your bearers. Answer a request by returning the reply, and call an
+endpoint with the contact code it gave you. Both work as long as your loop keeps calling `pump()`.
+These calls are on `main` and ship in 0.2.0.
+
+```swift
+import Foundation
+import Hop
+
+/// `runtime` already has your bearers registered and started.
+func run(_ runtime: HopRuntime) -> Task<Void, Never> {
+    Task {
+        while !Task.isCancelled {
+            runtime.tick(nowMs: UInt64(Date().timeIntervalSince1970 * 1000))
+            runtime.pump()
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+    }
+}
+
+// The endpoint. `runtime.node.contactCode` is what it hands out.
+func serveTime(on runtime: HopRuntime) {
+    runtime.on("time") { _ in HopReply(ISO8601DateFormatter().string(from: Date())) }
+}
+
+// The caller.
+func askTime(_ code: String, on runtime: HopRuntime) async {
+    do {
+        let reply = try await runtime.request(to: code, service: "time", method: "get")
+        print(reply.status, reply.text ?? "")
+    } catch HopRequestError.timeout(let requestId) {
+        // Not cancelled: the request stays on its way.
+        print("no reply yet for", requestId.map { String(format: "%02x", $0) }.joined())
+    } catch {
+        print("not sent:", error.localizedDescription)
+    }
+}
+```
+
+- **Handlers** get the `HopServiceRequest` (`text`, `json()`, `method`, `from`). Return a `HopReply`:
+  `HopReply("text")` or `HopReply(data)` is 200, `try .json(201, value)` or `HopReply(409, "why")` sets
+  the status, and `nil` is 204. A handler may await, including another `request`. Handlers for
+  different requests run concurrently, so keep shared state in an actor.
+- **Delivery is at least once.** A handler that throws is tried 3 times, then the caller gets 500 (the
+  error stays on your device). A value that cannot be encoded is 500 at once. A restart replays what was
+  not answered, so make repeats harmless.
+- **The caller** gets every reply, 404 and 500 included, as a `HopReply`. No reply within `timeout`
+  (default 15 s) throws `HopRequestError.timeout(requestId:)`; a late reply is then accepted and dropped.
+  An address the node does not know throws `HopError` at once. The destination is a contact code, a
+  base58 address or the raw 32 bytes.
+- **Unknown services** are answered 404 `no such service` after 2 seconds, once you have any handler.
+- **Polling by hand still works.** The runtime reads the request queue only after `on`, and takes only
+  the responses to its own `request` calls. After `on`, leave requests to the runtime, and accept only
+  responses you sent yourself.
+
+### A parts desk
+
+A technician reserves a part from their van's stock list. This is
+[`Examples/Orders.swift`](./Examples/Orders.swift), which the package tests run over two runtimes: call
+`servePartsDesk` on the endpoint and `orderParts` with its contact code, and you get
+`201 reserved 2 x belt-a42, 3 left` then `409 only 3 left`.
+
+<!-- example: Examples/Orders.swift -->
+```swift
+// The parts desk: a technician in a basement reserves a part from their van's stock list.
+//
+// `servePartsDesk` answers on one runtime and `orderParts` calls it from another. Register whatever
+// bearers your app uses on each runtime and keep calling `pump()`; these calls do not change.
+
+import Foundation
+import Hop
+
+struct Order: Codable {
+    let id: String
+    let part: String
+    let qty: Int
+}
+
+struct Receipt: Codable {
+    let part: String
+    let qty: Int
+    let left: Int
+}
+
+struct Refusal: Codable {
+    let error: String
+}
+
+/// An actor, because handlers for different requests run concurrently.
+actor PartsDesk {
+    private var stock = ["belt-a42": 5]
+    private var placed: [String: Receipt] = [:]  // order id -> answer, so a repeat is not reserved twice
+
+    func reserve(_ order: Order) throws -> HopReply {
+        if let receipt = placed[order.id] { return try .json(201, receipt) }
+        let left = stock[order.part] ?? 0
+        if order.qty > left { return try .json(409, Refusal(error: "only \(left) left")) }
+        stock[order.part] = left - order.qty
+        let receipt = Receipt(part: order.part, qty: order.qty, left: left - order.qty)
+        placed[order.id] = receipt
+        return try .json(201, receipt)
+    }
+}
+
+/// The server side. Hand the server's `runtime.node.contactCode` to whoever orders.
+public func servePartsDesk(on runtime: HopRuntime) {
+    let desk = PartsDesk()
+    runtime.on("parts/orders") { request in try await desk.reserve(request.json()) }
+}
+
+/// The client side: reserve 2 belts, then 4 more, and describe each answer.
+public func orderParts(from code: String, on runtime: HopRuntime) async throws -> [String] {
+    var lines: [String] = []
+    for (id, qty) in [("van-7-1", 2), ("van-7-2", 4)] {
+        let reply = try await runtime.request(
+            to: code, service: "parts/orders", method: "reserve",
+            json: Order(id: id, part: "belt-a42", qty: qty))
+        if reply.status == 201 {
+            let receipt: Receipt = try reply.json()
+            lines.append("201 reserved \(receipt.qty) x \(receipt.part), \(receipt.left) left")
+        } else {
+            let refusal: Refusal = try reply.json()
+            lines.append("\(reply.status) \(refusal.error)")
+        }
+    }
+    return lines
+}
+```
 
 ## The bearer seam
 
@@ -124,6 +259,8 @@ A node moves opaque bytes; a **bearer** (BLE, LAN, relay) owns the radio and not
 all crypto, framing, and routing. Wire a bearer to the node with four calls:
 
 ```swift
+import Hop
+
 node.linkUp(linkId, role: .dialer)                 // a connection came up (you dialed it)
 node.bytesReceived(linkId, inboundFrame)           // frames the radio delivered, straight in
 node.drainOutgoing { link, frame in radio.send(link, frame) }  // ship queued frames out

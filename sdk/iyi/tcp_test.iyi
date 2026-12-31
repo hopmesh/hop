@@ -1,20 +1,20 @@
 import endpoint::{Endpoint, Response, HopError}
 import std/slice::{Bytes}
 import std/socket::{IyiSocket, SocketError}
-import tcp::{TcpBearer}
+import tcp
 
-def round_trip(port : Int32, code : String) : {Int32, String} | HopError
+def round_trip(port : Int32, code : String) : {Int32, String} | Error
   Endpoint.open do |client|
-    TcpBearer.dial(client, "127.0.0.1", port)!
-    answer = client.request(client.learn(code)!, "acme/orders", "create", Bytes.of("widget"), 5_000)!
+    client.dial_tcp("127.0.0.1", port)!
+    answer = client.request(code, "acme/orders", "create", "widget", 5_000)!
     {answer.status, answer.text}
   end
 end
 
-def crossed : {Int32, String} | HopError
+def crossed : {Int32, String} | Error
   Endpoint.open do |server|
-    server.on("acme/orders") { |request| Response.new(201, Bytes.of("ok " + request.text)) }
-    port = TcpBearer.listen(server, "127.0.0.1", 0)
+    server.on("acme/orders") { |request| Response.new(201, "ok " + request.text) }
+    port = server.listen_tcp("127.0.0.1", 0)
     round_trip(port, server.contact_code)
   end
 end
@@ -43,10 +43,10 @@ def ended?(socket : IyiSocket) : Bool
 end
 
 # A frame header claiming one byte more than MAX_FRAME, from a raw socket.
-def oversized : {Bool, Int32} | HopError
+def oversized : {Bool, Int32} | Error
   Endpoint.open do |server|
-    server.on("acme/orders") { |request| Response.new(201, Bytes.of("ok")) }
-    port = TcpBearer.listen(server, "127.0.0.1", 0)
+    server.on("acme/orders") { |request| Response.new(201, "ok") }
+    port = server.listen_tcp("127.0.0.1", 0)
     socket = IyiSocket.connect("127.0.0.1", port, 2_000)
     return HopError.new("no connection") unless socket.is_a?(IyiSocket)
     header = Bytes.new(4)
@@ -67,10 +67,10 @@ test "an oversized frame drops its link and leaves the listener serving" do
   assert_eq({true, 201}, got) if got.is_a?({Bool, Int32})
 end
 
-def capped : {Bool, Int32} | HopError
+def capped : {Bool, Int32} | Error
   Endpoint.open do |server|
-    server.on("acme/orders") { |request| Response.new(201, Bytes.of("ok")) }
-    port = TcpBearer.listen(server, "127.0.0.1", 0, max_connections: 1)
+    server.on("acme/orders") { |request| Response.new(201, "ok") }
+    port = server.listen_tcp("127.0.0.1", 0, max_connections: 1)
     first = IyiSocket.connect("127.0.0.1", port, 2_000)
     second = IyiSocket.connect("127.0.0.1", port, 2_000)
     return HopError.new("no connection") unless first.is_a?(IyiSocket) && second.is_a?(IyiSocket)
@@ -92,7 +92,7 @@ end
 # True when the server drops a connection that sends *bytes* and then nothing.
 def dropped_after(bytes : Bytes, establish_ms : Int32, frame_ms : Int32) : Bool | HopError
   Endpoint.open do |server|
-    port = TcpBearer.listen(server, "127.0.0.1", 0, establish_ms: establish_ms, frame_ms: frame_ms)
+    port = server.listen_tcp("127.0.0.1", 0, establish_ms: establish_ms, frame_ms: frame_ms)
     socket = IyiSocket.connect("127.0.0.1", port, 2_000)
     return HopError.new("no connection") unless socket.is_a?(IyiSocket)
     socket.write(bytes) unless bytes.empty?
@@ -114,15 +114,15 @@ test "a connection that never finishes a handshake is dropped" do
   assert got == true, got.inspect
 end
 
-def idle_then_asked : {Int32, String} | HopError
+def idle_then_asked : {Int32, String} | Error
   Endpoint.open do |server|
-    server.on("acme/orders") { |request| Response.new(201, Bytes.of("ok " + request.text)) }
-    port = TcpBearer.listen(server, "127.0.0.1", 0, establish_ms: 300, frame_ms: 300)
+    server.on("acme/orders") { |request| Response.new(201, "ok " + request.text) }
+    port = server.listen_tcp("127.0.0.1", 0, establish_ms: 300, frame_ms: 300)
     code = server.contact_code
     Endpoint.open do |client|
-      TcpBearer.dial(client, "127.0.0.1", port)!
+      client.dial_tcp("127.0.0.1", port)!
       sleep(800)
-      answer = client.request(client.learn(code)!, "acme/orders", "create", Bytes.of("late"), 2_000)!
+      answer = client.request(code, "acme/orders", "create", "late", 2_000)!
       {answer.status, answer.text}
     end
   end
@@ -136,10 +136,10 @@ end
 
 def dialed_when_closed : Bool | HopError
   Endpoint.open do |server|
-    port = TcpBearer.listen(server, "127.0.0.1", 0)
+    port = server.listen_tcp("127.0.0.1", 0)
     Endpoint.open do |client|
       client.close
-      TcpBearer.dial(client, "127.0.0.1", port).is_a?(HopError)
+      client.dial_tcp("127.0.0.1", port).is_a?(HopError)
     end
   end
 end
@@ -150,6 +150,6 @@ test "dialing from a closed endpoint is an error" do
 end
 
 test "dialing a port nothing listens on is an error" do
-  got = Endpoint.open { |hop| TcpBearer.dial(hop, "127.0.0.1", 1) }
+  got = Endpoint.open { |hop| hop.dial_tcp("127.0.0.1", 1) }
   assert got.is_a?(HopError)
 end

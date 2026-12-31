@@ -75,8 +75,25 @@ module Hop
       server
     end
 
+    # Try each address *host* resolves to. Crystal 1.21 on macOS 27 returns from a refused connect
+    # without raising, so a socket counts only once it has a peer; otherwise "localhost" hands back a
+    # dead ::1 socket when the server listens on IPv4 only.
+    private def self.connect(host : String, port : Int32) : TCPSocket
+      Socket::Addrinfo.tcp(host, port).each do |info|
+        sock = TCPSocket.new(info.family)
+        begin
+          sock.connect(info.ip_address)
+          sock.remote_address
+          return sock
+        rescue IO::Error
+          sock.close rescue nil
+        end
+      end
+      raise Socket::ConnectError.new("cannot connect to #{host}:#{port}")
+    end
+
     def self.dial(endpoint : Endpoint, host : String, port : Int32) : TCPSocket
-      sock = TCPSocket.new(host, port)
+      sock = connect(host, port)
       link = next_link
       endpoint.register_link(link, :dialer, ->(buf : Bytes) { send_framed(sock, buf) })
       endpoint.register_closer { sock.close rescue nil }

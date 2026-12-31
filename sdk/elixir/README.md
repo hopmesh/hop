@@ -44,18 +44,132 @@ with no third-party WebSocket deps.
 
 ## Quick start
 
-```elixir
-{:ok, ep} = Hop.Endpoint.start_link([])
+A parts desk: a technician reserves a part from their van's stock list. The server:
 
-Hop.Endpoint.on(ep, "acme/orders", fn req, reply ->
-  # req.from is a VERIFIED identity, not a spoofable header
-  order = Jason.decode!(req.args)
-  reply.(201, Jason.encode!(%{ok: true, order: order}))   # uint16 status + body
+<!-- example: examples/orders_server.exs -->
+```elixir
+# The parts desk server: a technician reserves a part from their van's stock list.
+#   PORT=9944 mise exec -- mix run examples/orders_server.exs
+alias Hop.{Endpoint, Request, TcpBearer}
+
+{:ok, desk} = Agent.start_link(fn -> %{stock: %{"belt-a42" => 5}, placed: %{}} end)
+{:ok, server} = Endpoint.start_link()
+
+Endpoint.on(server, "parts/orders", fn %Request{} = req, reply ->
+  %{"id" => id, "part" => part, "qty" => qty} = Jason.decode!(req.args)
+
+  # Delivery is at least once, so a repeated order id gets the first answer back.
+  {status, answer} =
+    Agent.get_and_update(desk, fn %{stock: stock, placed: placed} = state ->
+      left = Map.get(stock, part, 0)
+
+      cond do
+        receipt = placed[id] ->
+          {{201, receipt}, state}
+
+        qty > left ->
+          {{409, %{error: "only #{left} left"}}, state}
+
+        true ->
+          receipt = %{part: part, qty: qty, left: left - qty}
+          state = %{stock: %{stock | part => left - qty}, placed: Map.put(placed, id, receipt)}
+          {{201, receipt}, state}
+      end
+    end)
+
+  reply.(status, answer)
 end)
 
-{:ok, _} = Hop.TcpBearer.listen(ep, 9944)   # reachable by any device
-IO.puts(Hop.Endpoint.address(ep))           # publish this (or its name); senders reach you by it
+{:ok, _} = TcpBearer.listen(server, String.to_integer(System.get_env("PORT", "9944")))
+IO.puts("contact code: #{Endpoint.contact_code(server)}")
+Process.sleep(:infinity)
 ```
+
+The client takes the contact code the server printed:
+
+<!-- example: examples/orders_client.exs -->
+```elixir
+# The parts desk client. Run orders_server.exs first and pass the contact code it prints.
+#   mise exec -- mix run examples/orders_client.exs <contact code> [host] [port]
+alias Hop.{Endpoint, TcpBearer}
+
+{code, host, port} =
+  case System.argv() do
+    [code | rest] ->
+      {code, Enum.at(rest, 0, "localhost"), String.to_integer(Enum.at(rest, 1, "9944"))}
+
+    [] ->
+      IO.puts(:stderr, "usage: mix run examples/orders_client.exs <contact code> [host] [port]")
+      System.halt(2)
+  end
+
+{:ok, client} = Endpoint.start_link()
+{:ok, _} = TcpBearer.dial(client, host, port)
+
+for {id, qty} <- [{"van-7-1", 2}, {"van-7-2", 4}] do
+  order = %{id: id, part: "belt-a42", qty: qty}
+  {:ok, status, body} = Endpoint.request(client, code, "parts/orders", "reserve", order)
+
+  case Jason.decode!(body) do
+    %{"error" => error} ->
+      IO.puts("#{status} #{error}")
+
+    %{"part" => part, "qty" => reserved, "left" => left} ->
+      IO.puts("#{status} reserved #{reserved} x #{part}, #{left} left")
+  end
+end
+
+Endpoint.close(client)
+```
+
+It prints:
+
+```text
+201 reserved 2 x belt-a42, 3 left
+409 only 3 left
+```
+
+## Replying
+
+A one-argument handler's return value is the reply, with status 200:
+
+```elixir
+alias Hop.Endpoint
+
+Endpoint.on(server, "time", fn _req -> DateTime.utc_now() end)
+```
+
+- A binary is sent as is. Anything else is encoded with `Jason`. `nil` or `:ok` is a 204 with an empty
+  body.
+- A two-argument handler, `fn req, reply -> ... end`, picks the status with `reply.(status, body)`, now
+  or later from any process. Its return value is ignored. Only the first reply is sent; `reply` returns
+  `false` for any later one, and when the reply could not be sent.
+- `req.from` is a verified identity, not a spoofable header.
+- Each request runs once in its own process, so a handler may block or call `request` itself. Requests
+  are handled concurrently: keep shared state in a process, such as the `Agent` above.
+- A handler that raises, throws, exits or dies is tried three times (at once, on the next tick, one
+  second later). Then the caller gets 500 with the body `the handler failed`. The exception is logged
+  here and never sent. A body that cannot be encoded is that 500 with no retry.
+- A request for a service nobody registered gets 404 `no such service` after two seconds, once the
+  endpoint has at least one handler.
+
+## Calling
+
+```elixir
+alias Hop.Endpoint
+
+case Endpoint.request(client, contact_code, "parts/orders", "reserve", order, 5_000) do
+  {:ok, status, body} -> {status, body}
+  {:error, {:timeout, request_id}} -> {:still_pending, request_id}
+  {:error, reason} -> {:not_sent, reason}
+end
+```
+
+- `request` takes a contact code, or the base58 or raw address of a code already learned.
+- Every reply is `{:ok, status, body}`, 404 and 500 included.
+- A timeout (15 seconds by default) is a value, not an exit, and it does **not** cancel the request: it
+  may still be delivered and handled, so give orders an id the server can recognise.
+- An address that cannot be used, or a closed endpoint, is `{:error, reason}` at once.
 
 **The DX looks like HTTP; the semantics are better.** Inbound is a store-and-forward consume; a reply
 is a new addressed message that may arrive later. By default, `Hop.Endpoint.start_link([])` runs an in-memory
@@ -64,10 +178,13 @@ pass `db_path:` (and optionally `db_key:` for SQLCipher encryption-at-rest) alon
 
 ```elixir
 # Persistent across process restarts:
-{:ok, ep} = Hop.Endpoint.start_link(
-  db_path: "/var/lib/hop/service.db",
-  secret: File.read!("/etc/hop/identity.key")
-)
+alias Hop.Endpoint
+
+{:ok, server} =
+  Endpoint.start_link(
+    db_path: "/var/lib/hop/service.db",
+    secret: File.read!("/etc/hop/identity.key")
+  )
 ```
 
 It works when the peer is offline, and there is no auth layer to bolt on, the identity is cryptographic.
@@ -79,14 +196,18 @@ Make an endpoint reachable at `myaddress.com` with no new port, on a WSS bearer 
 `:ssl`. `attach` wires the WSS bearer (`/_hop`) and the discovery route (`/.well-known/hop`) in one call:
 
 ```elixir
-{:ok, _} = Hop.Endpoint.attach(ep, 443, [certfile: cert, keyfile: key], "wss://myaddress.com/_hop")
+alias Hop.Endpoint
+
+{:ok, _} = Endpoint.attach(server, 443, [certfile: cert, keyfile: key], "wss://myaddress.com/_hop")
 ```
 
 A client reaches it by name, verified end to end:
 
 ```elixir
-address = Hop.Endpoint.dial_by_name(client, "https://myaddress.com")
-{:ok, 201, body} = Hop.Endpoint.request(client, address, "acme/orders", "create", order)
+alias Hop.Endpoint
+
+address = Endpoint.dial_by_name(client, "https://myaddress.com")
+{:ok, 201, body} = Endpoint.request(client, address, "parts/orders", "reserve", order)
 ```
 
 TLS proves the domain, a signed **reach record** proves the address, and the Noise handshake confirms it.
@@ -101,7 +222,7 @@ binds the same `HopNode` Rust object the C ABI wraps (panic guards intact), with
 | Endpoint                       | hop-core operation                                          |
 | ------------------------------ | ----------------------------------------------------------- |
 | `Hop.Endpoint.on(svc, fun)`    | subscribe + poll service requests                           |
-| `reply.(status, body)`         | send service response (status is a `uint16`)                |
+| a handler's return or `reply`  | send service response (status is a `uint16`)                |
 | `Hop.Endpoint.request(...)`    | send service request + poll service responses               |
 | the Internet bearer            | link up / bytes received / drain outgoing                   |
 
@@ -123,11 +244,11 @@ mise exec -- mix run examples/tcp.exs           # the same round trip over a rea
 mise exec -- mix run examples/discovery.exs     # the full reachable-by-name chain (HTTPS + WSS)
 ```
 
-Two-process shape (a standalone server plus a client that dials it):
+Two-process shape (the parts desk above: a standalone server plus a client that dials it):
 
 ```sh
-mise exec -- mix run examples/server.exs                          # prints its address, listens on 9944
-mise exec -- mix run examples/client.exs <address> localhost 9944
+mise exec -- mix run examples/orders_server.exs     # prints its contact code, listens on 9944
+mise exec -- mix run examples/orders_client.exs <contact code> localhost 9944
 ```
 
 ## Status
