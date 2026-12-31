@@ -40,18 +40,18 @@ import PackageDescription
 let package = Package(
     name: "MyApp",
     platforms: [.macOS(.v13), .iOS(.v16)],
-    dependencies: [.package(url: "https://github.com/hopmesh/hop-sdk-apple.git", from: "0.1.0")],
+    dependencies: [.package(url: "https://github.com/hopmesh/hop-sdk-apple.git", from: "0.2.0")],
     targets: [.target(name: "MyApp", dependencies: [.product(name: "Hop", package: "hop-sdk-apple")])]
 )
 ```
 
-The published manifest uses the immutable `v0.1.0/libhop.xcframework.zip` release URL and its SwiftPM
+The published manifest uses the immutable `v0.2.0/libhop.xcframework.zip` release URL and its SwiftPM
 checksum. That archive is produced by the protected canonical native-artifact workflow, carries an
 architecture manifest with per-slice SHA-256 values, and is verified again before the SDK release is
 created.
 
 For local development in the standalone package, run
-`python3 install-local-xcframework.py --version v0.1.0`, then temporarily use `Package.local.swift` as
+`python3 install-local-xcframework.py --version v0.2.0`, then temporarily use `Package.local.swift` as
 `Package.swift` while building. The installer applies the same signature, digest, checksum, and slice
 checks as the release job. In the monorepo, `./build-xcframework.sh` remains the source-build path.
 The published manifest never consults environment variables or silently selects local files.
