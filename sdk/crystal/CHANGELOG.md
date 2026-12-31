@@ -2,17 +2,22 @@
 
 Notable changes, generated from [conventional commits](https://www.conventionalcommits.org) by
 git-cliff. Do not edit by hand.
-## Unreleased
+## 0.2.0 (2026-12-31)
 
 ### Bug Fixes
 - use contact codes in standalone SDK examples (30e7166)
 - update SDK examples for peer identity (d38e5d3)
 
+### Chore
+- 0.2.0 (077863a)
+
 ### Documentation
+- regenerate from conventional commits (2eea8b7)
 - regenerate from conventional commits (6d434fc)
 - regenerate from conventional commits (9a7b43c)
 
 ### Features
+- return the reply from a handler, run one per request, and ship the parts desk example (661e5d1)
 - mirror sdk/iyi as hop-sdk-iyi and check it on release (b468d79)
 ## 0.1.0 (2026-12-28)
 

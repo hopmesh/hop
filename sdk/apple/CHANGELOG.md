@@ -5,17 +5,27 @@ git-cliff. Do not edit by hand.
 ## Unreleased
 
 ### Bug Fixes
+- do not crash when a bearer calls back while the runtime is released (b171ab9)
+
+### Chore
+- pin the v0.2.0 xcframework checksum (6cd7e52)
+## 0.2.0 (2026-12-31)
+
+### Bug Fixes
+- let request work before the runtime's first tick (c9f144a)
 - update SDK tests for post-quantum identities (8fef2ea)
 
 ### Chore
+- 0.2.0 (077863a)
 - pin the v0.1.0 archive (54b17e1)
 
 ### Documentation
+- regenerate from conventional commits (2eea8b7)
 - regenerate from conventional commits (6d434fc)
 - regenerate from conventional commits (9a7b43c)
 
 ### Features
-- answer requests with `HopRuntime.on`, call them with `HopRuntime.request`, and reply to messages with `HopNode.reply(to:body:)`
+- answer requests with on, call them with request, reply to messages (8e9bdb7)
 - mirror sdk/iyi as hop-sdk-iyi and check it on release (b468d79)
 ## 0.1.0 (2026-12-28)
 
