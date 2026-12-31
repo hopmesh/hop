@@ -4,7 +4,7 @@ defmodule Hop.MixProject do
   def project do
     [
       app: :hop_endpoint,
-      version: "0.1.0",
+      version: "0.2.0",
       elixir: "~> 1.15",
       deps: deps(),
       package: package(),
