@@ -1,8 +1,9 @@
 // Runtime: ties a HopNode (libhop) to the BearerManager. Lives in Hop (needs the node); the
 // bearer contract it drives lives in HopContract.
 import Foundation
+
 #if canImport(HopContract)
-import HopContract
+    import HopContract
 #endif
 
 /// Ties a HopNode (the C ABI) to a BearerManager: every bearer link drives the node's seam, and
@@ -16,10 +17,15 @@ public final class HopRuntime: @unchecked Sendable {
     public let bearers: BearerManager
     private let services: ServiceDispatch
 
+    // Strong: the manager holds its sink weakly, so there is no cycle, and a callback still in flight
+    // when the runtime is released finds the node alive.
     private final class NodeSink: LinkSink {
-        unowned let node: HopNode
-        unowned let bearers: BearerManager
-        init(_ node: HopNode, bearers: BearerManager) { self.node = node; self.bearers = bearers }
+        let node: HopNode
+        let bearers: BearerManager
+        init(_ node: HopNode, bearers: BearerManager) {
+            self.node = node
+            self.bearers = bearers
+        }
         func linkUp(_ link: LinkId, role: HopRole, peerId: Data) {
             if let relay = bearers.relayScope(of: link) {
                 node.linkUpPrivate(link, relay: relay)
@@ -32,8 +38,10 @@ public final class HopRuntime: @unchecked Sendable {
     }
     private lazy var nodeSink = NodeSink(node, bearers: bearers)
 
-    public init(node: HopNode, baseLinkId: LinkId = 1_000_000,
-                clockMs: @escaping () -> UInt64 = { UInt64(Date().timeIntervalSince1970 * 1000) }) {
+    public init(
+        node: HopNode, baseLinkId: LinkId = 1_000_000,
+        clockMs: @escaping () -> UInt64 = { UInt64(Date().timeIntervalSince1970 * 1000) }
+    ) {
         self.node = node
         self.services = ServiceDispatch(node: node, clockMs: clockMs)
         self.bearers = BearerManager(baseLinkId: baseLinkId, clockMs: clockMs)

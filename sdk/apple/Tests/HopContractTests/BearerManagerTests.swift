@@ -418,3 +418,19 @@ final class BearerManagerTests: XCTestCase {
         XCTAssertEqual(capturedLogs[0].1, "permitted_debug_message")
     }
 }
+
+/// A bearer stops on its own queue, so it can still hold its lane after the host has released the
+/// manager. Calls on that lane must be harmless, not a read of freed memory.
+final class BearerTeardownTests: XCTestCase {
+    func testALaneThatOutlivesItsManagerIsIgnored() {
+        let bearer = FakeBearer("BT")
+        var manager: BearerManager? = BearerManager(baseLinkId: 1)
+        manager?.register(bearer)
+        let lane = bearer.sink  // the strong reference an in-flight callback holds
+        manager = nil
+        lane?.linkUp(1, role: .dialer, peerId: Data([0x0B]))
+        lane?.linkBytes(1, Data([0x00]))
+        lane?.linkDown(1)
+        XCTAssertNotNil(lane)
+    }
+}

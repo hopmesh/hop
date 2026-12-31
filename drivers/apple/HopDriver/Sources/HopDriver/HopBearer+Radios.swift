@@ -13,13 +13,14 @@
 // and were widened from `private` to `internal` so this sibling file can reach them.
 
 import Foundation
+import HopContract
+import HopFFIBindings
 import MultipeerConnectivity
 import Network
 import UserNotifications
-import HopContract
-import HopFFIBindings
+
 #if canImport(UIKit)
-import UIKit
+    import UIKit
 #endif
 
 /// A one-shot, no-redirect URLSession delegate that caps a reach-record response while it streams.
@@ -53,27 +54,35 @@ private final class ReachRecordLoader: NSObject, URLSessionDataDelegate, URLSess
         session.dataTask(with: request).resume()
     }
 
-    func urlSession(_ session: URLSession, task: URLSessionTask,
-                    willPerformHTTPRedirection response: HTTPURLResponse,
-                    newRequest request: URLRequest,
-                    completionHandler: @escaping (URLRequest?) -> Void) {
+    func urlSession(
+        _ session: URLSession, task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
         rejected = true
         completionHandler(nil)
     }
 
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
-                    didReceive response: URLResponse,
-                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+    func urlSession(
+        _ session: URLSession, dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
         self.response = response
         guard let http = response as? HTTPURLResponse,
-              http.url == expectedURL,
-              http.statusCode == 200,
-              http.mimeType?.lowercased() == "application/json",
-              http.allHeaderFields.reduce(0, { total, item in
-                  total + String(describing: item.key).utf8.count + String(describing: item.value).utf8.count + 4
-              }) <= HopBearer.hnsMaxHeaderBytes,
-              response.expectedContentLength < 0 ||
-                response.expectedContentLength <= Int64(HopBearer.hnsMaxBodyBytes) else {
+            http.url == expectedURL,
+            http.statusCode == 200,
+            http.mimeType?.lowercased() == "application/json",
+            http.allHeaderFields.reduce(
+                0,
+                { total, item in
+                    total + String(describing: item.key).utf8.count
+                        + String(describing: item.value).utf8.count + 4
+                }) <= HopBearer.hnsMaxHeaderBytes,
+            response.expectedContentLength < 0
+                || response.expectedContentLength <= Int64(HopBearer.hnsMaxBodyBytes)
+        else {
             rejected = true
             completionHandler(.cancel)
             return
@@ -91,11 +100,14 @@ private final class ReachRecordLoader: NSObject, URLSessionDataDelegate, URLSess
         received.append(data)
     }
 
-    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?)
+    {
         guard !finished else { return }
         finished = true
-        let record = error == nil && !rejected
-            ? HopBearer.validatedReachRecord(data: received, response: response, expectedURL: expectedURL)
+        let record =
+            error == nil && !rejected
+            ? HopBearer.validatedReachRecord(
+                data: received, response: response, expectedURL: expectedURL)
             : Data()
         completion(record)
         session.finishTasksAndInvalidate()
@@ -129,10 +141,14 @@ extension HopBearer {
     /// Shared-bearer link up: record the id (so `applyOutgoing` routes it), then drive the node's Noise
     /// handshake through the existing seam (dialer → initiator). Called on the bearer's work queue.
     func bearerLinkUp(_ id: UInt64, role: HopRole) {
-        bearerLinksLock.lock(); bearerLinks.insert(id); bearerLinksLock.unlock()
+        bearerLinksLock.lock()
+        bearerLinks.insert(id)
+        bearerLinksLock.unlock()
         // apple-06: drive the UI relayStatus from the shared RelayBearer, not the legacy path.
         if bearerMgr.transportName(of: id) == "Relay" {
-            bearerLinksLock.lock(); relayBearerLinkId = id; bearerLinksLock.unlock()
+            bearerLinksLock.lock()
+            relayBearerLinkId = id
+            bearerLinksLock.unlock()
             onMain { [weak self] in self?.relayStatus = "connected" }
         }
         if let relay = bearerMgr.relayScope(of: id) {
@@ -169,15 +185,18 @@ extension HopBearer {
     @discardableResult
     func dialEndpoint(_ domain: String) -> UInt64 {
         if let id = endpointLinkByDomain[domain], endpointWS[id] != nil { return id }
-        let id = nextEndpointLinkId; nextEndpointLinkId += 1
+        let id = nextEndpointLinkId
+        nextEndpointLinkId += 1
         endpointLinkByDomain[domain] = id
         guard let url = URL(string: "wss://\(domain)/") else { return id }
-        let session = relaySession ?? URLSession(configuration: .default, delegate: self, delegateQueue: .main)
+        let session =
+            relaySession
+            ?? URLSession(configuration: .default, delegate: self, delegateQueue: .main)
         relaySession = session
         let task = session.webSocketTask(with: url)
         task.maximumMessageSize = 65536
         endpointWS[id] = task
-        task.resume()   // node.connected fires in didOpenWithProtocol (we're the initiator)
+        task.resume()  // node.connected fires in didOpenWithProtocol (we're the initiator)
         receiveEndpoint(id)
         return id
     }
@@ -190,7 +209,10 @@ extension HopBearer {
                 switch message {
                 case .data(let d):
                     guard d.count <= 65536 else {
-                        self.onMain { self.endpointWS[id]?.cancel(with: .messageTooBig, reason: nil); self.endpointWS[id] = nil }
+                        self.onMain {
+                            self.endpointWS[id]?.cancel(with: .messageTooBig, reason: nil)
+                            self.endpointWS[id] = nil
+                        }
                         self.linkDown(id)
                         return
                     }
@@ -198,7 +220,10 @@ extension HopBearer {
                     self.receiveEndpoint(id)
                 case .string:
                     // PLAT-007: protocol-disallowed text must close/refuse rather than be reinterpreted
-                    self.onMain { self.endpointWS[id]?.cancel(with: .unsupportedData, reason: nil); self.endpointWS[id] = nil }
+                    self.onMain {
+                        self.endpointWS[id]?.cancel(with: .unsupportedData, reason: nil)
+                        self.endpointWS[id] = nil
+                    }
                     self.linkDown(id)
                 @unknown default:
                     break
@@ -230,39 +255,52 @@ extension HopBearer {
         hopsResults[domain] = "fetching…"
         core.async { [weak self] in
             guard let self else { return }
-            let id = try? self.node.sendHopsRequest(endpoint: endpoint, host: domain,
-                                                    method: "GET", url: path,
-                                                    body: Data(), maxResp: 8 * 1024 * 1024)
+            let id = try? self.node.sendHopsRequest(
+                endpoint: endpoint, host: domain,
+                method: "GET", url: path,
+                body: Data(), maxResp: 8 * 1024 * 1024)
             DispatchQueue.main.async {
-                if let id { self.hopsReqs[id] = domain }
-                else { self.hopsResults[domain] = "error: could not send request to \(domain)" }
+                if let id {
+                    self.hopsReqs[id] = domain
+                } else {
+                    self.hopsResults[domain] = "error: could not send request to \(domain)"
+                }
                 self.pump()
             }
         }
     }
 
-    func fireHopsWeb(domain: String, path: String, endpoint: Data,
-                             completion: @escaping (HopResponse) -> Void) {
-        nameByAddr[endpoint] = domain   // label by domain from HNS (no identify needed)
-        _ = dialEndpointForTest?(domain) ?? dialEndpoint(domain)   // direct link to the endpoint (§30)
+    func fireHopsWeb(
+        domain: String, path: String, endpoint: Data,
+        completion: @escaping (HopResponse) -> Void
+    ) {
+        nameByAddr[endpoint] = domain  // label by domain from HNS (no identify needed)
+        _ = dialEndpointForTest?(domain) ?? dialEndpoint(domain)  // direct link to the endpoint (§30)
         core.async { [weak self] in
             guard let self else { return }
-            let id = try? self.node.sendHopsRequest(endpoint: endpoint, host: domain,
-                                                    method: "GET", url: path,
-                                                    body: Data(), maxResp: 8 * 1024 * 1024)
+            let id = try? self.node.sendHopsRequest(
+                endpoint: endpoint, host: domain,
+                method: "GET", url: path,
+                body: Data(), maxResp: 8 * 1024 * 1024)
             DispatchQueue.main.async {
                 guard let id else {
-                    completion(HopResponse(status: 502, contentType: "text/plain; charset=utf-8",
-                                           body: Data("could not send request".utf8)))
+                    completion(
+                        HopResponse(
+                            status: 502, contentType: "text/plain; charset=utf-8",
+                            body: Data("could not send request".utf8)))
                     return
                 }
                 self.hopsWebReqs[id] = completion
                 // Fail gracefully if nothing comes back (the request is still held & retried by the
                 // node, but the WebView shouldn't spin forever).
                 DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
-                    guard let self, let done = self.hopsWebReqs.removeValue(forKey: id) else { return }
-                    done(HopResponse(status: 504, contentType: "text/plain; charset=utf-8",
-                                     body: Data("hops timeout for \(domain)\(path)".utf8)))
+                    guard let self, let done = self.hopsWebReqs.removeValue(forKey: id) else {
+                        return
+                    }
+                    done(
+                        HopResponse(
+                            status: 504, contentType: "text/plain; charset=utf-8",
+                            body: Data("hops timeout for \(domain)\(path)".utf8)))
                 }
                 self.pump()
             }
@@ -288,7 +326,7 @@ extension HopBearer {
         }
         ReachRecordLoader(url: url) { [weak self] record in
             guard let self else { return }
-            self.core.async {                            // node access on core
+            self.core.async {  // node access on core
                 self.node.provideReachRecord(domain: domain, record: record)
                 self.pump()
             }
@@ -298,12 +336,14 @@ extension HopBearer {
     // MARK: - Local user notification (UIKit app state)
 
     func notifyIfBackgrounded(from: String, text: String) {
-        guard isFull else { return }   // central-only nodes (hopmac) post no user notifications
+        guard isFull else { return }  // central-only nodes (hopmac) post no user notifications
         #if canImport(UIKit)
-        guard UIApplication.shared.applicationState != .active else { return }
+            guard UIApplication.shared.applicationState != .active else { return }
         #endif
         let content = UNMutableNotificationContent()
-        content.title = from; content.body = text; content.sound = .default
+        content.title = from
+        content.body = text
+        content.sound = .default
         UNUserNotificationCenter.current().add(
             UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
     }
@@ -330,22 +370,30 @@ extension HopBearer {
 // apple-r2-01: the cloud relay is the shared RelayBearer only; this delegate now serves ONLY the
 // direct hops:// endpoint WS links (dialEndpoint). Any task that is not a known endpoint is ignored.
 extension HopBearer: URLSessionWebSocketDelegate {
-    public func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask,
-                    didOpenWithProtocol protocol: String?) {
+    public func urlSession(
+        _ session: URLSession, webSocketTask: URLSessionWebSocketTask,
+        didOpenWithProtocol protocol: String?
+    ) {
         // URLSession delegate queue is `.main` (set when dialing), so this runs on main already.
-        guard let id = endpointLink(for: webSocketTask) else { return }   // a hops:// endpoint link (§30)
-        linkUp(id, initiator: true)    // dialer = Noise initiator
+        guard let id = endpointLink(for: webSocketTask) else { return }  // a hops:// endpoint link (§30)
+        linkUp(id, initiator: true)  // dialer = Noise initiator
     }
 
-    public func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask,
-                    didCloseWith closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
+    public func urlSession(
+        _ session: URLSession, webSocketTask: URLSessionWebSocketTask,
+        didCloseWith closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?
+    ) {
         guard let id = endpointLink(for: webSocketTask) else { return }
-        endpointWS[id] = nil; linkDown(id)
+        endpointWS[id] = nil
+        linkDown(id)
     }
 
-    public func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+    public func urlSession(
+        _ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?
+    ) {
         guard let id = endpointLink(for: task) else { return }
-        endpointWS[id] = nil; linkDown(id)
+        endpointWS[id] = nil
+        linkDown(id)
     }
 }
 
@@ -354,12 +402,14 @@ extension HopBearer: URLSessionWebSocketDelegate {
 /// Adapts the shared `BearerManager` to HopBearer's existing node seam. Every link from every
 /// registered bearer (BLE + LAN) surfaces here in ONE global link-id space and is driven straight into
 /// the same `linkUp` / `deliver` / `linkDown` the legacy transports use - so the node sees no difference
-/// in which radio a link rode in on. Holds the owner `unowned`: HopBearer owns this sink (a stored
-/// property), so it never outlives its owner.
+/// in which radio a link rode in on. Holds the owner weakly: a bearer stops on its own queue and can
+/// still be calling this sink while the owner is released.
 final class BearerSink: LinkSink {
-    unowned let owner: HopBearer
+    weak var owner: HopBearer?
     init(_ owner: HopBearer) { self.owner = owner }
-    func linkUp(_ link: LinkId, role: HopRole, peerId: Data) { owner.bearerLinkUp(link, role: role) }
-    func linkBytes(_ link: LinkId, _ bytes: Data) { owner.bearerDeliver(link, bytes: bytes) }
-    func linkDown(_ link: LinkId) { owner.bearerLinkDown(link) }
+    func linkUp(_ link: LinkId, role: HopRole, peerId: Data) {
+        owner?.bearerLinkUp(link, role: role)
+    }
+    func linkBytes(_ link: LinkId, _ bytes: Data) { owner?.bearerDeliver(link, bytes: bytes) }
+    func linkDown(_ link: LinkId) { owner?.bearerLinkDown(link) }
 }

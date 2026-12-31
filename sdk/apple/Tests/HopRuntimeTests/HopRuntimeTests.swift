@@ -780,3 +780,17 @@ final class HopRuntimeTests: XCTestCase {
         XCTAssertTrue(reopened.isEncrypted, "reopened node must report isEncrypted == true")
     }
 }
+
+/// The same race one layer up: the manager is mid-call into the runtime's node sink while the host
+/// releases the runtime.
+final class RuntimeTeardownTests: XCTestCase {
+    func testANodeSinkThatOutlivesItsRuntimeIsSafe() throws {
+        var runtime: HopRuntime? = HopRuntime(node: try XCTUnwrap(HopNode.ephemeral()))
+        let sink = runtime?.bearers.sink  // the strong reference an in-flight callback holds
+        runtime = nil
+        sink?.linkUp(1, role: .dialer, peerId: Data([0x0B]))
+        sink?.linkBytes(1, Data([0x00]))
+        sink?.linkDown(1)
+        XCTAssertNotNil(sink)
+    }
+}

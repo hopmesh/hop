@@ -22,7 +22,7 @@ public protocol LinkSink: AnyObject {
 /// dedup internally; the consumer only sees up / bytes / down and calls `send`.
 public protocol Bearer: AnyObject {
     var sink: LinkSink? { get set }
-    var transportName: String { get }   // short UI tag ("BT"/"LAN"/"P2P"/"Relay"); cosmetic
+    var transportName: String { get }  // short UI tag ("BT"/"LAN"/"P2P"/"Relay"); cosmetic
     var relayScope: String? { get }
     var preauthDeadlineMs: UInt64 { get }
     func start()
@@ -32,11 +32,11 @@ public protocol Bearer: AnyObject {
     func authenticated(_ link: LinkId)
 }
 
-public extension Bearer {
-    var relayScope: String? { nil }
-    var preauthDeadlineMs: UInt64 { 10_000 }
-    func close(_ link: LinkId) {}
-    func authenticated(_ link: LinkId) {}
+extension Bearer {
+    public var relayScope: String? { nil }
+    public var preauthDeadlineMs: UInt64 { 10_000 }
+    public func close(_ link: LinkId) {}
+    public func authenticated(_ link: LinkId) {}
 }
 
 /// The registry + multiplexer. Register bearers, set `sink`, drive everything as one `Bearer`. Mints a
@@ -77,7 +77,10 @@ public final class BearerManager: Bearer {
     private var stoppedBearers: Set<ObjectIdentifier> = []
     private var started = false
 
-    public init(baseLinkId: LinkId = 1, clockMs: @escaping () -> UInt64 = { UInt64(Date().timeIntervalSince1970 * 1000) }) {
+    public init(
+        baseLinkId: LinkId = 1,
+        clockMs: @escaping () -> UInt64 = { UInt64(Date().timeIntervalSince1970 * 1000) }
+    ) {
         self.nextGlobal = baseLinkId
         self.clockMs = clockMs
     }
@@ -88,7 +91,10 @@ public final class BearerManager: Bearer {
     public func register(_ bearer: Bearer) {
         let lane = Lane(manager: self, bearer: bearer)
         bearer.sink = lane
-        lock.lock(); lanes.append(lane); bearers.append(bearer); lock.unlock()
+        lock.lock()
+        lanes.append(lane)
+        bearers.append(bearer)
+        lock.unlock()
     }
 
     // MARK: - Per-transport enablement
@@ -128,10 +134,16 @@ public final class BearerManager: Bearer {
         let matches = bearers.filter { $0.transportName == transportName }
         let isStarted = started
         let wasEnabled = !disabledNames.contains(transportName)
-        var toStart: [Bearer] = [], toStop: [Bearer] = []
-        if wasEnabled != enabled {                          // idempotent
-            if enabled { disabledNames.remove(transportName); if isStarted { toStart = matches } }
-            else { disabledNames.insert(transportName); toStop = matches }
+        var toStart: [Bearer] = []
+        var toStop: [Bearer] = []
+        if wasEnabled != enabled {  // idempotent
+            if enabled {
+                disabledNames.remove(transportName)
+                if isStarted { toStart = matches }
+            } else {
+                disabledNames.insert(transportName)
+                toStop = matches
+            }
         }
         lock.unlock()
         // Outside the lock: a bearer's start/stop touches radios and can block.
@@ -142,7 +154,8 @@ public final class BearerManager: Bearer {
 
     /// Is this transport enabled? False for a name no bearer is registered under.
     public func isEnabled(_ transportName: String) -> Bool {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
+        defer { lock.unlock() }
         guard bearers.contains(where: { $0.transportName == transportName }) else { return false }
         return !disabledNames.contains(transportName)
     }
@@ -150,7 +163,8 @@ public final class BearerManager: Bearer {
     /// Every registered transport name mapped to its enablement, for a settings UI. One entry per NAME,
     /// which is the unit enablement is keyed by, so two bearers sharing a name cannot disagree.
     public func bearerStates() -> [String: Bool] {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
+        defer { lock.unlock() }
         var out: [String: Bool] = [:]
         for b in bearers { out[b.transportName] = !disabledNames.contains(b.transportName) }
         return out
@@ -177,7 +191,8 @@ public final class BearerManager: Bearer {
     /// Start only the ENABLED bearers. A disabled transport must stay down across a stop/start cycle,
     /// otherwise the setting silently reverts the next time the host restarts the mesh.
     public func start() {
-        lock.lock(); started = true
+        lock.lock()
+        started = true
         let live = bearers.filter { !disabledNames.contains($0.transportName) }
         lock.unlock()
         live.forEach { do_start($0) }
@@ -186,7 +201,9 @@ public final class BearerManager: Bearer {
     /// Stop everything, including disabled bearers (already stopped, and `stop()` is idempotent per
     /// bearer). Enablement is preserved, so a later `start()` honours it.
     public func stop() {
-        lock.lock(); started = false; lock.unlock()
+        lock.lock()
+        started = false
+        lock.unlock()
         snapshotBearers().forEach { do_stop($0) }
     }
 
@@ -194,13 +211,17 @@ public final class BearerManager: Bearer {
     // them), so these are plain forwards. They exist so enablement has ONE call site per direction,
     // which is also where the manager records whether a bearer is currently meant to be running.
     private func do_start(_ b: Bearer) {
-        lock.lock(); stoppedBearers.remove(ObjectIdentifier(b)); lock.unlock()
+        lock.lock()
+        stoppedBearers.remove(ObjectIdentifier(b))
+        lock.unlock()
         b.start()
     }
     private func do_stop(_ b: Bearer) {
         // Mark BEFORE the call: a bearer can surface a link from another thread while its own stop()
         // is still tearing radios down, and that link must not reach the consumer either.
-        lock.lock(); stoppedBearers.insert(ObjectIdentifier(b)); lock.unlock()
+        lock.lock()
+        stoppedBearers.insert(ObjectIdentifier(b))
+        lock.unlock()
         b.stop()
     }
 
@@ -208,31 +229,44 @@ public final class BearerManager: Bearer {
     /// disabled (per name, so this holds for a bearer registered after the toggle too) or this bearer
     /// itself has been stopped and not restarted. Callers hold `lock`.
     private func acceptsLinksLocked(_ bearer: Bearer) -> Bool {
-        !disabledNames.contains(bearer.transportName) && !stoppedBearers.contains(ObjectIdentifier(bearer))
+        !disabledNames.contains(bearer.transportName)
+            && !stoppedBearers.contains(ObjectIdentifier(bearer))
     }
 
     public func send(_ bytes: Data, on link: LinkId) {
-        lock.lock(); let route = fromGlobal[link]; lock.unlock()
+        lock.lock()
+        let route = fromGlobal[link]
+        lock.unlock()
         guard let (bearer, local) = route else { return }
         bearer.send(bytes, on: local)
     }
 
-    private func snapshotBearers() -> [Bearer] { lock.lock(); defer { lock.unlock() }; return bearers }
+    private func snapshotBearers() -> [Bearer] {
+        lock.lock()
+        defer { lock.unlock() }
+        return bearers
+    }
 
     /// The transport tag of the bearer owning `link` (for the consumer's per-peer UI), or nil.
     public func transportName(of link: LinkId) -> String? {
-        lock.lock(); let route = fromGlobal[link]; lock.unlock()
+        lock.lock()
+        let route = fromGlobal[link]
+        lock.unlock()
         return route?.0.transportName
     }
 
     /// The relay endpoint for a link, or nil for an identified transport.
     public func relayScope(of link: LinkId) -> String? {
-        lock.lock(); let route = fromGlobal[link]; lock.unlock()
+        lock.lock()
+        let route = fromGlobal[link]
+        lock.unlock()
         return route?.0.relayScope
     }
 
     public func activeTransports() -> [String: Int] {
-        lock.lock(); let routes = Array(fromGlobal.values); lock.unlock()
+        lock.lock()
+        let routes = Array(fromGlobal.values)
+        lock.unlock()
         var out: [String: Int] = [:]
         for (bearer, _) in routes { out[bearer.transportName, default: 0] += 1 }
         return out
@@ -252,7 +286,8 @@ public final class BearerManager: Bearer {
             lock.unlock()
             return
         }
-        let g = nextGlobal; nextGlobal += 1
+        let g = nextGlobal
+        nextGlobal += 1
         toGlobal[oid, default: [:]][local] = g
         fromGlobal[g] = (bearer, local)
         pendingLinks[g] = (bearer, local)
@@ -262,7 +297,9 @@ public final class BearerManager: Bearer {
     }
 
     fileprivate func bytes(_ bearer: Bearer, _ local: LinkId, _ data: Data) {
-        lock.lock(); let g = toGlobal[ObjectIdentifier(bearer)]?[local]; lock.unlock()
+        lock.lock()
+        let g = toGlobal[ObjectIdentifier(bearer)]?[local]
+        lock.unlock()
         guard let g else { return }
         sink?.linkBytes(g, data)
     }
@@ -287,7 +324,8 @@ public final class BearerManager: Bearer {
 
     /// Serialize passes; secured state reflects the last tick (reconciliation). The node runs outside the manager lock.
     public func reconcile(_ isUp: (LinkId) -> Bool) {
-        reconcileLock.lock(); defer { reconcileLock.unlock() }
+        reconcileLock.lock()
+        defer { reconcileLock.unlock() }
         lock.lock()
         let links = Array(fromGlobal.keys)
         lock.unlock()
@@ -364,11 +402,22 @@ public final class BearerManager: Bearer {
     }
 }
 
+/// Both references are weak: a bearer stops on its own queue and can still be calling its lane while
+/// the host releases the manager, and `unowned` turns that late call into a crash.
 private final class Lane: LinkSink {
-    unowned let manager: BearerManager
-    unowned let bearer: Bearer
-    init(manager: BearerManager, bearer: Bearer) { self.manager = manager; self.bearer = bearer }
-    func linkUp(_ link: LinkId, role: HopRole, peerId: Data) { manager.up(bearer, link, role, peerId) }
-    func linkBytes(_ link: LinkId, _ bytes: Data) { manager.bytes(bearer, link, bytes) }
-    func linkDown(_ link: LinkId) { manager.down(bearer, link) }
+    weak var manager: BearerManager?
+    weak var bearer: Bearer?
+    init(manager: BearerManager, bearer: Bearer) {
+        self.manager = manager
+        self.bearer = bearer
+    }
+    func linkUp(_ link: LinkId, role: HopRole, peerId: Data) {
+        if let bearer { manager?.up(bearer, link, role, peerId) }
+    }
+    func linkBytes(_ link: LinkId, _ bytes: Data) {
+        if let bearer { manager?.bytes(bearer, link, bytes) }
+    }
+    func linkDown(_ link: LinkId) {
+        if let bearer { manager?.down(bearer, link) }
+    }
 }
