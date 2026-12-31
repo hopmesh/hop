@@ -143,7 +143,7 @@ dependencies {
     // MockWebServer backs the well-known reach-record fetch test with a fake origin, no real network.
     // OkHttp 5 still publishes this legacy `mockwebserver` coordinate as a deprecated bridge over the OLD
     // okhttp3.mockwebserver package, so HopBearerReachFetchTest's imports are unchanged.
-    testImplementation("com.squareup.okhttp3:mockwebserver:5.5.0")
+    testImplementation("com.squareup.okhttp3:mockwebserver:5.5.1")
 }
 
 // quality-cov: line-coverage report over the DRIVER'S OWN Kotlin (sh.hopme.driver.**). The generated
