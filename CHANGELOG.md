@@ -5,6 +5,24 @@ git-cliff. Do not edit by hand.
 ## Unreleased
 
 ### Bug Fixes
+- do not crash when a bearer calls back while the runtime is released (b171ab9)
+
+### Chore
+- move the wire baseline to v0.2.0 (3259c22)
+- pin the v0.2.0 xcframework checksum (6cd7e52)
+## 0.2.0 (2026-12-31)
+
+### Bug Fixes
+- stage the Android request code that Bearers.kt now uses (f67d02a)
+- keep a late-reply mark 48 hours (e884bd8)
+- settle replies in the endpoint, check timeouts first, keep and expire late marks (ba80fd3)
+- keep a late-reply marker for 48 h, as long as core can deliver the reply (04145cd)
+- one reply per request across attempts, and expire late-reply markers (4cd1753)
+- keep timeout ids 48 h, as long as libhop can admit a reply (f8358aa)
+- keep workers alive after Goexit, make a refused reply final, expire timeout ids (95a3a0d)
+- keep listeners, rejections and late replies from breaking settlement (feaa215)
+- let request work before the runtime's first tick (c9f144a)
+- seed an empty mirror on push instead of failing the whole export (93a2910)
 - keep the wasm setter out of sdk/hop.h and keep pre-wasm release bundles verifiable (629ec59)
 - harden the iyi pack after review (2f01dc6)
 - route on the whole request head, keep refusals counted (5d87af5)
@@ -13,22 +31,41 @@ git-cliff. Do not edit by hand.
 - update SDK examples for peer identity (d38e5d3)
 - update SDK tests for post-quantum identities (8fef2ea)
 
+### CI
+- keep the parts desk example and its README copies alive in every SDK (fbc6196)
+
 ### Chore
+- 0.2.0 (077863a)
 - regenerate third-party notices for the wasm32 random source move (0e6c8d1)
 - move the wire baseline to v0.1.0 (8774532)
 - pin the v0.1.0 archive (54b17e1)
 
 ### Documentation
+- regenerate from conventional commits (2eea8b7)
 - regenerate from conventional commits (6d434fc)
 - say how far back the relay's logs reach, and what the counts show (3713f25)
 - regenerate from conventional commits (9a7b43c)
 
 ### Features
+- return the reply from a handler, run one per request, and ship the parts desk example (661e5d1)
+- reply by return value, request with a contact code, parts desk examples (3427bfb)
+- reply by returning a value, one process per request, typed timeouts (e1f9d7f)
+- serve and call hops:// by contact code with HopRuntime.on and request (821d736)
+- request a service by contact code and reply to a message (755b757)
+- answer requests with on, call them with request, reply to messages (8e9bdb7)
+- node.on and node.request with a reply contract (966ec8e)
+- easier replies, bearer methods on the endpoint, a parts desk example (58a75a9)
+- return the reply from a handler and add the parts desk example (0460ee6)
+- easier replies and the parts desk example (9b5cf2e)
+- add Handle, TimeoutError and handlers that run off the pump (a21a715)
+- return the reply from a one-argument handler, add the parts desk (bc3f03f)
+- handlers return the reply and run off the pump, once per request (4f140c2)
 - mirror sdk/iyi as hop-sdk-iyi and check it on release (b468d79)
 - on wasm32 the application picks the getrandom backend, and libhop ships for freestanding wasm32 (930d5d4)
 - add the iyi endpoint pack (7b53f6a)
 
 ### Testing
+- keep Node's own warning out of the reply test and stop fixture repos detaching maintenance (b749ab7)
 - build the journal fixture from the versioned bundle names (3239985)
 - learn the server by contact code in the acceptance run (0fb39c8)
 - exclude the forgery tests from the wire source manifest (ec1bc84)

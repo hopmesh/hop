@@ -5,6 +5,8 @@ git-cliff. Do not edit by hand.
 ## Unreleased
 
 ### Bug Fixes
+- keep timeout ids 48 h, as long as libhop can admit a reply (f8358aa)
+- keep workers alive after Goexit, make a refused reply final, expire timeout ids (95a3a0d)
 - update SDK examples for peer identity (d38e5d3)
 - remove template disclaimers, document CLA and DCO, and add DCO workflow (2bbcbc6)
 - align SDK READMEs and deny.toml with core Apache-2.0 license (84474f5)
@@ -26,6 +28,7 @@ git-cliff. Do not edit by hand.
 - drop the root license, license per-component (FSL-1.1-ALv2) (#146) (570c680)
 
 ### Documentation
+- regenerate from conventional commits (2eea8b7)
 - regenerate from conventional commits (6d434fc)
 - regenerate from conventional commits (9a7b43c)
 - regenerate from conventional commits (d42d84f)
@@ -77,6 +80,7 @@ git-cliff. Do not edit by hand.
 - regenerate from conventional commits (7eb4bed)
 
 ### Features
+- add Handle, TimeoutError and handlers that run off the pump (a21a715)
 - mirror sdk/iyi as hop-sdk-iyi and check it on release (b468d79)
 - expose identity in WASM and remaining SDKs (a28180b)
 - expose contact identity in SDK wrappers (52a29ab)
