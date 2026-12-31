@@ -67,12 +67,27 @@ static int prepare(const char *a_path, const char *b_path,
                    const char *address_path) {
   const struct HopNode *a = hop_node_open(a_path, secret_a, 32, NULL, 0);
   const struct HopNode *b = hop_node_open(b_path, secret_b, 32, NULL, 0);
-  uint8_t aa[32], ba[32];
-  if (!a || !b || !hop_node_is_persistent(a) || !hop_node_is_persistent(b) ||
-      !hop_node_address(a, aa) || !hop_node_address(b, ba))
+  uint8_t aa[32], ba[32], kept[32];
+  if (!a || !b || !hop_node_is_persistent(a) || !hop_node_is_persistent(b))
     return 2;
+  // From ABI 8 a peer is reached through its contact code, and the routing key
+  // an upgrade must keep is the legacy address.
+#if HOP_ABI_VERSION >= 8
+  static char code_a[8192], code_b[8192];
+  uintptr_t len_a = hop_node_contact_code(a, code_a, sizeof(code_a) - 1);
+  uintptr_t len_b = hop_node_contact_code(b, code_b, sizeof(code_b) - 1);
+  if (!len_a || len_a >= sizeof(code_a) || !len_b || len_b >= sizeof(code_b) ||
+      !hop_learn_contact_code(b, code_a, aa) ||
+      !hop_learn_contact_code(a, code_b, ba) ||
+      !hop_node_legacy_address(a, kept))
+    return 2;
+#else
+  if (!hop_node_address(a, aa) || !hop_node_address(b, ba) ||
+      !hop_node_address(a, kept))
+    return 2;
+#endif
   FILE *f = fopen(address_path, "wb");
-  if (!f || fwrite(aa, 1, 32, f) != 32 || fclose(f))
+  if (!f || fwrite(kept, 1, 32, f) != 32 || fclose(f))
     return 2;
   uint64_t now = (uint64_t)time(NULL) * 1000;
   hop_node_tick(a, now);
