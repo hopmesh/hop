@@ -8,8 +8,14 @@ git-cliff. Do not edit by hand.
 - do not crash when a bearer calls back while the runtime is released (b171ab9)
 
 ### Chore
+- bump thiserror from 2.0.18 to 2.0.27 in /fuzz (8136262)
+- bump koffi in /sdk/node in the node-sdk-dependencies group (81674d6)
+- bump org.json:json in /sdk/android (5a5295b)
 - move the wire baseline to v0.2.0 (3259c22)
 - pin the v0.2.0 xcframework checksum (6cd7e52)
+
+### Documentation
+- regenerate from conventional commits (9964e9c)
 ## 0.2.0 (2026-12-31)
 
 ### Bug Fixes

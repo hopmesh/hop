@@ -8,6 +8,7 @@ git-cliff. Do not edit by hand.
 - harden the iyi pack after review (2f01dc6)
 
 ### Documentation
+- regenerate from conventional commits (9964e9c)
 - regenerate from conventional commits (2eea8b7)
 
 ### Features

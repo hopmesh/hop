@@ -2,6 +2,10 @@
 
 Notable changes, generated from [conventional commits](https://www.conventionalcommits.org) by
 git-cliff. Do not edit by hand.
+## Unreleased
+
+### Documentation
+- regenerate from conventional commits (9964e9c)
 ## 0.2.0 (2026-12-31)
 
 ### Bug Fixes

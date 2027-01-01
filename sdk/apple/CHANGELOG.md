@@ -9,6 +9,9 @@ git-cliff. Do not edit by hand.
 
 ### Chore
 - pin the v0.2.0 xcframework checksum (6cd7e52)
+
+### Documentation
+- regenerate from conventional commits (9964e9c)
 ## 0.2.0 (2026-12-31)
 
 ### Bug Fixes
