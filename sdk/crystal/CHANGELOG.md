@@ -5,6 +5,7 @@ git-cliff. Do not edit by hand.
 ## Unreleased
 
 ### Documentation
+- regenerate from conventional commits (d53953e)
 - regenerate from conventional commits (9964e9c)
 ## 0.2.0 (2026-12-31)
 
